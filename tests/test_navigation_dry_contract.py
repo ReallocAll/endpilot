@@ -533,6 +533,29 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                                      retain_initial_chunks=replay, _owned_dry_navigation=True)
         return bot, wire, plan, response, goal
 
+    async def test_navigation_start_is_unused_original_model_not_position_observation(self):
+        from endpilot import NavigationStart
+
+        bot, wire, plan, _, _ = await self.make_bot()
+        before = len(wire.sent)
+        self.assertEqual(bot.navigation_start, NavigationStart(plan.start))
+        self.assertEqual(len(wire.sent), before)
+        self.assertIsNone(bot.position)
+        self.assertIsNone(bot.position_observation)
+        with self.assertRaises(PermissionError):
+            _ = bot.movement_state
+        await bot.close()
+
+        for options in ({"ready": False}, {"stock": False},
+                        {"dynamic_goal": (5, 35), "dynamic_columns": ((0, 0),),
+                         "opening_ready": (3.25, 85.62001037597656, 3.5)}):
+            with self.subTest(options=options):
+                bot, wire, _, _, _ = await self.make_bot(**options)
+                before = len(wire.sent)
+                self.assertIsNone(bot.navigation_start)
+                self.assertEqual(len(wire.sent), before)
+                await bot.close()
+
     async def test_selected_bot_uses_original_play_reply_and_single_owner(self):
         import asyncio
 
@@ -576,6 +599,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.assertEqual((inputs[-1].move.y, inputs[-1].pos_delta.x, inputs[-1].pos_delta.z), (0., 0., 0.))
         self.assertIsNone(bot.position)
         self.assertIsNone(bot.position_observation)
+        self.assertIsNone(bot.navigation_start)
         self.assertIsNotNone(bot._movement)
         self.assertIs(bot._owned_dry_session.reader, bot.packets._reader_task)
         self.assertTrue(seen and any(epoch is not None for epoch, _ in seen))

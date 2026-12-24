@@ -9,7 +9,7 @@ from time import perf_counter_ns
 
 from bedrock_protocol import DecodeError
 
-from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedSupplementalRead
+from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedSupplementalRead, dry_opening_cell
 from ._navigation_frontier import (
     _goal_progress, _route_owners, _with_plan_failure, finish_frontier, finish_near_frontier,
     initial_frontier, propose_frontier,
@@ -23,7 +23,7 @@ from ._navigation_terrain import Cell, _dry_primary, _dry_states, _full_dry_floo
 from .block_data import _vanilla_state_properties, vanilla_block_state
 from .blocks import BlockState, Blocks
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
-from .navigation import FootGoal, NearXZGoal, NavigationResult, NavigationTerrainUpdate, XZGoal
+from .navigation import FootGoal, NearXZGoal, NavigationResult, NavigationStart, NavigationTerrainUpdate, XZGoal
 from .placement import _PlacementInputStopped, observe_placement
 from .protocol import RawPacket
 
@@ -295,6 +295,15 @@ class OwnedDrySession:
         b = self.protocol.binding
         if (self._ordinary or self._placement is not None) and kind in self._position_writes | {b.PlayerAuthInputPacket.ID}:
             self.withdraw_ordinary_input()
+
+    def navigation_start(self) -> NavigationStart | None:
+        if self._used or not self._current():
+            return None
+        try:
+            cell = dry_opening_cell(self.opening.ready, self.opening.look)
+        except ValueError:
+            return None
+        return NavigationStart(cell)
 
     def allows_ordinary_input(self):
         if self._ordinary:

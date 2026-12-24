@@ -173,6 +173,19 @@ class NeedLowerHeight(NeedSupplementalRead):
     reason = "lower_height_read_required"
 
 
+def dry_opening_cell(ready: XYZ, look: tuple[float, float]) -> Cell:
+    """The existing centered opening model, without any ground claim."""
+    if not all(map(isfinite, ready)):
+        raise NoDryRoute("unsupported original dry opening")
+    x, eye, z = ready
+    start = floor(x), round(eye - 1.62), floor(z)
+    if (not -62 <= start[1] <= 317 or (x, z) != (start[0] + .5, start[2] + .5)
+            or abs(eye - 1.62 - start[1]) > 2**-14):
+        raise NoDryRoute("original_stance_unavailable")
+    opening_reverse(look)
+    return start
+
+
 @dataclass(frozen=True, slots=True)
 class DryActionPlan:
     start: Cell
@@ -206,14 +219,9 @@ class DryActionPlan:
 
     @classmethod
     def from_opening(cls, ready: XYZ, look: tuple[float,float], goal: XZGoal | FootGoal | NearXZGoal) -> "DryActionPlan":
-        if type(goal) not in (XZGoal, FootGoal, NearXZGoal) or not all(map(isfinite,ready)):
+        if type(goal) not in (XZGoal, FootGoal, NearXZGoal):
             raise NoDryRoute("unsupported original dry opening")
-        x,eye,z=ready
-        start=floor(x),round(eye-1.62),floor(z)
-        if (not -62<=start[1]<=317 or (x,z)!=(start[0]+.5,start[2]+.5)
-                or abs(eye-1.62-start[1])>2**-14):
-            raise NoDryRoute("original_stance_unavailable")
-        opening_reverse(look)
+        start = dry_opening_cell(ready, look)
         target = goal.position if type(goal) is FootGoal else (goal.position[0], start[1], goal.position[1])
         if type(goal) is NearXZGoal and goal._contains_column(start[::2]):
             raise NoDryRoute("near_goal_stance_unobserved")

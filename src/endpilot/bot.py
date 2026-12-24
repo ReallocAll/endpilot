@@ -88,7 +88,7 @@ from .movement import (
     PredictionStep, _Control, _NavigationEditResources,
 )
 from .navigation import (
-    BlockPlacementGoal, NavigationEdit, NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules,
+    BlockPlacementGoal, NavigationEdit, NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules, NavigationStart,
     _DEFAULT_SUPPORT_BLOCKS, _block_placement_probe, _tower_top_probe,
 )
 from .passages import _PassageClickUnavailable, _PassageObservation, _read_passage
@@ -1580,6 +1580,15 @@ class Bot:
         if self._owned_dry_session is not None and not self._owned_dry_session.allows_ordinary_input():
             return None
         return self._movement.position
+
+    @property
+    def navigation_start(self) -> NavigationStart | None:
+        """Original centered model cell for an unused, valid owned navigation.
+
+        Does not expose a current physical pose or grant ordinary movement.
+        """
+        session = self._owned_dry_session
+        return None if session is None else session.navigation_start()
 
     @property
     def position_observation(self) -> PositionObservation | None:

@@ -610,6 +610,17 @@ class NavigationPlanFailure:
 
 
 @dataclass(frozen=True, slots=True)
+class NavigationStart:
+    """Original centered model cell offered to an owned navigation action.
+
+    This is planning information from the original server opening, not an
+    observed current feet position, ground contact, or arrival.
+    """
+
+    cell: Cell
+
+
+@dataclass(frozen=True, slots=True)
 class NavigationResult:
     """An execution outcome, submitted moving frames and final block faces.
 

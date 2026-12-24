@@ -219,6 +219,18 @@ The bot can use ordinary walking when food is unknown or six or less, or when
 a turn or approach needs less speed. Ladder routes need observed rungs with
 dry full-block backing, clearance on the approach and dry footing on exit.
 
+## Read an original navigation start
+
+When an owned dry navigation has an unused, valid original server opening,
+`bot.navigation_start` returns a `NavigationStart` containing its centered
+model `cell`. It can be used to calculate the requested goal and planning
+bounds without acquiring ordinary input. In other cases it returns `None`.
+
+This is not an observation of current physical feet, ground contact, or
+arrival. Do not use it in place of `position_observation` or as proof that
+another movement or interaction can execute. It becomes unavailable once
+the owned navigation is used or its original session is invalidated.
+
 ## Read the result
 
 | Status | Where it appears | Meaning |
