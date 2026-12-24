@@ -40,10 +40,9 @@ class ThinSnowFeet(TestCase):
         self.assertIn(P, (plan.base_owners or plan.ordinary_owners) | plan.single_dependencies(air[0]))
         with self.assertRaises(NoDryRoute):
             plan.compile(protocol, raw, dirty=frozenset((P,)))
-        for contact in (A, B):
-            with self.subTest(contact=contact), self.assertRaises(NoDryRoute):
-                plan.compile(protocol, protocol.encode(dry_reply(protocol, plan, material=(contact, SNOW),
-                                                                 solid_runtime=GRASS)))
+        with self.assertRaises(NoDryRoute):
+            plan.compile(protocol, protocol.encode(dry_reply(protocol, plan, material=(B, SNOW),
+                                                             solid_runtime=GRASS)))
         with self.assertRaises(NoDryRoute):
             plan.compile(protocol, protocol.encode(dry_reply(protocol, plan, material=(P, SNOW),
                                                              solid_runtime=STONE)))
@@ -77,6 +76,44 @@ class ThinSnowFeet(TestCase):
             with self.subTest(rows=rows.get(P)):
                 scope = dry_calibrated_crossing(A, B, rows)
                 self.assertIsNot(fit_standing(a, b, rows, _calibrated_feet=scope), TerrainFit.CLEAR)
+
+    def test_exact_opening_departure_matches_air_without_stationary_permission(self):
+        protocol = Protocol(2225)
+        ready = (.5, 65.62001037597656, .5)
+        plan = DryActionPlan.from_opening(ready, (0., 0.), XZGoal((0, 3)))
+        raw = protocol.encode(dry_reply(protocol, plan, material=(A, SNOW), solid_runtime=GRASS))
+        air = plan.compile(protocol, protocol.encode(dry_reply(protocol, plan, solid_runtime=GRASS)))
+        self.assertEqual(plan.compile(protocol, raw), air)
+        self.assertEqual(air[0].cells[:2], (A, (0, 64, 1)))
+        with self.assertRaises(NoDryRoute):
+            plan.compile(protocol, raw, dirty=frozenset((A,)))
+        for material, floor in (
+                (state("snow_layer", height=1, covered_bit=False), GRASS),
+                (state("snow_layer", height=0, covered_bit=True), GRASS),
+                (SNOW, STONE)):
+            with self.subTest(material=material, floor=floor), self.assertRaises(NoDryRoute):
+                plan.compile(protocol, protocol.encode(dry_reply(protocol, plan, material=(A, material),
+                                                                 solid_runtime=floor)))
+        for target, look in (((3, 0), (0., 0.)), ((0, -3), (0., 0.)),
+                             ((1, 3), (0., 0.)), ((0, 3), (0., -90.))):
+            other = DryActionPlan.from_opening(ready, look, XZGoal(target))
+            with self.subTest(target=target, look=look), self.assertRaises(NoDryRoute):
+                other.compile(protocol, protocol.encode(dry_reply(protocol, other, material=(A, SNOW),
+                                                                   solid_runtime=GRASS)))
+        roles = standing_box(A, B)
+        clean = rows_for(roles) | {A: (SNOW, None), (0, 63, -1): (GRASS, None)}
+        self.assertEqual(dry_calibrated_crossing(A, B, clean), frozenset())
+        scope = dry_calibrated_crossing(A, B, clean, allow_opening=True)
+        self.assertEqual(scope, {A})
+        self.assertIs(fit_standing(A, A, clean, _calibrated_feet=scope), TerrainFit.UNKNOWN)
+        self.assertIs(fit_standing(A, (0, 64, 1), clean, _calibrated_feet=scope), TerrainFit.CLEAR)
+        self.assertEqual(dry_calibrated_crossing(A, A, clean, allow_opening=True), frozenset())
+        for rows in (clean | {A: (SNOW, WATER)},
+                     clean | {A: (SNOW, AIR)},
+                     clean | {(0, 63, 0): (AIR, None)},
+                     {p: row for p, row in clean.items() if p != (0, 63, 0)}):
+            scoped = dry_calibrated_crossing(A, B, rows, allow_opening=True)
+            self.assertIsNot(fit_standing(A, (0, 64, 1), rows, _calibrated_feet=scoped), TerrainFit.CLEAR)
 
     def test_airborne_roles_remain_unproved(self):
         lip, land = (0, 64, 0), (0, 65, 1)

@@ -73,6 +73,7 @@ class _FeetCrossing:
     runtime: int
     direction: tuple[int, int]
     floor: int | None = None
+    opening: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +123,8 @@ def _dry_states() -> _DryStates:
             crossings.append(_FeetCrossing(flower[1], (1, 0)))
     # Native p2225 matched ordinary AIR/snow walk: one dry height0,
     # uncovered snow cell crossed +Z on exact grass, without a height change.
+    # A second matched native control restored this exact grounded start
+    # in a fresh session and departed +Z with the same ordinary motion.
     snow_name = "minecraft:snow_layer"
     snow = _lookup_state_ids(snow_name, {"height": 0, "covered_bit": False})
     grass = _lookup_state_ids("minecraft:grass_block", {})
@@ -131,7 +134,7 @@ def _dry_states() -> _DryStates:
         if (state is not None and not state.is_air and state.name == snow_name
                 and state.collision_boxes == () and floor is not None
                 and _full_dry_floor(floor, floor.collision_boxes)):
-            crossings.append(_FeetCrossing(snow[1], (0, 1), grass[1]))
+            crossings.append(_FeetCrossing(snow[1], (0, 1), grass[1], opening=True))
     return _DryStates(air, frozenset((air, short_grass)), frozenset(feet), tuple(crossings))
 
 
@@ -215,7 +218,8 @@ def _crossing_floor(pos: Cell, rule: _FeetCrossing, rows: Rows) -> bool:
                for i in (-1, 0, 1))
 
 
-def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows) -> frozenset[Cell]:
+def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
+                            allow_opening: bool = False) -> frozenset[Cell]:
     """Scope one exact dry foot-layer treatment to its calibrated crossing."""
     if start[1] != end[1] or (start[0] == end[0]) == (start[2] == end[2]):
         return frozenset()
@@ -239,7 +243,8 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows) -> frozenset[Cel
     ex, ez = end[0]-start[0], end[2]-start[2]
     px, pz = x-start[0], z-start[2]
     if (secondary is not None or y != start[1] or ex*dz != ez*dx or px*dz != pz*dx
-            or not 0 < px*dx+pz*dz < ex*dx+ez*dz
+            or not (0 < px*dx+pz*dz < ex*dx+ez*dz
+                    or allow_opening and rule.opening and pos == start and ex*dx+ez*dz > 0)
             or not _crossing_floor(pos, rule, rows)):
         return frozenset()
     return frozenset((pos,))

@@ -367,7 +367,8 @@ class DryActionPlan:
                                               sand_registered=sand_registered, flat_reverse_only=flat_reverse_only,
                                               allow_grass_feet=(not flat_reverse_only and band is None
                                                                 and target[1] == self.start[1]
-                                                                and sand_registered is None and not dirty))
+                                                                and sand_registered is None and not dirty),
+                                              allow_calibrated_opening=self.look == (0., 0.))
                 for route in islice(routes, limit):
                     attempts += 1
                     try:

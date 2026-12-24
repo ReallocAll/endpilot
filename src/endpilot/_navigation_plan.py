@@ -74,7 +74,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          work_budget: DryWorkBudget | None = None,
                          sand_registered: frozenset[Cell] | None = None,
                          flat_reverse_only: bool = False,
-                         allow_grass_feet: bool = False) -> Iterator[DryRoute]:
+                         allow_grass_feet: bool = False, allow_calibrated_opening: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -100,7 +100,10 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     level_feet = (allow_grass_feet and not flat_reverse_only and not height
                   and height_bounds is None and sand_registered is None)
     grass_feet = dry_grass_feet_owners(rows) if level_feet else frozenset()
-    calibrated_feet = dry_calibrated_crossing(start, goal, rows) if level_feet and not grass_feet else frozenset()
+    calibrated_feet = (dry_calibrated_crossing(start, goal, rows, allow_opening=allow_calibrated_opening)
+                       if level_feet and not grass_feet else frozenset())
+    opening_feet = start in calibrated_feet
+    onward_feet = calibrated_feet - {start}
     x0, z0, x1, z1 = bounds
 
     def inside(cell):
@@ -121,9 +124,12 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
 
     if not clear(fit_standing(goal, goal, rows, sand_registered=sand_registered, _grass_feet=grass_feet)):
         raise NoDryRoute("geometry_unproven" if unknown else "goal_stance_blocked_in_window")
-    if not clear(fit_standing(start, start, rows, sand_registered=sand_registered, _grass_feet=grass_feet)):
+    if not opening_feet and not clear(fit_standing(start, start, rows, sand_registered=sand_registered, _grass_feet=grass_feet)):
         raise NoDryRoute("geometry_unproven" if unknown else "opening_stance_blocked")
 
+    # A calibrated opening is not a stationary stance permission: the first
+    # directed sweep must prove the opening and departure together. Never
+    # reuse that permission on a later edge.
     def successors(cell, heading, runup, used_height):
         x, y, z = cell
         for dx, dz in _DIRECTIONS:
@@ -136,7 +142,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             if not inside(level):
                 continue
             if clear(fit_standing(cell, level, rows, sand_registered=sand_registered, _grass_feet=grass_feet,
-                                  _calibrated_feet=calibrated_feet)):
+                                  _calibrated_feet=calibrated_feet if heading is None else onward_feet)):
                 yield direction, (level,)
                 # A proved flat edge's empty body and full floor contradict
                 # the support for a rise and the air needed by a drop.
