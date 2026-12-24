@@ -373,6 +373,38 @@ async def _run_xbox(args) -> None:
         raise _CommandError("Xbox authorization is temporarily unavailable. Check your network and try again.") from None
 
 
+def _exchange_failure_detail(error: Exception) -> str:
+    """Return only fixed, non-sensitive credential exchange failure categories."""
+    try:
+        from .xbox._exchange import ExchangeError, _ExchangeFailureKind
+    except Exception:
+        return ""
+    if type(error) is not ExchangeError:
+        return ""
+    try:
+        kind = getattr(error, "kind", None)
+        code = getattr(error, "status_code", None)
+    except Exception:
+        return ""
+    if type(kind) is not _ExchangeFailureKind:
+        return ""
+    if kind is _ExchangeFailureKind.SERVICE:
+        if type(code) is int:
+            if 400 <= code < 500:
+                return " The service returned an HTTP 4xx response."
+            if 500 <= code < 600:
+                return " The service returned an HTTP 5xx response."
+            if 300 <= code < 400:
+                return " The service returned an HTTP 3xx response."
+        return " The service response was not accepted."
+    return {
+        _ExchangeFailureKind.REQUEST: " The HTTP request did not complete.",
+        _ExchangeFailureKind.RESPONSE_FORMAT: " The service response format was invalid.",
+        _ExchangeFailureKind.CREDENTIAL_VALIDATION: " Returned credential data failed local validation.",
+        _ExchangeFailureKind.LOCAL_INPUT: " Local credential preparation failed validation.",
+    }.get(kind, "")
+
+
 def _account_add_failure_message(error: Exception) -> str:
     fallback = "Xbox account command failed. Check the Xbox extra and local account cache."
     try:
@@ -388,12 +420,13 @@ def _account_add_failure_message(error: Exception) -> str:
     except Exception:
         stage = None
     if type(stage) is xbox._AccountFailureStage:
+        if stage is xbox._AccountFailureStage.EXCHANGE:
+            return "Xbox account command failed while obtaining Xbox credentials." + _exchange_failure_detail(error)
         return {
             xbox._AccountFailureStage.DEPENDENCIES: "Xbox authorization dependencies could not be initialized.",
             xbox._AccountFailureStage.DEVICE: "Xbox account command failed during Microsoft device authorization.",
             xbox._AccountFailureStage.PROFILE: "Xbox account command failed while obtaining or verifying Xbox credentials.",
             xbox._AccountFailureStage.CLIENT_SETUP: "Xbox account command failed while initializing the credential client.",
-            xbox._AccountFailureStage.EXCHANGE: "Xbox account command failed while obtaining Xbox credentials.",
             xbox._AccountFailureStage.VERIFY: "Xbox account command failed while verifying Xbox credentials.",
             xbox._AccountFailureStage.CACHE: "Xbox account command failed while preparing or saving the local account cache.",
         }[stage]

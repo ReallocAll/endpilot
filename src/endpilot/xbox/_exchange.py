@@ -6,6 +6,7 @@ import platform
 import struct
 import time
 from datetime import UTC, datetime
+from enum import Enum
 from uuid import uuid4
 
 import httpx
@@ -31,12 +32,23 @@ _ERROR_INSUFFICIENT_BUFFER = 122
 _PACKAGE_ORIGIN_STORE = 3
 
 
+class _ExchangeFailureKind(Enum):
+    UNKNOWN = "unknown"
+    REQUEST = "request"
+    SERVICE = "service"
+    RESPONSE_FORMAT = "response_format"
+    CREDENTIAL_VALIDATION = "credential_validation"
+    LOCAL_INPUT = "local_input"
+
+
 class ExchangeError(RuntimeError):
     """A credential exchange failure with a fixed stage and optional HTTP status."""
 
-    def __init__(self, stage: str, reason: str, *, status_code: int | None = None):
+    def __init__(self, stage: str, reason: str, *, status_code: int | None = None,
+                 kind: _ExchangeFailureKind = _ExchangeFailureKind.UNKNOWN):
         self.stage = stage
         self.status_code = status_code
+        self.kind = kind
         status = "" if status_code is None else f" (HTTP {status_code})"
         super().__init__(f"{stage}: {reason}{status}")
 
@@ -75,15 +87,15 @@ async def _post(
     try:
         response = await client.send(request, auth=None, follow_redirects=False)
     except httpx.HTTPError:
-        raise ExchangeError(stage, "request failed") from None
+        raise ExchangeError(stage, "request failed", kind=_ExchangeFailureKind.REQUEST) from None
     if response.status_code != 200:
-        raise ExchangeError(stage, "service rejected the request", status_code=response.status_code)
+        raise ExchangeError(stage, "service rejected the request", status_code=response.status_code, kind=_ExchangeFailureKind.SERVICE)
     try:
         payload = response.json()
     except (ValueError, RecursionError):
-        raise ExchangeError(stage, "invalid JSON response") from None
+        raise ExchangeError(stage, "invalid JSON response", kind=_ExchangeFailureKind.RESPONSE_FORMAT) from None
     if not isinstance(payload, dict):
-        raise ExchangeError(stage, "invalid JSON response")
+        raise ExchangeError(stage, "invalid JSON response", kind=_ExchangeFailureKind.RESPONSE_FORMAT)
     return payload
 
 
@@ -94,21 +106,21 @@ def _field(payload: object, name: str) -> object:
 def _text(value: object, stage: str, *, allow_spaces: bool = False) -> str:
     if (not isinstance(value, str) or not value or not value.isascii() or not value.isprintable()
             or value != value.strip() or (" " in value and not allow_spaces)):
-        raise ExchangeError(stage, "invalid credential field")
+        raise ExchangeError(stage, "invalid credential field", kind=_ExchangeFailureKind.CREDENTIAL_VALIDATION)
     return value
 
 
 def _require_unexpired(value: object, stage: str) -> None:
     if not isinstance(value, str):
-        raise ExchangeError(stage, "invalid credential expiry")
+        raise ExchangeError(stage, "invalid credential expiry", kind=_ExchangeFailureKind.CREDENTIAL_VALIDATION)
     try:
         expiry = datetime.fromisoformat(value)
     except ValueError:
-        raise ExchangeError(stage, "invalid credential expiry") from None
+        raise ExchangeError(stage, "invalid credential expiry", kind=_ExchangeFailureKind.CREDENTIAL_VALIDATION) from None
     if expiry.tzinfo is None:
-        raise ExchangeError(stage, "invalid credential expiry")
+        raise ExchangeError(stage, "invalid credential expiry", kind=_ExchangeFailureKind.CREDENTIAL_VALIDATION)
     if expiry <= datetime.now(UTC):
-        raise ExchangeError(stage, "credential expired")
+        raise ExchangeError(stage, "credential expired", kind=_ExchangeFailureKind.CREDENTIAL_VALIDATION)
 
 
 async def _xsts_authorization(
@@ -124,10 +136,10 @@ async def _xsts_authorization(
     _require_unexpired(payload.get("NotAfter"), stage)
     users = _field(payload.get("DisplayClaims"), "xui")
     if not isinstance(users, list) or len(users) != 1:
-        raise ExchangeError(stage, "invalid Xbox user claims")
+        raise ExchangeError(stage, "invalid Xbox user claims", kind=_ExchangeFailureKind.CREDENTIAL_VALIDATION)
     user_hash = _text(_field(users[0], "uhs"), stage)
     if ";" in user_hash:
-        raise ExchangeError(stage, "invalid Xbox user hash")
+        raise ExchangeError(stage, "invalid Xbox user hash", kind=_ExchangeFailureKind.CREDENTIAL_VALIDATION)
     return f"XBL3.0 x={user_hash};{token}"
 
 
@@ -212,7 +224,7 @@ async def exchange(client: httpx.AsyncClient, access_token: str, public_key: str
     try:
         _read_public_key(public_key, "session public key")
     except ValueError:
-        raise ExchangeError("input", "expected a base64 DER P-384 session public key") from None
+        raise ExchangeError("input", "expected a base64 DER P-384 session public key", kind=_ExchangeFailureKind.LOCAL_INPUT) from None
 
     proof = ec.generate_private_key(ec.SECP256R1())
     proof_jwk = _jwk(proof)
@@ -260,7 +272,7 @@ async def exchange(client: httpx.AsyncClient, access_token: str, public_key: str
                          headers={"Authorization": bedrock, "Client-Version": _GAME_VERSION})
     chain = issued.get("chain")
     if not isinstance(chain, list) or len(chain) != 2:
-        raise ExchangeError("bedrock-chain", "expected two issued certificates")
+        raise ExchangeError("bedrock-chain", "expected two issued certificates", kind=_ExchangeFailureKind.CREDENTIAL_VALIDATION)
     certificates = tuple(_text(certificate, "bedrock-chain") for certificate in chain)
 
     multiplayer = await _post(client, "minecraft-multiplayer-token",

@@ -3,6 +3,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import asyncio
 import builtins
 from io import StringIO
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -40,7 +41,7 @@ class XboxAccountDiagnosticTest(unittest.TestCase):
             result = cli.main(["account", "add"])
             return result, out.getvalue(), err.getvalue(), device.await_count, profile.await_count, save.call_count
 
-    def run_step_add(self, failure=None):
+    def run_step_add(self, failure=None, error=None):
         """Exercise the original credential orchestration through the public CLI using mocks only."""
         out, err = StringIO(), StringIO()
         client = AsyncMock()
@@ -50,7 +51,7 @@ class XboxAccountDiagnosticTest(unittest.TestCase):
         operations = {"setup": client_factory, "context": client.__aenter__,
                       "exchange": exchange, "verify": verify}
         if failure:
-            operations[failure].side_effect = RuntimeError("NEVER_PRINT_TEST_SENTINEL")
+            operations[failure].side_effect = error if error is not None else RuntimeError("NEVER_PRINT_TEST_SENTINEL")
         with TemporaryDirectory() as directory, ExitStack() as stack:
             stack.enter_context(patch.object(xbox, "account_cache_path",
                                              return_value=Path(directory) / "account.json"))
@@ -104,6 +105,95 @@ class XboxAccountDiagnosticTest(unittest.TestCase):
                                                                exchange, verify, "mock-token", "mock-public-key"))
                 self.assertIs(raised.exception, error)
                 self.assertIs(getattr(error, "_endpilot_account_failure_stage"), stage)
+
+    def test_exchange_detail_import_unavailable_keeps_original_safe_message(self):
+        original_import = builtins.__import__
+
+        def unavailable(name, globals=None, locals=None, fromlist=(), level=0):
+            if level == 1 and name == "xbox._exchange" and "ExchangeError" in fromlist:
+                raise ImportError("NEVER_PRINT_TEST_SENTINEL")
+            return original_import(name, globals, locals, fromlist, level)
+
+        with patch("builtins.__import__", side_effect=unavailable):
+            result, out, err, *calls = self.run_step_add("exchange")
+        self.assertEqual(result, 1)
+        self.assertEqual(err.strip(), "Xbox account command failed while obtaining Xbox credentials.")
+        self.assertNotIn("NEVER_PRINT_TEST_SENTINEL", out + err)
+        self.assertEqual(tuple(calls), (1, 0, 0))
+
+    @unittest.skipUnless(find_spec("httpx"), "Xbox extra is not installed")
+    def test_exchange_categories_are_fixed_and_never_render_raw_error(self):
+        from endpilot.xbox._exchange import ExchangeError, _ExchangeFailureKind as Kind
+
+        base = "Xbox account command failed while obtaining Xbox credentials."
+        for kind, status, detail in (
+            (Kind.REQUEST, None, " The HTTP request did not complete."),
+            (Kind.SERVICE, 429, " The service returned an HTTP 4xx response."),
+            (Kind.SERVICE, 503, " The service returned an HTTP 5xx response."),
+            (Kind.SERVICE, 302, " The service returned an HTTP 3xx response."),
+            (Kind.SERVICE, 201, " The service response was not accepted."),
+            (Kind.RESPONSE_FORMAT, None, " The service response format was invalid."),
+            (Kind.CREDENTIAL_VALIDATION, None, " Returned credential data failed local validation."),
+            (Kind.LOCAL_INPUT, None, " Local credential preparation failed validation."),
+            (Kind.UNKNOWN, None, ""),
+            ("unrecognized", None, ""),
+        ):
+            with self.subTest(kind=kind, status=status):
+                error = ExchangeError("PRIVATE_STAGE_SENTINEL", "PRIVATE_REASON_SENTINEL", status_code=status, kind=kind)
+                before = error.args
+                result, out, err, *calls = self.run_step_add("exchange", error)
+                self.assertEqual(result, 1)
+                self.assertEqual(err.strip(), base + detail)
+                self.assertEqual(tuple(calls), (1, 0, 0))
+                self.assertNotIn("PRIVATE_STAGE_SENTINEL", out + err)
+                self.assertNotIn("PRIVATE_REASON_SENTINEL", out + err)
+                self.assertNotIn("Traceback", out + err)
+                if status is not None:
+                    self.assertNotIn(str(status), err)
+                self.assertEqual(error.args, before)
+                self.assertEqual(error.status_code, status)
+                self.assertEqual(error.stage, "PRIVATE_STAGE_SENTINEL")
+
+    @unittest.skipUnless(find_spec("httpx"), "Xbox extra is not installed")
+    def test_exchange_existing_request_response_boundaries_with_mock_client(self):
+        import httpx
+        from endpilot.xbox import _exchange
+
+        Kind = _exchange._ExchangeFailureKind
+        fixtures = (
+            (AsyncMock(side_effect=httpx.ReadError("PRIVATE_TRANSPORT_SENTINEL")), Kind.REQUEST, None),
+            (AsyncMock(return_value=SimpleNamespace(status_code=429)), Kind.SERVICE, 429),
+            (AsyncMock(return_value=SimpleNamespace(status_code=200, json=Mock(side_effect=ValueError("PRIVATE_JSON_SENTINEL")))),
+             Kind.RESPONSE_FORMAT, None),
+            (AsyncMock(return_value=SimpleNamespace(status_code=200, json=Mock(return_value=[]))),
+             Kind.RESPONSE_FORMAT, None),
+        )
+        for send, kind, status in fixtures:
+            with self.subTest(kind=kind, status=status):
+                client = SimpleNamespace(send=send)
+                with self.assertRaises(_exchange.ExchangeError) as raised:
+                    asyncio.run(_exchange._post(client, "fixture-stage", "https://example.invalid/", {}))
+                error = raised.exception
+                self.assertIs(error.kind, kind)
+                self.assertEqual(error.status_code, status)
+                self.assertEqual(error.stage, "fixture-stage")
+                self.assertEqual(send.await_count, 1)
+                self.assertNotIn("PRIVATE_TRANSPORT_SENTINEL", str(error))
+                self.assertNotIn("PRIVATE_JSON_SENTINEL", str(error))
+        payload = {"fixture": "value"}
+        send = AsyncMock(return_value=SimpleNamespace(status_code=200, json=Mock(return_value=payload)))
+        self.assertIs(asyncio.run(_exchange._post(SimpleNamespace(send=send), "fixture-stage", "https://example.invalid/", {})), payload)
+        self.assertEqual(send.await_count, 1)
+
+    @unittest.skipUnless(find_spec("httpx"), "Xbox extra is not installed")
+    def test_exchange_existing_credential_validation_boundary(self):
+        from endpilot.xbox import _exchange
+
+        with self.assertRaises(_exchange.ExchangeError) as raised:
+            _exchange._text(None, "fixture-stage")
+        self.assertIs(raised.exception.kind, _exchange._ExchangeFailureKind.CREDENTIAL_VALIDATION)
+        self.assertEqual(raised.exception.stage, "fixture-stage")
+        self.assertIsNone(raised.exception.status_code)
 
     def test_stage_failure_is_fixed_and_stops(self):
         secret = "NEVER_PRINT_TEST_SENTINEL"
