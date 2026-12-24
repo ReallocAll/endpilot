@@ -42,14 +42,31 @@ An experimental input owner is available only on an explicitly supplied
 message transport, with an explicit protocol 2225 bot in an ordinary offline
 test session:
 
-```python
-from endpilot import Bot, NearXZGoal
+Use a running, authorized offline BDS test server on localhost that supports
+protocol 2225. Install the SDK's RakNet transport extra first.
 
-bot = Bot("Test", protocol=2225)
-await bot.join_transport(
-    link, server_address="127.0.0.1:19132", experimental_dry_navigation=True,
-)
-result = await bot.navigate(NearXZGoal((10, 10), 2))
+```python
+import asyncio
+
+from endpilot import Bot, NearXZGoal
+from endpilot.transport.raknet import connect
+
+
+async def main():
+    bot = Bot("Test", protocol=2225)
+    link = await connect("127.0.0.1", 19132)
+    try:
+        await bot.join_transport(
+            link, server_address="127.0.0.1:19132",
+            experimental_dry_navigation=True,
+        )
+        result = await bot.navigate(NearXZGoal((10, 10), 2))
+        print(result)
+    finally:
+        await bot.close()
+
+
+asyncio.run(main())
 ```
 
 The default is off. Regular `Bot.join()`, CLI and MCP navigation are
