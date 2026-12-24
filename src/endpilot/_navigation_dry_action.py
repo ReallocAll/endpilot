@@ -284,9 +284,9 @@ class DryActionPlan:
         owners = plane(y)
         if type(goal) is NearXZGoal:
             # The center defines only the original local read rectangle.
-            # The area goal remains the endpoint predicate. No alternate
-            # heights or side expansion. A final straight center fallback
-            # may reuse the original adjacency-only backing proof.
+            # The area goal remains the endpoint predicate. Keep the original
+            # read scope and flat proof. A complete ordinary descent band may
+            # be declared in that same scope before the request takes effect.
             try:
                 query = SectionQuery(owners)
             except ValueError:
@@ -297,6 +297,19 @@ class DryActionPlan:
                            stages=stages, near_goal=goal)
             floors = frozenset(pos for pos in owners if pos[1] == y - 1)
             query, sand_extra = _reserve_floor_backing(query, floors)
+            # No new owners or signed sections: both the ordinary height
+            # declaration and the original backing declaration are fixed
+            # before reading, never inferred from a received backing row.
+            level = owners
+            lower = y
+            for height in (y - 1, y - 2):
+                if height < -63 or not (band := plane(height)) <= query.owners:
+                    break
+                level |= band
+                lower = height
+            if lower != y:
+                return cls(start, target, ready, look, bounds, query, height_bounds=(lower,y),
+                           base_owners=owners, sand_extra=query.owners-level, near_goal=goal)
             return cls(start, target, ready, look, bounds, query, near_goal=goal, sand_extra=sand_extra)
         height_bounds = None
         if dy:
@@ -390,13 +403,13 @@ class DryActionPlan:
         rows = base.decode(protocol, reply)
         budget = work_budget if work_budget is not None else DryWorkBudget()
         if self.near_goal is not None:
-            if dirty - (self.sand_extra or frozenset()):
+            if dirty - (self.query.owners - base.owners):
                 raise NoDryRoute("geometry_unproven")
             finish = finish_near_frontier(rows, self.near_goal, self.start, self.ready, self.look,
                                          terminal=None, forward_history=(), budget=budget,
                                          max_frames=max_frames)
-            sand = self.sand_extra and any(pos[1] == self.start[1] - 1 and row[0] == _SAND
-                                           for pos, row in rows.items())
+            sand = self.query.owners != base.owners and any(pos[1] == self.start[1] - 1 and row[0] == _SAND
+                                                            for pos, row in rows.items())
             gravel = any(pos[1] == self.start[1] - 1 and row[0] == _GRAVEL
                          for pos, row in rows.items())
             if finish is None and not dirty and (sand or gravel):
@@ -409,6 +422,21 @@ class DryActionPlan:
                     read = self._adjacent_backing(expanded, max_frames=max_frames, charge=budget.spend)
                     if read is not None:
                         raise NeedSandBacking(read)
+            if finish is None and self.height_bounds is not None:
+                # Try only complete clean ordinary descent bands, not extra
+                # backing rows. The incumbent flat and backing proofs have
+                # already taken priority, under their original scope.
+                expanded = ordinary.decode(protocol, reply)
+                for height in range(self.start[1] - 1, self.height_bounds[0] - 1, -1):
+                    needed = self._height_owners(height)
+                    if not needed <= expanded.keys() or needed & dirty:
+                        continue
+                    view = {pos: expanded[pos] for pos in needed}
+                    finish = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
+                                                 terminal=None, forward_history=(), budget=budget,
+                                                 max_frames=max_frames, goal_height=height)
+                    if finish is not None:
+                        break
             if finish is None:
                 raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames

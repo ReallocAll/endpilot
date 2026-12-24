@@ -616,8 +616,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         response = dry_reply(bot.protocol, plan, obstacle=plan.target)
         route, frames = plan.compile(bot.protocol, bot.protocol.encode(response))
         self.assertEqual(route.cells[-1], (3, 84, 5))
-        self.assertEqual(plan.ordinary_owners, standing_box(plan.start, plan.target).owners)
-        self.assertEqual(bot.protocol.encode(SectionQuery(plan.ordinary_owners).packet(bot.protocol)),
+        self.assertEqual(plan.read_stages[0].required_owners, standing_box(plan.start, plan.target).owners)
+        self.assertEqual(bot.protocol.encode(SectionQuery(plan.read_stages[0].required_owners).packet(bot.protocol)),
                          bot.protocol.encode(plan.query.packet(bot.protocol)))
 
         async def on_send(packet):
@@ -644,9 +644,9 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 bot, wire, plan, _, _ = await self.make_bot(near_goal=goal, opening_ready=opening)
                 p, b = bot.protocol, bot.protocol.binding
                 driver = bot._owned_dry_session
-                ordinary = SectionQuery(plan.ordinary_owners)
-                old = replace(plan, query=ordinary, sand_extra=None)
-                self.assertIn(deep, plan.sand_extra)
+                ordinary = plan.read_stages[0].base_query
+                old = replace(plan, query=ordinary, sand_extra=None, base_owners=None, height_bounds=None)
+                self.assertIn(deep, plan.query.owners - ordinary.owners)
                 self.assertNotIn(deep, plan.read_stages[0].required_owners)
                 self.assertEqual(p.encode(ordinary.packet(p)), p.encode(plan.query.packet(p)))
                 raw = p.encode(sand_reply(p, plan, depth=1))

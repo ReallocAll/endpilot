@@ -1,0 +1,137 @@
+"""Local region goals reuse the ordinary, predeclared lower height proof."""
+import asyncio
+from dataclasses import replace
+from math import hypot
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import patch
+
+from endpilot._navigation_dry_action import DryActionPlan, _reserve_floor_backing
+from endpilot._navigation_terrain import standing_box, fit_standing, TerrainFit
+from endpilot._navigation_sections import SectionQuery
+from endpilot.navigation import NearXZGoal
+from endpilot.protocol import Protocol
+import test_navigation_dry_contract as stock
+from test_navigation_dry_contract import _VirtualInputClock, sand_reply
+
+AIR, STONE = 3690217760, 2150698529
+READY = (3.5,71.62001037597656,3.5)
+LOWER = (3,68,6)
+
+
+class NearDescentScope(TestCase):
+    def test_ordinary_height_band_is_declared_with_original_scope(self):
+        p=Protocol(2225)
+        for feet,expected in ((70,(68,70)),(66,(65,66)),(65,None)):
+            with self.subTest(feet=feet):
+                ready=(3.5,feet+1.62001037597656,3.5)
+                plan=DryActionPlan.from_opening(ready,(0.,0.),NearXZGoal((3,8),1))
+                flat=standing_box(plan.start,plan.target).owners
+                first=SectionQuery(flat)
+                query,extra=_reserve_floor_backing(first,frozenset(pos for pos in flat if pos[1]==feet-1))
+                self.assertEqual(plan.query,query)
+                self.assertEqual(plan.read_stages[0].required_owners,flat)
+                self.assertEqual(p.encode(first.packet(p)),p.encode(plan.query.packet(p)))
+                self.assertEqual(plan.height_bounds,expected)
+                if expected is not None:
+                    self.assertEqual(plan.ordinary_owners,plan._height_owners(expected[0]))
+                    self.assertTrue(plan.ordinary_owners.isdisjoint(plan.sand_extra))
+                    self.assertEqual(plan.ordinary_owners|plan.sand_extra,query.owners)
+                else:
+                    self.assertEqual(plan.ordinary_owners,flat)
+                self.assertLessEqual(len(plan.query.owners),4096)
+
+
+class NearDescentOwnedContracts(IsolatedAsyncioTestCase):
+    async def exercise(self, fixture, fault=None):
+        center=10 if fixture=="double" else 8
+        goal=NearXZGoal((3,center),1)
+        bot,wire,plan,_,_=await stock.OwnedDrySessionContracts.make_bot(
+            self,near_goal=goal,opening_ready=READY)
+        p,b=bot.protocol,bot.protocol.binding
+        driver=bot._owned_dry_session
+        stage=plan.read_stages[0]
+        self.assertEqual(plan.height_bounds,(68,70))
+        self.assertIn(LOWER,plan.ordinary_owners-stage.required_owners)
+        # Every typed row in the original registered query is from this synthetic
+        # fixed geometry. The locations below the flat band are declared before
+        # the original request and not recovered from any later observation.
+        def top(z):
+            return 69 if fixture=="flat" or z<=4 else 68 if fixture!="double" or z<=7 else 67
+        materials={pos:STONE if pos[1]<=top(pos[2]) else AIR for pos in plan.query.owners}
+        if fault=="gap":
+            materials.update({pos:AIR for pos in materials if pos[2] in (5,6)})
+        if fault=="alternate":
+            materials[(3,68,center)]=AIR
+        reply=sand_reply(p,plan,depth=1,plants=materials,
+                         wet=LOWER if fault=="wet" else None,
+                         actor=LOWER if fault=="missing" else None)
+        rows=stage.query.decode(p,p.encode(reply))
+        if fault=="gap":
+            self.assertEqual(fit_standing((3,69,center),(3,69,center),rows),TerrainFit.CLEAR)
+        old=replace(plan,base_owners=None,height_bounds=None,
+                    sand_extra=plan.query.owners-stage.required_owners)
+        result_frames=None
+        if fixture=="flat":
+            old_route,result_frames=old.compile(p,p.encode(reply))
+        elif fault in (None,"alternate","changed"):
+            route,result_frames=plan.compile(p,p.encode(reply))
+            self.assertEqual(route.cells[-1], (3,68,10) if fixture=="double" else
+                             (3,69,7 if fault=="alternate" else 8))
+            self.assertTrue(goal._contains_column(route.cells[-1][::2]))
+            self.assertIn(LOWER,plan.single_dependencies(route))
+            self.assertTrue(plan.single_dependencies(route)<=plan.ordinary_owners)
+            self.assertEqual(len(result_frames),61 if fixture=="double" else 32 if fault=="alternate" else 43)
+        observed=asyncio.Event()
+        bot.packets.subscribe_raw(lambda raw: observed.set() if raw.packet_id==b.UpdateBlockPacket.ID else None)
+        clock=_VirtualInputClock()
+        async def on_send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                self.assertEqual(p.encode(packet),p.encode(old.query.packet(p)))
+                self.assertIn(LOWER,driver._registered_owners)
+                self.assertNotIn(LOWER,driver._watched_owners)
+                if fault=="dirty":
+                    wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=LOWER[0],y=LOWER[1],z=LOWER[2]),runtime_id=AIR))
+                wire.emit(reply)
+            elif type(packet) is b.PlayerAuthInputPacket:
+                self.assertEqual(LOWER in driver._watched_owners,fixture!="flat")
+                if fault=="changed" and packet.client_tick==1:
+                    wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=LOWER[0],y=LOWER[1],z=LOWER[2]),runtime_id=AIR))
+                    await observed.wait()
+        wire.on_send=on_send
+        with (patch.object(bot._session,"clock",clock),
+              patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+              patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+            result=await bot.navigate(goal,ticks=160,timeout=20)
+        frames=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+        self.assertEqual(len([q for q in wire.sent if type(q) is b.SubChunkRequestPacket]),1)
+        self.assertEqual((result.status,result.stand_position,result.frames),("unknown",None,len(frames)))
+        if result_frames is not None:
+            count=1 if fault=="changed" else len(result_frames)
+            self.assertEqual(result.frames,count)
+            self.assertEqual(result.reason,"terrain_cell_changed" if fault=="changed" else "effect_unobserved")
+            self.assertEqual([p.encode(q) for q in frames],
+                             [p.encode(frame.packet(p,i)) for i,frame in enumerate(result_frames[:count],1)])
+            if fault!="changed":
+                terminal=result_frames[-1]
+                self.assertEqual((terminal.effort,terminal.jump_edge,terminal.delta),(0.,0,(0.,0.,0.)))
+                z=7 if fault=="alternate" else center
+                self.assertLess(hypot(frames[-1].pos.x-3.5,frames[-1].pos.z-z-.5),.12)
+        else:
+            self.assertEqual(result.frames,0)
+            self.assertEqual(result.reason,"geometry_unproven")
+        await bot.close()
+
+    async def test_original_flat_packets_ignore_unused_height_observations(self):
+        for fault in (None,"dirty","missing","wet"):
+            with self.subTest(fault=fault):
+                await self.exercise("flat",fault)
+
+    async def test_single_and_double_descent_and_radius_alternative(self):
+        for fixture,fault in (("single",None),("double",None),("single","alternate"),("single","changed")):
+            with self.subTest(fixture=fixture,fault=fault):
+                await self.exercise(fixture,fault)
+
+    async def test_lower_stance_alone_is_not_a_path(self):
+        for fault in ("gap","missing","wet","dirty"):
+            with self.subTest(fault=fault):
+                await self.exercise("single",fault)

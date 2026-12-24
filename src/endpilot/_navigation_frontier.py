@@ -382,7 +382,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     budget: DryWorkBudget, max_frames: int,
                     resume_drop: bool = False, _same_height: bool = False,
                     sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
-                    allow_gravel_halo: bool = False) -> LocalFinish | None:
+                    allow_gravel_halo: bool = False, goal_height: int | None = None) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if (not rows or goal_xz == start[::2]
             or sand_registered is not None and (not _same_height or resume_drop
@@ -396,7 +396,12 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
         return None
     if resume_drop and (terminal is None or start[1] <= -63):
         raise NoDryRoute("frontier_drop_unavailable")
-    if resume_drop:
+    if goal_height is not None:
+        if (terminal is not None or resume_drop or sand_registered is not None
+                or goal_height not in (start[1] - 1, start[1] - 2)):
+            return None
+        heights = (goal_height,)
+    elif resume_drop:
         heights = (start[1] - 1,)
     elif terminal is not None or _same_height:
         heights = (start[1],)
@@ -451,8 +456,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                          terminal: DryFrame | None, forward_history: tuple[float, ...],
                          budget: DryWorkBudget, max_frames: int,
                          sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
-                    allow_gravel_halo: bool = False) -> LocalFinish | None:
-    """Propose a same-height local finish inside a typed goal's observed region.
+                    allow_gravel_halo: bool = False, goal_height: int | None = None) -> LocalFinish | None:
+    """Propose a local finish in a typed region at the original or declared lower height.
 
     No arrival is observed here. An already in-region start needs no movement
     proposal. A missing or incomplete view cannot be extended by this function.
@@ -473,7 +478,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
             finish = finish_frontier(rows, column, start, ready, look, terminal=terminal,
                                      forward_history=forward_history, budget=budget,
                                      max_frames=max_frames, _same_height=True,
-                                     sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo)
+                                     sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo,
+                                     goal_height=goal_height)
         except NoDryMotion as error:
             refusal = refusal or error
             continue
