@@ -120,6 +120,11 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                        if (level_feet or calibrated_level) and not grass_feet else frozenset())
     opening_feet = start in calibrated_feet
     onward_feet = calibrated_feet - {start}
+    # A multidirectional profile still calibrates only this directed
+    # corridor; a detour cannot enter or leave a contact on its other axis.
+    calibrated_direction = ((int(goal[0]>start[0])-int(goal[0]<start[0]),
+                             int(goal[2]>start[2])-int(goal[2]<start[2]))
+                            if calibrated_feet and not opening_feet else None)
     x0, z0, x1, z1 = bounds
 
     def inside(cell):
@@ -161,7 +166,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 continue
             if clear(fit_standing(cell, level, rows, sand_registered=sand_registered,
                                   allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet,
-                                  _calibrated_feet=calibrated_feet if heading is None else onward_feet)):
+                                  _calibrated_feet=calibrated_feet if heading is None else onward_feet,
+                                  _calibrated_direction=calibrated_direction)):
                 yield direction, (level,)
                 # A proved flat edge's empty body and full floor contradict
                 # the support for a rise and the air needed by a drop.
