@@ -144,7 +144,8 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                      visited: frozenset[Cell], budget: DryWorkBudget, remaining_frames: int,
                      remaining_ns: int, terminal: DryFrame|None=None, forward_history: tuple[float,...]=(),
                      stage_cap: int=5, resume_drop: bool=False,
-                     strict_refusal: bool=False, backing: RegisteredHalo | None = None) -> FrontierProposal:
+                     strict_refusal: bool=False, backing: RegisteredHalo | None = None,
+                     optional_backing: frozenset[Cell] = frozenset()) -> FrontierProposal:
     """Bounded selection of a reachable neutral cut; never complete a global goal."""
     if (not reads or type(stage_cap) is not int or not 1<=stage_cap<=5 or len(reads)>=stage_cap
             or type(remaining_frames) is not int or not 1<remaining_frames
@@ -159,7 +160,8 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         if not oldkeys.isdisjoint(query.keys) or not allows(query):
             raise NoDryRoute("frontier_scope_unavailable")
         oldkeys.update(query.keys); registered|=query.owners
-    if len(registered)>4096 or not rows or not rows.keys()<=registered:
+    if (len(registered)>4096 or not rows or not rows.keys()<=registered
+            or not optional_backing <= registered or optional_backing & rows.keys()):
         raise NoDryRoute("frontier_scope_unavailable")
     if not budget.remaining:
         raise NoDryRoute("planning_budget")
@@ -287,10 +289,11 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     error = NoDryRoute("frontier_geometry_unproven")
     if motion_refusal is not None or motion_unfinished:
         raise _with_plan_failure(error, stage, "motion_compile", "candidate_refused")
+    ordinary_registered = registered - optional_backing
     cause = ("no_route_in_observed_window" if not attempts and searches
-             and searches == known_no_routes and registered <= rows.keys() else "geometry_unproven")
+             and searches == known_no_routes and ordinary_registered <= rows.keys() else "geometry_unproven")
     summary = NavigationFrontierSummary(examined, stance_unknown, stance_blocked, no_next_scope,
-                                        searches, known_no_routes, len(registered) - len(rows))
+                                        searches, known_no_routes, len(ordinary_registered) - len(rows))
     raise _with_plan_failure(error, stage, "frontier_search", cause, frontier=summary)
 
 @dataclass(frozen=True, slots=True)

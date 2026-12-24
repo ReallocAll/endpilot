@@ -20,9 +20,9 @@ from ._navigation_opening import OpeningCapture
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
 from ._navigation_predicted_place import LevelPlacementOrigin, level_placement_origin, plain_placement_state
 from ._navigation_sections import SectionQuery
-from ._navigation_sand import _SAND, has_registered_halo_candidate
+from ._navigation_sand import _SAND, UnprovedSand, has_registered_halo_candidate, prove_sand_backing
 from ._navigation_terrain import (
-    Cell, TerrainFit, RegisteredHalo, _dry_primary, _dry_states, _equivalent_stock_floor, fit_standing, standing_box,
+    Cell, TerrainFit, RegisteredHalo, _dry_primary, _dry_states, _equivalent_stock_floor, fit_roles, fit_standing, standing_box,
 )
 from .block_data import _vanilla_state_properties, vanilla_block_state
 from .blocks import BlockState, Blocks
@@ -1189,7 +1189,7 @@ class OwnedDrySession:
         return last_tick, earliest_ns
 
     async def _drive_dynamic(self, opening_cut, goal, ticks, *,
-                             adopted_rows=None, work_budget=None):
+                             adopted_rows=None, work_budget=None, backing_extra=frozenset()):
         """Use the same original reader and typed input owner for each cut."""
         self._dynamic = True
         near = type(goal) is NearXZGoal
@@ -1220,7 +1220,8 @@ class OwnedDrySession:
                 reply = await self._read_stage(query)
                 rows.update(query.decode(self.protocol, reply))
             await self._wait_boundary()
-            clean = {pos: row for pos, row in rows.items() if pos not in self._dirty_fringe}
+            all_clean = {pos: row for pos, row in rows.items() if pos not in self._dirty_fringe}
+            clean = {pos: row for pos, row in all_clean.items() if pos not in backing_extra} if backing_extra else all_clean
             remaining = ticks - self._definite_frames
             remaining_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
             # The passive next read and pure planning can overlap settling;
@@ -1230,13 +1231,14 @@ class OwnedDrySession:
             if limit <= 0:
                 raise NoDryMotion("input_budget")
             def finish(*, resume_drop=False, sand_registered=None):
+                view = all_clean if type(sand_registered) is RegisteredHalo else clean
                 try:
                     if near:
-                        return finish_near_frontier(clean, goal, start, self.opening.ready, self.opening.look,
+                        return finish_near_frontier(view, goal, start, self.opening.ready, self.opening.look,
                                                     terminal=terminal, forward_history=history,
                                                     budget=budget, max_frames=limit,
                                                     sand_registered=sand_registered)
-                    return finish_frontier(clean, frontier_goal, start, self.opening.ready, self.opening.look,
+                    return finish_frontier(view, frontier_goal, start, self.opening.ready, self.opening.look,
                                            terminal=terminal, forward_history=history,
                                            budget=budget, max_frames=limit, resume_drop=resume_drop,
                                            _same_height=type(sand_registered) is RegisteredHalo,
@@ -1247,11 +1249,12 @@ class OwnedDrySession:
 
             def frontier(*, resume_drop=False, backing=None):
                 return propose_frontier(
-                    clean, tuple(q for q, _ in self._reads), self.publication.allows,
+                    all_clean if backing is not None else clean, tuple(q for q, _ in self._reads), self.publication.allows,
                     frontier_goal, start, self.opening.ready, self.opening.look,
                     visited=frozenset(visited), budget=budget, remaining_frames=remaining,
                     remaining_ns=remaining_ns, terminal=terminal, forward_history=history,
-                    resume_drop=resume_drop, strict_refusal=previous_level, backing=backing)
+                    resume_drop=resume_drop, strict_refusal=previous_level, backing=backing,
+                    optional_backing=backing_extra if backing is None else frozenset())
 
             local = finish()
             if (local is None and near and index == 0 and terminal is None
@@ -1317,7 +1320,7 @@ class OwnedDrySession:
                     if (not previous_level or len(changes) != 1 or changes[0][1] != -1
                             or drops != [changes[0][0]] or not _route_owners(route) <= needed):
                         raise NoDryRoute("frontier_drop_unavailable")
-            self._promote_owners(needed, clean)
+            self._promote_owners(needed, all_clean)
             if last_tick is None:
                 last_tick = self.session.clock.get_tick()
             last_tick, earliest_ns = await self._submit_frames(frames, last_tick, earliest_ns)
@@ -1394,12 +1397,30 @@ class OwnedDrySession:
                 expanded_prefix = 0
                 work_budget = DryWorkBudget()
 
-                def clean_rows():
+                backing_extra = stages[0].backing_extra
+
+                def clean_rows(*, include_backing=False):
                     # Never reintroduce an old palette row during lazy fringe
                     # expansion after a certified current primary update.
                     return {pos: (known.primary, None) if (known := self._level_dependencies.get(pos))
                             is not None else row
-                            for pos, row in rows.items() if pos not in self._dirty_fringe}
+                            for pos, row in rows.items() if pos not in self._dirty_fringe
+                            and (include_backing or pos not in backing_extra)}
+
+                def opening_backing(stage):
+                    # Prove the complete opening, and require actual use of new rows.
+                    if (not stage.backing_extra or
+                            fit_standing(stage.start, stage.start, clean_rows()) is not TerrainFit.UNKNOWN):
+                        return False
+                    roles = standing_box(stage.start, stage.start)
+                    view = clean_rows(include_backing=True)
+                    try:
+                        backing = prove_sand_backing(roles, view,
+                                                    registered=RegisteredHalo.from_owners(stage.query.owners))
+                    except UnprovedSand:
+                        return False
+                    return (bool(backing.dependencies & stage.backing_extra)
+                            and fit_roles(roles, view, _sand_backing=backing) is TerrainFit.CLEAR)
 
                 def expand_rows():
                     # Same immutable original replies, all allowed owners
@@ -1471,9 +1492,10 @@ class OwnedDrySession:
                                         and len(self._read_cuts) == len(stages)
                                         and self._registered_owners == stage.query.owners
                                         and self._watched_owners == stage.required_owners
-                                        and not self._dirty_fringe and work_budget.remaining
-                                        and rows.keys() == stage.query.owners
-                                        and fit_standing(stage.end, stage.end, clean_rows()) is TerrainFit.BLOCKED
+                                        and not self._dirty_fringe & stage.ordinary_owners and work_budget.remaining
+                                        and rows.keys() >= stage.ordinary_owners
+                                        and (fit_standing(stage.end, stage.end, clean_rows()) is TerrainFit.BLOCKED
+                                             or opening_backing(stage))
                                         and self._current() and self.publication.allows(stage.query)
                                         and self.packets._navigation_boundary_clear()):
                                     # Only the first cut entered the link. The
@@ -1482,8 +1504,8 @@ class OwnedDrySession:
                                     # with the existing observed frontier flow.
                                     del self._read_cuts[1:]
                                     await self._drive_dynamic(stage, goal, ticks,
-                                                              adopted_rows=clean_rows(),
-                                                              work_budget=work_budget)
+                                                              adopted_rows=clean_rows(include_backing=True),
+                                                              work_budget=work_budget, backing_extra=backing_extra)
                                     if self._reason is None:
                                         self._invalidate("effect_unobserved")
                                     return self._navigation_result()

@@ -28,6 +28,11 @@ class DryStage:
     query: SectionQuery
     base_owners: frozenset[Cell] | None = None
     fringe_bounds: GroundBounds | None = None
+    backing_extra: frozenset[Cell] = frozenset()
+
+    @property
+    def ordinary_owners(self) -> frozenset[Cell]:
+        return self.query.owners - self.backing_extra
 
     @property
     def required_owners(self) -> frozenset[Cell]:
@@ -133,6 +138,27 @@ def _axial_stages(start: Cell, target: Cell, original_owners: frozenset[Cell]) -
     if len(stages) < 2 or watched_owners != original_owners:
         raise NoDryRoute("frontier_scope_unavailable")
     return _widen_axial_stages(tuple(stages), start, target, original_owners)
+
+
+def _reserve_axial_opening(stages: tuple[DryStage, ...]) -> tuple[DryStage, ...]:
+    """Optionally register a small complete backing scope before the first cut."""
+    first = stages[0]
+    if first.fringe_bounds is None:
+        return stages
+    roles = standing_box(first.start, first.start)
+    floors = frozenset(pos for pos in roles.owners - roles.support - roles.body
+                       if pos[1] == first.start[1] - 1)
+    remaining = min(16, 4096 - sum(len(stage.query.owners) for stage in stages))
+    try:
+        extra = reserve_sand_descendants(first.query.owners, floors, global_remaining=remaining)
+    except UnprovedSand:
+        return stages
+    if not extra:
+        return stages
+    query = SectionQuery(first.query.owners | extra)
+    if query.keys != first.query.keys:
+        return stages
+    return (replace(first, query=query, backing_extra=extra), *stages[1:])
 
 
 def _cold_frontier_route(rows: Rows, start: Cell, goal: Cell, cold: SectionQuery) -> DryRoute:
@@ -299,7 +325,7 @@ class DryActionPlan:
         except ValueError:
             if type(goal) is not XZGoal or (start[0] == target[0]) == (start[2] == target[2]):
                 raise
-            stages = _axial_stages(start, target, owners)
+            stages = _reserve_axial_opening(_axial_stages(start, target, owners))
             return cls(start, target, ready, look, bounds, stages[0].query, None, stages)
         base_owners = None
         if type(goal) is XZGoal:
