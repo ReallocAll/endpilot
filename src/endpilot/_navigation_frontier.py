@@ -145,7 +145,8 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                      remaining_ns: int, terminal: DryFrame|None=None, forward_history: tuple[float,...]=(),
                      stage_cap: int=5, resume_drop: bool=False,
                      strict_refusal: bool=False, backing: RegisteredHalo | None = None,
-                     optional_backing: frozenset[Cell] = frozenset()) -> FrontierProposal:
+                     optional_backing: frozenset[Cell] = frozenset(),
+                     higher_rows: Rows | None = None) -> FrontierProposal:
     """Bounded selection of a reachable neutral cut; never complete a global goal."""
     if (not reads or type(stage_cap) is not int or not 1<=stage_cap<=5 or len(reads)>=stage_cap
             or type(remaining_frames) is not int or not 1<remaining_frames
@@ -162,6 +163,11 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         oldkeys.update(query.keys); registered|=query.owners
     if (len(registered)>4096 or not rows or not rows.keys()<=registered
             or not optional_backing <= registered or optional_backing & rows.keys()):
+        raise NoDryRoute("frontier_scope_unavailable")
+    if higher_rows is not None and (terminal is not None or len(reads) != 1
+            or backing is not None or resume_drop or type(goal_xz) is not NearXZGoal
+            or not higher_rows.keys() <= registered
+            or any(higher_rows.get(pos) != row for pos, row in rows.items())):
         raise NoDryRoute("frontier_scope_unavailable")
     if not budget.remaining:
         raise NoDryRoute("planning_budget")
@@ -195,7 +201,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     known_no_routes = 0
     examined = stance_unknown = stance_blocked = no_next_scope = 0
 
-    def search(rows, heights):
+    def search(rows, heights, *, multi_rise=False):
         nonlocal attempts, searches, motion_refusal, motion_unfinished, known_no_routes
         nonlocal examined, stance_unknown, stance_blocked, no_next_scope
         # Candidate enumeration is bounded by the existing 4096 registered
@@ -236,6 +242,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
             try:
                 for route in islice(dry_route_candidates(rows,start,stance,bounds,excluded_heading=opening_reverse(look),
                                                           height_bounds=band,work_budget=budget,
+                                                          ordinary_multi_rise=multi_rise,
                                                           sand_registered=backing),min(2,3-attempts)):
                     attempts+=1
                     if backing is not None:
@@ -282,6 +289,14 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         accepted = search(rows,ys)
     if accepted is not None:
         return accepted
+    if (higher_rows is not None and motion_refusal is None and not motion_unfinished
+            and searches < 8 and attempts < 3 and budget.remaining):
+        # Ordinary and fringe candidates retain their original ordering and
+        # budget. Only a complete raised opening can select a higher cut.
+        high = max(pos[1] for pos in higher_rows) - 2
+        accepted = search(higher_rows, range(start[1] + 3, high + 1), multi_rise=True)
+        if accepted is not None:
+            return accepted
     # A caller considering another height must distinguish geometry
     # exhaustion from an existing route that could not compile.
     if strict_refusal and motion_refusal is not None:
@@ -301,6 +316,7 @@ class InitialFrontier:
     start: Cell
     query: SectionQuery
     required_owners: frozenset[Cell]
+    higher_owners: frozenset[Cell] = frozenset()
 
 
 def initial_frontier(ready, look, goal_xz: tuple[int, int] | NearXZGoal) -> InitialFrontier:
@@ -366,7 +382,25 @@ def initial_frontier(ready, look, goal_xz: tuple[int, int] | NearXZGoal) -> Init
         except ValueError:
             continue
         if set(query.keys) == keys and len(query.owners) < 4096:
-            return InitialFrontier(start, query, required)
+            higher = frozenset()
+            # The immediate next stripe can reuse the existing neutral cut.
+            # Keep enough of the action cap for three standard continuation
+            # windows, and never introduce another signed section at opening.
+            # edge is two cells inside the original stripe; move past its
+            # outermost cell to identify the adjacent stripe.
+            adjacent = (edge >> 4) + step
+            if (region is not None and goal_xz[axis // 2] >> 4 == adjacent
+                    and goal_xz[across // 2] >> 4 in {k[across] for k in keys}):
+                xy = {(a, c) for a, _, c in owners}
+                for height in range(start[1] + 5, 320):
+                    plane = frozenset((a, height, c) for a, c in xy)
+                    if (not {signed_section(p) for p in plane} <= keys
+                            or len(query.owners | higher | plane) > 4096 - 3 * 896):
+                        break
+                    higher |= plane
+                if higher:
+                    query = SectionQuery(query.owners | higher, fringe)
+            return InitialFrontier(start, query, required, higher)
     raise NoDryRoute("frontier_opening_scope_unavailable")
 
 

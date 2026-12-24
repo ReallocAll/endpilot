@@ -1221,6 +1221,10 @@ class OwnedDrySession:
                 rows.update(query.decode(self.protocol, reply))
             await self._wait_boundary()
             all_clean = {pos: row for pos, row in rows.items() if pos not in self._dirty_fringe}
+            higher = getattr(opening_cut, "higher_owners", frozenset()) if index == 0 else frozenset()
+            higher_rows = all_clean
+            if higher:
+                all_clean = {pos: row for pos, row in all_clean.items() if pos not in higher}
             clean = {pos: row for pos, row in all_clean.items() if pos not in backing_extra} if backing_extra else all_clean
             remaining = ticks - self._definite_frames
             remaining_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
@@ -1254,7 +1258,9 @@ class OwnedDrySession:
                     visited=frozenset(visited), budget=budget, remaining_frames=remaining,
                     remaining_ns=remaining_ns, terminal=terminal, forward_history=history,
                     resume_drop=resume_drop, strict_refusal=previous_level, backing=backing,
-                    optional_backing=backing_extra if backing is None else frozenset())
+                    optional_backing=(backing_extra | higher) if backing is None else frozenset(),
+                    higher_rows=higher_rows if higher and backing is None and not resume_drop
+                    and not backing_extra and not has_registered_halo_candidate(clean, start[1]) else None)
 
             local = finish()
             if (local is None and near and index == 0 and terminal is None
@@ -1320,7 +1326,7 @@ class OwnedDrySession:
                     if (not previous_level or len(changes) != 1 or changes[0][1] != -1
                             or drops != [changes[0][0]] or not _route_owners(route) <= needed):
                         raise NoDryRoute("frontier_drop_unavailable")
-            self._promote_owners(needed, all_clean)
+            self._promote_owners(needed, higher_rows)
             if last_tick is None:
                 last_tick = self.session.clock.get_tick()
             last_tick, earliest_ns = await self._submit_frames(frames, last_tick, earliest_ns)
