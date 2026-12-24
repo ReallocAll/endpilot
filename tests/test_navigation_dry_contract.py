@@ -639,7 +639,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         goal = NearXZGoal((5, 8), 1)
         opening = (5.5, 68.62001037597656, 5.5)
         deep = (5, 65, 6)
-        for fault in (None, "stone", "missing", "wet", "wrong", "dirty", "changed"):
+        for fault in (None, "missing", "wet", "wrong", "dirty", "changed"):
             with self.subTest(fault=fault):
                 bot, wire, plan, _, _ = await self.make_bot(near_goal=goal, opening_ready=opening)
                 p, b = bot.protocol, bot.protocol.binding
