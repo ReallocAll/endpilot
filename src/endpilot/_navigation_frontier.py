@@ -7,7 +7,7 @@ from typing import Callable
 from ._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
-from .navigation import NavigationPlanFailure
+from .navigation import NavigationPlanFailure, NearXZGoal
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, signed_section, standing_box, rise_envelope, drop_phases
 
 @dataclass(frozen=True, slots=True)
@@ -314,7 +314,7 @@ class LocalFinish:
 def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, look, *,
                     terminal: DryFrame | None, forward_history: tuple[float, ...],
                     budget: DryWorkBudget, max_frames: int,
-                    resume_drop: bool = False) -> LocalFinish | None:
+                    resume_drop: bool = False, _same_height: bool = False) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if not rows or goal_xz == start[::2]:
         return None
@@ -328,7 +328,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
         raise NoDryRoute("frontier_drop_unavailable")
     if resume_drop:
         heights = (start[1] - 1,)
-    elif terminal is not None:
+    elif terminal is not None or _same_height:
         heights = (start[1],)
     else:
         heights = (start[1], start[1] - 1, start[1] + 1, start[1] - 2, start[1] + 2)
@@ -361,6 +361,40 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
         except NoDryRoute as error:
             if str(error) == "planning_budget":
                 raise
+    if refusal is not None:
+        raise refusal
+    return None
+
+
+def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look, *,
+                         terminal: DryFrame | None, forward_history: tuple[float, ...],
+                         budget: DryWorkBudget, max_frames: int) -> LocalFinish | None:
+    """Propose a same-height local finish inside a typed goal's observed region.
+
+    No arrival is observed here. An already in-region start needs no movement
+    proposal. A missing or incomplete view cannot be extended by this function.
+    """
+    if type(goal) is not NearXZGoal or not rows or len(rows) > 4096:
+        return None
+    if goal._contains_column(start[::2]):
+        return None
+    columns = sorted(
+        ((x, z) for x, y, z in rows if y == start[1] - 1 and goal._contains_column((x, z))),
+        key=lambda col: ((col[0] - goal.position[0])**2 + (col[1] - goal.position[1])**2,
+                         (col[0] - start[0])**2 + (col[1] - start[2])**2, col),
+    )
+    refusal = None
+    for column in columns:
+        budget.spend()
+        try:
+            finish = finish_frontier(rows, column, start, ready, look, terminal=terminal,
+                                     forward_history=forward_history, budget=budget,
+                                     max_frames=max_frames, _same_height=True)
+        except NoDryMotion as error:
+            refusal = refusal or error
+            continue
+        if finish is not None:
+            return finish
     if refusal is not None:
         raise refusal
     return None

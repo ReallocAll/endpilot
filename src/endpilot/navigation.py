@@ -181,6 +181,13 @@ class NearXZGoal:
         object.__setattr__(self, "position", _xz_cell(self.position))
         object.__setattr__(self, "radius", _radius(self.radius))
 
+    def _contains_column(self, column: tuple[int, int]) -> bool:
+        dx, dz = column[0] - self.position[0], column[1] - self.position[1]
+        # Feet blocks have integer coordinates. An exact squared bound
+        # preserves the inclusive comparison for all finite radii.
+        numerator, denominator = self.radius.as_integer_ratio()
+        return dx * dx + dz * dz <= numerator**2 // denominator**2
+
 
 @dataclass(frozen=True, slots=True)
 class YGoal:
@@ -864,11 +871,7 @@ class _GoalState:
         if isinstance(goal, XZGoal):
             return (cell[0], cell[2]) == goal.position, ()
         if isinstance(goal, NearXZGoal):
-            dx, dz = cell[0] - goal.position[0], cell[2] - goal.position[1]
-            # Feet blocks have integer coordinates. An exact squared bound
-            # preserves the inclusive comparison for all finite radii.
-            numerator, denominator = goal.radius.as_integer_ratio()
-            return dx * dx + dz * dz <= numerator**2 // denominator**2, ()
+            return goal._contains_column((cell[0], cell[2])), ()
         if isinstance(goal, YGoal):
             return cell[1] == goal.y, ()
         if isinstance(goal, (NearGoal, EntityNearGoal)):
