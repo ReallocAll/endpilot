@@ -449,6 +449,15 @@ class DryActionPlan:
                                                  max_frames=max_frames, goal_height=height)
                     if finish is not None:
                         break
+                if finish is None and lower < y:
+                    # A same-height finish may cross one shallow valley using
+                    # only the ordinary band already registered above.
+                    needed = self._height_owners(y - 1)
+                    if needed <= expanded.keys() and not needed & dirty:
+                        view = {pos: expanded[pos] for pos in needed}
+                        finish = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
+                                                     terminal=None, forward_history=(), budget=budget,
+                                                     max_frames=max_frames, shallow_valley=True)
             if finish is None:
                 raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames

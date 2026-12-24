@@ -134,3 +134,75 @@ class NearDescentOwnedContracts(IsolatedAsyncioTestCase):
         for fault in ("gap","missing","wet","dirty"):
             with self.subTest(fault=fault):
                 await self.exercise("single",fault)
+
+    async def test_shallow_valley_requires_complete_ordinary_band_and_calibrated_motion(self):
+        cases = (None, "missing", "wet", "dirty", "wide", "signed_boundary")
+        for fault in cases:
+            with self.subTest(fault=fault):
+                y = 65 if fault == "signed_boundary" else 69
+                end = 6 if fault == "wide" else 5
+                center = end + 5
+                goal = NearXZGoal((0, center), 0 if fault == "wide" else 1)
+                ready = (.5, y + 1.62001037597656, .5)
+                bot,wire,plan,_,_=await stock.OwnedDrySessionContracts.make_bot(
+                    self,near_goal=goal,opening_ready=ready,unit_columns=((-1,-1),(-1,0),(0,-1),(0,0)))
+                p,b=bot.protocol,bot.protocol.binding
+                driver=bot._owned_dry_session
+                support=(0,y-2,3)
+                grass=3727763636
+                materials={pos:grass if pos[1]<=y-1-int(1<pos[2]<=end) else AIR
+                           for pos in plan.query.owners}
+                reply=sand_reply(p,plan,depth=1,plants=materials,
+                                 wet=support if fault=="wet" else None,
+                                 actor=support if fault=="missing" else None)
+                query=plan.read_stages[0].base_query
+                self.assertEqual(p.encode(query.packet(p)),p.encode(plan.query.packet(p)))
+                self.assertEqual(support in plan.ordinary_owners, fault!="signed_boundary")
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if fault=="dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=support[0],y=support[1],z=support[2])))
+                        wire.emit(reply)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertIn(support,driver._watched_owners)
+                wire.on_send=on_send
+                clock=_VirtualInputClock()
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,ticks=160,timeout=20)
+                frames=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                self.assertEqual(len([q for q in wire.sent if type(q) is b.SubChunkRequestPacket]),1)
+                self.assertEqual((result.status,result.stand_position,result.frames),("unknown",None,len(frames)))
+                if fault is None:
+                    self.assertEqual((result.reason,result.frames),("effect_unobserved",83))
+                    self.assertLess(hypot(frames[-1].pos.x-.5,frames[-1].pos.z-10.5),.12)
+                    self.assertAlmostEqual(frames[-1].pos.y,y+1.62,places=4)
+                    self.assertEqual(frames[-1].move.y,0.)
+                else:
+                    self.assertEqual(frames,[])
+                    self.assertNotEqual(result.reason,"effect_unobserved")
+                await bot.close()
+
+    async def test_shallow_valley_does_not_reserve_beyond_owner_cap(self):
+        goal=NearXZGoal((14,14),0)
+        bot,wire,plan,_,_=await stock.OwnedDrySessionContracts.make_bot(
+            self,near_goal=goal,opening_ready=(-14.5,70.62001037597656,-14.5),
+            unit_columns=((-1,-1),(-1,0),(0,-1),(0,0)))
+        p,b=bot.protocol,bot.protocol.binding
+        self.assertEqual(len(plan.query.owners),4096)
+        self.assertIsNone(plan.height_bounds)
+        lower=plan._height_owners(68)
+        self.assertGreater(len(plan.query.owners|lower),4096)
+        materials={pos:3727763636 if pos[1]<=68-int(-10<=pos[2]<=-7) else AIR
+                   for pos in plan.query.owners}
+        reply=sand_reply(p,plan,depth=1,plants=materials)
+        async def on_send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                wire.emit(reply)
+        wire.on_send=on_send
+        result=await bot.navigate(goal,ticks=160,timeout=20)
+        self.assertEqual(result.frames,0)
+        self.assertFalse(any(type(q) is b.PlayerAuthInputPacket for q in wire.sent))
+        self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent),1)
+        await bot.close()
