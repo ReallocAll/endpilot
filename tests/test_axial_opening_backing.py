@@ -154,14 +154,14 @@ class AxialOpeningDriver(IsolatedAsyncioTestCase):
             with self.subTest(fault=fault):
                 result,frames,cuts,handoffs,watched,_,dynamic=await self.run_fixture(fault)
                 if fault in ("gravity","gravity_other_missing"):
-                    self.assertTrue(dynamic)
+                    self.assertTrue(dynamic, result)
                     self.assertEqual(result.reason,"effect_unobserved")
                     self.assertGreaterEqual(len(cuts),2)
                     self.assertTrue(handoffs)
                     self.assertEqual(watched,{BASE})
                     self.assertLess(hypot(frames[-1].pos.x-49.5,frames[-1].pos.z-3.5),.12)
                 elif fault=="gravity_changed":
-                    self.assertTrue(dynamic)
+                    self.assertTrue(dynamic, result)
                     self.assertEqual((result.frames,result.reason,len(cuts)),(1,"terrain_cell_changed",1))
                 else:
                     self.assertFalse(dynamic)

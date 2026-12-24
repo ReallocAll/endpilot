@@ -1478,7 +1478,7 @@ class OwnedDrySession:
                             except NoDryRoute as error:
                                 # The actual stage is known here, not a block or role.
                                 reason = str(error)
-                                if (reason == "frontier_geometry_unproven" and type(goal) is XZGoal
+                                if (reason in ("frontier_geometry_unproven", "geometry_unproven") and type(goal) is XZGoal
                                         and index == 0 and len(stages) > 1 and stage.fringe_bounds is not None
                                         and not self._definite_frames and self._last_definite_frame is None
                                         and self._handoff is None and self._input_slot is None
@@ -1494,7 +1494,8 @@ class OwnedDrySession:
                                         and self._watched_owners == stage.required_owners
                                         and not self._dirty_fringe & stage.ordinary_owners and work_budget.remaining
                                         and rows.keys() >= stage.ordinary_owners
-                                        and (fit_standing(stage.end, stage.end, clean_rows()) is TerrainFit.BLOCKED
+                                        and ((reason == "frontier_geometry_unproven"
+                                              and fit_standing(stage.end, stage.end, clean_rows()) is TerrainFit.BLOCKED)
                                              or opening_backing(stage))
                                         and self._current() and self.publication.allows(stage.query)
                                         and self.packets._navigation_boundary_clear()):
