@@ -1800,6 +1800,101 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                                  [p.encode(frame.packet(p, i)) for i, frame in enumerate(frames[:count], 1)])
                 await bot.close()
 
+    async def test_two_drops_accept_only_unique_ordinary_floor_members(self):
+        from unittest.mock import patch
+
+        grass = _lookup_state_ids("minecraft:grass_block", {})[1]
+        dirt = _lookup_state_ids("minecraft:dirt", {})[1]
+        cells = tuple((3, y, z + 3) for z, y in enumerate((70, 70, 69, 69, 69, 68, 68, 68)))
+        near_drop, other, air_halo = (2, 68, 5), (4, 69, 3), (2, 71, 3)
+        solids = ({(x, yy, z) for x, y, z in cells for yy in range(67, y)}
+                  | {near_drop})
+        for fault in ("batch_reverse", "batch_two", "mixed", "duplicate", "secondary",
+                      "actor_message", "actor_identity", "same_state", "unproved",
+                      "early", "single_reverse_then_change"):
+            with self.subTest(fault=fault):
+                bot, wire, plan, _, goal = await self.make_bot(unit_route=cells, xz_height=True)
+                p, b = bot.protocol, bot.protocol.binding
+                holes = frozenset(pos for pos in plan.query.owners if pos[1] == 69 and pos not in solids)
+                response = dry_reply(p, plan, solid_runtime=dirt, floor_holes=holes,
+                                     extra_obstacles=solids, material=(other, grass))
+                route, frames = plan.compile(p, p.encode(response))
+                self.assertEqual((route.cells, len(frames)), (cells, 61))
+                pos = lambda cell: b.BlockPos(x=cell[0], y=cell[1], z=cell[2])
+
+                def member(cell, runtime, **metadata):
+                    return b.UpdateSubChunkNetworkBlockInfo(pos=pos(cell), runtime_id=runtime, **metadata)
+
+                normal = member(near_drop, grass)
+                self.assertEqual((normal.message, int(normal.entity_unique_id)),
+                                 (b.ActorBlockSyncMessage.MessageId.NONE, 0))
+                standards, extras = [normal], []
+                if fault == "batch_two":
+                    standards.append(member(other, dirt))
+                elif fault == "mixed":
+                    standards.append(member(other, _AIR))
+                elif fault == "duplicate":
+                    standards.append(member(near_drop, grass))
+                elif fault == "secondary":
+                    extras.append(member(near_drop, _AIR))
+                elif fault == "actor_message":
+                    standards = [member(near_drop, grass, message=b.ActorBlockSyncMessage.MessageId.CREATE)]
+                elif fault == "actor_identity":
+                    standards = [member(near_drop, grass, entity_unique_id=9)]
+                elif fault == "same_state":
+                    standards = [member(near_drop, dirt)]
+                elif fault == "unproved":
+                    standards = [member(air_halo, grass)]
+                elif fault == "early":
+                    standards = [member(other, dirt)]
+                batch = b.UpdateSubChunkBlocksPacket(
+                    sub_chunk_block_position=b.BlockPos(x=0, y=64, z=0),
+                    blocks_changed=b.UpdateSubChunkBlocksChangedInfo(standards=standards, extras=extras))
+                seen = asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw: seen.set()
+                    if raw.packet_id in (b.UpdateBlockPacket.ID, b.UpdateSubChunkBlocksPacket.ID) else None)
+                clock = _VirtualInputClock()
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if fault == "early":
+                            wire.emit(batch)
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket and packet.client_tick == 39:
+                        seen.clear()
+                        wire.emit(b.UpdateBlockPacket(pos=pos(near_drop), runtime_id=grass)
+                                  if fault == "single_reverse_then_change" else batch)
+                        await seen.wait()
+                    elif (type(packet) is b.PlayerAuthInputPacket and packet.client_tick == 45
+                          and fault == "single_reverse_then_change"):
+                        seen.clear()
+                        wire.emit(b.UpdateBlockPacket(pos=pos(near_drop), runtime_id=_AIR))
+                        await seen.wait()
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, timeout=5)
+                count = (61 if fault in ("batch_reverse", "batch_two") else 0 if fault == "early"
+                         else 45 if fault == "single_reverse_then_change" else 39)
+                self.assertEqual((result.status, result.frames, result.stand_position), ("unknown", count, None))
+                self.assertEqual(result.reason, "effect_unobserved" if count == 61 else "terrain_cell_changed")
+                if count == 61:
+                    self.assertIsNone(result.terrain_update)
+                elif fault != "early":
+                    update = result.terrain_update
+                    expected = other if fault == "mixed" else air_halo if fault == "unproved" else near_drop
+                    self.assertEqual((update.position, update.layer), (expected, 0))
+                    before = grass if fault in ("mixed", "single_reverse_then_change") else _AIR if fault == "unproved" else dirt
+                    after = _AIR if fault in ("mixed", "single_reverse_then_change") else dirt if fault == "same_state" else grass
+                    self.assertEqual((update.before.runtime_id, update.after.runtime_id), (before, after))
+                self.assertEqual([p.encode(packet) for packet in wire.sent if type(packet) is b.SubChunkRequestPacket],
+                                 [p.encode(plan.query.packet(p))])
+                self.assertEqual([p.encode(packet) for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket],
+                                 [p.encode(frame.packet(p, i)) for i, frame in enumerate(frames[:count], 1)])
+                await bot.close()
+
     async def test_same_xz_composed_level_watches_intermediate_height(self):
         from unittest.mock import patch
 

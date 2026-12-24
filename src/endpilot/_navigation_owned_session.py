@@ -2,6 +2,7 @@
 
 import asyncio
 from asyncio import sleep
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from math import isfinite
@@ -20,7 +21,7 @@ from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
 from ._navigation_predicted_place import LevelPlacementOrigin, level_placement_origin, plain_placement_state
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import (
-    Cell, _DIRT_FLOOR, _GRASS_FLOOR, _dry_primary, _dry_states, _equivalent_stock_floor, standing_box,
+    Cell, _dry_primary, _dry_states, _equivalent_stock_floor, standing_box,
 )
 from .block_data import _vanilla_state_properties, vanilla_block_state
 from .blocks import BlockState, Blocks
@@ -38,9 +39,8 @@ _PREDICTED_PLACE_NS = 6 * TICK_PERIOD_NS
 _PLACEMENT_RECEIPT_SECONDS = 1.
 
 
-# The only admitted transition is stock grass{} -> dirt{} during level travel.
-# The same full supporting/collision block and ordinary friction matter here;
-# mining, placement and any other block behavior are not equivalent.
+# Only the exact stock grass/dirt floor pair is equivalent for this geometry.
+# Mining, placement and other block behavior are not equivalent.
 
 
 @dataclass(frozen=True, slots=True)
@@ -863,9 +863,10 @@ class OwnedDrySession:
                 else:
                     self._reply, self._reply_epoch = raw, epoch
             else:
+                primary = self._ordinary_primary_members(packet)
                 for pos in self._edited_cells(packet):
                     if (self._reannounced_primary(packet, pos, epoch)
-                            or self._same_level_dependency(packet, pos, epoch)):
+                            or pos in primary and self._same_level_dependency(pos, primary[pos], epoch)):
                         continue
                     first = self._reason is None
                     self._observe_owner_change(pos)
@@ -892,6 +893,20 @@ class OwnedDrySession:
                     for change in layer)
         return (_xyz(packet.pos),)
 
+    def _ordinary_primary_members(self, notice):
+        b = self.protocol.binding
+        if type(notice) is b.UpdateBlockPacket:
+            return {_xyz(notice.pos): int(notice.runtime_id)} if int(notice.layer) == 0 else {}
+        if type(notice) is not b.UpdateSubChunkBlocksPacket:
+            return {}
+        # A batch may contain both layers or multiple reports for one cell.
+        # Only an unambiguous ordinary primary member has a single before/after.
+        counts = Counter(self._edited_cells(notice))
+        return {pos: int(change.runtime_id) for change in notice.blocks_changed.standards
+                if counts[pos := _xyz(change.pos)] == 1
+                and change.message == b.ActorBlockSyncMessage.MessageId.NONE
+                and int(change.entity_unique_id) == 0}
+
     def _reannounced_primary(self, notice, pos, epoch):
         # Only one ordinary primary-layer notice of the exact known dry
         # state in the current signed receipt. Other notice kinds, older
@@ -916,16 +931,16 @@ class OwnedDrySession:
                 return False
         return _dry_primary(self._reply_rows.get(pos), _dry_states()) == runtime
 
-    def _same_level_dependency(self, notice, pos, epoch):
+    def _same_level_dependency(self, pos, runtime, epoch):
         proven = self._level_dependencies.get(pos)
-        if (proven is None or proven.primary != _GRASS_FLOOR or epoch <= proven.epoch
-                or type(notice) is not self.protocol.binding.UpdateBlockPacket or int(notice.layer) != 0
-                or int(notice.runtime_id) != _DIRT_FLOOR or pos in self._dirty_fringe
+        if (proven is None or runtime == proven.primary or epoch <= proven.epoch
+                or pos in self._dirty_fringe
                 or pos not in self._watched_owners or pos not in self._registered_owners
                 or not self._definite_frames or not self._same_original_life()
-                or not _equivalent_stock_floor(_DIRT_FLOOR)):
+                or not _equivalent_stock_floor(proven.primary)
+                or not _equivalent_stock_floor(runtime)):
             return False
-        self._level_dependencies[pos] = replace(proven, primary=_DIRT_FLOOR, epoch=epoch)
+        self._level_dependencies[pos] = replace(proven, primary=runtime, epoch=epoch)
         return True
 
     def _terrain_notice_at(self, notice, pos):
