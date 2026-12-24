@@ -2037,6 +2037,79 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                                  [p.encode(frame.packet(p, i)) for i, frame in enumerate(frames[:expected], 1)])
                 await bot.close()
 
+    async def test_fixed_opening_geometry_reuses_original_read_for_dynamic_side_cut(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        ready = (3.5, 85.62001037597656, 11.5)
+        for fault in ("none", "dirty", "missing", "no_side", "unpublished", "frame_budget", "motion_limit"):
+            with self.subTest(fault=fault):
+                bot, wire, plan, _, goal = await self.make_bot(
+                    staged_goal=(3, 56), opening_ready=ready,
+                    unit_columns=((0, 0), (0, 1)) if fault == "unpublished" else None)
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+                reader, owner = bot.packets._reader_task, bot.packets._input_owner
+                clock = _VirtualInputClock()
+                cuts, handoffs = [], []
+                first_epoch = None
+
+                async def on_send(packet):
+                    nonlocal first_epoch
+                    self.assertIs(bot.packets._reader_task, reader)
+                    self.assertIs(bot.packets._input_owner, owner)
+                    if type(packet) is b.SubChunkRequestPacket:
+                        query = driver._query
+                        self.assertEqual(p.encode(packet), p.encode(query.packet(p)))
+                        self.assertTrue(all(set(q.keys).isdisjoint(query.keys) for q in cuts))
+                        cuts.append(query)
+                        if len(cuts) == 1:
+                            self.assertEqual(query, plan.stages[0].query)
+                            first_epoch = driver._reads[0][1]
+                        else:
+                            self.assertIs(driver._reads[0][0], cuts[0])
+                            self.assertEqual(driver._reads[0][1], first_epoch)
+                            previous = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket][-1]
+                            self.assertEqual((previous.move.y, previous.pos_delta.x,
+                                              previous.pos_delta.y, previous.pos_delta.z), (0., 0., 0., 0.))
+                            handoffs.append(previous.client_tick)
+                        obstacle = (3, 84, 30) if len(cuts) == 1 and fault != "motion_limit" else None
+                        wall = (frozenset((x, 84, 30) for x in range(16))
+                                if len(cuts) == 1 and fault == "no_side" else frozenset())
+                        response = dry_reply(p, SimpleNamespace(query=query, start=plan.start),
+                                             obstacle=obstacle, extra_obstacles=wall)
+                        if len(cuts) == 1 and fault == "missing":
+                            response.sub_chunk_data = response.sub_chunk_data[:-1]
+                        if len(cuts) == 1 and fault == "dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=5, y=84, z=30)))
+                        wire.emit(response)
+
+                wire.on_send = on_send
+                ticks = 20 if fault in ("frame_budget", "motion_limit") else 320
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, ticks=ticks, timeout=30)
+                self.assertEqual((result.status, result.stand_position), ("unknown", None))
+                inputs = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                if fault == "none":
+                    self.assertTrue(driver._dynamic)
+                    self.assertEqual(result.reason, "effect_unobserved")
+                    self.assertGreaterEqual(len(cuts), 2)
+                    self.assertEqual(handoffs[0], 105)
+                    self.assertLess(hypot(inputs[104].pos.x - 2.5, inputs[104].pos.z - 30.5), .12)
+                    self.assertLess(hypot(inputs[-1].pos.x - 3.5, inputs[-1].pos.z - 56.5), .12)
+                    self.assertEqual([q.client_tick for q in inputs], list(range(1, result.frames + 1)))
+                    self.assertLessEqual(sum(len(q.owners) for q in cuts), 4096)
+                else:
+                    self.assertEqual((result.frames, len(inputs), len(cuts)), (0, 0, 1))
+                    self.assertNotEqual(result.reason, "effect_unobserved")
+                    if fault in ("dirty", "missing", "unpublished", "motion_limit"):
+                        self.assertFalse(driver._dynamic)
+                self.assertIs(driver.reader, reader)
+                self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+                await bot.close()
+
     async def test_dynamic_nonaxial_original_reader_and_disjoint_neutral_cuts(self):
         from types import SimpleNamespace
         from unittest.mock import patch

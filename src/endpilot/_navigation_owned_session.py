@@ -1188,14 +1188,18 @@ class OwnedDrySession:
                 break
         return last_tick, earliest_ns
 
-    async def _drive_dynamic(self, opening_cut, goal, ticks):
+    async def _drive_dynamic(self, opening_cut, goal, ticks, *,
+                             adopted_rows=None, work_budget=None):
         """Use the same original reader and typed input owner for each cut."""
         self._dynamic = True
         near = type(goal) is NearXZGoal
         frontier_goal = goal if near else goal.position
-        self._append_read_cut(opening_cut.query, opening_cut.required_owners)
-        rows = {}
-        budget = DryWorkBudget()
+        if adopted_rows is None:
+            self._append_read_cut(opening_cut.query, opening_cut.required_owners)
+            rows = {}
+        else:
+            rows = adopted_rows
+        budget = DryWorkBudget() if work_budget is None else work_budget
         visited = set()
         start = opening_cut.start
         terminal = None
@@ -1204,10 +1208,17 @@ class OwnedDrySession:
         last_tick = None
         earliest_ns = 0
         while self._current():
-            index = len(self._reads)
-            query = self._read_cuts[index].query
-            reply = await self._read_stage(query)
-            rows.update(query.decode(self.protocol, reply))
+            if adopted_rows is not None:
+                # The exact opening receipt and its registered owners already
+                # belong to this action. Do not request that signed group again.
+                index = len(self._reads) - 1
+                query = opening_cut.query
+                adopted_rows = None
+            else:
+                index = len(self._reads)
+                query = self._read_cuts[index].query
+                reply = await self._read_stage(query)
+                rows.update(query.decode(self.protocol, reply))
             await self._wait_boundary()
             clean = {pos: row for pos, row in rows.items() if pos not in self._dirty_fringe}
             remaining = ticks - self._definite_frames
@@ -1430,6 +1441,35 @@ class OwnedDrySession:
                             except NoDryRoute as error:
                                 # The actual stage is known here, not a block or role.
                                 reason = str(error)
+                                if (reason == "frontier_geometry_unproven" and type(goal) is XZGoal
+                                        and index == 0 and len(stages) > 1 and stage.fringe_bounds is not None
+                                        and not self._definite_frames and self._last_definite_frame is None
+                                        and self._handoff is None and self._input_slot is None
+                                        and self._expected_packet is None
+                                        and self._reads == [(stage.query, self._request_epoch)]
+                                        and self._reads[0][0] is stage.query
+                                        and self._read_cuts[0].query is stage.query
+                                        and self._query is stage.query and self._reply is reply
+                                        and self._reply_epoch is not None and self._request_epoch is not None
+                                        and self._reply_epoch > self._request_epoch
+                                        and len(self._read_cuts) == len(stages)
+                                        and self._registered_owners == stage.query.owners
+                                        and self._watched_owners == stage.required_owners
+                                        and not self._dirty_fringe and work_budget.remaining
+                                        and rows.keys() == stage.query.owners
+                                        and self._current() and self.publication.allows(stage.query)
+                                        and self.packets._navigation_boundary_clear()):
+                                    # Only the first cut entered the link. The
+                                    # remaining fixed declarations have never
+                                    # owned terrain or movement; replace them
+                                    # with the existing observed frontier flow.
+                                    del self._read_cuts[1:]
+                                    await self._drive_dynamic(stage, goal, ticks,
+                                                              adopted_rows=clean_rows(),
+                                                              work_budget=work_budget)
+                                    if self._reason is None:
+                                        self._invalidate("effect_unobserved")
+                                    return self._navigation_result()
                                 if reason in ("frontier_geometry_unproven", "geometry_unproven"):
                                     _with_plan_failure(error, index, "frontier_search", "geometry_unproven")
                                 elif reason == "ordinary_plan_unavailable":
