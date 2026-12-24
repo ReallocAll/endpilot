@@ -419,11 +419,15 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     allow_gravel_halo: bool = False, goal_height: int | None = None,
                     shallow_valley: bool = False,
                     ordinary_height_band: tuple[int, int] | None = None,
-                    allow_calibrated_crossing: bool = False) -> LocalFinish | None:
+                    allow_calibrated_crossing: bool = False,
+                    allow_centered_rise: bool = False) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if (not rows or goal_xz == start[::2]
             or sand_registered is not None and (not _same_height or resume_drop
                 or terminal is not None and type(sand_registered) is not RegisteredHalo)):
+        return None
+    if allow_centered_rise and (terminal is not None or resume_drop or sand_registered is not None
+            or shallow_valley or ordinary_height_band is not None or goal_height != start[1] + 1):
         return None
     if terminal is not None:
         look = terminal.look
@@ -475,6 +479,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                                                height_bounds=band, work_budget=budget,
                                                ordinary_nonmonotone=ordinary_height_band is not None and not multi_rise,
                                                ordinary_multi_rise=multi_rise,
+                                               allow_centered_rise=allow_centered_rise,
                                                allow_calibrated_crossing=allow_calibrated_crossing and terminal is None,
                                                sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo)
             for route in islice(candidates, min(2, 3 - attempts)):
@@ -492,7 +497,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                         continue
                     route = replace(route, sand_dependencies=backing)
                 try:
-                    frames = (compile_dry_motion(route, ready, look, max_frames=max_frames)
+                    frames = (compile_dry_motion(route, ready, look, max_frames=max_frames,
+                                                 allow_centered_rise=allow_centered_rise)
                               if terminal is None else compile_dry_resume(
                                   route, terminal, max_frames=max_frames,
                                   forward_history=forward_history))
@@ -517,7 +523,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                     allow_gravel_halo: bool = False, goal_height: int | None = None,
                     resume_drop: bool = False, shallow_valley: bool = False,
                     ordinary_height_band: tuple[int, int] | None = None,
-                    allow_calibrated_crossing: bool = False) -> LocalFinish | None:
+                    allow_calibrated_crossing: bool = False,
+                    allow_centered_rise: bool = False) -> LocalFinish | None:
     """Propose a local finish in a typed region at the original or a declared height.
 
     No arrival is observed here. An already in-region start needs no movement
@@ -542,7 +549,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                                      sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo,
                                      goal_height=goal_height, resume_drop=resume_drop,
                                      shallow_valley=shallow_valley, ordinary_height_band=ordinary_height_band,
-                                     allow_calibrated_crossing=allow_calibrated_crossing)
+                                     allow_calibrated_crossing=allow_calibrated_crossing,
+                                     allow_centered_rise=allow_centered_rise)
         except NoDryMotion as error:
             refusal = refusal or error
             continue

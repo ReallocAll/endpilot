@@ -78,7 +78,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          allow_gravel_halo: bool = False,
                          flat_reverse_only: bool = False,
                          allow_grass_feet: bool = False, allow_calibrated_opening: bool = False,
-                         allow_calibrated_crossing: bool = False) -> Iterator[DryRoute]:
+                         allow_calibrated_crossing: bool = False,
+                         allow_centered_rise: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -88,6 +89,10 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if type(max_work) is not int or not 1 <= max_work <= 2048:
         raise ValueError("invalid dry route work limit")
     height = goal[1] - start[1]
+    if allow_centered_rise and (height != 1 or height_bounds != (start[1], goal[1])
+                                or ordinary_nonmonotone or ordinary_multi_rise
+                                or sand_registered is not None or flat_reverse_only):
+        raise NoDryRoute("ordinary_height_band_unproved")
     if flat_reverse_only and (height or height_bounds is not None or sand_registered is not None):
         raise NoDryRoute("flat_reverse_scope_unavailable")
     if ordinary_nonmonotone and (height_bounds is None or sand_registered is not None or flat_reverse_only):
@@ -164,7 +169,9 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             if used_height and (not composed or not runup):
                 continue
             if (y < ymax and (ordinary_nonmonotone or (height >= 0 and (height == 0 or y < goal[1])))
-                    and runup and heading == direction):
+                    and runup and (heading == direction or allow_centered_rise
+                        and not used_height and heading is not None
+                        and sum(a*b for a,b in zip(heading,direction,strict=True)) == 0)):
                 upper = x + dx, y + 1, z + dz
                 if clear(fit_rise(cell, upper, rows)):
                     yield direction, (upper,)

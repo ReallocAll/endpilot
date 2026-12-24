@@ -513,6 +513,15 @@ class DryActionPlan:
                                                  ordinary_height_band=(y, height))
                     if finish is not None:
                         break
+            if (finish is None and self.height_bounds is not None and self.height_bounds[1] > y
+                    and budget.remaining):
+                needed = self._height_owners(y + 1)
+                if needed <= incumbent.owners & expanded.keys() and not needed & dirty:
+                    view = {pos: expanded[pos] for pos in needed}
+                    finish = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
+                                                 terminal=None, forward_history=(), budget=budget,
+                                                 max_frames=max_frames, goal_height=y + 1,
+                                                 allow_centered_rise=True)
             if finish is None:
                 raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames
