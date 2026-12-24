@@ -70,6 +70,54 @@ class ContinuousLevelWaypointsTest(unittest.TestCase):
             self.assertEqual(f.jump_edge,0)
         self.assertEqual(leg,2)
 
+    def test_level_waypoints_are_consistent_under_direction_changes(self):
+        original_rows, original_owners = self.rows()
+        cases = (
+            ("rotate_90", ((0, -1), (1, 0)), 90.),
+            ("rotate_180", ((-1, 0), (0, -1)), 180.),
+            ("mirror_x", ((-1, 0), (0, 1)), 0.),
+        )
+        for name, matrix, yaw in cases:
+            with self.subTest(transform=name):
+                def transform(x, z):
+                    return tuple(a*x + b*z for a, b in matrix)
+
+                def cell(pos):
+                    x, y, z = pos
+                    tx, tz = transform(x, z)
+                    return tx, y, tz
+
+                def point(x, z):
+                    tx, tz = transform(x-.5, z-.5)
+                    return tx+.5, tz+.5
+
+                def bounds(box):
+                    if box is None:
+                        return None
+                    x0, z0, x1, z1 = box
+                    xs, zs = zip(*(point(x, z) for x in (x0, x1) for z in (z0, z1)))
+                    return min(xs), min(zs), max(xs), max(zs)
+
+                legs = tuple(LevelWaypoint(point(*leg.target),
+                                           tuple(cell(p) for p in leg.footprint),
+                                           bounds(leg.limits)) for leg in self.legs)
+                rows = {cell(pos): row for pos, row in original_rows.items()}
+                owners = frozenset(cell(pos) for pos in original_owners)
+                self.assertEqual(waypoint_owners(legs), owners)
+                look = (0., yaw)
+                frames = self.compile(legs=legs, rows=rows, owners=owners, look=look)
+                self.assertTrue(all(f.position == self.ready and not f.effort
+                                    and f.look == look for f in frames[:4]))
+                target_x, target_z = legs[-1].target
+                self.assertLess(hypot(frames[-1].position[0]-target_x,
+                                      frames[-1].position[2]-target_z), .12)
+                self.assertEqual((frames[-1].effort, frames[-1].delta), (0., (0.,0.,0.)))
+                missing = cell((2, 63, 1))
+                self.assertIn(missing, standing_box(*legs[1].footprint).support)
+                with self.assertRaisesRegex(NoDryMotion, "geometry"):
+                    self.compile(legs=legs, rows={p:r for p,r in rows.items() if p!=missing},
+                                 owners=owners, look=look)
+
     def test_fractional_terminal_and_guard_refusals(self):
         legs=(LevelWaypoint((2.1,.5),((0,64,0),(2,64,0))),)
         frames=self.compile(legs=legs,look=(0.,-90.))
