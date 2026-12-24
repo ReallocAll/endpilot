@@ -72,6 +72,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          excluded_heading: Cell, max_work: int = 2048,
                          height_bounds: tuple[int, int] | None = None,
                          ordinary_nonmonotone: bool = False,
+                         ordinary_multi_rise: bool = False,
                          work_budget: DryWorkBudget | None = None,
                          sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
                          allow_gravel_halo: bool = False,
@@ -95,7 +96,10 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         raise NoDryRoute("sand_height_unproved")
     band = height_bounds if height_bounds is not None else (min(start[1], goal[1]), max(start[1], goal[1]))
     ymin, ymax = band
-    if (abs(height) > (2 if height_bounds is not None else 1)
+    if ordinary_multi_rise and (height < 2 or height_bounds != (start[1], goal[1])
+                                or flat_reverse_only or sand_registered is not None):
+        raise NoDryRoute("ordinary_height_band_unproved")
+    if (not ordinary_multi_rise and abs(height) > (2 if height_bounds is not None else 1)
             or start[::2] == goal[::2] or not -63 <= ymin <= ymax <= 317
             or not all(ymin <= p[1] <= ymax for p in (start, goal))):
         raise NoDryRoute("outside_terrain_window")

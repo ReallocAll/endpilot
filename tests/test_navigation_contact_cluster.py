@@ -157,7 +157,7 @@ class RepeatedContactClusterTerrain(TestCase):
 class RepeatedContactClusterSession(IsolatedAsyncioTestCase):
     async def test_region_crosses_two_clusters_with_one_receipt_and_air_bytes(self):
         goal=NearXZGoal(REPEAT_END[::2],1)
-        for fault in (None,"missing","wet","dirty","changed","side","wrong_floor","wrong_part"):
+        for fault in (None,"missing","wet","dirty","changed","side","wrong_floor","wrong_part","optional_dirty"):
             with self.subTest(fault=fault):
                 bot,wire,plan,_,_=await stock.OwnedDrySessionContracts.make_bot(self,near_goal=goal,opening_ready=READY)
                 p,b=bot.protocol,bot.protocol.binding
@@ -171,7 +171,9 @@ class RepeatedContactClusterSession(IsolatedAsyncioTestCase):
                 elif fault=="wrong_part":
                     materials[(6,68,3)]=PAIR[ROOT][0]
                 air=plan.compile(p,p.encode(sand_reply(p,plan,depth=1,plants=clean)))
-                self.assertEqual((plan.query.keys,len(plan.query.owners)),(((0,4,0),),231))
+                self.assertEqual(plan.query.keys, ((0, 4, 0),))
+                original_scope = {pos for pos in plan.query.owners if pos[1] <= plan.start[1] + 3}
+                self.assertEqual(len(original_scope), 231)
                 self.assertEqual(len(air[1]),47)
                 reply=sand_reply(p,plan,depth=1,plants=materials,
                                  actor=(6,68,3) if fault=="missing" else None,
@@ -181,8 +183,9 @@ class RepeatedContactClusterSession(IsolatedAsyncioTestCase):
                 async def on_send(packet):
                     if type(packet) is b.SubChunkRequestPacket:
                         self.assertTrue(REPEATED.keys()<=driver._registered_owners)
-                        if fault=="dirty":
-                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=6,y=67,z=3)))
+                        if fault in ("dirty", "optional_dirty"):
+                            y = 67 if fault == "dirty" else plan.start[1] + 4
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=6,y=y,z=3)))
                         wire.emit(reply)
                     elif type(packet) is b.PlayerAuthInputPacket:
                         self.assertTrue(REPEATED.keys()<=driver._watched_owners)
@@ -196,12 +199,12 @@ class RepeatedContactClusterSession(IsolatedAsyncioTestCase):
                       patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
                     result=await bot.navigate(goal,ticks=160,timeout=20)
                 inputs=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
-                expected=47 if fault is None else 1 if fault=="changed" else 0
+                expected=47 if fault in (None, "optional_dirty") else 1 if fault=="changed" else 0
                 self.assertEqual((result.status,result.frames,result.stand_position),("unknown",expected,None))
                 self.assertEqual([p.encode(q) for q in inputs],
                                  [p.encode(f.packet(p,i)) for i,f in enumerate(air[1][:expected],1)])
                 self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent),1)
-                if fault is None:
+                if fault in (None, "optional_dirty"):
                     self.assertEqual(result.reason,"effect_unobserved")
                 elif fault=="changed":
                     self.assertEqual(result.reason,"terrain_cell_changed")

@@ -434,11 +434,13 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
         band = (ordinary_height_band if ordinary_height_band is not None else
                 (y - 1, y) if shallow_valley else
                 None if y == start[1] else (min(y, start[1]), max(y, start[1])))
+        multi_rise = ordinary_height_band == (start[1], y) and y > start[1] + 1
         try:
             candidates = dry_route_candidates(rows, start, target, bounds,
                                                excluded_heading=opening_reverse(look),
                                                height_bounds=band, work_budget=budget,
-                                               ordinary_nonmonotone=ordinary_height_band is not None,
+                                               ordinary_nonmonotone=ordinary_height_band is not None and not multi_rise,
+                                               ordinary_multi_rise=multi_rise,
                                                allow_calibrated_crossing=allow_calibrated_crossing and terminal is None,
                                                sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo)
             for route in islice(candidates, min(2, 3 - attempts)):

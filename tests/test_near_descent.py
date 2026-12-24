@@ -28,8 +28,8 @@ class NearDescentScope(TestCase):
                 flat=standing_box(plan.start,plan.target).owners
                 first=SectionQuery(flat)
                 query,_=_reserve_floor_backing(first,frozenset(pos for pos in flat if pos[1]==feet-1))
-                upper=standing_box((plan.start[0],feet+1,plan.start[2]),
-                                   (plan.target[0],feet+1,plan.target[2])).owners
+                self.assertEqual(plan.extended_upper,77)
+                upper=plan._height_owners(plan.extended_upper)
                 self.assertEqual(plan.query.owners,query.owners|upper)
                 self.assertEqual(plan.read_stages[0].required_owners,flat)
                 self.assertEqual(p.encode(first.packet(p)),p.encode(plan.query.packet(p)))
@@ -264,4 +264,58 @@ class NearDescentOwnedContracts(IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(frames,[])
                     self.assertNotEqual(result.reason,"effect_unobserved")
+                await bot.close()
+
+    async def test_local_ordinary_rises_use_only_the_original_signed_sections(self):
+        from bisect import bisect_left
+
+        for fault in (None, "three", "missing", "wet", "dirty", "launch", "signed_boundary", "budget"):
+            with self.subTest(fault=fault):
+                y = 75 if fault == "signed_boundary" else 69
+                lips, center = ((1, 5, 8), 11) if fault == "three" else (
+                    ((1, 4, 7, 10), 13) if fault == "launch" else ((1, 5, 8, 11), 14))
+                goal = NearXZGoal((3, center), 1)
+                bot, wire, plan, _, _ = await stock.OwnedDrySessionContracts.make_bot(
+                    self, near_goal=goal, opening_ready=(3.5, y + 1.62001037597656, -.5),
+                    unit_columns=((0, -1), (0, 0)))
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+                high = (3, y + 6, 13)
+                support = (3, y + 3, 13)
+                materials = {pos: 3727763636 if pos[1] <= y - 1 + bisect_left(lips, pos[2]) else AIR
+                             for pos in plan.query.owners}
+                reply = sand_reply(p, plan, depth=1, plants=materials,
+                                   wet=support if fault == "wet" else None,
+                                   actor=high if fault == "missing" else None)
+                query = plan.read_stages[0].base_query
+                self.assertEqual(p.encode(query.packet(p)), p.encode(plan.query.packet(p)))
+                if fault == "signed_boundary":
+                    self.assertNotIn(high, plan.query.owners)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if fault == "dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=high[0], y=high[1], z=high[2])))
+                        wire.emit(reply)
+                    elif type(packet) is b.PlayerAuthInputPacket and fault is None:
+                        self.assertIn(high, driver._watched_owners)
+
+                wire.on_send = on_send
+                clock = _VirtualInputClock()
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, ticks=80 if fault == "budget" else 160, timeout=20)
+                frames = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent), 1)
+                self.assertEqual((result.status, result.stand_position, result.frames),
+                                 ("unknown", None, len(frames)))
+                if fault in (None, "three"):
+                    self.assertEqual((result.reason, len(frames)),
+                                     ("effect_unobserved", 119 if fault == "three" else 152))
+                    self.assertAlmostEqual(frames[-1].pos.y, y + len(lips) + 1.62, places=4)
+                    self.assertEqual(frames[-1].move.y, 0.)
+                else:
+                    self.assertEqual(frames, [])
+                    self.assertNotEqual(result.reason, "effect_unobserved")
                 await bot.close()

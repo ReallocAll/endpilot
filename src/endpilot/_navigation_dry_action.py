@@ -11,7 +11,8 @@ from math import floor, isfinite
 
 from ._navigation_corridor import LevelCorridorRoute, compile_corridor, corridor_owners
 from ._navigation_frontier import LocalFinish, finish_near_frontier
-from ._navigation_motion import DryFrame, NoDryMotion, XYZ, compile_dry_motion, compile_dry_resume, opening_reverse
+from ._navigation_motion import (DryFrame, NoDryMotion, XYZ, _MAX_PROGRAM_FRAMES, _OPENING_NEUTRALS,
+                                 compile_dry_motion, compile_dry_resume, opening_reverse)
 from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
 from ._navigation_sand import (_SAND, _GRAVEL, UnprovedSand, adjacent_sand_need,
@@ -243,6 +244,7 @@ class DryActionPlan:
     lower_discovery: bool = False
     corridor_query: SectionQuery | None = None
     near_goal: NearXZGoal | None = None
+    extended_upper: int | None = None
 
     @property
     def ordinary_owners(self) -> frozenset[Cell]:
@@ -315,9 +317,27 @@ class DryActionPlan:
                     query = SectionQuery(query.owners | rise)
                     level |= rise
                     upper = y + 1
+            # A higher landing is optional. Keep the original height band
+            # intact and reserve complete extra planes without a new section.
+            extended_upper = None
+            if upper > y:
+                limit = min(317, y + _MAX_PROGRAM_FRAMES - _OPENING_NEUTRALS)
+                expanded_owners = query.owners
+                for height in range(upper + 1, limit + 1):
+                    rise = plane(height)
+                    extra = rise - expanded_owners
+                    if len(expanded_owners) + len(extra) > 4096 or any(
+                            signed_section(pos) not in keys for pos in extra):
+                        break
+                    expanded_owners |= rise
+                    level |= rise
+                    extended_upper = height
+                if extended_upper is not None:
+                    query = SectionQuery(expanded_owners)
             if lower != y or upper != y:
                 return cls(start, target, ready, look, bounds, query, height_bounds=(lower,upper),
-                           base_owners=owners, sand_extra=query.owners-level, near_goal=goal)
+                           base_owners=owners, sand_extra=query.owners-level, near_goal=goal,
+                           extended_upper=extended_upper)
             return cls(start, target, ready, look, bounds, query, near_goal=goal, sand_extra=sand_extra)
         height_bounds = None
         if dy:
@@ -413,11 +433,18 @@ class DryActionPlan:
         if self.near_goal is not None:
             if dirty - (self.query.owners - base.owners):
                 raise NoDryRoute("geometry_unproven")
+            y = self.start[1]
+            incumbent = ordinary
+            if self.extended_upper is not None:
+                upper_roles = frozenset(pos for pos in ordinary.owners if pos[1] > y + 3)
+                incumbent = SectionQuery(ordinary.owners - upper_roles)
+                incumbent_dirty = dirty - upper_roles
+            else:
+                incumbent_dirty = dirty
             finish = finish_near_frontier(rows, self.near_goal, self.start, self.ready, self.look,
                                          terminal=None, forward_history=(), budget=budget,
-                                         max_frames=max_frames, allow_calibrated_crossing=not dirty)
-            y = self.start[1]
-            rise_extra = frozenset(pos for pos in ordinary.owners if pos[1] == y + 3)
+                                         max_frames=max_frames, allow_calibrated_crossing=not incumbent_dirty)
+            rise_extra = frozenset(pos for pos in ordinary.owners if pos[1] >= y + 3)
             backing_scope = self.query.owners - rise_extra
             sand = backing_scope != base.owners and any(pos[1] == y - 1 and row[0] == _SAND
                                                             for pos, row in rows.items())
@@ -436,7 +463,7 @@ class DryActionPlan:
             if finish is None and self.height_bounds is not None:
                 # Keep the incumbent descent choices ahead of a higher
                 # finish. Neither fallback may borrow optional backing rows.
-                expanded = ordinary.decode(protocol, reply)
+                expanded = incumbent.decode(protocol, reply)
                 lower, upper = self.height_bounds
                 heights = (*range(y - 1, lower - 1, -1), *range(y + 1, upper + 1))
                 for height in heights:
@@ -471,6 +498,21 @@ class DryActionPlan:
                                                          ordinary_height_band=self.height_bounds)
                             if finish is not None:
                                 break
+            if (finish is None and self.extended_upper is not None and budget.remaining
+                    and type(max_frames) is int and max_frames > _OPENING_NEUTRALS + 1):
+                expanded = ordinary.decode(protocol, reply)
+                upper = min(self.extended_upper, y + max_frames - _OPENING_NEUTRALS)
+                for height in range(y + 2, upper + 1):
+                    needed = self._height_owners(height)
+                    if not needed <= expanded.keys() or needed & dirty:
+                        break
+                    view = {pos: expanded[pos] for pos in needed}
+                    finish = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
+                                                 terminal=None, forward_history=(), budget=budget,
+                                                 max_frames=max_frames, goal_height=height,
+                                                 ordinary_height_band=(y, height))
+                    if finish is not None:
+                        break
             if finish is None:
                 raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames
