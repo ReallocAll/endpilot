@@ -2135,6 +2135,92 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                          (0., 0., 0., 0.))
         self.assertIsNone(bot.position_observation)
 
+    async def test_dynamic_near_goal_finishes_on_backed_sand_in_first_registered_cut(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from endpilot._navigation_frontier import initial_frontier, finish_near_frontier
+
+        goal = NearXZGoal((35, 10), 22)
+        for fault in ("ordinary", None, "missing", "wet", "wrong", "dirty", "changed", "cross"):
+            with self.subTest(fault=fault):
+                y = 65 if fault == "cross" else 67
+                opening = (12.5, y + 1.62001037597656, 8.5)
+                bot, wire, _, _, _ = await self.make_bot(dynamic_goal=goal.position,
+                    dynamic_columns=((0, 0),), opening_ready=opening)
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+                deep = (12, y - 2, 8)
+                with self.assertRaises(ValueError):
+                    DryActionPlan.from_opening(opening, (0., 0.), goal)
+                cut = initial_frontier(opening, (0., 0.), goal)
+                query = cut.query
+                self.assertEqual(query.keys, ((0, 4, 0),))
+                plan = SimpleNamespace(query=query, start=cut.start)
+                if fault == "ordinary":
+                    response = dry_reply(p, plan)
+                else:
+                    response = sand_reply(p, plan, depth=1, actor=deep if fault == "missing" else None,
+                                          wet=deep if fault == "wet" else None,
+                                          plants={deep: _STONE} if fault == "wrong" else None)
+                rows = query.decode(p, p.encode(response))
+
+                def finish(view, *, sand=None):
+                    return finish_near_frontier(view, goal, cut.start, opening, (0., 0.),
+                                                terminal=None, forward_history=(), budget=DryWorkBudget(),
+                                                max_frames=160, sand_registered=sand)
+
+                if fault == "ordinary":
+                    expected = finish(rows)
+                    self.assertIsNotNone(expected)
+                else:
+                    self.assertIsNone(finish(rows))
+                    tested = ({pos: row for pos, row in rows.items() if pos != deep}
+                              if fault == "dirty" else rows)
+                    expected = finish(tested, sand=query.owners)
+                if fault in (None, "changed"):
+                    self.assertEqual((len(expected.frames), len(expected.route.sand_dependencies)), (32, 42))
+                    self.assertIn(deep, expected.dependencies)
+                    self.assertTrue(goal._contains_column(expected.route.cells[-1][::2]))
+                elif fault != "ordinary":
+                    self.assertIsNone(expected)
+                observed = asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw: observed.set() if raw.packet_id == b.UpdateBlockPacket.ID else None)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        self.assertEqual(driver._query, query)
+                        if fault == "dirty":
+                            self.assertIn(deep, driver._registered_owners)
+                            self.assertNotIn(deep, driver._watched_owners)
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=12, y=y-2, z=8)), response)
+                        else:
+                            wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertIsNotNone(expected)
+                        self.assertTrue(expected.dependencies <= driver._watched_owners)
+                        if fault == "changed" and packet.client_tick == 1:
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=12, y=y-2, z=8)))
+                            await observed.wait()
+
+                wire.on_send = on_send
+                clock = _VirtualInputClock()
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, timeout=5)
+                count = 1 if fault == "changed" else len(expected.frames) if expected is not None else 0
+                self.assertEqual((result.status, result.frames, result.stand_position), ("unknown", count, None))
+                if fault in (None, "ordinary"):
+                    self.assertEqual(result.reason, "effect_unobserved")
+                elif fault == "changed":
+                    self.assertEqual(result.reason, "terrain_cell_changed")
+                self.assertEqual([p.encode(q) for q in wire.sent if type(q) is b.SubChunkRequestPacket],
+                                 [p.encode(query.packet(p))])
+                self.assertEqual([p.encode(q) for q in wire.sent if type(q) is b.PlayerAuthInputPacket],
+                                 [p.encode(f.packet(p,i)) for i,f in enumerate(expected.frames[:count], 1)]
+                                 if expected is not None else [])
+                await bot.close()
+
     async def test_dynamic_near_goal_does_not_expand_on_unavailable_scope(self):
         from types import SimpleNamespace
 

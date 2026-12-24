@@ -20,6 +20,7 @@ from ._navigation_opening import OpeningCapture
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
 from ._navigation_predicted_place import LevelPlacementOrigin, level_placement_origin, plain_placement_state
 from ._navigation_sections import SectionQuery
+from ._navigation_sand import _SAND
 from ._navigation_terrain import (
     Cell, _dry_primary, _dry_states, _equivalent_stock_floor, standing_box,
 )
@@ -1217,12 +1218,13 @@ class OwnedDrySession:
             limit = min(_MAX_PROGRAM_FRAMES, remaining, remaining_ns // TICK_PERIOD_NS)
             if limit <= 0:
                 raise NoDryMotion("input_budget")
-            def finish(*, resume_drop=False):
+            def finish(*, resume_drop=False, sand_registered=None):
                 try:
                     if near:
                         return finish_near_frontier(clean, goal, start, self.opening.ready, self.opening.look,
                                                     terminal=terminal, forward_history=history,
-                                                    budget=budget, max_frames=limit)
+                                                    budget=budget, max_frames=limit,
+                                                    sand_registered=sand_registered)
                     return finish_frontier(clean, frontier_goal, start, self.opening.ready, self.opening.look,
                                            terminal=terminal, forward_history=history,
                                            budget=budget, max_frames=limit, resume_drop=resume_drop)
@@ -1239,6 +1241,13 @@ class OwnedDrySession:
                     resume_drop=resume_drop, strict_refusal=previous_level)
 
             local = finish()
+            if (local is None and near and index == 0 and terminal is None
+                    and self._current() and not query.owners & self._dirty_fringe
+                    and any(pos[1] == start[1] - 1 and row[0] == _SAND
+                            for pos, row in clean.items())):
+                # This original, already registered cut can finish a regional
+                # action. No backing read or later sand handoff is authorized.
+                local = finish(sand_registered=query.owners)
             if local is None:
                 try:
                     proposal = frontier()
