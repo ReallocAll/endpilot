@@ -5,7 +5,7 @@ from unittest import TestCase
 from endpilot._navigation_sand import (
     UnprovedSand, prove_sand_backing, reserve_sand_descendants,
 )
-from endpilot._navigation_terrain import TerrainFit, fit_standing, standing_box, signed_section
+from endpilot._navigation_terrain import TerrainFit, RegisteredHalo, fit_standing, standing_box, signed_section
 
 _AIR = (3690217760, None)
 _SAND = (138639715, None)
@@ -70,6 +70,22 @@ class SandBackingContracts(TestCase):
                                     (rows, registered, frozenset({base}))):
             with self.assertRaises(UnprovedSand):
                 prove_sand_backing(roles, view, registered=owners, dirty=dirty, allow_gravel_halo=True)
+
+    def test_registered_halo_projects_accumulated_cut_owners(self):
+        start, goal = (0,77,0), (0,77,1)
+        roles = standing_box(start,goal)
+        halo, base = (1,76,0), (1,75,0)
+        rows = dict.fromkeys(roles.owners,_AIR) | dict.fromkeys(roles.support,_STONE)
+        rows.update({halo:_GRAVEL,base:_SANDSTONE})
+        # A retained far read is not part of this edge's signed group.
+        registered = frozenset(rows) | {(64,76,0)}
+        backing = RegisteredHalo.from_owners(registered)
+        self.assertEqual(prove_sand_backing(roles,rows,registered=backing).dependencies,
+                         frozenset({halo,base}))
+        with self.assertRaises(UnprovedSand):
+            prove_sand_backing(roles,rows,registered=RegisteredHalo.from_owners(registered-{base}))
+        with self.assertRaises(UnprovedSand):
+            prove_sand_backing(roles,rows | {next(iter(roles.support)):_GRAVEL},registered=backing)
 
     def test_unknown_dirty_wet_mixed_and_budget_refuse(self):
         roles, rows, registered, floors = self.setup_strip()

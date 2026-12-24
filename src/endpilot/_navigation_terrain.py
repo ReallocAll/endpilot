@@ -35,6 +35,25 @@ def signed_section(cell: Cell) -> Cell:
     return cell[0] >> 4, cell[1] >> 4, cell[2] >> 4
 
 
+@dataclass(frozen=True, slots=True)
+class RegisteredHalo:
+    """A current registered view, projected to each required signed group."""
+    groups: tuple[tuple[Cell, frozenset[Cell]], ...]
+
+    @classmethod
+    def from_owners(cls, owners: frozenset[Cell]):
+        if not owners or len(owners) > 4096:
+            raise ValueError("invalid backing scope")
+        groups = {}
+        for pos in owners:
+            groups.setdefault(signed_section(pos), set()).add(pos)
+        return cls(tuple((key, frozenset(cells)) for key, cells in sorted(groups.items())))
+
+    def for_roles(self, roles: TerrainRoles) -> frozenset[Cell]:
+        keys = {signed_section(p) for p in roles.owners}
+        return frozenset().union(*(cells for key, cells in self.groups if key in keys))
+
+
 def standing_box(a: Cell, b: Cell) -> TerrainRoles:
     """Include the stock standing body, full floor, and one-cell owner halo.
 
@@ -268,7 +287,7 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
 
 
 def fit_standing(start: Cell, end: Cell, rows: Rows, *,
-                 sand_registered: frozenset[Cell] | None = None,
+                 sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
                  allow_gravel_halo: bool = False,
                  _grass_feet: frozenset[Cell] = frozenset(),
                  _calibrated_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
@@ -282,7 +301,8 @@ def fit_standing(start: Cell, end: Cell, rows: Rows, *,
         # module itself uses the ordinary terrain shape predicates.
         from ._navigation_sand import _SAND, _GRAVEL, UnprovedSand, prove_sand_backing
 
-        if any(type(row := rows.get(pos)) is tuple and len(row) == 2 and (row[0] == _SAND or allow_gravel_halo and row[0] == _GRAVEL)
+        if any(type(row := rows.get(pos)) is tuple and len(row) == 2 and (row[0] == _SAND or (allow_gravel_halo or type(sand_registered) is RegisteredHalo)
+                    and row[0] == _GRAVEL)
                for pos in roles.owners):
             try:
                 backing = prove_sand_backing(roles, rows, registered=sand_registered,

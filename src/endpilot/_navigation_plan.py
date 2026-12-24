@@ -7,7 +7,7 @@ from heapq import heappop, heappush
 from itertools import count
 
 from ._navigation_terrain import (
-    Cell, Rows, TerrainFit, dry_grass_feet_owners, dry_calibrated_crossing,
+    Cell, Rows, TerrainFit, RegisteredHalo, dry_grass_feet_owners, dry_calibrated_crossing,
     fit_drop, fit_rise, fit_standing,
 )
 
@@ -72,7 +72,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          excluded_heading: Cell, max_work: int = 2048,
                          height_bounds: tuple[int, int] | None = None,
                          work_budget: DryWorkBudget | None = None,
-                         sand_registered: frozenset[Cell] | None = None,
+                         sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
                          allow_gravel_halo: bool = False,
                          flat_reverse_only: bool = False,
                          allow_grass_feet: bool = False, allow_calibrated_opening: bool = False) -> Iterator[DryRoute]:

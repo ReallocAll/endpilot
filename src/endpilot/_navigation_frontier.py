@@ -7,9 +7,9 @@ from typing import Callable
 from ._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
-from ._navigation_sand import UnprovedSand, sand_route_dependencies
+from ._navigation_sand import UnprovedSand, prove_sand_backing, sand_route_dependencies
 from .navigation import NavigationFrontierSummary, NavigationPlanFailure, NearXZGoal
-from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, signed_section, standing_box, rise_envelope, drop_phases
+from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, RegisteredHalo, fit_roles, fit_standing, signed_section, standing_box, rise_envelope, drop_phases
 
 @dataclass(frozen=True, slots=True)
 class FrontierProposal:
@@ -39,7 +39,7 @@ def _route_phases(route):
 def _route_owners(route):
     return frozenset().union(*(phase.owners for phase in _route_phases(route)))
 
-def _next_query(stance, direction, rows, oldkeys, registered, allows):
+def _next_query(stance, direction, rows, oldkeys, registered, allows, *, backing=None):
     dx,_,dz=direction
     next_cell=(stance[0]+dx,stance[1],stance[2]+dz)
     roles=standing_box(stance,next_cell)
@@ -47,7 +47,14 @@ def _next_query(stance, direction, rows, oldkeys, registered, allows):
     if not missing or any(signed_section(p) in oldkeys for p in missing):
         return None
     present=roles.owners-missing
-    if fit_roles(TerrainRoles(present,roles.support&present,roles.body&present),rows) is not TerrainFit.CLEAR:
+    known_roles = TerrainRoles(present, roles.support & present, roles.body & present)
+    proof = None
+    if backing is not None:
+        try:
+            proof = prove_sand_backing(known_roles, rows, registered=backing)
+        except UnprovedSand:
+            return None
+    if fit_roles(known_roles, rows, _sand_backing=proof) is not TerrainFit.CLEAR:
         return None
     # Scope extends along the chosen face of the next signed stripe. This is
     # a bounded observation request, not a proof that any far stance is clear.
@@ -87,7 +94,7 @@ def _next_query(stance, direction, rows, oldkeys, registered, allows):
                           if signed_section((x,yy,z)) in keys)
     if len(registered|expanded)<=4096:
         query=SectionQuery(expanded)
-    return query, frozenset(present)
+    return query, frozenset(present) | (proof.dependencies if proof is not None else frozenset())
 
 def _with_plan_failure(error, stage, phase, cause, role=None, position=None, *, frontier=None):
     error.plan_failure = NavigationPlanFailure(stage, phase, cause, role, position, frontier=frontier)
@@ -137,12 +144,14 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                      visited: frozenset[Cell], budget: DryWorkBudget, remaining_frames: int,
                      remaining_ns: int, terminal: DryFrame|None=None, forward_history: tuple[float,...]=(),
                      stage_cap: int=5, resume_drop: bool=False,
-                     strict_refusal: bool=False) -> FrontierProposal:
+                     strict_refusal: bool=False, backing: RegisteredHalo | None = None) -> FrontierProposal:
     """Bounded selection of a reachable neutral cut; never complete a global goal."""
     if (not reads or type(stage_cap) is not int or not 1<=stage_cap<=5 or len(reads)>=stage_cap
             or type(remaining_frames) is not int or not 1<remaining_frames
             or type(remaining_ns) is not int or remaining_ns<=0):
         raise NoDryRoute("frontier_budget")
+    if backing is not None and resume_drop:
+        raise NoDryRoute("frontier_geometry_unproven")
     if resume_drop and (terminal is None or start[1] <= -63):
         raise NoDryRoute("frontier_drop_unavailable")
     oldkeys=set(); registered=frozenset()
@@ -155,7 +164,9 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     if not budget.remaining:
         raise NoDryRoute("planning_budget")
     stage = len(reads) - 1
-    opening_fit = fit_standing(start,start,rows)
+    if backing is not None and backing != RegisteredHalo.from_owners(registered):
+        raise NoDryRoute("frontier_scope_unavailable")
+    opening_fit = fit_standing(start,start,rows, sand_registered=backing)
     if opening_fit is not TerrainFit.CLEAR:
         phase = "opening_stance" if terminal is None else "handoff_stance"
         raise _stance_failure(start, rows, opening_fit, stage, phase)
@@ -168,7 +179,9 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     initial_distance=distance(start)
     if not initial_distance:
         raise NoDryRoute("local_goal_not_frontier")
-    if resume_drop:
+    if backing is not None:
+        ys = (start[1],)
+    elif resume_drop:
         ys = (start[1] - 1,)
     elif terminal is None:
         ys = range(max(-63, start[1] - 2), min(317, start[1] + 2) + 1)
@@ -194,7 +207,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
             # work. Charge each point examined to the shared budget as well.
             budget.spend()
             examined += 1
-            fit = fit_standing(stance, stance, rows)
+            fit = fit_standing(stance, stance, rows, sand_registered=backing)
             if fit is not TerrainFit.CLEAR:
                 if fit is TerrainFit.UNKNOWN:
                     stance_unknown += 1
@@ -206,7 +219,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                 d=(dx,0,dz)
                 if distance((stance[0]+dx,stance[1],stance[2]+dz))>=distance(stance):
                     continue
-                if q:=_next_query(stance,d,rows,oldkeys,registered,allows):
+                if q:=_next_query(stance,d,rows,oldkeys,registered,allows,backing=backing):
                     options.append((d,*q))
             if not options:
                 no_next_scope += 1
@@ -220,8 +233,15 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
             band=(min(start[1],stance[1]),max(start[1],stance[1])) if start[1]!=stance[1] else None
             try:
                 for route in islice(dry_route_candidates(rows,start,stance,bounds,excluded_heading=opening_reverse(look),
-                                                          height_bounds=band,work_budget=budget),min(2,3-attempts)):
+                                                          height_bounds=band,work_budget=budget,
+                                                          sand_registered=backing),min(2,3-attempts)):
                     attempts+=1
+                    if backing is not None:
+                        try:
+                            deps = sand_route_dependencies(route.cells, rows, registered=backing)
+                        except UnprovedSand:
+                            continue
+                        route = replace(route, sand_dependencies=deps)
                     try:
                         limit=min(160,remaining_frames-1,remaining_ns//50_000_000-1)
                         frames=(compile_dry_motion(route,ready,look,max_frames=limit) if terminal is None
@@ -232,10 +252,12 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                     if not frames or frames[-1].effort or frames[-1].jump_edge or frames[-1].delta!=(0.,0.,0.):
                         motion_unfinished = True
                         continue
-                    deps=_route_owners(route)
+                    deps=_route_owners(route) | route.sand_dependencies
                     if not deps<=rows.keys():
                         continue
                     d,q,known=options[0]
+                    if backing is not None and not route.sand_dependencies and known <= standing_box(stance, tuple(a+b for a,b in zip(stance,d,strict=True))).owners:
+                        continue
                     return FrontierProposal(route,frames,deps|known,q,d)
             except NoDryRoute as error:
                 if str(error)=="planning_budget": raise
@@ -356,11 +378,12 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     terminal: DryFrame | None, forward_history: tuple[float, ...],
                     budget: DryWorkBudget, max_frames: int,
                     resume_drop: bool = False, _same_height: bool = False,
-                    sand_registered: frozenset[Cell] | None = None,
+                    sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
                     allow_gravel_halo: bool = False) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if (not rows or goal_xz == start[::2]
-            or sand_registered is not None and (not _same_height or terminal is not None or resume_drop)):
+            or sand_registered is not None and (not _same_height or resume_drop
+                or terminal is not None and type(sand_registered) is not RegisteredHalo)):
         return None
     if terminal is not None:
         look = terminal.look
@@ -424,7 +447,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
 def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look, *,
                          terminal: DryFrame | None, forward_history: tuple[float, ...],
                          budget: DryWorkBudget, max_frames: int,
-                         sand_registered: frozenset[Cell] | None = None,
+                         sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
                     allow_gravel_halo: bool = False) -> LocalFinish | None:
     """Propose a same-height local finish inside a typed goal's observed region.
 

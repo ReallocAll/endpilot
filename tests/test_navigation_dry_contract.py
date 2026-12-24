@@ -2228,6 +2228,82 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
         await bot.close()
 
+    async def test_dynamic_gravity_halo_reproves_registered_cuts(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        opening = (7.5, 68.62001037597656, 3.5)
+        material = _lookup_state_ids("minecraft:gravel", {})[1]
+        halos = {(8,66,4), (5,66,15), (5,66,34)}
+        bases = {(x,y-1,z) for x,y,z in halos}
+        first_base = (8,65,4)
+        baseline = None
+        for fault in ("air", None, "missing", "wet", "dirty", "changed"):
+            with self.subTest(fault=fault):
+                bot, wire, _, _, goal = await self.make_bot(
+                    dynamic_goal=(6,35), dynamic_columns=((0,0),(0,1),(0,2)), opening_ready=opening)
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+                clock = _VirtualInputClock()
+                cuts, handoffs = [], []
+                watched = set()
+                observed = asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw: observed.set() if raw.packet_id == b.UpdateBlockPacket.ID else None)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        query = driver._query
+                        self.assertTrue(all(set(q.keys).isdisjoint(query.keys) for q in cuts))
+                        cuts.append(query)
+                        if len(cuts) > 1:
+                            previous = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket][-1]
+                            self.assertEqual((previous.move.y, previous.pos_delta.x,
+                                              previous.pos_delta.y, previous.pos_delta.z), (0.,0.,0.,0.))
+                            handoffs.append(previous.client_tick)
+                        fixture = SimpleNamespace(query=query, start=(7,67,3))
+                        if fault == "air":
+                            wire.emit(dry_reply(p, fixture))
+                            return
+                        plants = {pos: _STONE for pos in query.owners if pos[1] == 66}
+                        plants.update({pos:material for pos in halos & query.owners})
+                        reply = sand_reply(p, fixture, depth=1, plants=plants,
+                                           actor=first_base if fault == "missing" else None,
+                                           wet=first_base if fault == "wet" else None)
+                        if fault == "dirty" and len(cuts) == 1:
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=8,y=65,z=4)), reply)
+                        else:
+                            wire.emit(reply)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        watched.update(driver._watched_owners & bases)
+                        if fault == "changed" and packet.client_tick == 1:
+                            self.assertIn(first_base, driver._watched_owners)
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=8,y=65,z=4)))
+                            await observed.wait()
+
+                wire.on_send = on_send
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result = await bot.navigate(goal,ticks=400,timeout=30)
+                self.assertEqual((result.status,result.stand_position),("unknown",None))
+                if fault in ("air", None):
+                    self.assertEqual(result.reason,"effect_unobserved")
+                    self.assertGreaterEqual(len(cuts),2)
+                    self.assertLessEqual(sum(len(q.owners) for q in cuts),4096)
+                    inputs = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                    self.assertLess(hypot(inputs[-1].pos.x-6.5,inputs[-1].pos.z-35.5),.12)
+                    if fault == "air":
+                        baseline = tuple(q.keys for q in cuts)
+                    else:
+                        self.assertEqual(tuple(q.keys for q in cuts), baseline)
+                        self.assertEqual(watched,bases)
+                else:
+                    self.assertEqual(result.frames, 1 if fault == "changed" else 0)
+                    self.assertEqual(len(cuts),1)
+                    if fault == "changed":
+                        self.assertEqual(result.reason,"terrain_cell_changed")
+                await bot.close()
+
     async def test_dynamic_near_goal_finishes_in_observed_region_before_center_cut(self):
         from types import SimpleNamespace
         from unittest.mock import patch

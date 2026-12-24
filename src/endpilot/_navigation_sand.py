@@ -5,7 +5,7 @@ from itertools import pairwise
 from typing import Callable
 
 from ._navigation_terrain import (
-    Cell, Rows, TerrainRoles, _dry_primary, _dry_states, _full_dry_floor,
+    Cell, Rows, TerrainRoles, RegisteredHalo, _dry_primary, _dry_states, _full_dry_floor,
     TerrainFit, fit_roles, section_group, signed_section, standing_box,
 )
 from .block_data import vanilla_block_state
@@ -13,6 +13,11 @@ from .block_data import vanilla_block_state
 _SAND = 138639715
 _GRAVEL = 1529044762
 _SANDSTONE = 2754680827
+_REGISTERED_HALO_MATERIALS = {_GRAVEL: "minecraft:gravel"}
+
+
+def has_registered_halo_candidate(rows: Rows, feet_y: int) -> bool:
+    return any(pos[1] < feet_y and row[0] in _REGISTERED_HALO_MATERIALS for pos, row in rows.items())
 
 
 class UnprovedSand(ValueError):
@@ -68,7 +73,7 @@ def _ordinary_cube(primary: int, expected: int, name: str) -> bool:
 
 
 def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
-                       registered: frozenset[Cell],
+                       registered: frozenset[Cell] | RegisteredHalo,
                        dirty: frozenset[Cell] = frozenset(),
                        allow_gravel_halo: bool = False) -> SandBacking:
     """Prove only ordinary sand support/halo from original registered rows.
@@ -78,6 +83,9 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
     reader, and promote against the current receipt revision. No raw
     reply decoding, synthetic floors, input, or stance observation here.
     """
+    halo_only = type(registered) is RegisteredHalo
+    if halo_only:
+        registered = registered.for_roles(roles)
     if (not roles.owners or not roles.support <= roles.owners
             or not roles.body <= roles.owners or roles.support & roles.body
             or not roles.owners <= registered or len(registered) > 4096
@@ -100,9 +108,9 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
     halo_primary = set()
     # Only ordinary sand may supply feet support. The additional calibrated
     # gravity material is a non-contact low halo, never a floor or body.
-    materials = {_SAND: "minecraft:sand"}
-    if allow_gravel_halo:
-        materials[_GRAVEL] = "minecraft:gravel"
+    materials = {} if halo_only else {_SAND: "minecraft:sand"}
+    if allow_gravel_halo or halo_only:
+        materials.update(_REGISTERED_HALO_MATERIALS)
     proved = {material: set() for material in materials}
     lowest_feet = min((y for _, y, _ in roles.body), default=None)
     # Deterministic finite walks: descend through distinct, pre-registered
@@ -147,7 +155,7 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
 
 
 def sand_route_dependencies(cells: tuple[Cell, ...], rows: Rows, *,
-                            registered: frozenset[Cell],
+                            registered: frozenset[Cell] | RegisteredHalo,
                             allow_gravel_halo: bool = False) -> frozenset[Cell]:
     """Re-prove the exact backing chains of the selected level sweeps."""
     return frozenset().union(*(

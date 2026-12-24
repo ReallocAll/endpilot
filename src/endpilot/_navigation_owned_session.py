@@ -20,9 +20,9 @@ from ._navigation_opening import OpeningCapture
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
 from ._navigation_predicted_place import LevelPlacementOrigin, level_placement_origin, plain_placement_state
 from ._navigation_sections import SectionQuery
-from ._navigation_sand import _SAND
+from ._navigation_sand import _SAND, has_registered_halo_candidate
 from ._navigation_terrain import (
-    Cell, TerrainFit, _dry_primary, _dry_states, _equivalent_stock_floor, fit_standing, standing_box,
+    Cell, TerrainFit, RegisteredHalo, _dry_primary, _dry_states, _equivalent_stock_floor, fit_standing, standing_box,
 )
 from .block_data import _vanilla_state_properties, vanilla_block_state
 from .blocks import BlockState, Blocks
@@ -1238,18 +1238,20 @@ class OwnedDrySession:
                                                     sand_registered=sand_registered)
                     return finish_frontier(clean, frontier_goal, start, self.opening.ready, self.opening.look,
                                            terminal=terminal, forward_history=history,
-                                           budget=budget, max_frames=limit, resume_drop=resume_drop)
+                                           budget=budget, max_frames=limit, resume_drop=resume_drop,
+                                           _same_height=type(sand_registered) is RegisteredHalo,
+                                           sand_registered=sand_registered)
                 except NoDryMotion as error:
                     _with_plan_failure(error, index, "motion_compile", "candidate_refused")
                     raise
 
-            def frontier(*, resume_drop=False):
+            def frontier(*, resume_drop=False, backing=None):
                 return propose_frontier(
                     clean, tuple(q for q, _ in self._reads), self.publication.allows,
                     frontier_goal, start, self.opening.ready, self.opening.look,
                     visited=frozenset(visited), budget=budget, remaining_frames=remaining,
                     remaining_ns=remaining_ns, terminal=terminal, forward_history=history,
-                    resume_drop=resume_drop, strict_refusal=previous_level)
+                    resume_drop=resume_drop, strict_refusal=previous_level, backing=backing)
 
             local = finish()
             if (local is None and near and index == 0 and terminal is None
@@ -1268,15 +1270,29 @@ class OwnedDrySession:
                     # and a geometry refusal admit a lower-only search.
                     last_cut = (len(self._reads) >= 5 and remaining > 1 and remaining_ns > 0
                                 and budget.remaining > 0 and str(error) == "frontier_budget")
-                    if (near or not previous_level or terminal is None or not self._current()
-                            or start[1] <= -63
-                            or (str(error) != "frontier_geometry_unproven" and not last_cut)):
-                        raise
-                    local = finish(resume_drop=True)
-                    if local is None:
-                        if last_cut:
-                            raise
-                        proposal = frontier(resume_drop=True)
+                    if (not near and previous_level and terminal is not None and self._current()
+                            and start[1] > -63
+                            and (str(error) == "frontier_geometry_unproven" or last_cut)):
+                        try:
+                            local = finish(resume_drop=True)
+                            if local is None:
+                                if last_cut:
+                                    raise error
+                                proposal = frontier(resume_drop=True)
+                        except NoDryRoute as lower_error:
+                            error = lower_error
+                        else:
+                            error = None
+                    if error is not None:
+                        # An additional horizontal proof may use only the
+                        # already registered, current rows and original budget.
+                        if (str(error) != "frontier_geometry_unproven" or not self._current()
+                                or not has_registered_halo_candidate(clean, start[1])):
+                            raise error
+                        backing = RegisteredHalo.from_owners(frozenset(self._registered_owners))
+                        local = finish(sand_registered=backing)
+                        if local is None:
+                            proposal = frontier(backing=backing)
             if local is None:
                 route, frames, needed = proposal.route, proposal.frames, proposal.dependencies
                 next_start = route.cells[-1]
