@@ -427,7 +427,10 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                 or terminal is not None and type(sand_registered) is not RegisteredHalo)):
         return None
     if allow_centered_rise and (terminal is not None or resume_drop or sand_registered is not None
-            or shallow_valley or ordinary_height_band is not None or goal_height != start[1] + 1):
+            or shallow_valley or goal_height is None or goal_height <= start[1]
+            or (ordinary_height_band is None and goal_height != start[1] + 1)
+            or (ordinary_height_band is not None
+                and ordinary_height_band != (start[1], goal_height))):
         return None
     if terminal is not None:
         look = terminal.look
@@ -477,7 +480,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
             candidates = dry_route_candidates(rows, start, target, bounds,
                                                excluded_heading=opening_reverse(look),
                                                height_bounds=band, work_budget=budget,
-                                               ordinary_nonmonotone=ordinary_height_band is not None and not multi_rise,
+                                               ordinary_nonmonotone=ordinary_height_band is not None and not multi_rise
+                                               and not allow_centered_rise,
                                                ordinary_multi_rise=multi_rise,
                                                allow_centered_rise=allow_centered_rise,
                                                allow_calibrated_crossing=allow_calibrated_crossing and terminal is None,

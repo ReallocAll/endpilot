@@ -536,9 +536,9 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float,float], *,
         return _bounded_motion(_flat_frames(route,origin,soft=soft),ready,look,max_frames)
 
     vertical = any(cell[1] != route.cells[0][1] for cell in route.cells)
-    if allow_centered_rise and tuple(b[1]-a[1] for a,b in zip(route.cells,route.cells[1:])
-                                    if a[1]!=b[1]) != (1,):
-        raise NoDryMotion("centered rise needs one ordinary ascent")
+    if allow_centered_rise and (not vertical or any(b[1]-a[1] not in (0, 1)
+                                                    for a,b in zip(route.cells,route.cells[1:]))):
+        raise NoDryMotion("centered rise needs ordinary ascending phases")
     if vertical:
         frames = _bounded_motion(_vertical_frames(route, origin, ready[1] - route.cells[0][1],
                                                       allow_centered_rise=allow_centered_rise),

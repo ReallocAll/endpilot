@@ -370,3 +370,56 @@ class NearDescentOwnedContracts(IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(frames,[])
                 await bot.close()
+
+    async def test_centered_opening_composes_with_later_ordinary_rises(self):
+        for fault in (None, "missing", "dirty", "wet", "launch", "budget"):
+            with self.subTest(fault=fault):
+                goal = NearXZGoal((5,1),1)
+                bot,wire,plan,_,_=await stock.OwnedDrySessionContracts.make_bot(
+                    self,near_goal=goal,opening_ready=(.5,70.62001037597656,.5),
+                    unit_columns=((-1,-1),(-1,0),(0,-1),(0,0)))
+                p,b=bot.protocol,bot.protocol.binding
+                driver=bot._owned_dry_session
+                support=(3,70,1)
+                edge=4 if fault=="launch" else 3
+                materials={pos:3727763636 if pos[1] <= (68 if pos[0]<=0 else 69 if pos[0]<edge else 70) else AIR
+                           for pos in plan.query.owners}
+                self.assertEqual(len(plan.query.owners),512)
+                self.assertEqual(len(plan._height_owners(71)),192)
+                reply=sand_reply(p,plan,depth=1,plants=materials,
+                                 actor=support if fault=="missing" else None,
+                                 wet=support if fault=="wet" else None)
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        self.assertEqual(p.encode(packet),p.encode(plan.read_stages[0].base_query.packet(p)))
+                        if fault=="dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=3,y=70,z=1)))
+                        wire.emit(reply)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertIn(support,driver._watched_owners)
+                wire.on_send=on_send
+                clock=_VirtualInputClock()
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,ticks=40 if fault=="budget" else 160,timeout=20)
+                frames=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent),1)
+                self.assertEqual(result.frames,len(frames))
+                if fault is None:
+                    self.assertEqual((result.reason,len(frames)),("effect_unobserved",78))
+                    self.assertAlmostEqual(frames[-1].pos.y,72.62,places=4)
+                    self.assertEqual(frames[-1].move.y,0.)
+                    route,compiled=plan.compile(p,p.encode(reply))
+                    self.assertEqual(route.cells,((0,69,0),(0,69,1),(1,70,1),(2,70,1),
+                                                  (3,71,1),(4,71,1),(5,71,1)))
+                    self.assertEqual([p.encode(q) for q in frames],
+                                     [p.encode(f.packet(p,i)) for i,f in enumerate(compiled,1)])
+                    from endpilot._navigation_motion import compile_dry_motion, NoDryMotion
+                    from endpilot._navigation_plan import DryRoute
+                    second=DryRoute(((0,69,0),(0,69,1),(1,70,1),(2,70,1),(2,71,2),(2,71,3)))
+                    with self.assertRaisesRegex(NoDryMotion,"same-heading"):
+                        compile_dry_motion(second,plan.ready,plan.look,allow_centered_rise=True)
+                else:
+                    self.assertEqual(frames,[])
+                await bot.close()

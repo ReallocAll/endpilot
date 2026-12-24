@@ -89,8 +89,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if type(max_work) is not int or not 1 <= max_work <= 2048:
         raise ValueError("invalid dry route work limit")
     height = goal[1] - start[1]
-    if allow_centered_rise and (height != 1 or height_bounds != (start[1], goal[1])
-                                or ordinary_nonmonotone or ordinary_multi_rise
+    if allow_centered_rise and (height < 1 or height_bounds != (start[1], goal[1])
+                                or ordinary_nonmonotone
                                 or sand_registered is not None or flat_reverse_only):
         raise NoDryRoute("ordinary_height_band_unproved")
     if flat_reverse_only and (height or height_bounds is not None or sand_registered is not None):

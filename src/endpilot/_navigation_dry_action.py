@@ -522,6 +522,22 @@ class DryActionPlan:
                                                  terminal=None, forward_history=(), budget=budget,
                                                  max_frames=max_frames, goal_height=y + 1,
                                                  allow_centered_rise=True)
+            if (finish is None and self.extended_upper is not None and budget.remaining
+                    and type(max_frames) is int and max_frames > _OPENING_NEUTRALS + 1):
+                # The centered opening can compose with subsequent already
+                # proved same-heading rises. Keep the same complete bands
+                # and consume only the remaining original work budget.
+                for height in range(y + 2, upper + 1):
+                    needed = self._height_owners(height)
+                    if not needed <= expanded.keys() or needed & dirty:
+                        break
+                    view = {pos: expanded[pos] for pos in needed}
+                    finish = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
+                                                 terminal=None, forward_history=(), budget=budget,
+                                                 max_frames=max_frames, goal_height=height,
+                                                 ordinary_height_band=(y, height), allow_centered_rise=True)
+                    if finish is not None:
+                        break
             if finish is None:
                 raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames
