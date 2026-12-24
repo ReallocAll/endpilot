@@ -383,7 +383,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     resume_drop: bool = False, _same_height: bool = False,
                     sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
                     allow_gravel_halo: bool = False, goal_height: int | None = None,
-                    shallow_valley: bool = False) -> LocalFinish | None:
+                    shallow_valley: bool = False,
+                    ordinary_height_band: tuple[int, int] | None = None) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if (not rows or goal_xz == start[::2]
             or sand_registered is not None and (not _same_height or resume_drop
@@ -397,7 +398,14 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
         return None
     if resume_drop and (terminal is None or start[1] <= -63):
         raise NoDryRoute("frontier_drop_unavailable")
-    if shallow_valley:
+    if ordinary_height_band is not None:
+        low, high = ordinary_height_band
+        if (terminal is not None or resume_drop or sand_registered is not None or shallow_valley
+                or goal_height is None or not low <= goal_height <= high
+                or not -63 <= low <= start[1] <= high <= 317):
+            return None
+        heights = (goal_height,)
+    elif shallow_valley:
         if (terminal is not None or resume_drop or sand_registered is not None
                 or goal_height is not None or start[1] <= -63):
             return None
@@ -422,12 +430,14 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
         if fit_standing(target, target, rows, sand_registered=sand_registered,
                         allow_gravel_halo=allow_gravel_halo) is not TerrainFit.CLEAR:
             continue
-        band = ((y - 1, y) if shallow_valley else
+        band = (ordinary_height_band if ordinary_height_band is not None else
+                (y - 1, y) if shallow_valley else
                 None if y == start[1] else (min(y, start[1]), max(y, start[1])))
         try:
             candidates = dry_route_candidates(rows, start, target, bounds,
                                                excluded_heading=opening_reverse(look),
                                                height_bounds=band, work_budget=budget,
+                                               ordinary_nonmonotone=ordinary_height_band is not None,
                                                sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo)
             for route in islice(candidates, min(2, 3 - attempts)):
                 attempts += 1
@@ -467,7 +477,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                          budget: DryWorkBudget, max_frames: int,
                          sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
                     allow_gravel_halo: bool = False, goal_height: int | None = None,
-                    resume_drop: bool = False, shallow_valley: bool = False) -> LocalFinish | None:
+                    resume_drop: bool = False, shallow_valley: bool = False,
+                    ordinary_height_band: tuple[int, int] | None = None) -> LocalFinish | None:
     """Propose a local finish in a typed region at the original or a declared height.
 
     No arrival is observed here. An already in-region start needs no movement
@@ -491,7 +502,7 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                                      max_frames=max_frames, _same_height=True,
                                      sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo,
                                      goal_height=goal_height, resume_drop=resume_drop,
-                                     shallow_valley=shallow_valley)
+                                     shallow_valley=shallow_valley, ordinary_height_band=ordinary_height_band)
         except NoDryMotion as error:
             refusal = refusal or error
             continue

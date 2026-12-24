@@ -458,6 +458,19 @@ class DryActionPlan:
                         finish = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
                                                      terminal=None, forward_history=(), budget=budget,
                                                      max_frames=max_frames, shallow_valley=True)
+                if finish is None and budget.remaining and lower < upper and ordinary.keys == self.query.keys:
+                    # Endpoint height and the ordinary motion band are independent.
+                    # All roles must come from the original clean ordinary query.
+                    needed = self._height_owners(lower) | self._height_owners(upper)
+                    if needed <= ordinary.owners & expanded.keys() and not needed & dirty:
+                        view = {pos: expanded[pos] for pos in needed}
+                        for height in (y, *heights):
+                            finish = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
+                                                         terminal=None, forward_history=(), budget=budget,
+                                                         max_frames=max_frames, goal_height=height,
+                                                         ordinary_height_band=self.height_bounds)
+                            if finish is not None:
+                                break
             if finish is None:
                 raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames

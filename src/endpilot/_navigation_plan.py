@@ -71,6 +71,7 @@ def _heading(a: Cell,b: Cell) -> Cell:
 def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBounds, *,
                          excluded_heading: Cell, max_work: int = 2048,
                          height_bounds: tuple[int, int] | None = None,
+                         ordinary_nonmonotone: bool = False,
                          work_budget: DryWorkBudget | None = None,
                          sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
                          allow_gravel_halo: bool = False,
@@ -87,6 +88,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     height = goal[1] - start[1]
     if flat_reverse_only and (height or height_bounds is not None or sand_registered is not None):
         raise NoDryRoute("flat_reverse_scope_unavailable")
+    if ordinary_nonmonotone and (height_bounds is None or sand_registered is not None or flat_reverse_only):
+        raise NoDryRoute("ordinary_height_band_unproved")
     if sand_registered is not None and (height or height_bounds is not None):
         raise NoDryRoute("sand_height_unproved")
     band = height_bounds if height_bounds is not None else (min(start[1], goal[1]), max(start[1], goal[1]))
@@ -153,16 +156,16 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 continue
             if used_height and (not composed or not runup):
                 continue
-            if (height >= 0 and y < ymax and (height == 0 or y < goal[1])
+            if (y < ymax and (ordinary_nonmonotone or (height >= 0 and (height == 0 or y < goal[1])))
                     and runup and heading == direction):
                 upper = x + dx, y + 1, z + dz
                 if clear(fit_rise(cell, upper, rows)):
                     yield direction, (upper,)
-            if (height <= 0 and y > ymin and (height == 0 or y > goal[1])):
+            if y > ymin and (ordinary_nonmonotone or (height <= 0 and (height == 0 or y > goal[1]))):
                 # A second monotonic descent uses a fresh same-heading flat
                 # approach. Neither the preceding drop's runway nor a
                 # direct turn into the next descent establishes it.
-                if height == -2 and (not runup or heading != direction):
+                if (height == -2 or ordinary_nonmonotone and used_height) and (not runup or heading != direction):
                     continue
                 landing = x + dx, y - 1, z + dz
                 runout = x + 2 * dx, y - 1, z + 2 * dz

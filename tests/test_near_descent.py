@@ -206,3 +206,62 @@ class NearDescentOwnedContracts(IsolatedAsyncioTestCase):
         self.assertFalse(any(type(q) is b.PlayerAuthInputPacket for q in wire.sent))
         self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent),1)
         await bot.close()
+
+    async def test_ordinary_height_band_can_finish_at_a_nonmonotone_endpoint(self):
+        for fault in (None,"missing","wet","dirty","wide","signed_boundary","budget"):
+            with self.subTest(fault=fault):
+                y=65 if fault=="signed_boundary" else 69
+                goal=NearXZGoal((3,17),1)
+                bot,wire,plan,_,_=await stock.OwnedDrySessionContracts.make_bot(
+                    self,near_goal=goal,opening_ready=(3.5,y+1.62001037597656,2.5),
+                    unit_columns=((0,0),(0,1)))
+                p,b=bot.protocol,bot.protocol.binding
+                driver=bot._owned_dry_session
+                support=(3,y-3,10)
+                def top(z):
+                    d=z-2
+                    return y-1 if d<=2 else y-2 if d<=6 else y-3 if d<=(12 if fault=="wide" else 11) else y-2
+                materials={pos:3727763636 if pos[1]<=top(pos[2]) else AIR for pos in plan.query.owners}
+                reply=sand_reply(p,plan,depth=1,plants=materials,
+                                 wet=support if fault=="wet" else None,
+                                 actor=support if fault=="missing" else None)
+                query=plan.read_stages[0].base_query
+                self.assertEqual(p.encode(query.packet(p)),p.encode(plan.query.packet(p)))
+                self.assertEqual(support in plan.ordinary_owners, fault!="signed_boundary")
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if fault=="dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=support[0],y=support[1],z=support[2])))
+                        wire.emit(reply)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertIn(support,driver._watched_owners)
+                wire.on_send=on_send
+                clock=_VirtualInputClock()
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,ticks=5 if fault=="budget" else 160,timeout=20)
+                frames=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                self.assertEqual(len([q for q in wire.sent if type(q) is b.SubChunkRequestPacket]),1)
+                self.assertEqual((result.status,result.stand_position,result.frames),("unknown",None,len(frames)))
+                if fault is None:
+                    self.assertEqual((result.reason,result.frames),("effect_unobserved",116))
+                    self.assertLess(hypot(frames[-1].pos.x-3.5,frames[-1].pos.z-17.5),.12)
+                    self.assertAlmostEqual(frames[-1].pos.y,y+.62,places=4)
+                    self.assertEqual(frames[-1].move.y,0.)
+                    from endpilot._navigation_plan import DryWorkBudget, NoDryRoute
+                    budget=DryWorkBudget()
+                    route,expected=plan.compile(p,p.encode(reply),work_budget=budget)
+                    short=DryWorkBudget(2048-budget.remaining-1)
+                    with self.assertRaisesRegex(NoDryRoute,"planning_budget"):
+                        plan.compile(p,p.encode(reply),work_budget=short)
+                    self.assertEqual(short.remaining,0)
+                    self.assertEqual(sorted(set(cell[1] for cell in route.cells)),[67,68,69])
+                    self.assertEqual(tuple(b[1]-a[1] for a,b in zip(route.cells,route.cells[1:])
+                                           if a[1]!=b[1]),(-1,-1,1))
+                    self.assertEqual([p.encode(q) for q in frames],
+                                     [p.encode(f.packet(p,i)) for i,f in enumerate(expected,1)])
+                else:
+                    self.assertEqual(frames,[])
+                    self.assertNotEqual(result.reason,"effect_unobserved")
+                await bot.close()
