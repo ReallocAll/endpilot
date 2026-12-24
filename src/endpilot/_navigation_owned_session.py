@@ -22,7 +22,7 @@ from ._navigation_terrain import Cell, _dry_primary, _dry_states, _full_dry_floo
 from .block_data import _vanilla_state_properties, vanilla_block_state
 from .blocks import BlockState, Blocks
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
-from .navigation import FootGoal, NavigationResult, NavigationTerrainUpdate, XZGoal
+from .navigation import FootGoal, NearXZGoal, NavigationResult, NavigationTerrainUpdate, XZGoal
 from .placement import _PlacementInputStopped, observe_placement
 from .protocol import RawPacket
 
@@ -1260,7 +1260,7 @@ class OwnedDrySession:
     async def navigate(self, goal, *, ticks: int, timeout: float) -> NavigationResult:
         if self._used:
             return NavigationResult("unknown", 0, reason="owned_navigation_retired")
-        if type(goal) not in (XZGoal, FootGoal) or type(ticks) is not int or not 4 < ticks < 2**64:
+        if type(goal) not in (XZGoal, FootGoal, NearXZGoal) or type(ticks) is not int or not 4 < ticks < 2**64:
             return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
         early_plan = None
         opening_cut = None
@@ -1403,6 +1403,7 @@ class OwnedDrySession:
                         forward_history = forward_tail(forward_history, frames)
                         self._handoff = terminal, self._definite_frames
                 if (self._reason is None and type(self._plan) is DryActionPlan
+                        and self._plan.near_goal is None
                         and type(route) is DryRoute and len(stages) == len(self._reads) == 1):
                     # An optional certificate never alters the navigation
                     # result or its original signed request/input tape.

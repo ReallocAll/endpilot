@@ -10,13 +10,14 @@ from itertools import islice, pairwise
 from math import floor, isfinite
 
 from ._navigation_corridor import LevelCorridorRoute, compile_corridor, corridor_owners
+from ._navigation_frontier import finish_near_frontier
 from ._navigation_motion import DryFrame, NoDryMotion, XYZ, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
 from ._navigation_sand import (_SAND, UnprovedSand, adjacent_sand_need,
                                prove_sand_backing, reserve_sand_descendants)
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, section_group, signed_section, standing_box
-from .navigation import FootGoal, XZGoal
+from .navigation import FootGoal, NearXZGoal, XZGoal
 from .protocol import Protocol, RawPacket
 
 
@@ -186,6 +187,7 @@ class DryActionPlan:
     sand_extra: frozenset[Cell] | None = None
     lower_discovery: bool = False
     corridor_query: SectionQuery | None = None
+    near_goal: NearXZGoal | None = None
 
     @property
     def ordinary_owners(self) -> frozenset[Cell]:
@@ -203,8 +205,8 @@ class DryActionPlan:
         return self.stages or (DryStage(self.start, self.target, self.query, base),)
 
     @classmethod
-    def from_opening(cls, ready: XYZ, look: tuple[float,float], goal: XZGoal | FootGoal) -> "DryActionPlan":
-        if type(goal) not in (XZGoal, FootGoal) or not all(map(isfinite,ready)):
+    def from_opening(cls, ready: XYZ, look: tuple[float,float], goal: XZGoal | FootGoal | NearXZGoal) -> "DryActionPlan":
+        if type(goal) not in (XZGoal, FootGoal, NearXZGoal) or not all(map(isfinite,ready)):
             raise NoDryRoute("unsupported original dry opening")
         x,eye,z=ready
         start=floor(x),round(eye-1.62),floor(z)
@@ -213,6 +215,8 @@ class DryActionPlan:
             raise NoDryRoute("original_stance_unavailable")
         opening_reverse(look)
         target = goal.position if type(goal) is FootGoal else (goal.position[0], start[1], goal.position[1])
+        if type(goal) is NearXZGoal and goal._contains_column(start[::2]):
+            raise NoDryRoute("near_goal_stance_unobserved")
         if target[::2] == start[::2]:
             raise NoDryRoute("outside_terrain_window")
         dy = target[1] - start[1]
@@ -228,6 +232,11 @@ class DryActionPlan:
         # new section beyond the flat/first-unit read.
         y = start[1]
         owners = plane(y)
+        if type(goal) is NearXZGoal:
+            # The center defines only the original local read rectangle.
+            # The area goal remains the endpoint predicate. No extra cuts,
+            # alternate heights, sand backing or side expansion are allowed.
+            return cls(start, target, ready, look, bounds, SectionQuery(owners), near_goal=goal)
         height_bounds = None
         if dy:
             step = 1 if dy > 0 else -1
@@ -329,6 +338,15 @@ class DryActionPlan:
         base = ordinary if self.base_owners is None else SectionQuery(self.base_owners)
         rows = base.decode(protocol, reply)
         budget = work_budget if work_budget is not None else DryWorkBudget()
+        if self.near_goal is not None:
+            if dirty:
+                raise NoDryRoute("geometry_unproven")
+            finish = finish_near_frontier(rows, self.near_goal, self.start, self.ready, self.look,
+                                         terminal=None, forward_history=(), budget=budget,
+                                         max_frames=max_frames)
+            if finish is None:
+                raise NoDryRoute("geometry_unproven")
+            return finish.route, finish.frames
         refusal = None
         attempts = 0
 

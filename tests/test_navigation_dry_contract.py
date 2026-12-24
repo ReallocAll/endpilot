@@ -11,10 +11,11 @@ from endpilot._navigation_dry_action import DryActionPlan
 from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_resume, forward_tail
 from endpilot._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
 from endpilot._navigation_sections import SectionQuery, UnusableSectionReply
+from endpilot._navigation_terrain import standing_box
 from endpilot.block_data import _lookup_state_ids
 from endpilot.compression import PacketConnection
 from endpilot.client_clock import TICK_PERIOD_NS
-from endpilot.navigation import FootGoal, XZGoal
+from endpilot.navigation import FootGoal, NearXZGoal, XZGoal
 from endpilot.protocol import Protocol, read_batch
 
 _AIR=3690217760
@@ -399,7 +400,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def make_bot(self, *, replay=False, version="1.26.65", ready=True, stock=True,
                        startup_fault=None, expect_reader_error=False, unit_route=None, staged_goal=None, xz_height=False,
                        dynamic_goal=None, dynamic_columns=None, unit_columns=None, opening_ready=None,
-                       place_registry=False):
+                       place_registry=False, near_goal=None):
         import asyncio
         from unittest.mock import patch
 
@@ -419,8 +420,9 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         b = p.binding
         if unit_route is None:
             start = (3.5, 85.62001037597656, 3.5) if opening_ready is None else opening_ready
-            goal = XZGoal(dynamic_goal if dynamic_goal is not None else
-                          staged_goal if staged_goal is not None else (3, 6))
+            goal = near_goal if near_goal is not None else XZGoal(
+                dynamic_goal if dynamic_goal is not None else
+                staged_goal if staged_goal is not None else (3, 6))
             if dynamic_goal is None:
                 plan = DryActionPlan.from_opening(start, (0., 0.), goal)
                 response = dry_reply(p, plan)
@@ -581,6 +583,63 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
             await bot.use_item_on((3, 84, 6))
         self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
         self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
+
+    async def test_near_goal_uses_one_existing_cut_and_unobserved_result(self):
+        goal = NearXZGoal((3, 6), 1)
+        bot, wire, plan, _, _ = await self.make_bot(near_goal=goal)
+        b = bot.protocol.binding
+        response = dry_reply(bot.protocol, plan, obstacle=plan.target)
+        route, frames = plan.compile(bot.protocol, bot.protocol.encode(response))
+        self.assertEqual(route.cells[-1], (3, 84, 5))
+        self.assertEqual(plan.query.owners, standing_box(plan.start, plan.target).owners)
+
+        async def on_send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                wire.emit(response)
+
+        wire.on_send = on_send
+        result = await bot.navigate(goal, timeout=4)
+        self.assertEqual((result.status, result.reason, result.frames, result.stand_position),
+                         ("unknown", "effect_unobserved", len(frames), None))
+        self.assertEqual(sum(type(packet) is b.SubChunkRequestPacket for packet in wire.sent), 1)
+        self.assertEqual(sum(type(packet) is b.PlayerAuthInputPacket for packet in wire.sent), len(frames))
+        self.assertIsNone(bot.position_observation)
+
+    async def test_near_goal_already_in_model_region_never_reports_arrival(self):
+        bot, wire, _, _, _ = await self.make_bot()
+        b = bot.protocol.binding
+        result = await bot.navigate(NearXZGoal((3, 4), 1))
+        self.assertEqual((result.status, result.reason, result.frames, result.stand_position),
+                         ("unknown", "near_goal_stance_unobserved", 0, None))
+        self.assertFalse(any(type(packet) in (b.SubChunkRequestPacket, b.PlayerAuthInputPacket)
+                             for packet in wire.sent))
+
+    async def test_near_goal_no_route_and_frame_budget_never_start_movement(self):
+        for ticks, missing in ((160, True), (5, False)):
+            with self.subTest(ticks=ticks, missing=missing):
+                goal = NearXZGoal((3, 6), 1)
+                bot, wire, plan, _, _ = await self.make_bot(near_goal=goal)
+                b = bot.protocol.binding
+                holes = frozenset((x, plan.start[1] - 1, z) for x, z in
+                                  ((3, 5), (3, 6), (2, 6), (4, 6), (3, 7)))
+                response = dry_reply(bot.protocol, plan,
+                                     floor_holes=holes if missing else frozenset())
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        wire.emit(response)
+
+                wire.on_send = on_send
+                result = await bot.navigate(goal, ticks=ticks, timeout=4)
+                self.assertEqual((result.status, result.frames, result.stand_position),
+                                 ("unknown", 0, None))
+                if missing:
+                    self.assertEqual(result.reason, "geometry_unproven")
+                else:
+                    self.assertNotEqual(result.reason, "effect_unobserved")
+                self.assertEqual(sum(type(packet) is b.SubChunkRequestPacket for packet in wire.sent), 1)
+                self.assertFalse(any(type(packet) is b.PlayerAuthInputPacket for packet in wire.sent))
+                await bot.close()
 
     async def test_owned_route_then_observed_place_and_same_writer_item_input(self):
         from time import perf_counter_ns
