@@ -6,7 +6,7 @@ from unittest import TestCase
 
 from endpilot._navigation_dry_action import DryActionPlan
 from endpilot._navigation_motion import NoDryMotion, compile_dry_motion, opening_reverse
-from endpilot._navigation_plan import DryRoute, NoDryRoute, dry_route_candidates
+from endpilot._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute, dry_route_candidates
 from endpilot._navigation_sections import UnusableSectionReply
 from endpilot.block_data import _lookup_state_ids
 from endpilot.navigation import FootGoal, XZGoal
@@ -150,14 +150,37 @@ class DryUnitHeightContracts(TestCase):
                 self.assertAlmostEqual(frames[-1].position[1], heights[-1] + 1.62, places=4)
                 self.assertLessEqual(abs(frames[-1].position[2] - len(cells) + .5), .12)
                 if heights[0] == heights[-1]:
-                    # This XZ extension chooses distinct endpoint heights,
-                    # not a same-height detour that needs a composed band.
+                    # Keep the ordinary XZ planning/fallback priority, then
+                    # reuse its registered height band for the same endpoint.
                     level = DryActionPlan.from_opening(plan.ready, plan.look, XZGoal(cells[-1][::2]))
                     self.assertEqual(self.protocol.encode(level.query.packet(self.protocol)),
                                      self.protocol.encode(plan.query.packet(self.protocol)))
-                    self.assertLess(level.read_stages[0].required_owners, plan.query.owners)
-                    with self.assertRaises(NoDryRoute):
-                        level.compile(self.protocol, reply)
+                    base = level.read_stages[0].required_owners
+                    self.assertLess(base, plan.query.owners)
+                    budget = DryWorkBudget()
+                    with self.assertRaises(NoDryRoute) as refused:
+                        level.compile(self.protocol, reply, work_budget=budget)
+                    attempts = refused.exception.composed_level_attempts
+                    self.assertEqual(level.compile_composed_level(
+                        self.protocol, reply, max_frames=160, dirty=frozenset(),
+                        work_budget=budget, max_attempts=attempts), (route, frames))
+                    needed = level.single_dependencies(route)
+                    self.assertTrue(base < needed <= level.query.owners)
+                    critical = min(needed - base)
+                    solids = {(0, y, z) for z, top in enumerate(heights)
+                              for y in range(min(heights) - 1, top)}
+                    missing = self.protocol.encode(_terrain_reply(self.protocol, level, solids, actor=critical))
+                    for raw, dirty, limit in ((reply, frozenset((critical,)), 160),
+                                              (missing, frozenset(), 160),
+                                              (reply, frozenset(), count - 1)):
+                        with self.subTest(dirty=dirty, limit=limit), self.assertRaises(ValueError):
+                            level.compile_composed_level(
+                                self.protocol, raw, max_frames=limit, dirty=dirty,
+                                work_budget=DryWorkBudget(), max_attempts=attempts)
+                    with self.assertRaisesRegex(NoDryRoute, "planning_budget"):
+                        level.compile_composed_level(
+                            self.protocol, reply, max_frames=160, dirty=frozenset(),
+                            work_budget=DryWorkBudget(0), max_attempts=attempts)
                 with self.assertRaisesRegex(NoDryMotion, "input_budget"):
                     plan.compile(self.protocol, reply, max_frames=count - 1)
 

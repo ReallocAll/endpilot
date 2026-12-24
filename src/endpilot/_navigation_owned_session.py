@@ -1403,24 +1403,41 @@ class OwnedDrySession:
                             route, frames = await self._finish_backing(
                                 reply, needed, max_frames=remaining, work_budget=work_budget)
                         except NoDryRoute as ordinary_refused:
-                            if (type(self._plan) is not DryActionPlan or str(ordinary_refused)!="geometry_unproven"
-                                    or self._plan.corridor_query is None or len(self._reads)!=1
+                            if (type(self._plan) is not DryActionPlan or len(self._reads)!=1
                                     or self._reads[0]!=(stage.query,self._request_epoch)
                                     or self._reply is not reply or not self._current()
                                     or not self.publication.allows(stage.query)
                                     or not self.packets._navigation_boundary_clear()):
                                 raise
-                            try:
-                                route, frames = self._plan.compile_open_corridor(
-                                    self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe),
-                                    work_budget=work_budget)
-                                available_ns=int((self._deadline-asyncio.get_running_loop().time())*1_000_000_000)
-                                if len(frames)*TICK_PERIOD_NS>available_ns:
-                                    raise NoDryMotion("level_corridor_time_budget")
-                            except ValueError:
-                                # Preserve the original ordinary rejection if the optional
-                                # geometry cannot be proved; do not broaden the cut.
-                                raise ordinary_refused from None
+                            route = None
+                            if str(ordinary_refused) == "geometry_unproven" and self._plan.corridor_query is not None:
+                                try:
+                                    route, frames = self._plan.compile_open_corridor(
+                                        self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe),
+                                        work_budget=work_budget)
+                                    available_ns=int((self._deadline-asyncio.get_running_loop().time())*1_000_000_000)
+                                    if len(frames)*TICK_PERIOD_NS>available_ns:
+                                        raise NoDryMotion("level_corridor_time_budget")
+                                except NoDryRoute as corridor_refused:
+                                    if str(corridor_refused) == "planning_budget":
+                                        raise ordinary_refused from None
+                                except ValueError:
+                                    raise ordinary_refused from None
+                            if route is None:
+                                attempts = getattr(ordinary_refused, "composed_level_attempts", 0)
+                                if not attempts:
+                                    raise ordinary_refused from None
+                                try:
+                                    route, frames = self._plan.compile_composed_level(
+                                        self.protocol, reply, max_frames=remaining, dirty=legacy_dirty,
+                                        work_budget=work_budget, max_attempts=attempts)
+                                    available_ns=int((self._deadline-asyncio.get_running_loop().time())*1_000_000_000)
+                                    if len(frames)*TICK_PERIOD_NS>available_ns:
+                                        raise NoDryMotion("composed_level_time_budget")
+                                except ValueError:
+                                    # Keep the ordinary refusal when no complete registered
+                                    # fallback can execute within the original budget.
+                                    raise ordinary_refused from None
                         needed = self._plan.single_dependencies(route)
                         if needed:
                             if (not self._current() or not self.packets._navigation_boundary_clear()

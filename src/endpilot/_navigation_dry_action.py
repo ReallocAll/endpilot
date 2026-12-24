@@ -334,9 +334,13 @@ class DryActionPlan:
     def single_dependencies(self, route: DryRoute | LevelCorridorRoute) -> frozenset[Cell]:
         if type(route) is LevelCorridorRoute:
             return route.dependencies
-        if (self.base_owners is None and not self.lower_discovery) or route.cells[-1][1] == self.start[1]:
+        if self.base_owners is None and not self.lower_discovery:
             return route.sand_dependencies
-        return self._height_owners(route.cells[-1][1]) | route.sand_dependencies
+        low = min(cell[1] for cell in route.cells)
+        high = max(cell[1] for cell in route.cells)
+        if low == high == self.start[1]:
+            return route.sand_dependencies
+        return self._height_owners(low) | self._height_owners(high) | route.sand_dependencies
 
     def compile(self, protocol: Protocol, reply: RawPacket, *, max_frames: int=160,
                 dirty: frozenset[Cell] = frozenset(),
@@ -451,7 +455,51 @@ class DryActionPlan:
             result = try_goal(rows, self.target, None, 2, flat_reverse_only=True)
             if result is not None:
                 return result
-        raise refusal or NoDryRoute("ordinary_plan_unavailable")
+        failure = refusal or NoDryRoute("ordinary_plan_unavailable")
+        if (isinstance(failure, NoDryRoute) and self.lower_discovery
+                and self.base_owners is not None and attempts < 3):
+            # The session may try the last same-height band only after its
+            # existing optional corridor fails. Keep the original attempt cap.
+            failure.composed_level_attempts = 3 - attempts
+        raise failure
+
+    def compile_composed_level(self, protocol, reply, *, max_frames, dirty, work_budget,
+                               max_attempts):
+        """Try the same XZ stance through an already registered unit-height band."""
+        if (not self.lower_discovery or self.base_owners is None or self.stages
+                or self.near_goal is not None or self.target[1] != self.start[1]
+                or type(max_attempts) is not int or not 1 <= max_attempts <= 3):
+            raise NoDryRoute("composed_level_unproved")
+        ordinary = self.query if not self.sand_extra else SectionQuery(self.ordinary_owners)
+        rows = ordinary.decode(protocol, reply)
+        y = self.start[1]
+        needed = self._height_owners(y)
+        if (not needed <= rows.keys() or needed & dirty
+                or fit_standing(self.target, self.target, rows) is not TerrainFit.CLEAR):
+            raise NoDryRoute("composed_level_unproved")
+        heights = [y]
+        for height in (y - 1, y + 1):
+            if not -63 <= height <= 317:
+                continue
+            band = self._height_owners(height)
+            if band <= rows.keys() and not band & dirty:
+                heights.append(height)
+                needed |= band
+        if len(heights) == 1:
+            raise NoDryRoute("composed_level_unproved")
+        view = {pos: rows[pos] for pos in needed}
+        routes = dry_route_candidates(view, self.start, self.target, self.bounds,
+                                      excluded_heading=opening_reverse(self.look),
+                                      height_bounds=(min(heights), max(heights)), work_budget=work_budget)
+        refusal = None
+        for route in islice(routes, min(2, max_attempts)):
+            if all(cell[1] == y for cell in route.cells):
+                continue
+            try:
+                return route, compile_dry_motion(route, self.ready, self.look, max_frames=max_frames)
+            except NoDryMotion as error:
+                refusal = refusal or error
+        raise refusal or NoDryRoute("composed_level_unproved")
 
     def compile_open_corridor(self, protocol, reply, *, max_frames, dirty, work_budget):
         """A fallback candidate only from the original, pre-registered cut."""

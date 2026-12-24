@@ -1744,6 +1744,58 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
+    async def test_same_xz_composed_level_watches_intermediate_height(self):
+        from unittest.mock import patch
+
+        cells = tuple((3, y, z + 3) for z, y in enumerate((70, 70, 71, 71, 70, 70, 70)))
+        for fault in ("clean", "dirty", "promoted_edit"):
+            with self.subTest(fault=fault):
+                bot, wire, plan, response, goal = await self.make_bot(unit_route=cells, xz_height=True)
+                p, b = bot.protocol, bot.protocol.binding
+                raw = p.encode(response)
+                budget = DryWorkBudget()
+                with self.assertRaises(NoDryRoute) as refused:
+                    plan.compile(p, raw, work_budget=budget)
+                route, frames = plan.compile_composed_level(
+                    p, raw, max_frames=160, dirty=frozenset(), work_budget=budget,
+                    max_attempts=refused.exception.composed_level_attempts)
+                self.assertEqual(route.cells, cells)
+                self.assertIsNotNone(plan.corridor_query)
+                critical = (3, 73, 5)
+                self.assertIn(critical, plan.single_dependencies(route) - plan.read_stages[0].required_owners)
+                edit = b.UpdateBlockPacket(pos=b.BlockPos(x=critical[0], y=critical[1], z=critical[2]))
+                observed = asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw: observed.set() if raw.packet_id == type(edit).ID else None)
+                clock = _VirtualInputClock()
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if fault == "dirty":
+                            wire.emit(edit, response)
+                        else:
+                            wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket and packet.client_tick == 1 and fault == "promoted_edit":
+                        wire.emit(edit)
+                        await observed.wait()
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    outcome = await bot.navigate(goal, timeout=5)
+                expected = len(frames) if fault == "clean" else 1 if fault == "promoted_edit" else 0
+                self.assertEqual((outcome.status, outcome.frames, outcome.stand_position),
+                                 ("unknown", expected, None))
+                if fault == "clean":
+                    self.assertEqual(outcome.reason, "effect_unobserved")
+                elif fault == "promoted_edit":
+                    self.assertEqual(outcome.reason, "terrain_cell_changed")
+                self.assertEqual([p.encode(packet) for packet in wire.sent if type(packet) is b.SubChunkRequestPacket],
+                                 [p.encode(plan.query.packet(p))])
+                self.assertEqual([p.encode(packet) for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket],
+                                 [p.encode(frame.packet(p, i)) for i, frame in enumerate(frames[:expected], 1)])
+                await bot.close()
+
     async def test_dynamic_nonaxial_original_reader_and_disjoint_neutral_cuts(self):
         from types import SimpleNamespace
         from unittest.mock import patch
