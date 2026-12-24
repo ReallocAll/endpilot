@@ -405,8 +405,9 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def make_bot(self, *, replay=False, version="1.26.65", ready=True, stock=True,
                        startup_fault=None, expect_reader_error=False, unit_route=None, staged_goal=None, xz_height=False,
                        dynamic_goal=None, dynamic_columns=None, unit_columns=None, opening_ready=None,
-                       place_registry=False, near_goal=None, public_experimental=False):
+                       place_registry=False, near_goal=None, public_experimental=False, ticker_release=None):
         import asyncio
+        from contextlib import nullcontext
         from unittest.mock import patch
 
         from endpilot import Bot
@@ -414,6 +415,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
 
         bot = Bot("DryRoute", protocol=2225)
         async def close_bot():
+            if ticker_release is not None:
+                ticker_release.set()
             if expect_reader_error:
                 with self.assertRaisesRegex(ConnectionError, "PLAY reader ended"):
                     await bot.close()
@@ -532,7 +535,20 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         # Synthetic StartGame has no real vanilla block declarations. Stub
         # only the static classifier; the actual JOIN, original READY,
         # gameplay packets, reader, typed writer and clock remain real.
-        with patch("endpilot.login.matches_vanilla_palette", return_value=stock):
+        # A test may choose which legitimate consumer sees the final report
+        # first. Only defer the actual ordinary ticker; never replace input
+        # authorization, the PLAY reader or the ticker's implementation.
+        ticker_gate = nullcontext()
+        if ticker_release is not None:
+            from endpilot.movement import Movement
+            run_inputs = Movement._run_inputs
+
+            async def gated_inputs(movement, reader):
+                await ticker_release.wait()
+                await run_inputs(movement, reader)
+
+            ticker_gate = patch.object(Movement, "_run_inputs", new=gated_inputs)
+        with patch("endpilot.login.matches_vanilla_palette", return_value=stock), ticker_gate:
             await bot.join_transport(wire, server_address="127.0.0.1:19132", timeout=2,
                                      retain_initial_chunks=replay, **({"experimental_dry_navigation":True} if public_experimental
                                         else {"_owned_dry_navigation":True}))
@@ -860,7 +876,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def test_owned_route_then_observed_place_and_same_writer_item_input(self):
         from time import perf_counter_ns
 
-        bot, wire, plan, response, goal = await self.make_bot()
+        ticker_release = asyncio.Event()
+        bot, wire, plan, response, goal = await self.make_bot(ticker_release=ticker_release)
         p, reader, owner = bot.protocol, bot.packets._reader_task, bot.packets._input_owner
         b = p.binding
         write_slot = lambda count: b.InventorySlotPacket(
@@ -917,7 +934,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         got_pose = asyncio.create_task(bot.packets.wait_for_packet(b.MovePlayerPacket.ID, timeout=1))
         await asyncio.sleep(0)
         wire.emit(pose)
-        await got_pose
+        self.assertEqual(await got_pose, p.encode(pose))
+        await asyncio.wait_for(bot.packets._wait_navigation_reader_idle(),1)
         expected_position = pose.pos.x, pose.pos.y, pose.pos.z
         report = bot.navigation_observation
         self.assertEqual(report.position, expected_position)
@@ -925,6 +943,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.assertEqual(bot.navigation_observation, report)
         self.assertEqual(bot.position, expected_position)
         self.assertIsNone(bot.navigation_observation)
+        ticker_release.set()
         self.assertEqual(await bot.wait_for_position_sync(), expected_position)
 
         placement = asyncio.create_task(bot.place_block(
@@ -981,7 +1000,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         from endpilot import Bot, NavigationObservation
 
         self.assertIsNone(Bot("Unjoined", protocol=2225).navigation_observation)
-        bot,wire,_,response,goal=await self.make_bot(public_experimental=True)
+        ticker_release=asyncio.Event()
+        bot,wire,_,response,goal=await self.make_bot(public_experimental=True,ticker_release=ticker_release)
         b=bot.protocol.binding
         driver=bot._owned_dry_session
         movement=bot._movement
@@ -1015,8 +1035,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
             pending=asyncio.create_task(bot.packets.wait_for_packet(b.MovePlayerPacket.ID,timeout=1))
             await asyncio.sleep(0)
             wire.emit(pose)
-            await pending
-            await asyncio.sleep(0)
+            self.assertEqual(await pending,bot.protocol.encode(pose))
+            await asyncio.wait_for(bot.packets._wait_navigation_reader_idle(),1)
             # A report can be received while another part of the same batch
             # remains pending; no control or public pose proof during dispatch.
             self.assertIsNone(before_dispatch[-1])
@@ -1060,8 +1080,68 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.assertTrue(driver._ordinary)
         self.assertIsNone(bot.navigation_observation)
         self.assertEqual((await bot.navigate(goal)).reason,"owned_navigation_retired")
+        ticker_release.set()
         await bot.close()
         self.assertIsNone(bot.navigation_observation)
+
+    async def test_ordinary_ticker_can_consume_an_original_final_report(self):
+        from unittest.mock import patch
+
+        ticker_release=asyncio.Event()
+        bot,wire,_,response,goal=await self.make_bot(public_experimental=True,ticker_release=ticker_release)
+        b=bot.protocol.binding
+        driver=bot._owned_dry_session
+        movement=bot._movement
+        clock=_VirtualInputClock()
+
+        async def send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                wire.emit(response)
+        wire.on_send=send
+        with (patch.object(bot._session,"clock",clock),
+              patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+              patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+            result=await bot.navigate(goal,ticks=160,timeout=20)
+        self.assertEqual((result.status,result.reason,result.frames,result.stand_position),
+                         ("unknown","effect_unobserved",24,None))
+        pose=b.MovePlayerPacket(player_id=17,pos=b.Vec3(x=3.5,y=85.62,z=6.5),
+                                rot=b.Vec2(x=0.,y=90.),on_ground=True,tick=24)
+        pending=asyncio.create_task(bot.packets.wait_for_packet(b.MovePlayerPacket.ID,timeout=1))
+        await asyncio.sleep(0)
+        wire.emit(pose)
+        self.assertEqual(await pending,bot.protocol.encode(pose))
+        await asyncio.wait_for(bot.packets._wait_navigation_reader_idle(),1)
+        # The original reader pinned the report. Do not call the public
+        # getter until after the competing ordinary ticker consumes it.
+        self.assertIsNotNone(driver._resume_pose)
+        self.assertIsNotNone(driver._resume_cut)
+        observation,_=driver._resume_pose
+        self.assertIs(observation,movement.position_observation)
+        self.assertEqual((observation.position,observation.source,driver._resume_cut[0]),
+                         ((pose.pos.x,pose.pos.y,pose.pos.z),"MovePlayer",24))
+        self.assertFalse(driver._ordinary)
+        sent=len(wire.sent_raw)
+        consumed=asyncio.Event()
+        transitions=[]
+        allow_input=driver.allows_ordinary_input
+
+        def observe_consumption():
+            had_report=driver._resume_pose is not None
+            permitted=allow_input()
+            if had_report and driver._ordinary and driver._resume_pose is None:
+                transitions.append((asyncio.current_task(),len(wire.sent_raw),permitted))
+                consumed.set()
+            return permitted
+
+        with patch.object(driver,"allows_ordinary_input",new=observe_consumption):
+            ticker_release.set()
+            await asyncio.wait_for(consumed.wait(),1)
+        self.assertEqual(transitions,[(movement._ticker,sent,True)])
+        self.assertIsNone(driver._resume_cut)
+        self.assertIsNone(driver._resume_pose)
+        self.assertTrue(driver._ordinary)
+        self.assertIsNone(bot.navigation_observation)
+        await bot.close()
 
     async def test_navigation_observation_withholds_pose_during_pending_terrain(self):
         from unittest.mock import patch
