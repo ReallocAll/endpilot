@@ -5,11 +5,13 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
+from endpilot._navigation_dry_action import DryActionPlan, NeedSandBacking
 from endpilot._navigation_plan import DryWorkBudget, NoDryRoute
 from endpilot._navigation_sand import adjacent_sand_need, prove_sand_backing
 from endpilot._navigation_sections import SectionQuery
 from endpilot._navigation_terrain import standing_box
 from endpilot.client_clock import TICK_PERIOD_NS
+from endpilot.navigation import NearXZGoal, XZGoal
 import test_navigation_dry_contract as dry_contract
 from test_navigation_dry_contract import _VirtualInputClock, sand_reply
 
@@ -189,6 +191,107 @@ class AdjacentBackingContracts(IsolatedAsyncioTestCase):
                         self.assertNotEqual(result.reason, "effect_unobserved")
                 self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+                await bot.close()
+
+
+    async def test_near_goal_uses_adjacent_backing_only_as_final_center_fallback(self):
+        opening = (.5, 68.62001037597656, .5)
+        prefix, backing = (0, 64, 2), (0, 63, 2)
+        for fault in (None, "ordinary_edge", "shallow_edge", "missing", "wet", "dirty",
+                      "changed", "late_second", "nonaxial"):
+            with self.subTest(fault=fault):
+                goal = NearXZGoal((1, 4) if fault == "nonaxial" else (0, 4), 1)
+                bot, wire, plan, _, _ = await self.make_bot(near_goal=goal, opening_ready=opening,
+                    unit_columns=((-1,-1),(-1,0),(0,-1),(0,0)))
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+                clock = _VirtualInputClock()
+                cuts = []
+                if fault == "ordinary_edge":
+                    first = dry_contract.dry_reply(p, plan, obstacle=plan.target)
+                else:
+                    first = sand_reply(p, plan, depth=1 if fault == "shallow_edge" else 3,
+                                       plants={plan.target: dry_contract._STONE} if fault == "shallow_edge" else None)
+                raw = p.encode(first)
+                if fault in ("ordinary_edge", "shallow_edge"):
+                    route, frames = plan.compile(p, raw, allow_adjacent_backing=True)
+                    self.assertNotEqual(route.cells[-1][::2], goal.position)
+                    self.assertTrue(goal._contains_column(route.cells[-1][::2]))
+                    expected_cut = None
+                elif fault == "nonaxial":
+                    with self.assertRaises(NoDryRoute):
+                        plan.compile(p, raw, allow_adjacent_backing=True)
+                    frames, expected_cut = (), None
+                else:
+                    # The existing exact center contract and its boundary
+                    # remain the only source of additional query authority.
+                    with self.assertRaises(NoDryRoute):
+                        plan.compile(p, raw)
+                    with self.assertRaises(NeedSandBacking) as needed:
+                        plan.compile(p, raw, allow_adjacent_backing=True)
+                    read = needed.exception.read
+                    exact = DryActionPlan.from_opening(opening, (0.,0.), XZGoal(goal.position))
+                    with self.assertRaises(NeedSandBacking) as exact_needed:
+                        exact.compile(p, raw, allow_adjacent_backing=True)
+                    self.assertEqual(read, exact_needed.exception.read)
+                    expected_cut = read.query
+                    second = sand_reply(p, SimpleNamespace(query=expected_cut, start=plan.start), depth=3)
+                    route, frames, _ = plan.compile_backed(p, raw, read, p.encode(second), max_frames=160,
+                        dirty=frozenset(), work_budget=DryWorkBudget())
+                    self.assertEqual((route, frames), exact.compile_backed(p, raw, read, p.encode(second),
+                        max_frames=160, dirty=frozenset(), work_budget=DryWorkBudget())[:2])
+                    self.assertEqual((len(frames), len(route.sand_dependencies)), (29,84))
+                    self.assertEqual(route.cells[-1][::2], goal.position)
+                observed = asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw: observed.set() if raw.packet_id == b.UpdateBlockPacket.ID else None)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        self.assertFalse(any(type(q) is b.PlayerAuthInputPacket for q in wire.sent))
+                        query = driver._query
+                        cuts.append(query)
+                        if len(cuts) == 1:
+                            self.assertEqual(query, plan.query)
+                            wire.emit(first)
+                        else:
+                            self.assertEqual((len(cuts), query), (2, expected_cut))
+                            self.assertIn(prefix, driver._watched_owners)
+                            self.assertIn(backing, driver._registered_owners)
+                            self.assertFalse(driver._backing_ready)
+                            reply = sand_reply(p, SimpleNamespace(query=query,start=plan.start), depth=3,
+                                unsupported=backing if fault == "missing" else None,
+                                wet=backing if fault == "wet" else None)
+                            if fault == "dirty":
+                                wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=0,y=63,z=2)),reply)
+                            else:
+                                if fault == "late_second":
+                                    driver._deadline = asyncio.get_running_loop().time() + .75
+                                wire.emit(reply)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        if expected_cut is not None:
+                            self.assertTrue(driver._backing_ready)
+                            self.assertTrue(route.sand_dependencies <= driver._watched_owners)
+                        if fault == "changed" and packet.client_tick == 1:
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=0,y=63,z=2)))
+                            await observed.wait()
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, timeout=5)
+                count = (len(frames) if fault in (None,"ordinary_edge","shallow_edge")
+                         else 1 if fault == "changed" else 0)
+                self.assertEqual((result.status,result.frames,result.stand_position), ("unknown",count,None))
+                self.assertEqual(cuts, [plan.query] if expected_cut is None else [plan.query,expected_cut])
+                self.assertEqual([p.encode(q) for q in wire.sent if type(q) is b.PlayerAuthInputPacket],
+                                 [p.encode(f.packet(p,i)) for i,f in enumerate(frames[:count],1)])
+                if fault in (None,"ordinary_edge","shallow_edge"):
+                    self.assertEqual(result.reason,"effect_unobserved")
+                elif fault == "late_second":
+                    self.assertEqual(result.reason,"sand_backing_time_budget")
+                elif fault == "changed":
+                    self.assertEqual(result.reason,"terrain_cell_changed")
                 await bot.close()
 
 

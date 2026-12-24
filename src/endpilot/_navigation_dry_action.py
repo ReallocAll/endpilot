@@ -258,8 +258,9 @@ class DryActionPlan:
         owners = plane(y)
         if type(goal) is NearXZGoal:
             # The center defines only the original local read rectangle.
-            # The area goal remains the endpoint predicate. No extra cuts,
-            # alternate heights, adjacent backing reads or side expansion are allowed.
+            # The area goal remains the endpoint predicate. No alternate
+            # heights or side expansion. A final straight center fallback
+            # may reuse the original adjacency-only backing proof.
             try:
                 query = SectionQuery(owners)
             except ValueError:
@@ -371,10 +372,14 @@ class DryActionPlan:
             if (finish is None and self.sand_extra and not dirty
                     and any(pos[1] == self.start[1] - 1 and row[0] == _SAND
                             for pos, row in rows.items())):
-                finish = finish_near_frontier(self.query.decode(protocol, reply), self.near_goal,
-                                             self.start, self.ready, self.look, terminal=None,
-                                             forward_history=(), budget=budget, max_frames=max_frames,
-                                             sand_registered=self.query.owners)
+                expanded = self.query.decode(protocol, reply)
+                finish = finish_near_frontier(expanded, self.near_goal, self.start, self.ready, self.look,
+                                             terminal=None, forward_history=(), budget=budget,
+                                             max_frames=max_frames, sand_registered=self.query.owners)
+                if finish is None and allow_adjacent_backing:
+                    read = self._adjacent_backing(expanded, max_frames=max_frames, charge=budget.spend)
+                    if read is not None:
+                        raise NeedSandBacking(read)
             if finish is None:
                 raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames
