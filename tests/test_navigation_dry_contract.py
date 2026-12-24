@@ -15,7 +15,7 @@ from endpilot._navigation_terrain import standing_box
 from endpilot.block_data import _lookup_state_ids
 from endpilot.compression import PacketConnection
 from endpilot.client_clock import TICK_PERIOD_NS
-from endpilot.navigation import FootGoal, NearXZGoal, XZGoal
+from endpilot.navigation import FootGoal, NearXZGoal, NavigationPlanFailure, XZGoal
 from endpilot.protocol import Protocol, read_batch
 
 _AIR=3690217760
@@ -1385,6 +1385,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual(actual, expected)
                 self.assertEqual((result.status, result.reason, result.frames, result.stand_position),
                                  ("unknown", "effect_unobserved", client_tick, None))
+                self.assertIsNone(result.plan_failure)
                 self.assertEqual(read_index, expected_reads)
                 self.assertTrue(all(b - a >= TICK_PERIOD_NS for a, b in zip(entries, entries[1:])))
                 self.assertIs(original_reader, bot._owned_dry_session.reader)
@@ -1479,7 +1480,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def test_staged_handoff_never_drops_old_owner_or_receipt_authority(self):
         from unittest.mock import patch
 
-        faults = ("known_frontier_obstruction", "next_announcement_lost", "neutral_uncertain",
+        faults = ("known_frontier_obstruction", "later_goal_obstruction", "motion_budget", "next_announcement_lost", "neutral_uncertain",
                   "neutral_corrected", "old_edit_during_read", "old_receipt_during_read",
                   "correction_during_read", "reader_end", "old_edit_during_tail_write")
         for fault in faults:
@@ -1514,7 +1515,9 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                             else:
                                 wire.emit(responses[0])
                         elif read_count == 2:
-                            if fault == "old_edit_during_read":
+                            if fault == "later_goal_obstruction":
+                                wire.emit(dry_reply(p, plan.stages[1], obstacle=plan.target))
+                            elif fault == "old_edit_during_read":
                                 wire.emit(old_edit)
                                 await observed.wait()
                             elif fault == "old_receipt_during_read":
@@ -1543,9 +1546,11 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 with (patch.object(bot._session, "clock", clock),
                       patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
                       patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
-                    result = await bot.navigate(goal, ticks=320, timeout=4)
+                    result = await bot.navigate(goal, ticks=6 if fault == "motion_budget" else 320, timeout=4)
                 definite, attempted, reads, reasons = {
                     "known_frontier_obstruction": (0, 0, 1, ("frontier_geometry_unproven",)),
+                    "later_goal_obstruction": (head, head, 2, ("goal_stance_blocked_in_window",)),
+                    "motion_budget": (0, 0, 1, ("input_budget",)),
                     "next_announcement_lost": (0, 0, 1, ("frontier_terrain_unavailable",)),
                     "neutral_uncertain": (head - 1, head, 1, ("navigation_write_uncertain",)),
                     "neutral_corrected": (head, head, 1, ("navigation_prediction_corrected",)),
@@ -1558,6 +1563,12 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual((result.status, result.frames, result.stand_position),
                                  ("unknown", definite, None))
                 self.assertIn(result.reason, reasons)
+                failures = {
+                    "known_frontier_obstruction": NavigationPlanFailure(0, "frontier_search", "geometry_unproven"),
+                    "later_goal_obstruction": NavigationPlanFailure(1, "frontier_search", "stance_blocked"),
+                    "motion_budget": NavigationPlanFailure(0, "motion_compile", "candidate_refused"),
+                }
+                self.assertEqual(result.plan_failure, failures.get(fault))
                 self.assertEqual(read_count, reads)
                 self.assertEqual([packet.client_tick for packet in wire.sent
                                   if type(packet) is b.PlayerAuthInputPacket], list(range(1, attempted + 1)))
@@ -1805,6 +1816,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 result = await bot.navigate(goal, timeout=5)
                 expected = len(frames) if fault == "unselected_edit" else 1 if fault == "promoted_edit" else 0
                 self.assertEqual((result.status, result.frames, result.stand_position), ("unknown", expected, None))
+                self.assertIsNone(result.plan_failure)
                 if fault == "unselected_edit":
                     self.assertEqual(result.reason, "effect_unobserved")
                 elif fault == "promoted_edit":

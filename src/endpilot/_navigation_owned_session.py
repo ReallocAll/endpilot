@@ -1420,9 +1420,26 @@ class OwnedDrySession:
                                 raise NoDryRoute("frontier_geometry_unproven")
                             if index + 1 < len(stages) and not self.publication.allows(stages[index + 1].query):
                                 raise NoDryRoute("frontier_terrain_unavailable")
-                            route, frames = self._plan.compile_stage(
-                                clean_rows(), index, terminal, forward_history, max_frames=remaining,
-                                work_budget=work_budget, expand_rows=expand_rows)
+                            try:
+                                route, frames = self._plan.compile_stage(
+                                    clean_rows(), index, terminal, forward_history, max_frames=remaining,
+                                    work_budget=work_budget, expand_rows=expand_rows)
+                            except NoDryMotion as error:
+                                _with_plan_failure(error, index, "motion_compile", "candidate_refused")
+                                raise
+                            except NoDryRoute as error:
+                                # The actual stage is known here, not a block or role.
+                                reason = str(error)
+                                if reason in ("frontier_geometry_unproven", "geometry_unproven"):
+                                    _with_plan_failure(error, index, "frontier_search", "geometry_unproven")
+                                elif reason == "ordinary_plan_unavailable":
+                                    _with_plan_failure(error, index, "frontier_search", "no_route_in_observed_window")
+                                elif reason == "goal_stance_blocked_in_window":
+                                    _with_plan_failure(error, index, "frontier_search", "stance_blocked")
+                                elif reason == "opening_stance_blocked":
+                                    phase = "opening_stance" if index == 0 else "handoff_stance"
+                                    _with_plan_failure(error, index, phase, "stance_blocked")
+                                raise
                             if index + 1 < len(stages) and len(frames) >= ticks - self._definite_frames:
                                 raise NoDryMotion("input_budget")
                             self._promote_stage(index, route, clean_rows())
@@ -1521,7 +1538,7 @@ class OwnedDrySession:
         except TimeoutError:
             self._invalidate("navigation_timeout")
         except (ValueError, PermissionError, ConnectionError) as error:
-            if self._reason is None and self._dynamic:
+            if self._reason is None and (self._dynamic or self._plan is not None and self._plan.stages):
                 self._plan_failure = getattr(error, "plan_failure", None)
             self._invalidate(str(error) if not isinstance(error, PermissionError) else "navigation_wire_rejected")
         except _UncertainNavigationWrite:
