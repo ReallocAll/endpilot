@@ -593,6 +593,24 @@ class NavigationTerrainUpdate:
 
 
 @dataclass(frozen=True, slots=True)
+class NavigationFrontierSummary:
+    """Counts of candidate examinations in a refused frontier search.
+
+    Repeated examinations are counted as work, not unique blocks. Missing
+    registered rows include observations excluded by the current dirty fringe.
+    No count identifies an obstacle on every possible route.
+    """
+
+    examined: int
+    stance_unknown: int
+    stance_blocked: int
+    no_next_scope: int
+    searches: int
+    known_no_routes: int
+    registered_missing: int
+
+
+@dataclass(frozen=True, slots=True)
 class NavigationPlanFailure:
     """Optional evidence about the final owned-frontier refusal.
 
@@ -607,6 +625,7 @@ class NavigationPlanFailure:
                    "no_route_in_observed_window", "geometry_unproven", "candidate_refused"]
     role: Literal["support", "body", "halo"] | None = None
     position: Cell | None = None
+    frontier: NavigationFrontierSummary | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

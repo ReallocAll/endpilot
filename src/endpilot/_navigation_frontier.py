@@ -7,7 +7,7 @@ from typing import Callable
 from ._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
-from .navigation import NavigationPlanFailure, NearXZGoal
+from .navigation import NavigationFrontierSummary, NavigationPlanFailure, NearXZGoal
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, signed_section, standing_box, rise_envelope, drop_phases
 
 @dataclass(frozen=True, slots=True)
@@ -82,8 +82,8 @@ def _next_query(stance, direction, rows, oldkeys, registered, allows):
         query=SectionQuery(expanded)
     return query, frozenset(present)
 
-def _with_plan_failure(error, stage, phase, cause, role=None, position=None):
-    error.plan_failure = NavigationPlanFailure(stage, phase, cause, role, position)
+def _with_plan_failure(error, stage, phase, cause, role=None, position=None, *, frontier=None):
+    error.plan_failure = NavigationPlanFailure(stage, phase, cause, role, position, frontier=frontier)
     return error
 
 
@@ -163,9 +163,11 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     motion_refusal = None
     motion_unfinished = False
     known_no_routes = 0
+    examined = stance_unknown = stance_blocked = no_next_scope = 0
 
     def search(rows, heights):
         nonlocal attempts, searches, motion_refusal, motion_unfinished, known_no_routes
+        nonlocal examined, stance_unknown, stance_blocked, no_next_scope
         # Candidate enumeration is bounded by the existing 4096 registered
         # owners; search work and compiler attempts are separately bounded.
         points=sorted((p for p in rows if p[1] in heights and 0<distance(p)<initial_distance and p not in visited),
@@ -176,7 +178,13 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
             # A candidate standing proof can be checked before consuming A*
             # work. Charge each point examined to the shared budget as well.
             budget.spend()
-            if fit_standing(stance,stance,rows) is not TerrainFit.CLEAR:
+            examined += 1
+            fit = fit_standing(stance, stance, rows)
+            if fit is not TerrainFit.CLEAR:
+                if fit is TerrainFit.UNKNOWN:
+                    stance_unknown += 1
+                else:
+                    stance_blocked += 1
                 continue
             options=[]
             for dx,dz in ((0,1),(1,0),(0,-1),(-1,0)):
@@ -186,6 +194,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                 if q:=_next_query(stance,d,rows,oldkeys,registered,allows):
                     options.append((d,*q))
             if not options:
+                no_next_scope += 1
                 continue
             searches+=1
             if searches>8 or attempts>=3:
@@ -243,7 +252,9 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         raise _with_plan_failure(error, stage, "motion_compile", "candidate_refused")
     cause = ("no_route_in_observed_window" if not attempts and searches
              and searches == known_no_routes and registered <= rows.keys() else "geometry_unproven")
-    raise _with_plan_failure(error, stage, "frontier_search", cause)
+    summary = NavigationFrontierSummary(examined, stance_unknown, stance_blocked, no_next_scope,
+                                        searches, known_no_routes, len(registered) - len(rows))
+    raise _with_plan_failure(error, stage, "frontier_search", cause, frontier=summary)
 
 @dataclass(frozen=True, slots=True)
 class InitialFrontier:

@@ -5,7 +5,10 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 import test_navigation_dry_contract as stock
-from endpilot import NavigationPlanFailure, NavigationResult
+import test_navigation_frontier as synthetic
+from endpilot._navigation_frontier import propose_frontier
+from endpilot._navigation_plan import DryWorkBudget, NoDryRoute
+from endpilot import NavigationFrontierSummary, NavigationPlanFailure, NavigationResult
 
 
 class PlanFailureContracts(IsolatedAsyncioTestCase):
@@ -50,8 +53,37 @@ class PlanFailureContracts(IsolatedAsyncioTestCase):
         wall |= {(x, y, 14) for x in range(-1, 8) if x != 3 for y in range(84, 88)}
         result, reads = await self.navigate(terrain={"extra_obstacles": wall})
         self.assertEqual((result.reason, result.frames, reads), ("frontier_geometry_unproven", 0, 1))
-        self.assertEqual(result.plan_failure, NavigationPlanFailure(
-            0, "frontier_search", "no_route_in_observed_window"))
+        failure = result.plan_failure
+        self.assertEqual((failure.stage, failure.phase, failure.cause, failure.role, failure.position),
+                         (0, "frontier_search", "no_route_in_observed_window", None, None))
+        self.assertIsInstance(failure.frontier, NavigationFrontierSummary)
+        summary = failure.frontier
+        self.assertGreater(summary.stance_blocked, 0)
+        self.assertGreater(summary.searches, 0)
+        self.assertEqual(summary.searches, summary.known_no_routes)
+        self.assertEqual(summary.registered_missing, 0)
+        self.assertEqual(summary.examined, summary.stance_unknown + summary.stance_blocked
+                         + summary.no_next_scope + summary.searches)
+
+    async def test_frontier_with_missing_rows_and_no_next_scope(self):
+        rows = synthetic.terrain({})
+        del rows[(7, 67, 15)]
+        with self.assertRaisesRegex(NoDryRoute, "frontier_geometry_unproven") as caught:
+            propose_frontier(
+                rows, (synthetic.q,), synthetic.publication([(0, 0)]).allows,
+                (7, 35), (7, 67, 3), (7.5, 68.62001037597656, 3.5), (0., 0.),
+                visited=frozenset(), budget=DryWorkBudget(),
+                remaining_frames=160, remaining_ns=10_000_000_000)
+        failure = caught.exception.plan_failure
+        self.assertEqual((failure.stage, failure.phase, failure.cause, failure.role, failure.position),
+                         (0, "frontier_search", "geometry_unproven", None, None))
+        summary = failure.frontier
+        self.assertGreater(summary.stance_unknown, 0)
+        self.assertGreater(summary.no_next_scope, 0)
+        self.assertEqual((summary.searches, summary.known_no_routes, summary.registered_missing),
+                         (0, 0, 1))
+        self.assertEqual(summary.examined, summary.stance_unknown + summary.stance_blocked
+                         + summary.no_next_scope)
 
     async def test_motion_refusal_after_geometric_candidate(self):
         result, reads = await self.navigate(ticks=6)
