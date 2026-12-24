@@ -155,9 +155,13 @@ class RepeatedContactClusterTerrain(TestCase):
         self.assertEqual(dry_calibrated_crossing(START,REPEAT_END,rows|exterior),scope)
         self.assertEqual(dry_calibrated_crossing(START,REPEAT_END,
                                                rows|{(6,68,6):(AIR,1)}),frozenset())
-        self.assertEqual(dry_calibrated_crossing(START,REPEAT_END,
-                                               terrain(roles.owners)|{(3,67,3):(558810419,None),
-                                                                       (6,67,3):(558810419,None)}),frozenset())
+        # The old singleton limit is no longer needed on grass: the later
+        # stock wildflower contact cohort established repeated +X contact.
+        flowers = {(3,67,3):(558810419,None), (6,67,3):(558810419,None)}
+        ordinary = terrain(roles.owners)
+        self.assertEqual(dry_calibrated_crossing(START,REPEAT_END,ordinary|flowers),flowers.keys())
+        stone = {pos:(STONE if pos[1]==66 else AIR,None) for pos in roles.owners}
+        self.assertEqual(dry_calibrated_crossing(START,REPEAT_END,stone|flowers),frozenset())
 
 
 class RepeatedContactClusterSession(IsolatedAsyncioTestCase):

@@ -93,12 +93,13 @@ def section_group(owners: frozenset[Cell]) -> tuple[Cell, ...] | None:
 
 @dataclass(frozen=True, slots=True)
 class _FeetCrossing:
-    runtime: int
+    runtimes: frozenset[int]
     direction: tuple[int, int]
     floor: frozenset[int] | None = None
     opening: bool = False
     members: tuple[tuple[Cell, int], ...] = ()
     repeatable: bool = False
+    whole_corridor: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,7 +146,7 @@ def _dry_states() -> _DryStates:
     if flower == (22064, 558810419):
         state = vanilla_block_state(flower[1], hashed=True)
         if state is not None and not state.is_air and state.name == flower_name:
-            crossings.append(_FeetCrossing(flower[1], (1, 0)))
+            crossings.append(_FeetCrossing(frozenset({flower[1]}), (1, 0)))
     # Matched native p2225 +Z walks on exact grass and dirt verify one
     # uncovered height0 snow cell both during crossing and at departure.
     # The two floors share the existing local dry support/friction proof.
@@ -159,7 +160,31 @@ def _dry_states() -> _DryStates:
         state = vanilla_block_state(snow[1], hashed=True)
         if (state is not None and not state.is_air and state.name == snow_name
                 and state.collision_boxes == ()):
-            crossings.append(_FeetCrossing(snow[1], (0, 1), floors, opening=True))
+            crossings.append(_FeetCrossing(frozenset({snow[1]}), (0, 1), floors, opening=True))
+    # Two matched p2225 native +X walks on exact grass covered all 32
+    # wildflower identities in consecutive runs. Keep the older singleton
+    # declaration above independently; this group has only the new grass/
+    # air endpoint proof, not a general empty-body shape.
+    flower_ids = set()
+    for direction, index, runtimes in (
+        ("north", 22064, (558810419, 3295291654, 4235213173, 228538776,
+                         3896894751, 963259138, 3076212929, 3795879972)),
+        ("east", 22072, (4005020328, 1048776783, 3989556902, 839551077,
+                        3562338788, 3609293515, 1291893250, 621494289)),
+        ("south", 22048, (3904042049, 4019484648, 940473023, 2140238030,
+                         2931851757, 2101787060, 2487282907, 479665802)),
+        ("west", 22056, (2174370418, 3254332437, 2132301324, 2504505247,
+                        1391905446, 997494105, 1726133456, 2331267843)),
+    ):
+        for growth, runtime in enumerate(runtimes):
+            if (_lookup_state_ids(flower_name, {"minecraft:cardinal_direction": direction,
+                                               "growth": growth}) == (index+growth, runtime)
+                    and (state := vanilla_block_state(runtime, hashed=True)) is not None
+                    and state.name == flower_name and not state.is_air):
+                flower_ids.add(runtime)
+    if len(flower_ids) == 32 and _GRASS_FLOOR in floors:
+        crossings.append(_FeetCrossing(frozenset(flower_ids), (1, 0), frozenset({_GRASS_FLOOR}),
+                                       repeatable=True, whole_corridor=True))
     # Matched p2225 ordinary +X passes through one and two intact dry
     # pairs on grass without a movement difference.
     # This local contact proof does not declare either block globally empty.
@@ -170,7 +195,7 @@ def _dry_states() -> _DryStates:
             and all((state := vanilla_block_state(runtime, hashed=True)) is not None
                     and state.name == peony and not state.is_air and state.friction == .6
                     for runtime in (1203451821, 148145250))):
-        crossings.append(_FeetCrossing(1203451821, (1, 0), frozenset({_GRASS_FLOOR}),
+        crossings.append(_FeetCrossing(frozenset({1203451821}), (1, 0), frozenset({_GRASS_FLOOR}),
                                        members=(((0, 1, 0), 148145250),), repeatable=True))
     return _DryStates(air, frozenset((air, short_grass)), frozenset(feet), tuple(crossings))
 
@@ -255,8 +280,12 @@ def dry_grass_feet_owners(rows: Rows) -> frozenset[Cell]:
     return candidates
 
 
-def _crossing_rule(primary, states: _DryStates) -> _FeetCrossing | None:
-    return next((rule for rule in states.crossings if rule.runtime == primary), None)
+def _crossing_rule(primary, states: _DryStates, *, repeated: bool = False) -> _FeetCrossing | None:
+    if repeated:
+        rule = next((rule for rule in states.crossings if rule.repeatable and primary in rule.runtimes), None)
+        if rule is not None:
+            return rule
+    return next((rule for rule in states.crossings if primary in rule.runtimes), None)
 
 
 def _crossing_floor(pos: Cell, rule: _FeetCrossing, rows: Rows) -> bool:
@@ -270,10 +299,13 @@ def _crossing_floor(pos: Cell, rule: _FeetCrossing, rows: Rows) -> bool:
 
 
 def _crossing_members(root: Cell, rule: _FeetCrossing, rows: Rows) -> frozenset[Cell]:
-    parts = {root: rule.runtime}
+    states = _dry_states()
+    runtime = _dry_primary(rows.get(root), states)
+    if runtime not in rule.runtimes:
+        return frozenset()
+    parts = {root: runtime}
     parts.update({tuple(a+b for a,b in zip(root, offset, strict=True)): runtime
                   for offset, runtime in rule.members})
-    states = _dry_states()
     if any(_dry_primary(rows.get(pos), states) != runtime for pos, runtime in parts.items()):
         return frozenset()
     return frozenset(parts)
@@ -300,6 +332,11 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
             contacts.append((pos, row[1], rule))
         elif primary in member_ids:
             members.add(pos)
+    if len(contacts) > 1:
+        # An exact singleton may also belong to a separately calibrated
+        # repeatable group. Select that profile for a multiple-contact proof.
+        contacts = [(pos, layer, _crossing_rule(_dry_primary(rows[pos], states), states, repeated=True))
+                    for pos, layer, _ in contacts]
     # A repeated contact proof is restricted to the complete directed
     # standing corridor. Keep legacy singleton declarations global.
     if any(rule.repeatable for _, _, rule in contacts) and (start[0] == end[0] or start[2] == end[2]):
@@ -319,6 +356,14 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
     if len(contacts) > 1 and (not rule.repeatable or any(item[2] != rule for item in contacts)):
         return frozenset()
     dx, dz = rule.direction
+    if rule.whole_corridor:
+        if start[0] != end[0] and start[2] != end[2]:
+            return frozenset()
+        roles = standing_box(start, end)
+        if (rule.floor is None or not roles.owners <= rows.keys()
+                or any(_dry_primary(rows.get(p), states) not in rule.floor for p in roles.support)
+                or any(_dry_primary(rows.get(p), states) != states.air for p in (start, end))):
+            return frozenset()
     ex, ez = end[0]-start[0], end[2]-start[2]
     roots = set()
     combined = set()
@@ -381,7 +426,8 @@ def fit_standing(start: Cell, end: Cell, rows: Rows, *,
             return TerrainFit.UNKNOWN
         direction = end[0]-start[0], end[2]-start[2]
         for p in roles.owners & _calibrated_feet:
-            rule = _crossing_rule(_dry_primary(rows.get(p), states), states)
+            rule = _crossing_rule(_dry_primary(rows.get(p), states), states,
+                                  repeated=len(_calibrated_feet) > 1)
             if (rule is None or p[1] != start[1] or direction != rule.direction
                     or not _crossing_floor(p, rule, rows)):
                 continue
