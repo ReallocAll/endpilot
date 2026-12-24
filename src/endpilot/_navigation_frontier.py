@@ -258,8 +258,14 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                         route = replace(route, sand_dependencies=deps)
                     try:
                         limit=min(160,remaining_frames-1,remaining_ns//50_000_000-1)
+                        # Reuse the existing settled rise profile only on an
+                        # ordinary ascending original opening, not a resume.
+                        settled = (terminal is None and stage == 0 and backing is None and not resume_drop
+                                   and not route.sand_dependencies and not centered and not multi_rise
+                                   and route.cells[-1][1] - route.cells[0][1] >= 2
+                                   and all(b[1] - a[1] in (0, 1) for a, b in zip(route.cells, route.cells[1:])))
                         frames=(compile_dry_motion(route,ready,look,max_frames=limit,
-                                                            allow_centered_rise=centered) if terminal is None
+                                                   allow_centered_rise=centered, allow_settled_rise=settled) if terminal is None
                                 else compile_dry_resume(route,terminal,max_frames=limit,forward_history=forward_history))
                     except NoDryMotion as error:
                         motion_refusal = motion_refusal or error
