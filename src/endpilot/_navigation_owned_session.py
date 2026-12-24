@@ -12,7 +12,7 @@ from time import perf_counter_ns
 from bedrock_protocol import DecodeError
 
 from ._navigation_corridor import OpenPassageRiseRoute
-from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedSupplementalRead, dry_opening_cell
+from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedUpperHeight, NeedSupplementalRead, dry_opening_cell
 from ._navigation_frontier import (
     _goal_progress, _route_owners, _route_phases, _with_plan_failure, finish_frontier, finish_near_frontier,
     initial_frontier, propose_frontier,
@@ -1195,8 +1195,10 @@ class OwnedDrySession:
 
     async def _finish_backing(self, first, needed, *, max_frames, work_budget):
         lower = isinstance(needed, NeedLowerHeight)
-        scope_reason = "lower_height_scope_unavailable" if lower else "sand_backing_scope_unavailable"
-        time_reason = "lower_height_time_budget" if lower else "sand_backing_time_budget"
+        upper = isinstance(needed, NeedUpperHeight)
+        reason_prefix = "upper_height" if upper else "lower_height" if lower else "sand_backing"
+        scope_reason = reason_prefix + "_scope_unavailable"
+        time_reason = reason_prefix + "_time_budget"
         if (self._plan.stages or self._dynamic or self._definite_frames
                 or len(self._reads) != 1 or self._backing_source is not None
                 or not self._current() or not self.packets._navigation_boundary_clear()
@@ -1218,7 +1220,8 @@ class OwnedDrySession:
         self._append_read_cut(needed.read.query, frozenset(), backing_only=True)
         reply = await self._read_stage(needed.read.query)
         await self._wait_boundary()
-        compile_supplemental = self._plan.compile_lower if lower else self._plan.compile_backed
+        compile_supplemental = (self._plan.compile_upper if upper else
+                                self._plan.compile_lower if lower else self._plan.compile_backed)
         route, frames, clean = compile_supplemental(
             self.protocol, first, needed.read, reply, max_frames=max_frames,
             dirty=frozenset(self._dirty_fringe & (self._plan.query.owners | needed.read.query.owners)),
@@ -1229,7 +1232,10 @@ class OwnedDrySession:
         remaining_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
         if len(frames) * TICK_PERIOD_NS > remaining_ns:
             raise NoDryMotion(time_reason)
-        self._promote_owners(self._plan.single_dependencies(route), clean)
+        dependencies = self._plan.single_dependencies(route)
+        if upper:
+            dependencies |= _route_owners(route)
+        self._promote_owners(dependencies, clean)
         self._backing_ready = True
         return route, frames
 
