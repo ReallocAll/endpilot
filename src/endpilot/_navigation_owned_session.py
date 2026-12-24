@@ -1295,13 +1295,30 @@ class OwnedDrySession:
                     if error is not None:
                         # An additional horizontal proof may use only the
                         # already registered, current rows and original budget.
-                        if (str(error) != "frontier_geometry_unproven" or not self._current()
-                                or not has_registered_halo_candidate(clean, start[1])):
+                        if str(error) != "frontier_geometry_unproven" or not self._current():
                             raise error
-                        backing = RegisteredHalo.from_owners(frozenset(self._registered_owners))
-                        local = finish(sand_registered=backing)
-                        if local is None:
-                            proposal = frontier(backing=backing)
+                        if has_registered_halo_candidate(clean, start[1]):
+                            backing = RegisteredHalo.from_owners(frozenset(self._registered_owners))
+                            try:
+                                local = finish(sand_registered=backing)
+                                if local is None:
+                                    proposal = frontier(backing=backing)
+                            except NoDryRoute as halo_error:
+                                error = halo_error
+                            else:
+                                error = None
+                        # Sand may support feet only from its own completely
+                        # observed ordinary chain, never from a gravel halo.
+                        if error is not None:
+                            below = (start[0], start[1]-1, start[2])
+                            if (not near or str(error) != "frontier_geometry_unproven"
+                                    or not self._current() or clean.get(below) != (_SAND, None)):
+                                raise error
+                            backing = RegisteredHalo.from_owners(
+                                frozenset(self._registered_owners), ordinary_sand_support=True)
+                            local = finish(sand_registered=backing)
+                            if local is None:
+                                proposal = frontier(backing=backing)
             if local is None:
                 route, frames, needed = proposal.route, proposal.frames, proposal.dependencies
                 next_start = route.cells[-1]

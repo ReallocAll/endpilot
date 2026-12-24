@@ -92,8 +92,10 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
     reader, and promote against the current receipt revision. No raw
     reply decoding, synthetic floors, input, or stance observation here.
     """
-    halo_only = type(registered) is RegisteredHalo
-    if halo_only:
+    registered_view = type(registered) is RegisteredHalo
+    ordinary_sand = registered_view and registered.ordinary_sand_support
+    halo_only = registered_view and not ordinary_sand
+    if registered_view:
         registered = registered.for_roles(roles)
     if (not roles.owners or not roles.support <= roles.owners
             or not roles.body <= roles.owners or roles.support & roles.body
@@ -118,7 +120,7 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
     # Only ordinary sand may supply feet support. The additional calibrated
     # gravity material is a non-contact low halo, never a floor or body.
     materials = {} if halo_only else {_SAND: ("minecraft:sand", _SAND_BACKING_CAPS)}
-    if allow_gravel_halo or halo_only:
+    if not ordinary_sand and (allow_gravel_halo or halo_only):
         materials.update(_REGISTERED_HALO_MATERIALS)
     proved = {material: set() for material in materials}
     lowest_feet = min((y for _, y, _ in roles.body), default=None)

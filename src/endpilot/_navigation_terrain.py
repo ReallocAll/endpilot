@@ -39,15 +39,17 @@ def signed_section(cell: Cell) -> Cell:
 class RegisteredHalo:
     """A current registered view, projected to each required signed group."""
     groups: tuple[tuple[Cell, frozenset[Cell]], ...]
+    ordinary_sand_support: bool = False
 
     @classmethod
-    def from_owners(cls, owners: frozenset[Cell]):
+    def from_owners(cls, owners: frozenset[Cell], *, ordinary_sand_support: bool = False):
         if not owners or len(owners) > 4096:
             raise ValueError("invalid backing scope")
         groups = {}
         for pos in owners:
             groups.setdefault(signed_section(pos), set()).add(pos)
-        return cls(tuple((key, frozenset(cells)) for key, cells in sorted(groups.items())))
+        return cls(tuple((key, frozenset(cells)) for key, cells in sorted(groups.items())),
+                   ordinary_sand_support)
 
     def for_roles(self, roles: TerrainRoles) -> frozenset[Cell]:
         keys = {signed_section(p) for p in roles.owners}

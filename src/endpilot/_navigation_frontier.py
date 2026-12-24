@@ -172,7 +172,8 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     if not budget.remaining:
         raise NoDryRoute("planning_budget")
     stage = len(reads) - 1
-    if backing is not None and backing != RegisteredHalo.from_owners(registered):
+    if backing is not None and backing != RegisteredHalo.from_owners(
+            registered, ordinary_sand_support=backing.ordinary_sand_support):
         raise NoDryRoute("frontier_scope_unavailable")
     opening_fit = fit_standing(start,start,rows, sand_registered=backing)
     if opening_fit is not TerrainFit.CLEAR:

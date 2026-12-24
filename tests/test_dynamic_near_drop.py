@@ -265,3 +265,67 @@ class DynamicNearDropContracts(IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(frames,[])
                 await bot.close()
+
+    async def test_registered_sand_support_reuses_exact_current_chain_across_cuts(self):
+        from test_navigation_dry_contract import sand_reply
+        for fault in (None, "missing", "cap", "wrong_cap", "mixed", "wet", "dirty", "unpublished", "changed", "changed_later"):
+            with self.subTest(fault=fault):
+                area=NearXZGoal((4,18),2)
+                bot,wire,_,_,goal=await stock.OwnedDrySessionContracts.make_bot(
+                    self,dynamic_goal=(4,18),dynamic_columns=((0,-1),(0,0)) if fault=="unpublished"
+                    else ((0,-1),(0,0),(0,1)),near_goal=area,
+                    opening_ready=(3.5,73.62001037597656,-.5))
+                p,b=bot.protocol,bot.protocol.binding
+                driver=bot._owned_dry_session
+                cuts=[]
+                cap=(3,69,5)
+                seen=asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw:seen.set() if raw.packet_id==b.UpdateBlockPacket.ID else None)
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        query=driver._query
+                        cuts.append(query)
+                        materials={pos:(2754680827 if pos[1]<=69 else 138639715 if pos[1]<=71 else AIR)
+                                   if pos[0]==3 else 2150698529 if pos[1]<=74 else AIR
+                                   for pos in query.owners}
+                        if len(cuts)==1 and fault=="cap":
+                            materials[cap]=AIR
+                        if len(cuts)==1 and fault=="wrong_cap":
+                            materials[cap]=2150698529
+                        if len(cuts)==1 and fault=="mixed":
+                            materials[(3,70,5)]=1529044762
+                        if len(cuts)==1 and fault=="dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=3,y=69,z=5)))
+                        wire.emit(sand_reply(p,SimpleNamespace(query=query,start=(3,72,-1)),depth=1,
+                                            plants=materials,
+                                            actor=cap if len(cuts)==1 and fault=="missing" else None,
+                                            wet=cap if len(cuts)==1 and fault=="wet" else None))
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        changed_at = {"changed":1,"changed_later":81}.get(fault)
+                        if packet.client_tick==changed_at:
+                            target=cap if fault=="changed" else (3,69,18)
+                            self.assertIn(target,driver._watched_owners)
+                            seen.clear()
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=target[0],y=target[1],z=target[2]),runtime_id=AIR))
+                            await seen.wait()
+                wire.on_send=on_send
+                clock=_VirtualInputClock()
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,ticks=200,timeout=20)
+                frames=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                self.assertEqual(result.frames,len(frames))
+                self.assertEqual((cuts[0].keys,len(cuts[0].owners)),(((0,4,-1),(0,4,0)),1332))
+                if fault is None:
+                    self.assertEqual((result.reason,len(frames)),("effect_unobserved",105))
+                    self.assertEqual((cuts[1].keys,len(cuts[1].owners)),(((0,4,1),),896))
+                    self.assertIn(cap,driver._watched_owners)
+                    self.assertIn((3,69,18),driver._watched_owners)
+                    self.assertAlmostEqual(frames[-1].pos.y,73.62,places=4)
+                    self.assertEqual(frames[-1].move.y,0.)
+                elif fault in ("changed","changed_later"):
+                    self.assertEqual((result.reason,len(frames)),("terrain_cell_changed",1 if fault=="changed" else 81))
+                else:
+                    self.assertEqual(frames,[])
+                await bot.close()
