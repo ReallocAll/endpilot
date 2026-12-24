@@ -128,10 +128,16 @@ class XboxAccountDiagnosticTest(unittest.TestCase):
         base = "Xbox account command failed while obtaining Xbox credentials."
         for kind, status, detail in (
             (Kind.REQUEST, None, " The HTTP request did not complete."),
-            (Kind.SERVICE, 429, " The service returned an HTTP 4xx response."),
+            (Kind.SERVICE, 400, " The service returned HTTP 400 (bad request)."),
+            (Kind.SERVICE, 401, " The service returned HTTP 401 (unauthorized)."),
+            (Kind.SERVICE, 403, " The service returned HTTP 403 (forbidden)."),
+            (Kind.SERVICE, 429, " The service returned HTTP 429 (too many requests)."),
+            (Kind.SERVICE, 418, " The service returned an HTTP 4xx response."),
             (Kind.SERVICE, 503, " The service returned an HTTP 5xx response."),
             (Kind.SERVICE, 302, " The service returned an HTTP 3xx response."),
             (Kind.SERVICE, 201, " The service response was not accepted."),
+            (Kind.SERVICE, "PRIVATE_STATUS_SENTINEL", " The service response was not accepted."),
+            (Kind.SERVICE, True, " The service response was not accepted."),
             (Kind.RESPONSE_FORMAT, None, " The service response format was invalid."),
             (Kind.CREDENTIAL_VALIDATION, None, " Returned credential data failed local validation."),
             (Kind.LOCAL_INPUT, None, " Local credential preparation failed validation."),
@@ -148,11 +154,43 @@ class XboxAccountDiagnosticTest(unittest.TestCase):
                 self.assertNotIn("PRIVATE_STAGE_SENTINEL", out + err)
                 self.assertNotIn("PRIVATE_REASON_SENTINEL", out + err)
                 self.assertNotIn("Traceback", out + err)
-                if status is not None:
+                if status is not None and status not in (400, 401, 403, 429):
                     self.assertNotIn(str(status), err)
                 self.assertEqual(error.args, before)
                 self.assertEqual(error.status_code, status)
                 self.assertEqual(error.stage, "PRIVATE_STAGE_SENTINEL")
+
+    @unittest.skipUnless(find_spec("httpx"), "Xbox extra is not installed")
+    def test_exchange_service_stage_is_coarse_and_unknown_is_not_rendered(self):
+        from endpilot.xbox._exchange import ExchangeError, _ExchangeFailureKind as Kind
+
+        for stage, expected in (
+            ("xbox-user", " This occurred during Xbox identity authorization."),
+            ("xsts-bedrock", " This occurred during Xbox identity authorization."),
+            ("xsts-playfab", " This occurred during Xbox identity authorization."),
+            ("playfab-login", " This occurred during Minecraft game authentication."),
+            ("minecraft-session", " This occurred during Minecraft game authentication."),
+            ("minecraft-multiplayer-token", " This occurred during Minecraft game authentication."),
+            ("bedrock-chain", " This occurred during Minecraft game authentication."),
+            ("PRIVATE_STAGE_SENTINEL", ""),
+        ):
+            with self.subTest(stage=stage):
+                error = ExchangeError(stage, "PRIVATE_REASON_SENTINEL", status_code=403, kind=Kind.SERVICE)
+                original_args = error.args
+                result, out, err, *calls = self.run_step_add("exchange", error)
+                self.assertEqual(result, 1)
+                self.assertEqual(err.strip(), "Xbox account command failed while obtaining Xbox credentials."
+                                 " The service returned HTTP 403 (forbidden)." + expected)
+                self.assertNotIn(stage, out + err)
+                self.assertNotIn("PRIVATE_REASON_SENTINEL", out + err)
+                self.assertEqual(error.args, original_args)
+                self.assertEqual(tuple(calls), (1, 0, 0))
+        # Non-service failures must not display fine-grained status or stage.
+        error = ExchangeError("xbox-user", "PRIVATE_REASON_SENTINEL", status_code=403, kind=Kind.REQUEST)
+        result, _, err, *_ = self.run_step_add("exchange", error)
+        self.assertEqual(result, 1)
+        self.assertEqual(err.strip(), "Xbox account command failed while obtaining Xbox credentials."
+                         " The HTTP request did not complete.")
 
     @unittest.skipUnless(find_spec("httpx"), "Xbox extra is not installed")
     def test_exchange_existing_request_response_boundaries_with_mock_client(self):

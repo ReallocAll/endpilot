@@ -389,14 +389,32 @@ def _exchange_failure_detail(error: Exception) -> str:
     if type(kind) is not _ExchangeFailureKind:
         return ""
     if kind is _ExchangeFailureKind.SERVICE:
+        detail = " The service response was not accepted."
         if type(code) is int:
-            if 400 <= code < 500:
-                return " The service returned an HTTP 4xx response."
-            if 500 <= code < 600:
-                return " The service returned an HTTP 5xx response."
-            if 300 <= code < 400:
-                return " The service returned an HTTP 3xx response."
-        return " The service response was not accepted."
+            known = {
+                400: " The service returned HTTP 400 (bad request).",
+                401: " The service returned HTTP 401 (unauthorized).",
+                403: " The service returned HTTP 403 (forbidden).",
+                429: " The service returned HTTP 429 (too many requests).",
+            }.get(code)
+            if known is not None:
+                detail = known
+            elif 400 <= code < 500:
+                detail = " The service returned an HTTP 4xx response."
+            elif 500 <= code < 600:
+                detail = " The service returned an HTTP 5xx response."
+            elif 300 <= code < 400:
+                detail = " The service returned an HTTP 3xx response."
+        try:
+            stage = getattr(error, "stage", None)
+        except Exception:
+            stage = None
+        if type(stage) is str:
+            if stage in ("xbox-user", "xsts-bedrock", "xsts-playfab"):
+                detail += " This occurred during Xbox identity authorization."
+            elif stage in ("playfab-login", "minecraft-session", "minecraft-multiplayer-token", "bedrock-chain"):
+                detail += " This occurred during Minecraft game authentication."
+        return detail
     return {
         _ExchangeFailureKind.REQUEST: " The HTTP request did not complete.",
         _ExchangeFailureKind.RESPONSE_FORMAT: " The service response format was invalid.",
