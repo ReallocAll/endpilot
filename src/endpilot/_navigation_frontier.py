@@ -1,5 +1,5 @@
 """Pure proposed dynamic signed frontier. No reading or writing authority."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 from math import floor, isfinite
 from typing import Callable
@@ -7,6 +7,7 @@ from typing import Callable
 from ._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
+from ._navigation_sand import UnprovedSand, sand_route_dependencies
 from .navigation import NavigationFrontierSummary, NavigationPlanFailure, NearXZGoal
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, signed_section, standing_box, rise_envelope, drop_phases
 
@@ -346,9 +347,11 @@ class LocalFinish:
 def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, look, *,
                     terminal: DryFrame | None, forward_history: tuple[float, ...],
                     budget: DryWorkBudget, max_frames: int,
-                    resume_drop: bool = False, _same_height: bool = False) -> LocalFinish | None:
+                    resume_drop: bool = False, _same_height: bool = False,
+                    sand_registered: frozenset[Cell] | None = None) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
-    if not rows or goal_xz == start[::2]:
+    if (not rows or goal_xz == start[::2]
+            or sand_registered is not None and (not _same_height or terminal is not None or resume_drop)):
         return None
     if terminal is not None:
         look = terminal.look
@@ -370,15 +373,24 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
         if not -63 <= y <= 317 or attempts >= 3:
             continue
         target = goal_xz[0], y, goal_xz[1]
-        if fit_standing(target, target, rows) is not TerrainFit.CLEAR:
+        if fit_standing(target, target, rows, sand_registered=sand_registered) is not TerrainFit.CLEAR:
             continue
         band = None if y == start[1] else (min(y, start[1]), max(y, start[1]))
         try:
             candidates = dry_route_candidates(rows, start, target, bounds,
                                                excluded_heading=opening_reverse(look),
-                                               height_bounds=band, work_budget=budget)
+                                               height_bounds=band, work_budget=budget,
+                                               sand_registered=sand_registered)
             for route in islice(candidates, min(2, 3 - attempts)):
                 attempts += 1
+                if sand_registered is not None:
+                    try:
+                        backing = sand_route_dependencies(route.cells, rows, registered=sand_registered)
+                    except UnprovedSand:
+                        continue
+                    if not backing:
+                        continue
+                    route = replace(route, sand_dependencies=backing)
                 try:
                     frames = (compile_dry_motion(route, ready, look, max_frames=max_frames)
                               if terminal is None else compile_dry_resume(
@@ -387,7 +399,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                 except NoDryMotion as error:
                     refusal = refusal or error
                     continue
-                deps = _route_owners(route)
+                deps = _route_owners(route) | route.sand_dependencies
                 if deps <= rows.keys():
                     return LocalFinish(route, frames, deps)
         except NoDryRoute as error:
@@ -400,7 +412,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
 
 def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look, *,
                          terminal: DryFrame | None, forward_history: tuple[float, ...],
-                         budget: DryWorkBudget, max_frames: int) -> LocalFinish | None:
+                         budget: DryWorkBudget, max_frames: int,
+                         sand_registered: frozenset[Cell] | None = None) -> LocalFinish | None:
     """Propose a same-height local finish inside a typed goal's observed region.
 
     No arrival is observed here. An already in-region start needs no movement
@@ -421,7 +434,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
         try:
             finish = finish_frontier(rows, column, start, ready, look, terminal=terminal,
                                      forward_history=forward_history, budget=budget,
-                                     max_frames=max_frames, _same_height=True)
+                                     max_frames=max_frames, _same_height=True,
+                                     sand_registered=sand_registered)
         except NoDryMotion as error:
             refusal = refusal or error
             continue

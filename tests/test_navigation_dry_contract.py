@@ -67,8 +67,8 @@ def dry_reply(protocol, plan, *, missing_floor=None, obstacle=None, actor=None,
                             sub_chunk_data=list(reversed(entries)))
 
 
-def sand_reply(protocol, plan, *, unsupported=None, plants=None, wet=None, actor=None):
-    """A signed five-sand chain, optionally with actual plant/secondary rows."""
+def sand_reply(protocol, plan, *, unsupported=None, plants=None, wet=None, actor=None, depth=5):
+    """A signed sand chain, optionally with actual plant/secondary rows."""
     b = protocol.binding
     plants = plants or {}
     palette = (_AIR, 138639715, 2754680827, 2150698529)
@@ -79,7 +79,7 @@ def sand_reply(protocol, plan, *, unsupported=None, plants=None, wet=None, actor
     word_count = (4096 + slots - 1) // slots
     entries = []
     top = plan.start[1] - 1
-    bottom = top - 5
+    bottom = top - depth
     for key, offset in zip(plan.query.keys, plan.query.packet(protocol).sub_chunk_pos_offsets, strict=True):
         words = [0] * word_count
         for j in range(4096):
@@ -616,7 +616,9 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         response = dry_reply(bot.protocol, plan, obstacle=plan.target)
         route, frames = plan.compile(bot.protocol, bot.protocol.encode(response))
         self.assertEqual(route.cells[-1], (3, 84, 5))
-        self.assertEqual(plan.query.owners, standing_box(plan.start, plan.target).owners)
+        self.assertEqual(plan.ordinary_owners, standing_box(plan.start, plan.target).owners)
+        self.assertEqual(bot.protocol.encode(SectionQuery(plan.ordinary_owners).packet(bot.protocol)),
+                         bot.protocol.encode(plan.query.packet(bot.protocol)))
 
         async def on_send(packet):
             if type(packet) is b.SubChunkRequestPacket:
@@ -629,6 +631,82 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.assertEqual(sum(type(packet) is b.SubChunkRequestPacket for packet in wire.sent), 1)
         self.assertEqual(sum(type(packet) is b.PlayerAuthInputPacket for packet in wire.sent), len(frames))
         self.assertIsNone(bot.position_observation)
+
+    async def test_near_goal_reuses_registered_sand_and_watches_actual_backing(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        goal = NearXZGoal((5, 8), 1)
+        opening = (5.5, 68.62001037597656, 5.5)
+        deep = (5, 65, 6)
+        for fault in (None, "missing", "wet", "wrong", "dirty", "changed"):
+            with self.subTest(fault=fault):
+                bot, wire, plan, _, _ = await self.make_bot(near_goal=goal, opening_ready=opening)
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+                ordinary = SectionQuery(plan.ordinary_owners)
+                old = replace(plan, query=ordinary, sand_extra=None)
+                self.assertIn(deep, plan.sand_extra)
+                self.assertNotIn(deep, plan.read_stages[0].required_owners)
+                self.assertEqual(p.encode(ordinary.packet(p)), p.encode(plan.query.packet(p)))
+                raw = p.encode(sand_reply(p, plan, depth=1))
+                with self.assertRaises(NoDryRoute):
+                    old.compile(p, raw)
+                route, frames = plan.compile(p, raw)
+                exact = DryActionPlan.from_opening(opening, (0., 0.), XZGoal(goal.position))
+                self.assertEqual((route, frames), exact.compile(p, raw))
+                self.assertEqual(len(frames), 24)
+                self.assertTrue(goal._contains_column(route.cells[-1][::2]))
+                self.assertIn(deep, plan.single_dependencies(route))
+                self.assertEqual(len(route.sand_dependencies), 36)
+                flat = p.encode(dry_reply(p, plan))
+                self.assertEqual(plan.compile(p, flat), old.compile(p, flat))
+                self.assertEqual(plan.compile(p, flat, dirty=frozenset({deep})), old.compile(p, flat))
+                response = sand_reply(p, plan, depth=1, actor=deep if fault == "missing" else None,
+                                      wet=deep if fault == "wet" else None,
+                                      plants={deep: _STONE} if fault == "wrong" else None)
+                observed = asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw: observed.set() if raw.packet_id == b.UpdateBlockPacket.ID else None)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        self.assertIn(deep, driver._registered_owners)
+                        self.assertNotIn(deep, driver._watched_owners)
+                        if fault == "dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=5, y=65, z=6)), response)
+                        else:
+                            wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertTrue(route.sand_dependencies <= driver._watched_owners)
+                        if fault == "changed" and packet.client_tick == 1:
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=5, y=65, z=6)))
+                            await observed.wait()
+
+                wire.on_send = on_send
+                clock = _VirtualInputClock()
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, timeout=5)
+                expected = 24 if fault is None else 1 if fault == "changed" else 0
+                self.assertEqual((result.status, result.frames, result.stand_position), ("unknown", expected, None))
+                if fault is None:
+                    self.assertEqual(result.reason, "effect_unobserved")
+                elif fault == "changed":
+                    self.assertEqual(result.reason, "terrain_cell_changed")
+                requests = [p.encode(q) for q in wire.sent if type(q) is b.SubChunkRequestPacket]
+                self.assertEqual(requests, [p.encode(ordinary.packet(p))])
+                self.assertEqual([p.encode(q) for q in wire.sent if type(q) is b.PlayerAuthInputPacket],
+                                 [p.encode(f.packet(p,i)) for i,f in enumerate(frames[:expected], 1)])
+                await bot.close()
+
+        # Lower sandstone belongs to a different signed group, not an
+        # implicit permission to issue an extra observation.
+        cross = DryActionPlan.from_opening((5.5, 66.62001037597656, 5.5), (0., 0.), goal)
+        self.assertEqual(cross.query.keys, ((0, 4, 0),))
+        self.assertFalse(cross.sand_extra)
+        with self.assertRaises(NoDryRoute):
+            cross.compile(p, p.encode(sand_reply(p, cross, depth=1)))
 
     async def test_near_goal_already_in_model_region_never_reports_arrival(self):
         bot, wire, _, _, _ = await self.make_bot()

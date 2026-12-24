@@ -1,11 +1,12 @@
 """Proof of bounded ordinary dry sand backing, not a movement grant."""
 
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Callable
 
 from ._navigation_terrain import (
     Cell, Rows, TerrainRoles, _dry_primary, _dry_states, _full_dry_floor,
-    TerrainFit, fit_roles, section_group, signed_section,
+    TerrainFit, fit_roles, section_group, signed_section, standing_box,
 )
 from .block_data import vanilla_block_state
 
@@ -128,6 +129,14 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
             y -= 1
         dependencies.update(chain)
     return SandBacking(frozenset(support), frozenset(halo), frozenset(dependencies))
+
+
+def sand_route_dependencies(cells: tuple[Cell, ...], rows: Rows, *,
+                            registered: frozenset[Cell]) -> frozenset[Cell]:
+    """Re-prove the exact backing chains of the selected level sweeps."""
+    return frozenset().union(*(
+        prove_sand_backing(standing_box(a, b), rows, registered=registered).dependencies
+        for a, b in pairwise(cells)))
 
 
 @dataclass(frozen=True, slots=True)

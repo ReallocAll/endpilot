@@ -15,7 +15,7 @@ from ._navigation_motion import DryFrame, NoDryMotion, XYZ, compile_dry_motion, 
 from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
 from ._navigation_sand import (_SAND, UnprovedSand, adjacent_sand_need,
-                               prove_sand_backing, reserve_sand_descendants)
+                               prove_sand_backing, reserve_sand_descendants, sand_route_dependencies)
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, section_group, signed_section, standing_box
 from .navigation import FootGoal, NearXZGoal, XZGoal
 from .protocol import Protocol, RawPacket
@@ -36,6 +36,22 @@ class DryStage:
     @property
     def base_query(self) -> SectionQuery:
         return self.query if self.base_owners is None else SectionQuery(self.base_owners)
+
+
+def _reserve_floor_backing(query: SectionQuery, floors: frozenset[Cell]):
+    try:
+        extra = reserve_sand_descendants(query.owners, floors, global_remaining=4096 - len(query.owners))
+    except UnprovedSand:
+        return query, None
+    if extra:
+        try:
+            extended = SectionQuery(query.owners | extra)
+        except ValueError:
+            return query, None
+        if extended.keys != query.keys:
+            return query, None
+        return extended, extra
+    return query, extra
 
 
 def _widen_axial_stages(stages: tuple[DryStage, ...], start: Cell, target: Cell,
@@ -243,7 +259,7 @@ class DryActionPlan:
         if type(goal) is NearXZGoal:
             # The center defines only the original local read rectangle.
             # The area goal remains the endpoint predicate. No extra cuts,
-            # alternate heights, sand backing or side expansion are allowed.
+            # alternate heights, adjacent backing reads or side expansion are allowed.
             try:
                 query = SectionQuery(owners)
             except ValueError:
@@ -252,7 +268,9 @@ class DryActionPlan:
                 stages = _axial_stages(start, target, owners)
                 return cls(start, target, ready, look, bounds, stages[0].query,
                            stages=stages, near_goal=goal)
-            return cls(start, target, ready, look, bounds, query, near_goal=goal)
+            floors = frozenset(pos for pos in owners if pos[1] == y - 1)
+            query, sand_extra = _reserve_floor_backing(query, floors)
+            return cls(start, target, ready, look, bounds, query, near_goal=goal, sand_extra=sand_extra)
         height_bounds = None
         if dy:
             step = 1 if dy > 0 else -1
@@ -301,21 +319,7 @@ class DryActionPlan:
             # Reserve every potential floor/low-halo column in the
             # original same-height corridor, but no new signed key.
             floors = frozenset(pos for pos in plane(y) if pos[1] == y - 1)
-            try:
-                sand_extra = reserve_sand_descendants(
-                    query.owners, floors, global_remaining=4096 - len(query.owners))
-            except UnprovedSand:
-                pass  # Preserve the complete ordinary plan if it cannot fit.
-            if sand_extra:
-                try:
-                    extended = SectionQuery(query.owners | sand_extra)
-                except ValueError:
-                    sand_extra = None
-                else:
-                    if extended.keys == query.keys:
-                        query = extended
-                    else:
-                        sand_extra = None
+            query, sand_extra = _reserve_floor_backing(query, floors)
         alternate = None
         if type(goal) is XZGoal and not dy:
             owners = corridor_owners(start,target,query.owners,query.keys)
@@ -359,11 +363,18 @@ class DryActionPlan:
         rows = base.decode(protocol, reply)
         budget = work_budget if work_budget is not None else DryWorkBudget()
         if self.near_goal is not None:
-            if dirty:
+            if dirty - (self.sand_extra or frozenset()):
                 raise NoDryRoute("geometry_unproven")
             finish = finish_near_frontier(rows, self.near_goal, self.start, self.ready, self.look,
                                          terminal=None, forward_history=(), budget=budget,
                                          max_frames=max_frames)
+            if (finish is None and self.sand_extra and not dirty
+                    and any(pos[1] == self.start[1] - 1 and row[0] == _SAND
+                            for pos, row in rows.items())):
+                finish = finish_near_frontier(self.query.decode(protocol, reply), self.near_goal,
+                                             self.start, self.ready, self.look, terminal=None,
+                                             forward_history=(), budget=budget, max_frames=max_frames,
+                                             sand_registered=self.query.owners)
             if finish is None:
                 raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames
@@ -387,10 +398,7 @@ class DryActionPlan:
                         if sand_registered is not None:
                             # Re-prove only the selected sweep's exact
                             # backing chains, never all explored branches.
-                            dependencies = frozenset().union(*(
-                                prove_sand_backing(standing_box(a, b), view,
-                                                   registered=sand_registered).dependencies
-                                for a, b in pairwise(route.cells)))
+                            dependencies = sand_route_dependencies(route.cells, view, registered=sand_registered)
                             if not dependencies:
                                 continue
                             route = replace(route, sand_dependencies=dependencies)
