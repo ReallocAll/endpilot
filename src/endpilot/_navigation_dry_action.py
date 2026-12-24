@@ -14,7 +14,7 @@ from ._navigation_frontier import LocalFinish, finish_near_frontier
 from ._navigation_motion import DryFrame, NoDryMotion, XYZ, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
-from ._navigation_sand import (_SAND, UnprovedSand, adjacent_sand_need,
+from ._navigation_sand import (_SAND, _GRAVEL, UnprovedSand, adjacent_sand_need,
                                prove_sand_backing, reserve_sand_descendants, sand_route_dependencies)
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, section_group, signed_section, standing_box
 from .navigation import FootGoal, NearXZGoal, XZGoal
@@ -369,14 +369,17 @@ class DryActionPlan:
             finish = finish_near_frontier(rows, self.near_goal, self.start, self.ready, self.look,
                                          terminal=None, forward_history=(), budget=budget,
                                          max_frames=max_frames)
-            if (finish is None and self.sand_extra and not dirty
-                    and any(pos[1] == self.start[1] - 1 and row[0] == _SAND
-                            for pos, row in rows.items())):
+            sand = self.sand_extra and any(pos[1] == self.start[1] - 1 and row[0] == _SAND
+                                           for pos, row in rows.items())
+            gravel = any(pos[1] == self.start[1] - 1 and row[0] == _GRAVEL
+                         for pos, row in rows.items())
+            if finish is None and not dirty and (sand or gravel):
                 expanded = self.query.decode(protocol, reply)
                 finish = finish_near_frontier(expanded, self.near_goal, self.start, self.ready, self.look,
                                              terminal=None, forward_history=(), budget=budget,
-                                             max_frames=max_frames, sand_registered=self.query.owners)
-                if finish is None and allow_adjacent_backing:
+                                             max_frames=max_frames, sand_registered=self.query.owners,
+                                             allow_gravel_halo=gravel)
+                if finish is None and sand and allow_adjacent_backing:
                     read = self._adjacent_backing(expanded, max_frames=max_frames, charge=budget.spend)
                     if read is not None:
                         raise NeedSandBacking(read)

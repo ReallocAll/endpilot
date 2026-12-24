@@ -11,6 +11,7 @@ from ._navigation_terrain import (
 from .block_data import vanilla_block_state
 
 _SAND = 138639715
+_GRAVEL = 1529044762
 _SANDSTONE = 2754680827
 
 
@@ -23,6 +24,7 @@ class SandBacking:
     support: frozenset[Cell]
     halo: frozenset[Cell]
     dependencies: frozenset[Cell]
+    halo_primary: frozenset[tuple[Cell, int]] = frozenset()
 
 
 def reserve_sand_descendants(registered: frozenset[Cell],
@@ -67,7 +69,8 @@ def _ordinary_cube(primary: int, expected: int, name: str) -> bool:
 
 def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
                        registered: frozenset[Cell],
-                       dirty: frozenset[Cell] = frozenset()) -> SandBacking:
+                       dirty: frozenset[Cell] = frozenset(),
+                       allow_gravel_halo: bool = False) -> SandBacking:
     """Prove only ordinary sand support/halo from original registered rows.
 
     The caller still must prove all other body, floor and halo geometry
@@ -94,48 +97,62 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
     support = set()
     halo = set()
     dependencies = set()
+    halo_primary = set()
+    # Only ordinary sand may supply feet support. The additional calibrated
+    # gravity material is a non-contact low halo, never a floor or body.
+    materials = {_SAND: "minecraft:sand"}
+    if allow_gravel_halo:
+        materials[_GRAVEL] = "minecraft:gravel"
+    proved = {material: set() for material in materials}
     lowest_feet = min((y for _, y, _ in roles.body), default=None)
     # Deterministic finite walks: descend through distinct, pre-registered
     # owners only. A known missing owner is not evidence of an arbitrary cap.
     for owner in sorted(roles.owners):
         value = _dry_primary(rows[owner], states)
-        if value != _SAND:
-            # A waterlogged ordinary sand candidate must not silently
+        if value not in materials:
+            # A waterlogged ordinary gravity candidate must not silently
             # become a non-sand result that another caller might promote.
             row = rows[owner]
-            if type(row) is tuple and row and row[0] == _SAND:
+            if type(row) is tuple and row and type(row[0]) is int and row[0] in materials:
                 raise UnprovedSand("sand_dry_row_unavailable")
             continue
         if owner in roles.body:
             raise UnprovedSand("sand_body_blocked")
         if owner in roles.support:
+            if value != _SAND:
+                raise UnprovedSand("sand_support_unproved")
             support.add(owner)
         elif lowest_feet is not None and owner[1] + 1 <= lowest_feet:
             halo.add(owner)
+            halo_primary.add((owner, value))
         else:
             raise UnprovedSand("sand_halo_unproved")
+        material = value
         x, y, z = owner
         chain = set()
         while True:
             pos = x, y, z
-            if pos in dependencies:
+            if pos in proved[material]:
                 break
             value = primary(pos)
             chain.add(pos)
             if _ordinary_cube(value, _SANDSTONE, "minecraft:sandstone"):
                 break
-            if not _ordinary_cube(value, _SAND, "minecraft:sand"):
+            if not _ordinary_cube(value, material, materials[material]):
                 raise UnprovedSand("sand_backing_unproved")
             y -= 1
+        proved[material].update(chain)
         dependencies.update(chain)
-    return SandBacking(frozenset(support), frozenset(halo), frozenset(dependencies))
+    return SandBacking(frozenset(support), frozenset(halo), frozenset(dependencies), frozenset(halo_primary))
 
 
 def sand_route_dependencies(cells: tuple[Cell, ...], rows: Rows, *,
-                            registered: frozenset[Cell]) -> frozenset[Cell]:
+                            registered: frozenset[Cell],
+                            allow_gravel_halo: bool = False) -> frozenset[Cell]:
     """Re-prove the exact backing chains of the selected level sweeps."""
     return frozenset().union(*(
-        prove_sand_backing(standing_box(a, b), rows, registered=registered).dependencies
+        prove_sand_backing(standing_box(a, b), rows, registered=registered,
+                           allow_gravel_halo=allow_gravel_halo).dependencies
         for a, b in pairwise(cells)))
 
 

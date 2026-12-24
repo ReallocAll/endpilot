@@ -708,6 +708,62 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         with self.assertRaises(NoDryRoute):
             cross.compile(p, p.encode(sand_reply(p, cross, depth=1)))
 
+    async def test_local_near_gravel_halo_retains_registered_backing(self):
+        from unittest.mock import patch
+
+        goal = NearXZGoal((5, 8), 1)
+        opening = (5.5, 68.62001037597656, 5.5)
+        halo, base = (6, 66, 6), (6, 65, 6)
+        gravel = _lookup_state_ids("minecraft:gravel", {})[1]
+        for fault in (None, "missing", "wet", "wrong", "dirty", "changed"):
+            with self.subTest(fault=fault):
+                bot, wire, plan, _, _ = await self.make_bot(near_goal=goal, opening_ready=opening)
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+                plants = {pos: _STONE for pos in plan.query.owners if pos[1] == 66}
+                plants[halo] = gravel
+                self.assertIn(base, plan.query.owners)
+                self.assertNotIn(base, plan.read_stages[0].required_owners)
+                good = sand_reply(p, plan, depth=1, plants=plants)
+                route, frames = plan.compile(p, p.encode(good))
+                flat_route, flat_frames = plan.compile(p, p.encode(dry_reply(p, plan)))
+                self.assertEqual(route.cells, flat_route.cells)
+                self.assertEqual(frames, flat_frames)
+                self.assertEqual(route.sand_dependencies, frozenset({halo, base}))
+                if fault == "wrong":
+                    plants[base] = _STONE
+                response = sand_reply(p, plan, depth=1, plants=plants, wet=base if fault == "wet" else None,
+                                      actor=base if fault == "missing" else None)
+                observed = asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw: observed.set() if raw.packet_id == b.UpdateBlockPacket.ID else None)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if fault == "dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=6, y=65, z=6)), response)
+                        else:
+                            wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertTrue(route.sand_dependencies <= driver._watched_owners)
+                        if fault == "changed" and packet.client_tick == 1:
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=6, y=65, z=6)))
+                            await observed.wait()
+
+                wire.on_send = on_send
+                clock = _VirtualInputClock()
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, timeout=5)
+                expected = len(frames) if fault is None else 1 if fault == "changed" else 0
+                self.assertEqual((result.status, result.frames, result.stand_position), ("unknown", expected, None))
+                if fault is None:
+                    self.assertEqual(result.reason, "effect_unobserved")
+                elif fault == "changed":
+                    self.assertEqual(result.reason, "terrain_cell_changed")
+                self.assertEqual(sum(type(packet) is b.SubChunkRequestPacket for packet in wire.sent), 1)
+                await bot.close()
+
     async def test_near_goal_already_in_model_region_never_reports_arrival(self):
         bot, wire, _, _, _ = await self.make_bot()
         b = bot.protocol.binding

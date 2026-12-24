@@ -269,6 +269,7 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
 
 def fit_standing(start: Cell, end: Cell, rows: Rows, *,
                  sand_registered: frozenset[Cell] | None = None,
+                 allow_gravel_halo: bool = False,
                  _grass_feet: frozenset[Cell] = frozenset(),
                  _calibrated_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
     """Prove a dry full-block cardinal sweep with its entire owner halo."""
@@ -279,12 +280,13 @@ def fit_standing(start: Cell, end: Cell, rows: Rows, *,
     if sand_registered is not None:
         # Import only for the explicit same-height fallback; the proof
         # module itself uses the ordinary terrain shape predicates.
-        from ._navigation_sand import _SAND, UnprovedSand, prove_sand_backing
+        from ._navigation_sand import _SAND, _GRAVEL, UnprovedSand, prove_sand_backing
 
-        if any(type(row := rows.get(pos)) is tuple and len(row) == 2 and row[0] == _SAND
+        if any(type(row := rows.get(pos)) is tuple and len(row) == 2 and (row[0] == _SAND or allow_gravel_halo and row[0] == _GRAVEL)
                for pos in roles.owners):
             try:
-                backing = prove_sand_backing(roles, rows, registered=sand_registered)
+                backing = prove_sand_backing(roles, rows, registered=sand_registered,
+                                             allow_gravel_halo=allow_gravel_halo)
             except UnprovedSand:
                 return TerrainFit.UNKNOWN
     # Only the standing cardinal feet row has paired stock proof. The
@@ -344,10 +346,10 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
         # Only the specific support/halo owners whose dry downward
         # chain was proved may bypass the ordinary falling-block veto.
         # The original roles (including fluid/body tests) stay intact.
-        if (_sand_backing is not None and state.name == "minecraft:sand"
-                and primary == 138639715
+        if (_sand_backing is not None
                 and (pos in roles.support and pos in _sand_backing.support
-                     or pos not in roles.support | roles.body and pos in _sand_backing.halo)):
+                     and state.name == "minecraft:sand" and primary == 138639715
+                     or pos not in roles.support | roles.body and (pos, primary) in _sand_backing.halo_primary)):
             continue
         if (dry_body is None and _sand_backing is None
                 and pos in roles.body

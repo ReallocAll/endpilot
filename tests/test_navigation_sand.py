@@ -5,13 +5,14 @@ from unittest import TestCase
 from endpilot._navigation_sand import (
     UnprovedSand, prove_sand_backing, reserve_sand_descendants,
 )
-from endpilot._navigation_terrain import standing_box, signed_section
+from endpilot._navigation_terrain import TerrainFit, fit_standing, standing_box, signed_section
 
 _AIR = (3690217760, None)
 _SAND = (138639715, None)
 _SANDSTONE = (2754680827, None)
 _RED_SAND = (4228105555, None)
 _STONE = (2150698529, None)
+_GRAVEL = (1529044762, None)
 
 
 class SandBackingContracts(TestCase):
@@ -45,6 +46,30 @@ class SandBackingContracts(TestCase):
             alternate[x, y - depth, z] = _SANDSTONE
             result = prove_sand_backing(roles, alternate, registered=registered)
             self.assertIn((x, y - depth, z), result.dependencies)
+
+    def test_gravel_requires_observed_low_halo_backing(self):
+        start, goal = (0, 77, 0), (0, 77, 1)
+        roles = standing_box(start, goal)
+        rows = dict.fromkeys(roles.owners, _AIR) | dict.fromkeys(roles.support, _STONE)
+        halo, base = (1, 76, 0), (1, 75, 0)
+        rows.update({halo: _GRAVEL, base: _SANDSTONE})
+        registered = frozenset(rows)
+        self.assertEqual(fit_standing(start, goal, rows), TerrainFit.UNKNOWN)
+        proof = prove_sand_backing(roles, rows, registered=registered, allow_gravel_halo=True)
+        self.assertEqual((proof.support, proof.halo, proof.dependencies),
+                         (frozenset(), frozenset({halo}), frozenset({halo, base})))
+        self.assertEqual(fit_standing(start, goal, rows, sand_registered=registered,
+                                     allow_gravel_halo=True), TerrainFit.CLEAR)
+        for changed in ({base: _AIR}, {base: _STONE}, {base: _SAND},
+                        {base: (_SANDSTONE[0], 0x483b8b2a)}, {halo: (_GRAVEL[0], 0x483b8b2a)},
+                        {start: _GRAVEL}, {(0,76,0): _GRAVEL}, {(1,77,0): _GRAVEL}):
+            with self.subTest(changed=changed), self.assertRaises(UnprovedSand):
+                prove_sand_backing(roles, rows | changed, registered=registered, allow_gravel_halo=True)
+        for view, owners, dirty in (({p:v for p,v in rows.items() if p != base}, registered, frozenset()),
+                                    (rows, registered - {base}, frozenset()),
+                                    (rows, registered, frozenset({base}))):
+            with self.assertRaises(UnprovedSand):
+                prove_sand_backing(roles, view, registered=owners, dirty=dirty, allow_gravel_halo=True)
 
     def test_unknown_dirty_wet_mixed_and_budget_refuse(self):
         roles, rows, registered, floors = self.setup_strip()

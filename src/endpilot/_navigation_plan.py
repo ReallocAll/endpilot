@@ -73,6 +73,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          height_bounds: tuple[int, int] | None = None,
                          work_budget: DryWorkBudget | None = None,
                          sand_registered: frozenset[Cell] | None = None,
+                         allow_gravel_halo: bool = False,
                          flat_reverse_only: bool = False,
                          allow_grass_feet: bool = False, allow_calibrated_opening: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
@@ -122,9 +123,11 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         unknown |= fit is TerrainFit.UNKNOWN
         return fit is TerrainFit.CLEAR
 
-    if not clear(fit_standing(goal, goal, rows, sand_registered=sand_registered, _grass_feet=grass_feet)):
+    if not clear(fit_standing(goal, goal, rows, sand_registered=sand_registered,
+                                  allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet)):
         raise NoDryRoute("geometry_unproven" if unknown else "goal_stance_blocked_in_window")
-    if not opening_feet and not clear(fit_standing(start, start, rows, sand_registered=sand_registered, _grass_feet=grass_feet)):
+    if not opening_feet and not clear(fit_standing(start, start, rows, sand_registered=sand_registered,
+                                  allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet)):
         raise NoDryRoute("geometry_unproven" if unknown else "opening_stance_blocked")
 
     # A calibrated opening is not a stationary stance permission: the first
@@ -141,7 +144,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             level = x + dx, y, z + dz
             if not inside(level):
                 continue
-            if clear(fit_standing(cell, level, rows, sand_registered=sand_registered, _grass_feet=grass_feet,
+            if clear(fit_standing(cell, level, rows, sand_registered=sand_registered,
+                                  allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet,
                                   _calibrated_feet=calibrated_feet if heading is None else onward_feet)):
                 yield direction, (level,)
                 # A proved flat edge's empty body and full floor contradict

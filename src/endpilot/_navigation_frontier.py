@@ -356,7 +356,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     terminal: DryFrame | None, forward_history: tuple[float, ...],
                     budget: DryWorkBudget, max_frames: int,
                     resume_drop: bool = False, _same_height: bool = False,
-                    sand_registered: frozenset[Cell] | None = None) -> LocalFinish | None:
+                    sand_registered: frozenset[Cell] | None = None,
+                    allow_gravel_halo: bool = False) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if (not rows or goal_xz == start[::2]
             or sand_registered is not None and (not _same_height or terminal is not None or resume_drop)):
@@ -381,19 +382,21 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
         if not -63 <= y <= 317 or attempts >= 3:
             continue
         target = goal_xz[0], y, goal_xz[1]
-        if fit_standing(target, target, rows, sand_registered=sand_registered) is not TerrainFit.CLEAR:
+        if fit_standing(target, target, rows, sand_registered=sand_registered,
+                        allow_gravel_halo=allow_gravel_halo) is not TerrainFit.CLEAR:
             continue
         band = None if y == start[1] else (min(y, start[1]), max(y, start[1]))
         try:
             candidates = dry_route_candidates(rows, start, target, bounds,
                                                excluded_heading=opening_reverse(look),
                                                height_bounds=band, work_budget=budget,
-                                               sand_registered=sand_registered)
+                                               sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo)
             for route in islice(candidates, min(2, 3 - attempts)):
                 attempts += 1
                 if sand_registered is not None:
                     try:
-                        backing = sand_route_dependencies(route.cells, rows, registered=sand_registered)
+                        backing = sand_route_dependencies(route.cells, rows, registered=sand_registered,
+                                                          allow_gravel_halo=allow_gravel_halo)
                     except UnprovedSand:
                         continue
                     if not backing:
@@ -421,7 +424,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
 def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look, *,
                          terminal: DryFrame | None, forward_history: tuple[float, ...],
                          budget: DryWorkBudget, max_frames: int,
-                         sand_registered: frozenset[Cell] | None = None) -> LocalFinish | None:
+                         sand_registered: frozenset[Cell] | None = None,
+                    allow_gravel_halo: bool = False) -> LocalFinish | None:
     """Propose a same-height local finish inside a typed goal's observed region.
 
     No arrival is observed here. An already in-region start needs no movement
@@ -443,7 +447,7 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
             finish = finish_frontier(rows, column, start, ready, look, terminal=terminal,
                                      forward_history=forward_history, budget=budget,
                                      max_frames=max_frames, _same_height=True,
-                                     sand_registered=sand_registered)
+                                     sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo)
         except NoDryMotion as error:
             refusal = refusal or error
             continue
