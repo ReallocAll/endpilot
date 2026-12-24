@@ -1,5 +1,6 @@
 """Offline regression tests for the public account-add CLI."""
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import builtins
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -85,6 +86,19 @@ class XboxAccountDiagnosticTest(unittest.TestCase):
         self.assertIs(raised.exception, original)
         self.assertEqual(cli._account_add_failure_message(original),
                          "Xbox account command failed while obtaining or verifying Xbox credentials.")
+
+    def test_xbox_module_import_failure_remains_generic(self):
+        original_import = builtins.__import__
+
+        def unavailable(name, globals=None, locals=None, fromlist=(), level=0):
+            if level == 1 and "xbox" in fromlist and globals.get("__package__") == "endpilot":
+                raise ImportError("NEVER_PRINT_TEST_SENTINEL")
+            return original_import(name, globals, locals, fromlist, level)
+
+        with patch("builtins.__import__", side_effect=unavailable), redirect_stderr(StringIO()) as err:
+            self.assertEqual(cli.main(["account", "add"]), 1)
+        self.assertIn("Xbox account command failed. Check the Xbox extra and local account cache.", err.getvalue())
+        self.assertNotIn("NEVER_PRINT_TEST_SENTINEL", err.getvalue())
 
     def test_unknown_error_remains_generic(self):
         with patch.object(cli, "_run_xbox", new_callable=AsyncMock,

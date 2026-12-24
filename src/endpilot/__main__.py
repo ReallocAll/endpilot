@@ -374,7 +374,11 @@ async def _run_xbox(args) -> None:
 
 
 def _account_add_failure_message(error: Exception) -> str:
-    from . import xbox
+    fallback = "Xbox account command failed. Check the Xbox extra and local account cache."
+    try:
+        from . import xbox
+    except Exception:
+        return fallback
 
     if isinstance(error, (xbox.XboxAccountIdentityUnverified, xbox.XboxMicrosoftAccountMismatch,
                           xbox.XboxProfileMismatch)):
@@ -390,7 +394,7 @@ def _account_add_failure_message(error: Exception) -> str:
             xbox._AccountFailureStage.PROFILE: "Xbox account command failed while obtaining or verifying Xbox credentials.",
             xbox._AccountFailureStage.CACHE: "Xbox account command failed while preparing or saving the local account cache.",
         }[stage]
-    return "Xbox account command failed. Check the Xbox extra and local account cache."
+    return fallback
 
 
 def main(argv: list[str] | None = None) -> int:
