@@ -429,7 +429,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     shallow_valley: bool = False,
                     ordinary_height_band: tuple[int, int] | None = None,
                     allow_calibrated_crossing: bool = False,
-                    allow_centered_rise: bool = False) -> LocalFinish | None:
+                    allow_centered_rise: bool = False, settled_candidates: list[DryRoute] | None = None) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if (not rows or goal_xz == start[::2]
             or sand_registered is not None and (not _same_height or resume_drop
@@ -517,6 +517,10 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                                   forward_history=forward_history))
                 except NoDryMotion as error:
                     refusal = refusal or error
+                    if (settled_candidates is not None and not settled_candidates and multi_rise
+                            and terminal is None and sand_registered is None and not allow_centered_rise
+                            and str(error) == "no calibrated rise launch"):
+                        settled_candidates.append(route)
                     continue
                 deps = _route_owners(route) | route.sand_dependencies
                 if deps <= rows.keys():
@@ -537,7 +541,7 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                     resume_drop: bool = False, shallow_valley: bool = False,
                     ordinary_height_band: tuple[int, int] | None = None,
                     allow_calibrated_crossing: bool = False,
-                    allow_centered_rise: bool = False) -> LocalFinish | None:
+                    allow_centered_rise: bool = False, allow_settled_rise: bool = False) -> LocalFinish | None:
     """Propose a local finish in a typed region at the original or a declared height.
 
     No arrival is observed here. An already in-region start needs no movement
@@ -552,6 +556,10 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
         key=lambda col: ((col[0] - goal.position[0])**2 + (col[1] - goal.position[1])**2,
                          (col[0] - start[0])**2 + (col[1] - start[2])**2, col),
     )
+    settled = ([] if allow_settled_rise and terminal is None and not resume_drop
+               and sand_registered is None and not allow_centered_rise and not shallow_valley
+               and goal_height is not None and goal_height > start[1] + 1
+               and ordinary_height_band == (start[1], goal_height) else None)
     refusal = None
     for column in columns:
         budget.spend()
@@ -563,12 +571,22 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                                      goal_height=goal_height, resume_drop=resume_drop,
                                      shallow_valley=shallow_valley, ordinary_height_band=ordinary_height_band,
                                      allow_calibrated_crossing=allow_calibrated_crossing,
-                                     allow_centered_rise=allow_centered_rise)
+                                     allow_centered_rise=allow_centered_rise, settled_candidates=settled)
         except NoDryMotion as error:
             refusal = refusal or error
             continue
         if finish is not None:
             return finish
+    if settled and refusal is not None and str(refusal) == "no calibrated rise launch" and budget.remaining:
+        route = settled[0]
+        try:
+            frames = compile_dry_motion(route, ready, look, max_frames=max_frames, allow_settled_rise=True)
+        except NoDryMotion:
+            pass
+        else:
+            deps = _route_owners(route)
+            if deps <= rows.keys():
+                return LocalFinish(route, frames, deps)
     if refusal is not None:
         raise refusal
     return None

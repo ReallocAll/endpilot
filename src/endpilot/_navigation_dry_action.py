@@ -510,7 +510,7 @@ class DryActionPlan:
                     finish = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
                                                  terminal=None, forward_history=(), budget=budget,
                                                  max_frames=max_frames, goal_height=height,
-                                                 ordinary_height_band=(y, height))
+                                                 ordinary_height_band=(y, height), allow_settled_rise=True)
                     if finish is not None:
                         break
             if (finish is None and self.height_bounds is not None and self.height_bounds[1] > y

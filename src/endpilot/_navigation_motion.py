@@ -338,10 +338,32 @@ def _rise_approach(initial: _State, origin: XZ, runway: Cell, lip: Cell, heading
     raise NoDryMotion("no calibrated rise launch")
 
 
-def _rise_phase(state: _State, origin: XZ, runway: Cell, lip: Cell, landing: Cell, eye_offset: float):
+def _rise_phase(state: _State, origin: XZ, runway: Cell, lip: Cell, landing: Cell, eye_offset: float,
+                *, allow_settled_rise: bool = False):
     heading=_heading(lip,landing)
-    for state,effort in _rise_approach(state,origin,runway,lip,heading):
-        yield _frame(state,origin,heading,effort,lip[1],eye_offset=eye_offset)
+    try:
+        approach = _rise_approach(state,origin,runway,lip,heading)
+    except NoDryMotion as error:
+        if not allow_settled_rise or str(error) != "no calibrated rise launch":
+            raise
+        # A continuous ordinary approach may naturally settle at the lip.
+        # No new coordinate origin or launch-window permission is invented.
+        lane = _lane(runway, lip)
+        for _ in range(12):
+            effort = _effort(state, origin, lip, heading)
+            if not effort and state.carry == (0., 0.):
+                break
+            state = _ground_step(state, heading, effort, origin, lane)
+            yield _frame(state, origin, heading, effort, lip[1], eye_offset=eye_offset)
+        if (state.carry != (0., 0.) or _effort(state, origin, lip, heading)
+                or not all(_inside(center, _lane(lip, lip))
+                           for center in (state.center(origin), _wire_center(state.center(origin))))):
+            raise NoDryMotion("settled rise outside nominal launch")
+        for _ in range(7):
+            yield _frame(state, origin, heading, 0., lip[1], eye_offset=eye_offset)
+    else:
+        for state,effort in approach:
+            yield _frame(state,origin,heading,effort,lip[1],eye_offset=eye_offset)
 
     return (yield from _rise_launch_and_land(state, origin, lip, landing, eye_offset))
 
@@ -396,7 +418,7 @@ def _approach_spans(state: _State, origin: XZ, spans, heading: Heading, *,
 
 
 def _vertical_frames(route: DryRoute, origin: XZ, eye_offset: float, *, resume_error: float = 0.,
-                     allow_centered_rise: bool = False):
+                     allow_centered_rise: bool = False, allow_settled_rise: bool = False):
     """Compose proved phases using one state and one nominal input timeline."""
     cells = route.cells
     runouts = dict(route.proved_drop_runouts)
@@ -414,7 +436,8 @@ def _vertical_frames(route: DryRoute, origin: XZ, eye_offset: float, *, resume_e
             if i > start and incoming == heading:
                 runway = cells[i - 1]
                 state = yield from _approach_spans(state, origin, DryRoute(cells[start:i]).spans, heading)
-                state = yield from _rise_phase(state, origin, runway, lip, landing, eye_offset)
+                state = yield from _rise_phase(state, origin, runway, lip, landing, eye_offset,
+                                               allow_settled_rise=allow_settled_rise)
             elif (allow_centered_rise and not resume_error and start == 0 and i > 0
                     and cells[i - 1][1] == lip[1]
                     and sum(a*b for a,b in zip(incoming,heading,strict=True)) == 0):
@@ -528,7 +551,7 @@ def _forward_reentry_spans(frames, tail=()):
 
 def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float,float], *,
                        max_frames: int=160, allow_flat_reverse: bool=False,
-                       allow_centered_rise: bool=False) -> tuple[DryFrame,...]:
+                       allow_centered_rise: bool=False, allow_settled_rise: bool=False) -> tuple[DryFrame,...]:
     """Compile a bounded original opening; it does not observe standing or arrival."""
     origin=_check_opening(route,ready,look,max_frames,allow_flat_reverse=allow_flat_reverse)
 
@@ -539,9 +562,14 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float,float], *,
     if allow_centered_rise and (not vertical or any(b[1]-a[1] not in (0, 1)
                                                     for a,b in zip(route.cells,route.cells[1:]))):
         raise NoDryMotion("centered rise needs ordinary ascending phases")
+    if allow_settled_rise and (allow_centered_rise or allow_flat_reverse
+            or route.cells[-1][1] - route.cells[0][1] < 2
+            or any(b[1]-a[1] not in (0, 1) for a,b in zip(route.cells,route.cells[1:]))):
+        raise NoDryMotion("settled rise needs ordinary ascending phases")
     if vertical:
         frames = _bounded_motion(_vertical_frames(route, origin, ready[1] - route.cells[0][1],
-                                                      allow_centered_rise=allow_centered_rise),
+                                                      allow_centered_rise=allow_centered_rise,
+                                                      allow_settled_rise=allow_settled_rise),
                                  ready, look, max_frames)
         if _forward_reentry_spans(frames[_OPENING_NEUTRALS:]):
             raise NoDryMotion("forward_reentry_unproved")
