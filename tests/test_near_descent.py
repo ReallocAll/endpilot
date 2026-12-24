@@ -21,23 +21,22 @@ LOWER = (3,68,6)
 class NearDescentScope(TestCase):
     def test_ordinary_height_band_is_declared_with_original_scope(self):
         p=Protocol(2225)
-        for feet,expected in ((70,(68,70)),(66,(65,66)),(65,None)):
+        for feet,expected in ((70,(68,71)),(66,(65,67)),(65,(65,66))):
             with self.subTest(feet=feet):
                 ready=(3.5,feet+1.62001037597656,3.5)
                 plan=DryActionPlan.from_opening(ready,(0.,0.),NearXZGoal((3,8),1))
                 flat=standing_box(plan.start,plan.target).owners
                 first=SectionQuery(flat)
-                query,extra=_reserve_floor_backing(first,frozenset(pos for pos in flat if pos[1]==feet-1))
-                self.assertEqual(plan.query,query)
+                query,_=_reserve_floor_backing(first,frozenset(pos for pos in flat if pos[1]==feet-1))
+                upper=standing_box((plan.start[0],feet+1,plan.start[2]),
+                                   (plan.target[0],feet+1,plan.target[2])).owners
+                self.assertEqual(plan.query.owners,query.owners|upper)
                 self.assertEqual(plan.read_stages[0].required_owners,flat)
                 self.assertEqual(p.encode(first.packet(p)),p.encode(plan.query.packet(p)))
                 self.assertEqual(plan.height_bounds,expected)
-                if expected is not None:
-                    self.assertEqual(plan.ordinary_owners,plan._height_owners(expected[0]))
-                    self.assertTrue(plan.ordinary_owners.isdisjoint(plan.sand_extra))
-                    self.assertEqual(plan.ordinary_owners|plan.sand_extra,query.owners)
-                else:
-                    self.assertEqual(plan.ordinary_owners,flat)
+                self.assertEqual(plan.ordinary_owners,plan._height_owners(expected[0])|upper)
+                self.assertTrue(plan.ordinary_owners.isdisjoint(plan.sand_extra))
+                self.assertEqual(plan.ordinary_owners|plan.sand_extra,plan.query.owners)
                 self.assertLessEqual(len(plan.query.owners),4096)
 
 
@@ -50,7 +49,7 @@ class NearDescentOwnedContracts(IsolatedAsyncioTestCase):
         p,b=bot.protocol,bot.protocol.binding
         driver=bot._owned_dry_session
         stage=plan.read_stages[0]
-        self.assertEqual(plan.height_bounds,(68,70))
+        self.assertEqual(plan.height_bounds,(68,71))
         self.assertIn(LOWER,plan.ordinary_owners-stage.required_owners)
         # Every typed row in the original registered query is from this synthetic
         # fixed geometry. The locations below the flat band are declared before
