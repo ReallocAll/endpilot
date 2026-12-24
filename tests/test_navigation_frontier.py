@@ -6,7 +6,8 @@ from endpilot._navigation_motion import forward_tail
 from endpilot._navigation_plan import DryWorkBudget,NoDryRoute
 from endpilot._navigation_sections import SectionQuery
 from unittest import TestCase
-from endpilot._navigation_frontier import propose_frontier
+from endpilot._navigation_frontier import _next_query, propose_frontier
+from endpilot._navigation_terrain import RegisteredHalo, signed_section, standing_box
 air=_lookup_state_ids('minecraft:air',{})[1];stone=_lookup_state_ids('minecraft:stone',{})[1]
 owners=frozenset((x,y,z) for x in range(1,15) for z in range(1,16) for y in range(66,73))
 q=SectionQuery(owners)
@@ -22,6 +23,34 @@ def terrain(tops):return {pos:(stone if pos[1]<tops.get((pos[0],pos[2]),67) else
 
 
 class DynamicFrontierContracts(TestCase):
+    def test_partial_next_cut_locks_backing_outside_occupied_stance(self):
+        stance = (15,67,14)
+        outward = (0,0,1)
+        far = (15,67,30)
+        oldkeys = {(0,4,0),(1,4,0),(0,4,1)}
+        area = standing_box(stance,far)
+        known = frozenset(p for p in area.owners if signed_section(p) in oldkeys)
+        halo, base = (14,66,16), (14,65,16)
+        self.assertIn(halo,known)
+        self.assertNotIn(halo,standing_box(stance,stance).owners)
+        gravel = _lookup_state_ids("minecraft:gravel",{})[1]
+        sandstone = 2754680827
+        rows = {p:(stone if p[1] == 66 else air,None) for p in known}
+        rows.update({halo:(gravel,None),base:(sandstone,None)})
+        registered = frozenset(rows)
+        self.assertIsNone(_next_query(stance,outward,rows,oldkeys,registered,lambda q:True))
+        context = RegisteredHalo.from_owners(registered)
+        query, deps = _next_query(stance,outward,rows,oldkeys,registered,lambda q:True,backing=context)
+        self.assertEqual(query.keys,((1,4,1),))
+        self.assertTrue({halo,base} <= deps)
+        self.assertNotIn(base,standing_box(stance,(15,67,15)).owners)
+        for view, scope in (({p:v for p,v in rows.items() if p != base}, registered),
+                            (rows, registered-{base}),
+                            (rows | {base:(stone,None)},registered)):
+            with self.subTest(scope=scope == registered):
+                self.assertIsNone(_next_query(stance,outward,view,oldkeys,scope,lambda q:True,
+                                              backing=RegisteredHalo.from_owners(scope)))
+
     def test_opening_stance_unproven_reports_observed_owner(self):
         start = (7, 67, 10)
         kw = dict(reads=(q,), allows=pub.allows, goal_xz=(7,52), start=start,
