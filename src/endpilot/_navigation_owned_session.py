@@ -22,7 +22,7 @@ from ._navigation_predicted_place import LevelPlacementOrigin, level_placement_o
 from ._navigation_sections import SectionQuery
 from ._navigation_sand import _SAND
 from ._navigation_terrain import (
-    Cell, _dry_primary, _dry_states, _equivalent_stock_floor, standing_box,
+    Cell, TerrainFit, _dry_primary, _dry_states, _equivalent_stock_floor, fit_standing, standing_box,
 )
 from .block_data import _vanilla_state_properties, vanilla_block_state
 from .blocks import BlockState, Blocks
@@ -1457,6 +1457,7 @@ class OwnedDrySession:
                                         and self._watched_owners == stage.required_owners
                                         and not self._dirty_fringe and work_budget.remaining
                                         and rows.keys() == stage.query.owners
+                                        and fit_standing(stage.end, stage.end, clean_rows()) is TerrainFit.BLOCKED
                                         and self._current() and self.publication.allows(stage.query)
                                         and self.packets._navigation_boundary_clear()):
                                     # Only the first cut entered the link. The
