@@ -1700,6 +1700,81 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
         await bot.close()
 
+    async def test_dynamic_near_goal_finishes_in_observed_region_before_center_cut(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        goal = NearXZGoal((5, 35), 8)
+        bot, wire, _, _, _ = await self.make_bot(
+            dynamic_goal=goal.position, dynamic_columns=((0, 0), (0, 1), (0, 2)))
+        p, b = bot.protocol, bot.protocol.binding
+        driver = bot._owned_dry_session
+        reader, owner = bot.packets._reader_task, bot.packets._input_owner
+        clock = _VirtualInputClock()
+        cuts = []
+
+        async def on_send(packet):
+            self.assertIs(bot.packets._reader_task, reader)
+            self.assertIs(bot.packets._input_owner, owner)
+            if type(packet) is b.SubChunkRequestPacket:
+                query = driver._query
+                self.assertTrue(all(set(q.keys).isdisjoint(query.keys) for q in cuts))
+                if cuts:
+                    previous = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket][-1]
+                    self.assertEqual((previous.move.y, previous.pos_delta.x,
+                                      previous.pos_delta.y, previous.pos_delta.z), (0., 0., 0., 0.))
+                cuts.append(query)
+                wire.emit(dry_reply(p, SimpleNamespace(query=query, start=(3, 84, 3))))
+
+        wire.on_send = on_send
+        with (patch.object(bot._session, "clock", clock),
+              patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+              patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+            result = await bot.navigate(goal, ticks=400, timeout=30)
+        self.assertEqual((result.status, result.reason, result.stand_position),
+                         ("unknown", "effect_unobserved", None))
+        self.assertEqual(len(cuts), 2)
+        self.assertLessEqual(sum(len(q.owners) for q in cuts), 4096)
+        inputs = [packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
+        self.assertEqual(result.frames, len(inputs))
+        self.assertEqual([packet.client_tick for packet in inputs], list(range(1, result.frames + 1)))
+        final = inputs[-1]
+        from math import floor
+
+        column = floor(final.pos.x), floor(final.pos.z)
+        self.assertTrue(goal._contains_column(column))
+        self.assertNotEqual(column, goal.position)
+        self.assertEqual((final.move.y, final.pos_delta.x, final.pos_delta.y, final.pos_delta.z),
+                         (0., 0., 0., 0.))
+        self.assertIsNone(bot.position_observation)
+
+    async def test_dynamic_near_goal_does_not_expand_on_unavailable_scope(self):
+        from types import SimpleNamespace
+
+        for goal, announced, expected_reads in (
+                (NearXZGoal((3, 35), 1), ((0, 0),), 0),
+                (NearXZGoal((5, 35), 40), ((0, 0),), 0),
+                (NearXZGoal((5, 35), 8), ((0, 0),), 1)):
+            with self.subTest(goal=goal):
+                bot, wire, _, _, _ = await self.make_bot(
+                    dynamic_goal=goal.position, dynamic_columns=announced)
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        wire.emit(dry_reply(p, SimpleNamespace(query=driver._query, start=(3, 84, 3))))
+
+                wire.on_send = on_send
+                result = await bot.navigate(goal, ticks=400, timeout=4)
+                self.assertEqual((result.status, result.frames, result.stand_position),
+                                 ("unknown", 0, None))
+                self.assertNotEqual(result.reason, "effect_unobserved")
+                self.assertEqual(sum(type(packet) is b.SubChunkRequestPacket for packet in wire.sent),
+                                 expected_reads)
+                self.assertFalse(any(type(packet) is b.PlayerAuthInputPacket for packet in wire.sent))
+                await bot.close()
+
     async def test_dynamic_frontier_refuses_dirty_unknown_and_lost_authority(self):
         from dataclasses import replace
         from types import SimpleNamespace

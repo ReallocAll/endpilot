@@ -11,7 +11,8 @@ from bedrock_protocol import DecodeError
 
 from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedSupplementalRead
 from ._navigation_frontier import (
-    _route_owners, _with_plan_failure, finish_frontier, initial_frontier, propose_frontier,
+    _goal_progress, _route_owners, _with_plan_failure, finish_frontier, finish_near_frontier,
+    initial_frontier, propose_frontier,
 )
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
 from ._navigation_opening import OpeningCapture
@@ -1151,6 +1152,8 @@ class OwnedDrySession:
     async def _drive_dynamic(self, opening_cut, goal, ticks):
         """Use the same original reader and typed input owner for each cut."""
         self._dynamic = True
+        near = type(goal) is NearXZGoal
+        frontier_goal = goal if near else goal.position
         self._append_read_cut(opening_cut.query, opening_cut.required_owners)
         rows = {}
         budget = DryWorkBudget()
@@ -1178,7 +1181,11 @@ class OwnedDrySession:
                 raise NoDryMotion("input_budget")
             def finish(*, resume_drop=False):
                 try:
-                    return finish_frontier(clean, goal.position, start, self.opening.ready, self.opening.look,
+                    if near:
+                        return finish_near_frontier(clean, goal, start, self.opening.ready, self.opening.look,
+                                                    terminal=terminal, forward_history=history,
+                                                    budget=budget, max_frames=limit)
+                    return finish_frontier(clean, frontier_goal, start, self.opening.ready, self.opening.look,
                                            terminal=terminal, forward_history=history,
                                            budget=budget, max_frames=limit, resume_drop=resume_drop)
                 except NoDryMotion as error:
@@ -1188,7 +1195,7 @@ class OwnedDrySession:
             def frontier(*, resume_drop=False):
                 return propose_frontier(
                     clean, tuple(q for q, _ in self._reads), self.publication.allows,
-                    goal.position, start, self.opening.ready, self.opening.look,
+                    frontier_goal, start, self.opening.ready, self.opening.look,
                     visited=frozenset(visited), budget=budget, remaining_frames=remaining,
                     remaining_ns=remaining_ns, terminal=terminal, forward_history=history,
                     resume_drop=resume_drop, strict_refusal=previous_level)
@@ -1203,7 +1210,7 @@ class OwnedDrySession:
                     # and a geometry refusal admit a lower-only search.
                     last_cut = (len(self._reads) >= 5 and remaining > 1 and remaining_ns > 0
                                 and budget.remaining > 0 and str(error) == "frontier_budget")
-                    if (not previous_level or terminal is None or not self._current()
+                    if (near or not previous_level or terminal is None or not self._current()
                             or start[1] <= -63
                             or (str(error) != "frontier_geometry_unproven" and not last_cut)):
                         raise
@@ -1217,7 +1224,7 @@ class OwnedDrySession:
                 next_start = route.cells[-1]
                 following = tuple(a + b for a, b in zip(next_start, proposal.outward, strict=True))
                 required = standing_box(next_start, following).owners & proposal.next_query.owners
-                distance = lambda cell: abs(cell[0] - goal.position[0]) + abs(cell[2] - goal.position[1])
+                distance = lambda cell: _goal_progress(frontier_goal, cell)
                 if (route.cells[0] != start or next_start in visited
                         or not 0 < distance(next_start) < distance(start)
                         or not required or not self.publication.allows(proposal.next_query)
@@ -1226,7 +1233,7 @@ class OwnedDrySession:
                 self._append_read_cut(proposal.next_query, required)
             else:
                 route, frames, needed = local.route, local.frames, local.dependencies
-                if route.cells[0] != start or route.cells[-1][::2] != goal.position:
+                if route.cells[0] != start or _goal_progress(frontier_goal, route.cells[-1]) != 0:
                     raise NoDryRoute("frontier_geometry_unproven")
             if terminal is not None:
                 changes = [(i, b[1] - a[1]) for i, (a, b) in enumerate(zip(route.cells, route.cells[1:]))
@@ -1262,18 +1269,21 @@ class OwnedDrySession:
             return NavigationResult("unknown", 0, reason="owned_navigation_retired")
         if type(goal) not in (XZGoal, FootGoal, NearXZGoal) or type(ticks) is not int or not 4 < ticks < 2**64:
             return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
+        frontier_goal = goal if type(goal) is NearXZGoal else goal.position
         early_plan = None
         opening_cut = None
         # Preserve every representable ordinary/axial plan and one-cut limit.
         # Only an otherwise unrepresentable non-axial XZ opening may seek
         # the dynamic observed frontier family.
         if ticks > _MAX_PROGRAM_FRAMES:
-            if type(goal) is XZGoal and self.opening is not None:
+            if type(goal) in (XZGoal, NearXZGoal) and self.opening is not None:
                 try:
                     early_plan = DryActionPlan.from_opening(self.opening.ready, self.opening.look, goal)
-                except ValueError:
+                except ValueError as error:
+                    if type(goal) is NearXZGoal and str(error) == "near_goal_stance_unobserved":
+                        return NavigationResult("unknown", 0, reason=str(error))
                     try:
-                        opening_cut = initial_frontier(self.opening.ready, self.opening.look, goal.position)
+                        opening_cut = initial_frontier(self.opening.ready, self.opening.look, frontier_goal)
                     except ValueError:
                         pass
             if (early_plan is None or not early_plan.stages) and opening_cut is None:
@@ -1295,9 +1305,9 @@ class OwnedDrySession:
                         self._plan = early_plan or DryActionPlan.from_opening(
                             self.opening.ready, self.opening.look, goal)
                     except ValueError:
-                        if type(goal) is not XZGoal:
+                        if type(goal) not in (XZGoal, NearXZGoal):
                             raise
-                        opening_cut = initial_frontier(self.opening.ready, self.opening.look, goal.position)
+                        opening_cut = initial_frontier(self.opening.ready, self.opening.look, frontier_goal)
                 if opening_cut is not None:
                     await self._drive_dynamic(opening_cut, goal, ticks)
                     if self._reason is None:

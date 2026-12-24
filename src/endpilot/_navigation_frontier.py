@@ -108,8 +108,17 @@ def _stance_failure(start, rows, fit, stage, phase):
     return _with_plan_failure(error, stage, phase, "stance_unproven")
 
 
+def _goal_progress(goal: tuple[int, int] | NearXZGoal, cell: Cell) -> int:
+    """Zero inside the model goal; otherwise retain the center-directed ordering."""
+    if type(goal) is NearXZGoal:
+        if goal._contains_column(cell[::2]):
+            return 0
+        goal = goal.position
+    return abs(cell[0] - goal[0]) + abs(cell[2] - goal[1])
+
+
 def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callable[[SectionQuery],bool],
-                     goal_xz: tuple[int,int], start: Cell, ready, look, *,
+                     goal_xz: tuple[int,int] | NearXZGoal, start: Cell, ready, look, *,
                      visited: frozenset[Cell], budget: DryWorkBudget, remaining_frames: int,
                      remaining_ns: int, terminal: DryFrame|None=None, forward_history: tuple[float,...]=(),
                      stage_cap: int=5, resume_drop: bool=False,
@@ -140,7 +149,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
             raise NoDryRoute("frontier_opening_unavailable")
     else:
         look=terminal.look
-    def distance(c): return abs(c[0]-goal_xz[0])+abs(c[2]-goal_xz[1])
+    def distance(c): return _goal_progress(goal_xz, c)
     initial_distance=distance(start)
     if not initial_distance:
         raise NoDryRoute("local_goal_not_frontier")
@@ -243,7 +252,7 @@ class InitialFrontier:
     required_owners: frozenset[Cell]
 
 
-def initial_frontier(ready, look, goal_xz: tuple[int, int]) -> InitialFrontier:
+def initial_frontier(ready, look, goal_xz: tuple[int, int] | NearXZGoal) -> InitialFrontier:
     """A non-axial opening cut with exact known owner scope, not an endpoint.
 
     The caller must first fail ordinary scope construction and then wait for
@@ -253,10 +262,16 @@ def initial_frontier(ready, look, goal_xz: tuple[int, int]) -> InitialFrontier:
         raise NoDryRoute("original_stance_unavailable")
     x, eye, z = ready
     start = floor(x), round(eye - 1.62), floor(z)
+    region = goal_xz if type(goal_xz) is NearXZGoal else None
+    if region is not None:
+        goal_xz = region.position
     if (not -62 <= start[1] <= 317 or (x, z) != (start[0] + .5, start[2] + .5)
             or abs(eye - 1.62 - start[1]) > 2**-14
-            or any(type(v) is not int or not -2**30 <= v < 2**30 for v in goal_xz)
-            or start[0] == goal_xz[0] or start[2] == goal_xz[1]):
+            or any(type(v) is not int or not -2**30 <= v < 2**30 for v in goal_xz)):
+        raise NoDryRoute("frontier_opening_unavailable")
+    if region is not None and _goal_progress(region, start) == 0:
+        raise NoDryRoute("near_goal_stance_unobserved")
+    if start[0] == goal_xz[0] or start[2] == goal_xz[1]:
         raise NoDryRoute("frontier_opening_unavailable")
     opening_reverse(look)
     required = standing_box(start, start).owners
