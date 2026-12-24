@@ -485,7 +485,8 @@ class Bot:
         terrain_storage: TerrainStorage | None = None, on_resource_packs: PackDecisionHandler | None = None,
         credential_provider: BedrockCredentialProvider | None = None,
         on_world_start: Callable[[WorldStart], bool | None] | None = None,
-        _owned_dry_navigation: bool = False,
+        experimental_dry_navigation: bool | None = None,
+        _owned_dry_navigation: bool | None = None,
     ) -> None:
         """Join on one already-connected message transport and own it through teardown.
 
@@ -493,8 +494,18 @@ class Bot:
         synchronous validation succeeds. Keep the transport at the point before
         the first Bedrock message. The logical address is used verbatim in login.
         Credential acquisition precedes the game handshake deadline.
+        Experimental dry navigation is opt-in (default off), for an explicit
+        offline protocol 2225 test session. It does not confirm arrival.
         """
-        if _owned_dry_navigation and (
+        for flag in (experimental_dry_navigation, _owned_dry_navigation):
+            if flag is not None and type(flag) is not bool:
+                raise TypeError("experimental dry navigation flag must be a bool")
+        if (experimental_dry_navigation is not None and _owned_dry_navigation is not None
+                and experimental_dry_navigation != _owned_dry_navigation):
+            raise ValueError("conflicting experimental dry navigation flags")
+        owned_dry = (experimental_dry_navigation if experimental_dry_navigation is not None
+                     else bool(_owned_dry_navigation))
+        if owned_dry and (
                 self._auto_protocol or self.protocol.number != 2225 or self._input_source is not None
                 or self._on_input_sent is not None or self._auto_respawn or credential_provider is not None
                 or terrain_storage is not None or load_announced_terrain):
@@ -511,7 +522,7 @@ class Bot:
             load_screen=load_screen, retain_initial_chunks=retain_initial_chunks,
             load_announced_terrain=load_announced_terrain, terrain_storage=terrain_storage,
             on_resource_packs=on_resource_packs, on_world_start=on_world_start, _track_join=True,
-            _supplied_transport=transport, _owned_dry_navigation=_owned_dry_navigation,
+            _supplied_transport=transport, _owned_dry_navigation=owned_dry,
         )
 
     @property
@@ -2004,9 +2015,21 @@ class Bot:
         return await self._movement.jump_right(ticks)
 
     async def stop_moving(self) -> None:
-        """Release held directions and wait for an active action's input release."""
+        """Stop active input; experimental navigation does not prove physical rest.
+
+        For an active experimental action, wait for submission to cease.
+        Reentrant calls from that action or its reader request the stop
+        without waiting for their own completion.
+        """
         if self._movement is None:
             raise RuntimeError("player has not joined")
+        if self._owned_dry_session is not None:
+            callback = _current_supplied_callback(self)
+            supplied = self._attempt.supplied if self._attempt is not None else None
+            if callback is not None and (callback.transport() is not supplied or callback.finished.is_set()):
+                return
+            if await self._owned_dry_session.stop(wait=callback is None):
+                return
         await self._movement.stop_moving()
 
     async def follow_entity(self, runtime_id: int, *, ticks: int = 80,

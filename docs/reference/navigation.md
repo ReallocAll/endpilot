@@ -36,6 +36,50 @@ matched stance and face on predicted arrival. Its status is `reached`,
 [chest example](../../examples/approach_chest.py) and
 [container tutorial](../tutorials/containers.md).
 
+## Experimental dry navigation (opt-in)
+
+An experimental input owner is available only on an explicitly supplied
+message transport, with an explicit protocol 2225 bot in an ordinary offline
+test session:
+
+```python
+from endpilot import Bot, NearXZGoal
+
+bot = Bot("Test", protocol=2225)
+await bot.join_transport(
+    link, server_address="127.0.0.1:19132", experimental_dry_navigation=True,
+)
+result = await bot.navigate(NearXZGoal((10, 10), 2))
+```
+
+The default is off. Regular `Bot.join()`, CLI and MCP navigation are
+unchanged. The previous private spelling `_owned_dry_navigation=True`
+remains a compatibility alias; supplying conflicting flag values is an error.
+
+This is a single-use original-opening experiment, not the legacy
+continuously replanned route executor. Only `XZGoal`, `FootGoal` and
+`NearXZGoal` with default rules are supported. Following, route callbacks,
+terrain edits and automatic legacy retries are not supported. It requires
+the original centered dry opening and current registered terrain, and may
+refuse routes outside its calibrated motion envelope. `navigation_start`
+describes an eligible model opening, not an observed player position.
+`plan_navigation()` is not a preview of this experimental input program.
+
+Results are `unknown`; `effect_unobserved` means a bounded program was
+submitted, not that the server confirmed arrival. The frame count is the
+number of definite submissions. A correction, inconsistent observation,
+uncertain link write or exhausted budget can terminate the action early.
+
+Call `await bot.stop_moving()` to stop new submissions and wait for the
+active experimental action to end. An already entered link write is not
+cancelled or retried. Calls from the navigation task, its transport callbacks
+(including their child tasks) or its reader request the stop but return
+without waiting for themselves. The navigation result reports
+`unknown/navigation_stopped` unless an earlier invalidation already supplied
+a reason. No extra neutral input is emitted; this does not establish immediate
+physical rest. Stopping before the first call does not consume the original
+opening. Cancellation still propagates to the navigation caller.
+
 ## Choose a goal
 
 | Constructor | Arrival condition |
@@ -280,7 +324,7 @@ route exists elsewhere.
 
 ## Stop a route
 
-Call `await bot.stop_moving()` while a navigation is active to request a stop
+With the default legacy executor, call `await bot.stop_moving()` while a navigation is active to request a stop
 and wait for release of its input. Await the navigation task to read its
 `stopped` result. A route that already completed retains its result. A new
 call begins at the current stance. Cancelling the navigation task interrupts

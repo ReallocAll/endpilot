@@ -401,7 +401,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def make_bot(self, *, replay=False, version="1.26.65", ready=True, stock=True,
                        startup_fault=None, expect_reader_error=False, unit_route=None, staged_goal=None, xz_height=False,
                        dynamic_goal=None, dynamic_columns=None, unit_columns=None, opening_ready=None,
-                       place_registry=False, near_goal=None):
+                       place_registry=False, near_goal=None, public_experimental=False):
         import asyncio
         from unittest.mock import patch
 
@@ -530,7 +530,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         # gameplay packets, reader, typed writer and clock remain real.
         with patch("endpilot.login.matches_vanilla_palette", return_value=stock):
             await bot.join_transport(wire, server_address="127.0.0.1:19132", timeout=2,
-                                     retain_initial_chunks=replay, _owned_dry_navigation=True)
+                                     retain_initial_chunks=replay, **({"experimental_dry_navigation":True} if public_experimental
+                                        else {"_owned_dry_navigation":True}))
         return bot, wire, plan, response, goal
 
     async def test_navigation_start_is_unused_original_model_not_position_observation(self):

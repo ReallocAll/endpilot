@@ -4,6 +4,7 @@ import asyncio
 from asyncio import sleep
 from collections import Counter
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from math import isfinite
 from time import perf_counter_ns
@@ -42,6 +43,9 @@ _PLACEMENT_RECEIPT_SECONDS = 1.
 
 # Only the exact stock grass/dirt floor pair is equivalent for this geometry.
 # Mining, placement and other block behavior are not equivalent.
+
+
+_navigation_context = ContextVar("owned_navigation_context", default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +202,9 @@ class OwnedDrySession:
         self._placement = None
         self.reader = None
         self._changed = asyncio.Event()
+        self._invalidated = asyncio.Event()
+        self._action_done = asyncio.Event()
+        self._action_done.set()
         self._reason = None
         self._terrain_notice = None
         self._plan_failure = None
@@ -240,6 +247,45 @@ class OwnedDrySession:
         if self._reason is None:
             self._reason = reason
         self._changed.set()
+        self._invalidated.set()
+
+    async def stop(self, *, wait: bool = True) -> bool:
+        if self._task is None:
+            return False
+        self._invalidate("navigation_stopped")
+        # A transport callback may await a child task carrying the original
+        # navigation context. Neither can wait for its own send to finish.
+        if (not wait or asyncio.current_task() in (self._task, self.reader)
+                or _navigation_context.get() is self):
+            return True
+        await self._action_done.wait()
+        return True
+
+    async def _interruptible_wait(self, coroutine, *, release_on_abort=None):
+        operation = asyncio.create_task(coroutine)
+        invalidated = asyncio.create_task(self._invalidated.wait())
+        try:
+            try:
+                await asyncio.wait((operation, invalidated), return_when=asyncio.FIRST_COMPLETED)
+                if not operation.done() or operation.cancelled():
+                    raise PermissionError("owned navigation authority lost")
+                result = operation.result()
+            finally:
+                for task in (operation, invalidated):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(operation, invalidated, return_exceptions=True)
+        except BaseException:
+            if release_on_abort is not None:
+                def release_if_acquired(task):
+                    if not task.cancelled() and task.exception() is None and task.result():
+                        release_on_abort()
+                if operation.done():
+                    release_if_acquired(operation)
+                else:
+                    operation.add_done_callback(release_if_acquired)
+            raise
+        return result
 
     def close(self):
         self._invalidate("navigation_life_changed")
@@ -1074,20 +1120,23 @@ class OwnedDrySession:
 
     async def _wait_boundary(self):
         while self._current() and not self.packets._navigation_boundary_clear():
-            await self.packets._wait_navigation_reader_idle()
+            await self._interruptible_wait(self.packets._wait_navigation_reader_idle())
         if not self._current():
             raise PermissionError("owned navigation authority lost")
 
     async def _wait_input_slot(self, after_tick: int, earliest_ns: int, *, current=None) -> tuple[int, int, int]:
         clock = self.session.clock
+        interruptible = current is None
         current = self._current if current is None else current
+        async def wait(coroutine):
+            return await self._interruptible_wait(coroutine) if interruptible else await coroutine
         while current():
             if not self.packets._navigation_boundary_clear():
-                await self.packets._wait_navigation_reader_idle()
+                await wait(self.packets._wait_navigation_reader_idle())
                 continue
             tick = clock.get_tick()
             if tick <= after_tick:
-                await clock.wait_until_tick(after_tick + 1)
+                await wait(clock.wait_until_tick(after_tick + 1))
                 continue
             deadline_ns = clock.deadline_ns
             now_ns = perf_counter_ns()
@@ -1097,7 +1146,7 @@ class OwnedDrySession:
             if now_ns < earliest_ns:
                 # Wait only the remainder of the current input cadence,
                 # then reread the executed slot and its authority.
-                await sleep((earliest_ns - now_ns) / 1_000_000_000)
+                await wait(sleep((earliest_ns - now_ns) / 1_000_000_000))
                 continue
             return tick, deadline_ns, earliest_ns
         raise PermissionError("owned navigation authority lost")
@@ -1392,11 +1441,14 @@ class OwnedDrySession:
             raise ValueError("navigation timeout must be positive and finite")
         self._used = True
         self._task = asyncio.current_task()
+        self._action_done.clear()
+        context = _navigation_context.set(self)
         self._deadline = asyncio.get_running_loop().time() + timeout
         acquired = False
         try:
             async with asyncio.timeout(timeout):
-                await self.movement._action_lock.acquire()
+                await self._interruptible_wait(self.movement._action_lock.acquire(),
+                                               release_on_abort=self.movement._action_lock.release)
                 acquired = True
                 if not self._current():
                     return NavigationResult("unknown", 0, reason=self._reason)
@@ -1648,8 +1700,12 @@ class OwnedDrySession:
             # _write records uncertainty without replacing an earlier invalidation.
             pass
         finally:
-            self._task = None
-            self._retire()
-            if acquired:
-                self.movement._action_lock.release()
+            try:
+                self._retire()
+            finally:
+                if acquired:
+                    self.movement._action_lock.release()
+                self._task = None
+                _navigation_context.reset(context)
+                self._action_done.set()
         return self._navigation_result()

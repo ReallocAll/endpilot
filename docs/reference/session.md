@@ -26,7 +26,11 @@ When a credential provider initiates close, that call waits for the link to
 close so the provider can return before session cleanup finishes. A callback
 from an earlier connection leaves a replacement alone.
 
-Joining uses the normal world, pack, timeline, and spawn options. With
+Joining uses the normal world, pack, timeline, and spawn options.
+The optional `experimental_dry_navigation=True` selects a single-use
+[experimental input owner](navigation.md#experimental-dry-navigation-opt-in)
+for an explicit offline protocol 2225 session; the default remains ordinary
+navigation. With
 `protocol=None`, this entry point uses protocol 2225 and publishes that
 session's protocol at successful spawn. A supplied RakNet wrapper must
 forward the underlying transport's synchronous `enable_encryption(key)`.
