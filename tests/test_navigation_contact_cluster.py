@@ -117,3 +117,94 @@ class ContactClusterSession(IsolatedAsyncioTestCase):
                     else:
                         self.assertNotEqual(result.reason,"effect_unobserved")
                     await bot.close()
+
+
+REPEATED = PAIR | {(6,67,3):PAIR[ROOT], (6,68,3):PAIR[UPPER]}
+REPEAT_END = (9,67,3)
+
+
+class RepeatedContactClusterTerrain(TestCase):
+    def test_only_complete_matching_inline_clusters_can_compose(self):
+        roles=standing_box(START,REPEAT_END)
+        rows=terrain(roles.owners)|REPEATED
+        scope=dry_calibrated_crossing(START,REPEAT_END,rows)
+        self.assertEqual(scope,REPEATED.keys())
+        for x in range(1,9):
+            self.assertIs(fit_standing((x,67,3),(x+1,67,3),rows,_calibrated_feet=scope),TerrainFit.CLEAR)
+        self.assertEqual(dry_calibrated_crossing(REPEAT_END,START,rows),frozenset())
+        self.assertEqual(dry_calibrated_crossing(START,(9,68,3),rows),frozenset())
+        for bad in (
+                rows|{(6,67,3):(AIR,None)}, rows|{(6,68,3):(AIR,None)},
+                rows|{(6,66,3):(STONE,None)}, rows|{(6,68,3):PAIR[ROOT]},
+                rows|{(6,68,3):(AIR,None),(6,68,4):PAIR[UPPER]},
+                rows|{(6,67,4):PAIR[ROOT],(6,68,4):PAIR[UPPER]},
+                rows|{(5,67,3):(558810419,None)}, rows|{(5,68,3):PAIR[UPPER]},
+                rows|{(6,68,3):(PAIR[UPPER][0],AIR)},
+                {p:r for p,r in rows.items() if p!=(6,68,3)},
+                {p:r for p,r in rows.items() if p!=(5,69,3)}):
+            self.assertEqual(dry_calibrated_crossing(START,REPEAT_END,bad),frozenset())
+        # An unrelated recognized contact is not a permission to enter its
+        # halo; it need not invalidate the separately proved inline corridor.
+        exterior={(6,67,6):PAIR[ROOT], (6,68,6):PAIR[UPPER]}
+        self.assertEqual(dry_calibrated_crossing(START,REPEAT_END,rows|exterior),scope)
+        self.assertEqual(dry_calibrated_crossing(START,REPEAT_END,
+                                               rows|{(6,68,6):(AIR,1)}),frozenset())
+        self.assertEqual(dry_calibrated_crossing(START,REPEAT_END,
+                                               terrain(roles.owners)|{(3,67,3):(558810419,None),
+                                                                       (6,67,3):(558810419,None)}),frozenset())
+
+
+class RepeatedContactClusterSession(IsolatedAsyncioTestCase):
+    async def test_region_crosses_two_clusters_with_one_receipt_and_air_bytes(self):
+        goal=NearXZGoal(REPEAT_END[::2],1)
+        for fault in (None,"missing","wet","dirty","changed","side","wrong_floor","wrong_part"):
+            with self.subTest(fault=fault):
+                bot,wire,plan,_,_=await stock.OwnedDrySessionContracts.make_bot(self,near_goal=goal,opening_ready=READY)
+                p,b=bot.protocol,bot.protocol.binding
+                driver=bot._owned_dry_session
+                clean={pos:r[0] for pos,r in terrain(plan.query.owners).items()}
+                materials=clean|{pos:r[0] for pos,r in REPEATED.items()}
+                if fault=="side":
+                    materials.update({(6,67,3):AIR,(6,68,3):AIR,(6,67,4):PAIR[ROOT][0],(6,68,4):PAIR[UPPER][0]})
+                elif fault=="wrong_floor":
+                    materials[(6,66,3)]=STONE
+                elif fault=="wrong_part":
+                    materials[(6,68,3)]=PAIR[ROOT][0]
+                air=plan.compile(p,p.encode(sand_reply(p,plan,depth=1,plants=clean)))
+                self.assertEqual((plan.query.keys,len(plan.query.owners)),(((0,4,0),),231))
+                self.assertEqual(len(air[1]),47)
+                reply=sand_reply(p,plan,depth=1,plants=materials,
+                                 actor=(6,68,3) if fault=="missing" else None,
+                                 wet=(6,68,3) if fault=="wet" else None)
+                seen=asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw:seen.set() if raw.packet_id==b.UpdateBlockPacket.ID else None)
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        self.assertTrue(REPEATED.keys()<=driver._registered_owners)
+                        if fault=="dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=6,y=67,z=3)))
+                        wire.emit(reply)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertTrue(REPEATED.keys()<=driver._watched_owners)
+                        if fault=="changed" and packet.client_tick==1:
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=6,y=68,z=3),runtime_id=AIR))
+                            await seen.wait()
+                wire.on_send=on_send
+                clock=_VirtualInputClock()
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,ticks=160,timeout=20)
+                inputs=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                expected=47 if fault is None else 1 if fault=="changed" else 0
+                self.assertEqual((result.status,result.frames,result.stand_position),("unknown",expected,None))
+                self.assertEqual([p.encode(q) for q in inputs],
+                                 [p.encode(f.packet(p,i)) for i,f in enumerate(air[1][:expected],1)])
+                self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent),1)
+                if fault is None:
+                    self.assertEqual(result.reason,"effect_unobserved")
+                elif fault=="changed":
+                    self.assertEqual(result.reason,"terrain_cell_changed")
+                else:
+                    self.assertNotEqual(result.reason,"effect_unobserved")
+                await bot.close()

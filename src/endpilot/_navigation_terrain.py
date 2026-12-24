@@ -96,6 +96,7 @@ class _FeetCrossing:
     floor: frozenset[int] | None = None
     opening: bool = False
     members: tuple[tuple[Cell, int], ...] = ()
+    repeatable: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +158,8 @@ def _dry_states() -> _DryStates:
         if (state is not None and not state.is_air and state.name == snow_name
                 and state.collision_boxes == ()):
             crossings.append(_FeetCrossing(snow[1], (0, 1), floors, opening=True))
-    # Matched p2225 ordinary +X passes through the intact dry pair on grass.
+    # Matched p2225 ordinary +X passes through one and two intact dry
+    # pairs on grass without a movement difference.
     # This local contact proof does not declare either block globally empty.
     peony = "minecraft:peony"
     if (_lookup_state_ids(peony, {"upper_block_bit": 0}) == (22534, 1203451821)
@@ -167,7 +169,7 @@ def _dry_states() -> _DryStates:
                     and state.name == peony and not state.is_air and state.friction == .6
                     for runtime in (1203451821, 148145250))):
         crossings.append(_FeetCrossing(1203451821, (1, 0), frozenset({_GRASS_FLOOR}),
-                                       members=(((0, 1, 0), 148145250),)))
+                                       members=(((0, 1, 0), 148145250),), repeatable=True))
     return _DryStates(air, frozenset((air, short_grass)), frozenset(feet), tuple(crossings))
 
 
@@ -274,7 +276,7 @@ def _crossing_members(root: Cell, rule: _FeetCrossing, rows: Rows) -> frozenset[
 
 def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
                             allow_opening: bool = False) -> frozenset[Cell]:
-    """Scope one calibrated crossing or the initial directed departure."""
+    """Scope a calibrated directed crossing, repeated cluster or departure."""
     if start[1] != end[1] or start[::2] == end[::2]:
         return frozenset()
     try:
@@ -293,24 +295,48 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
             contacts.append((pos, row[1], rule))
         elif primary in member_ids:
             members.add(pos)
-    if len(contacts) != 1:
+    # A repeated contact proof is restricted to the complete directed
+    # standing corridor. Keep legacy singleton declarations global.
+    if any(rule.repeatable for _, _, rule in contacts) and (start[0] == end[0] or start[2] == end[2]):
+        try:
+            owners = standing_box(start, end).owners
+        except ValueError:
+            return frozenset()
+        local = [contact for contact in contacts if contact[0] in owners]
+        if any(rule.repeatable for _, _, rule in local):
+            if not owners <= rows.keys():
+                return frozenset()
+            contacts = local
+            members &= owners
+    if not contacts:
         return frozenset()
-    pos, secondary, rule = contacts[0]
-    x, y, z = pos
+    rule = contacts[0][2]
+    if len(contacts) > 1 and (not rule.repeatable or any(item[2] != rule for item in contacts)):
+        return frozenset()
     dx, dz = rule.direction
-    cluster = _crossing_members(pos, rule, rows)
-    if (secondary is not None or y != start[1] or not _crossing_floor(pos, rule, rows)
-            or not cluster or cluster - {pos} != members):
-        return frozenset()
-    if pos == start:
-        # Only the first directed sweep may use this opening contact.
-        # The later route's destination does not define its departure.
-        return cluster if allow_opening and rule.opening else frozenset()
     ex, ez = end[0]-start[0], end[2]-start[2]
-    px, pz = x-start[0], z-start[2]
-    if ex*dz != ez*dx or px*dz != pz*dx or not 0 < px*dx+pz*dz < ex*dx+ez*dz:
+    roots = set()
+    combined = set()
+    for pos, secondary, observed_rule in contacts:
+        x,y,z = pos
+        cluster = _crossing_members(pos, observed_rule, rows)
+        if (secondary is not None or y != start[1] or not _crossing_floor(pos, observed_rule, rows)
+                or not cluster or combined & cluster):
+            return frozenset()
+        if pos == start:
+            # Only the singleton opening declaration can use the contact
+            # at departure, and it remains a first-edge proof.
+            if len(contacts) != 1 or not allow_opening or not rule.opening:
+                return frozenset()
+        else:
+            px,pz = x-start[0],z-start[2]
+            if ex*dz != ez*dx or px*dz != pz*dx or not 0 < px*dx+pz*dz < ex*dx+ez*dz:
+                return frozenset()
+        roots.add(pos)
+        combined.update(cluster)
+    if combined - roots != members:
         return frozenset()
-    return cluster
+    return frozenset(combined)
 
 
 def fit_standing(start: Cell, end: Cell, rows: Rows, *,
