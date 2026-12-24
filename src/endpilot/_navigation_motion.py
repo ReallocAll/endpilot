@@ -562,7 +562,7 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float,float], *,
     if allow_centered_rise and (not vertical or any(b[1]-a[1] not in (0, 1)
                                                     for a,b in zip(route.cells,route.cells[1:]))):
         raise NoDryMotion("centered rise needs ordinary ascending phases")
-    if allow_settled_rise and (allow_centered_rise or allow_flat_reverse
+    if allow_settled_rise and (allow_flat_reverse
             or route.cells[-1][1] - route.cells[0][1] < 2
             or any(b[1]-a[1] not in (0, 1) for a,b in zip(route.cells,route.cells[1:]))):
         raise NoDryMotion("settled rise needs ordinary ascending phases")

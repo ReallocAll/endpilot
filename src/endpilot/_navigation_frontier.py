@@ -198,12 +198,15 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     attempts=searches=0
     motion_refusal = None
     motion_unfinished = False
+    settled_candidate = None
+    other_motion_refusal = False
     known_no_routes = 0
     examined = stance_unknown = stance_blocked = no_next_scope = 0
 
     def search(rows, heights, *, multi_rise=False, centered=False):
         nonlocal attempts, searches, motion_refusal, motion_unfinished, known_no_routes
         nonlocal examined, stance_unknown, stance_blocked, no_next_scope
+        nonlocal settled_candidate, other_motion_refusal
         # Candidate enumeration is bounded by the existing 4096 registered
         # owners; search work and compiler attempts are separately bounded.
         points=sorted((p for p in rows if p[1] in heights and 0<distance(p)<initial_distance and p not in visited),
@@ -259,6 +262,12 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                                 else compile_dry_resume(route,terminal,max_frames=limit,forward_history=forward_history))
                     except NoDryMotion as error:
                         motion_refusal = motion_refusal or error
+                        if (centered and multi_rise and terminal is None and backing is None
+                                and higher_rows is not None and str(error) == "no calibrated rise launch"):
+                            if settled_candidate is None:
+                                settled_candidate = route, limit, rows, options[0]
+                        else:
+                            other_motion_refusal = True
                         continue
                     if not frames or frames[-1].effort or frames[-1].jump_edge or frames[-1].delta!=(0.,0.,0.):
                         motion_unfinished = True
@@ -306,6 +315,22 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
             accepted = search(higher_rows, range(start[1] + 3, high + 1), multi_rise=True, centered=True)
             if accepted is not None:
                 return accepted
+    if (settled_candidate is not None and not other_motion_refusal and not motion_unfinished
+            and searches < 8 and attempts < 3 and budget.remaining):
+        # Recompile one already charged centered route after ordinary
+        # candidates exhaust. Neither search nor next-read proof is renewed.
+        route, limit, clean, (d, q, known) = settled_candidate
+        attempts += 1
+        try:
+            frames = compile_dry_motion(route, ready, look, max_frames=limit,
+                                        allow_centered_rise=True, allow_settled_rise=True)
+        except NoDryMotion as error:
+            raise _with_plan_failure(error, stage, "motion_compile", "candidate_refused")
+        deps = _route_owners(route)
+        if (frames and not frames[-1].effort and not frames[-1].jump_edge
+                and frames[-1].delta == (0.,0.,0.) and deps | known <= clean.keys()
+                and set(q.keys).isdisjoint(oldkeys) and allows(q)):
+            return FrontierProposal(route, frames, deps | known, q, d)
     # A caller considering another height must distinguish geometry
     # exhaustion from an existing route that could not compile.
     if strict_refusal and motion_refusal is not None:
