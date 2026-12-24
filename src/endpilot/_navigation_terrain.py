@@ -161,11 +161,11 @@ def _dry_states() -> _DryStates:
         if (state is not None and not state.is_air and state.name == snow_name
                 and state.collision_boxes == ()):
             crossings.append(_FeetCrossing(frozenset({snow[1]}), (0, 1), floors, opening=True))
-            # The later five-cell native +Z comparison established repeat
-            # contact on grass, between empty feet cells, not at departure.
+            # Two matched five-cell native +Z comparisons on grass
+            # establish both repeated passage and continuous departure.
             if _GRASS_FLOOR in floors:
                 crossings.append(_FeetCrossing(frozenset({snow[1]}), (0, 1), frozenset({_GRASS_FLOOR}),
-                                               repeatable=True, whole_corridor=True))
+                                               opening=True, repeatable=True, whole_corridor=True))
     # Two matched p2225 native +X walks on exact grass covered all 32
     # wildflower identities in consecutive runs. Keep the older singleton
     # declaration above independently; this group has only the new grass/
@@ -361,15 +361,23 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
     if len(contacts) > 1 and (not rule.repeatable or any(item[2] != rule for item in contacts)):
         return frozenset()
     dx, dz = rule.direction
+    ex, ez = end[0]-start[0], end[2]-start[2]
     if rule.whole_corridor:
-        if start[0] != end[0] and start[2] != end[2]:
+        if ex*dz != ez*dx or ex*dx+ez*dz <= 0:
             return frozenset()
         roles = standing_box(start, end)
         if (rule.floor is None or not roles.owners <= rows.keys()
                 or any(_dry_primary(rows.get(p), states) not in rule.floor for p in roles.support)
-                or any(_dry_primary(rows.get(p), states) != states.air for p in (start, end))):
+                or _dry_primary(rows.get(end), states) != states.air):
             return frozenset()
-    ex, ez = end[0]-start[0], end[2]-start[2]
+        if _dry_primary(rows.get(start), states) != states.air:
+            # A separately calibrated opening may start inside a continuous
+            # initial contact run, not leave it and enter another run.
+            run = {(start[0]+i*dx, start[1], start[2]+i*dz) for i in range(len(contacts))}
+            if (not allow_opening or not rule.opening or run != {pos for pos, _, _ in contacts}
+                    or any(_dry_primary(rows.get((start[0]+i*dx, start[1], start[2]+i*dz)), states) != states.air
+                           for i in range(len(contacts), ex*dx+ez*dz+1))):
+                return frozenset()
     roots = set()
     combined = set()
     for pos, _, observed_rule in contacts:
@@ -381,9 +389,9 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
                 or not cluster or combined & cluster):
             return frozenset()
         if pos == start:
-            # Only the singleton opening declaration can use the contact
-            # at departure, and it remains a first-edge proof.
-            if len(contacts) != 1 or not allow_opening or not rule.opening:
+            # The legacy singleton or the explicit continuous opening
+            # declaration remains a first-edge proof.
+            if not allow_opening or not rule.opening or (len(contacts) != 1 and not rule.whole_corridor):
                 return frozenset()
         else:
             px,pz = x-start[0],z-start[2]
