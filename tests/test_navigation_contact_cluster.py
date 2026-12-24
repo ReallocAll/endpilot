@@ -172,8 +172,9 @@ class RepeatedContactClusterSession(IsolatedAsyncioTestCase):
                     materials[(6,68,3)]=PAIR[ROOT][0]
                 air=plan.compile(p,p.encode(sand_reply(p,plan,depth=1,plants=clean)))
                 self.assertEqual(plan.query.keys, ((0, 4, 0),))
-                original_scope = {pos for pos in plan.query.owners if pos[1] <= plan.start[1] + 3}
+                original_scope = {pos for pos in plan.incumbent_query.owners if pos[1] <= plan.start[1] + 3}
                 self.assertEqual(len(original_scope), 231)
+                self.assertEqual(len(plan.query.opening_fringe),108)
                 self.assertEqual(len(air[1]),47)
                 reply=sand_reply(p,plan,depth=1,plants=materials,
                                  actor=(6,68,3) if fault=="missing" else None,

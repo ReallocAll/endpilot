@@ -10,7 +10,7 @@ from itertools import islice, pairwise
 from math import floor, isfinite
 
 from ._navigation_corridor import LevelCorridorRoute, compile_corridor, corridor_owners
-from ._navigation_frontier import LocalFinish, finish_near_frontier
+from ._navigation_frontier import LocalFinish, finish_near_frontier, _route_owners
 from ._navigation_motion import (DryFrame, NoDryMotion, XYZ, _MAX_PROGRAM_FRAMES, _OPENING_NEUTRALS,
                                  compile_dry_motion, compile_dry_resume, opening_reverse)
 from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, dry_route_candidates
@@ -58,6 +58,32 @@ def _reserve_floor_backing(query: SectionQuery, floors: frozenset[Cell]):
             return query, None
         return extended, extra
     return query, extra
+
+
+def _reserve_near_fringe(query: SectionQuery, start: Cell, goal: NearXZGoal,
+                         floors: frozenset[Cell], *, adjacent_backing: bool) -> SectionQuery:
+    """Reserve complete level columns inside the already declared signed group."""
+    radius = floor(goal.radius)
+    if not radius:
+        return query
+    keys = query.keys
+    x, y, z = start
+    gx, gz = goal.position
+    x0 = max(min(x, gx-radius)-1, min(key[0] for key in keys)*16)
+    x1 = min(max(x, gx+radius)+1, max(key[0] for key in keys)*16+15)
+    z0 = max(min(z, gz-radius)-1, min(key[2] for key in keys)*16)
+    z1 = min(max(z, gz+radius)+1, max(key[2] for key in keys)*16+15)
+    level = frozenset((a, h, c) for a in range(x0, x1+1) for c in range(z0, z1+1)
+                      for h in range(y-1, y+3))
+    extra = level - query.owners
+    # An old axial sand route may ask for a lower signed row. Its maximum
+    # complete descendant scope is 16 owners per original floor column.
+    # Do not let an optional horizontal fringe consume that authorization.
+    reserve = len(floors)*16 if adjacent_backing and (x == gx or z == gz) else 0
+    if (not extra or len(query.owners) + len(extra) + reserve > 4096
+            or any(signed_section(pos) not in keys for pos in extra)):
+        return query
+    return SectionQuery(query.owners | extra, opening_fringe=extra)
 
 
 def _widen_axial_stages(stages: tuple[DryStage, ...], start: Cell, target: Cell,
@@ -247,13 +273,18 @@ class DryActionPlan:
     extended_upper: int | None = None
 
     @property
+    def incumbent_query(self) -> SectionQuery:
+        fringe = self.query.opening_fringe
+        return SectionQuery(self.query.owners - fringe) if fringe else self.query
+
+    @property
     def ordinary_owners(self) -> frozenset[Cell]:
-        return self.query.owners - (self.sand_extra or frozenset())
+        return self.query.owners - self.query.opening_fringe - (self.sand_extra or frozenset())
 
     @property
     def read_stages(self) -> tuple[DryStage, ...]:
         base = self.base_owners
-        if base is None and self.sand_extra:
+        if base is None and (self.sand_extra or self.query.opening_fringe):
             base = self.ordinary_owners
         if self.corridor_query is not None:
             # Register the potential side halo before the first request, but
@@ -335,9 +366,12 @@ class DryActionPlan:
                 if extended_upper is not None:
                     query = SectionQuery(expanded_owners)
             if lower != y or upper != y:
+                sand_extra = query.owners-level
+                query = _reserve_near_fringe(query, start, goal, floors, adjacent_backing=True)
                 return cls(start, target, ready, look, bounds, query, height_bounds=(lower,upper),
-                           base_owners=owners, sand_extra=query.owners-level, near_goal=goal,
+                           base_owners=owners, sand_extra=sand_extra, near_goal=goal,
                            extended_upper=extended_upper)
+            query = _reserve_near_fringe(query, start, goal, floors, adjacent_backing=sand_extra is not None)
             return cls(start, target, ready, look, bounds, query, near_goal=goal, sand_extra=sand_extra)
         height_bounds = None
         if dy:
@@ -406,6 +440,10 @@ class DryActionPlan:
     def single_dependencies(self, route: DryRoute | LevelCorridorRoute) -> frozenset[Cell]:
         if type(route) is LevelCorridorRoute:
             return route.dependencies
+        if self.query.opening_fringe:
+            needed = _route_owners(route)
+            if needed & self.query.opening_fringe:
+                return needed | route.sand_dependencies
         if self.base_owners is None and not self.lower_discovery:
             return route.sand_dependencies
         low = min(cell[1] for cell in route.cells)
@@ -426,12 +464,16 @@ class DryActionPlan:
         """
         if self.stages:
             raise NoDryRoute("staged_route_needs_current_stage")
-        ordinary = self.query if not self.sand_extra else SectionQuery(self.ordinary_owners)
+        original = self.incumbent_query
+        ordinary = original if not self.sand_extra else SectionQuery(self.ordinary_owners)
         base = ordinary if self.base_owners is None else SectionQuery(self.base_owners)
         rows = base.decode(protocol, reply)
         budget = work_budget if work_budget is not None else DryWorkBudget()
         if self.near_goal is not None:
-            if dirty - (self.query.owners - base.owners):
+            fringe = self.query.opening_fringe
+            fringe_dirty = dirty & fringe
+            dirty -= fringe
+            if dirty - (original.owners - base.owners):
                 raise NoDryRoute("geometry_unproven")
             y = self.start[1]
             incumbent = ordinary
@@ -445,7 +487,7 @@ class DryActionPlan:
                                          terminal=None, forward_history=(), budget=budget,
                                          max_frames=max_frames, allow_calibrated_crossing=not incumbent_dirty)
             rise_extra = frozenset(pos for pos in ordinary.owners if pos[1] >= y + 3)
-            backing_scope = self.query.owners - rise_extra
+            backing_scope = original.owners - rise_extra
             sand = backing_scope != base.owners and any(pos[1] == y - 1 and row[0] == _SAND
                                                             for pos, row in rows.items())
             gravel = any(pos[1] == self.start[1] - 1 and row[0] == _GRAVEL
@@ -485,7 +527,7 @@ class DryActionPlan:
                         finish = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
                                                      terminal=None, forward_history=(), budget=budget,
                                                      max_frames=max_frames, shallow_valley=True)
-                if finish is None and budget.remaining and lower < upper and ordinary.keys == self.query.keys:
+                if finish is None and budget.remaining and lower < upper and ordinary.keys == original.keys:
                     # Endpoint height and the ordinary motion band are independent.
                     # All roles must come from the original clean ordinary query.
                     needed = self._height_owners(lower) | self._height_owners(upper)
@@ -538,6 +580,20 @@ class DryActionPlan:
                                                  ordinary_height_band=(y, height), allow_centered_rise=True)
                     if finish is not None:
                         break
+            if (finish is None and fringe and not fringe_dirty and not (dirty & base.owners)
+                    and budget.remaining):
+                # All original choices took priority. Admit only a complete
+                # ordinary level view of the same signed receipt. No new
+                # height band, backing proof, or calibrated crossing.
+                scope = base.owners | fringe
+                view = SectionQuery(scope).decode(protocol, reply)
+                if view.keys() == scope:
+                    candidate = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
+                                                   terminal=None, forward_history=(), budget=budget,
+                                                   max_frames=max_frames)
+                    if (candidate is not None and candidate.dependencies & fringe
+                            and candidate.dependencies <= scope):
+                        finish = candidate
             if finish is None:
                 raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames
@@ -762,7 +818,7 @@ class DryActionPlan:
                 or bool(dx) == bool(dz) or direction == opening_reverse(self.look)):
             return None
         pending = adjacent_sand_need(standing_box(self.start, self.target), rows,
-                                     registered=self.query.owners, charge=charge)
+                                     registered=self.incumbent_query.owners, charge=charge)
         if pending is None:
             return None
         try:
@@ -783,14 +839,16 @@ class DryActionPlan:
                        work_budget: DryWorkBudget
                        ) -> tuple[DryRoute, tuple[DryFrame, ...], Rows]:
         """Re-prove the original same-height goal from two actual receipts."""
-        initial = self.query.decode(protocol, first)
+        original = self.incumbent_query
+        initial = original.decode(protocol, first)
+        dirty -= self.query.opening_fringe
         clean = {pos: row for pos, row in initial.items() if pos not in dirty}
         if self._adjacent_backing(clean, max_frames=max_frames, charge=work_budget.spend) != read:
             raise NoDryRoute("sand_backing_unproved")
         further = read.query.decode(protocol, reply)
-        registered = self.query.owners | read.query.owners
+        registered = original.owners | read.query.owners
         if (not self.query.owners.isdisjoint(read.query.owners)
-                or len(registered) > 4096):
+                or len(self.query.owners | read.query.owners) > 4096):
             raise NoDryRoute("sand_registration_unavailable")
         clean.update({pos: row for pos, row in further.items() if pos not in dirty})
         roles = standing_box(self.start, self.target)

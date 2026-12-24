@@ -30,13 +30,15 @@ class NearDescentScope(TestCase):
                 query,_=_reserve_floor_backing(first,frozenset(pos for pos in flat if pos[1]==feet-1))
                 self.assertEqual(plan.extended_upper,77)
                 upper=plan._height_owners(plan.extended_upper)
-                self.assertEqual(plan.query.owners,query.owners|upper)
+                self.assertEqual(plan.incumbent_query.owners,query.owners|upper)
                 self.assertEqual(plan.read_stages[0].required_owners,flat)
                 self.assertEqual(p.encode(first.packet(p)),p.encode(plan.query.packet(p)))
                 self.assertEqual(plan.height_bounds,expected)
                 self.assertEqual(plan.ordinary_owners,plan._height_owners(expected[0])|upper)
                 self.assertTrue(plan.ordinary_owners.isdisjoint(plan.sand_extra))
-                self.assertEqual(plan.ordinary_owners|plan.sand_extra,plan.query.owners)
+                self.assertEqual(plan.ordinary_owners|plan.sand_extra,plan.incumbent_query.owners)
+                self.assertTrue(plan.query.opening_fringe.isdisjoint(plan.incumbent_query.owners))
+                self.assertEqual(len(plan.query.opening_fringe),84)
                 self.assertLessEqual(len(plan.query.owners),4096)
 
 
@@ -384,7 +386,8 @@ class NearDescentOwnedContracts(IsolatedAsyncioTestCase):
                 edge=4 if fault=="launch" else 3
                 materials={pos:3727763636 if pos[1] <= (68 if pos[0]<=0 else 69 if pos[0]<edge else 70) else AIR
                            for pos in plan.query.owners}
-                self.assertEqual(len(plan.query.owners),512)
+                self.assertEqual(len(plan.incumbent_query.owners),512)
+                self.assertEqual(len(plan.query.opening_fringe),52)
                 self.assertEqual(len(plan._height_owners(71)),192)
                 reply=sand_reply(p,plan,depth=1,plants=materials,
                                  actor=support if fault=="missing" else None,
