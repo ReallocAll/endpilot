@@ -415,7 +415,7 @@ class DryActionPlan:
                 raise NoDryRoute("geometry_unproven")
             finish = finish_near_frontier(rows, self.near_goal, self.start, self.ready, self.look,
                                          terminal=None, forward_history=(), budget=budget,
-                                         max_frames=max_frames)
+                                         max_frames=max_frames, allow_calibrated_crossing=not dirty)
             y = self.start[1]
             rise_extra = frozenset(pos for pos in ordinary.owners if pos[1] == y + 3)
             backing_scope = self.query.owners - rise_extra

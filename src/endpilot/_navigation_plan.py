@@ -76,7 +76,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
                          allow_gravel_halo: bool = False,
                          flat_reverse_only: bool = False,
-                         allow_grass_feet: bool = False, allow_calibrated_opening: bool = False) -> Iterator[DryRoute]:
+                         allow_grass_feet: bool = False, allow_calibrated_opening: bool = False,
+                         allow_calibrated_crossing: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -104,8 +105,10 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     level_feet = (allow_grass_feet and not flat_reverse_only and not height
                   and height_bounds is None and sand_registered is None)
     grass_feet = dry_grass_feet_owners(rows) if level_feet else frozenset()
+    calibrated_level = (allow_calibrated_crossing and not flat_reverse_only and not height
+                        and height_bounds is None and sand_registered is None)
     calibrated_feet = (dry_calibrated_crossing(start, goal, rows, allow_opening=allow_calibrated_opening)
-                       if level_feet and not grass_feet else frozenset())
+                       if (level_feet or calibrated_level) and not grass_feet else frozenset())
     opening_feet = start in calibrated_feet
     onward_feet = calibrated_feet - {start}
     x0, z0, x1, z1 = bounds

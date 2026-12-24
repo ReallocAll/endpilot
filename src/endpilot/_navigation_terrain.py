@@ -95,6 +95,7 @@ class _FeetCrossing:
     direction: tuple[int, int]
     floor: frozenset[int] | None = None
     opening: bool = False
+    members: tuple[tuple[Cell, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +157,17 @@ def _dry_states() -> _DryStates:
         if (state is not None and not state.is_air and state.name == snow_name
                 and state.collision_boxes == ()):
             crossings.append(_FeetCrossing(snow[1], (0, 1), floors, opening=True))
+    # Matched p2225 ordinary +X passes through the intact dry pair on grass.
+    # This local contact proof does not declare either block globally empty.
+    peony = "minecraft:peony"
+    if (_lookup_state_ids(peony, {"upper_block_bit": 0}) == (22534, 1203451821)
+            and _lookup_state_ids(peony, {"upper_block_bit": 1}) == (22535, 148145250)
+            and _GRASS_FLOOR in floors
+            and all((state := vanilla_block_state(runtime, hashed=True)) is not None
+                    and state.name == peony and not state.is_air and state.friction == .6
+                    for runtime in (1203451821, 148145250))):
+        crossings.append(_FeetCrossing(1203451821, (1, 0), frozenset({_GRASS_FLOOR}),
+                                       members=(((0, 1, 0), 148145250),)))
     return _DryStates(air, frozenset((air, short_grass)), frozenset(feet), tuple(crossings))
 
 
@@ -251,6 +263,15 @@ def _crossing_floor(pos: Cell, rule: _FeetCrossing, rows: Rows) -> bool:
                for i in (-1, 0, 1))
 
 
+def _crossing_members(root: Cell, rule: _FeetCrossing, rows: Rows) -> frozenset[Cell]:
+    parts = {root: rule.runtime}
+    parts.update({tuple(a+b for a,b in zip(root, offset, strict=True)): runtime
+                  for offset, runtime in rule.members})
+    if any(rows.get(pos) != (runtime, None) for pos, runtime in parts.items()):
+        return frozenset()
+    return frozenset(parts)
+
+
 def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
                             allow_opening: bool = False) -> frozenset[Cell]:
     """Scope one calibrated crossing or the initial directed departure."""
@@ -262,28 +283,34 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
         return frozenset()
     water = _stock_primary_water()
     contacts = []
+    members = set()
+    member_ids = {runtime for rule in states.crossings for _,runtime in rule.members}
     for pos, row in rows.items():
         primary = _dry_primary(row, states)
         if not water or primary is None or primary in water or primary in states.dry_grass_feet:
             return frozenset()
         if rule := _crossing_rule(primary, states):
             contacts.append((pos, row[1], rule))
+        elif primary in member_ids:
+            members.add(pos)
     if len(contacts) != 1:
         return frozenset()
     pos, secondary, rule = contacts[0]
     x, y, z = pos
     dx, dz = rule.direction
-    if secondary is not None or y != start[1] or not _crossing_floor(pos, rule, rows):
+    cluster = _crossing_members(pos, rule, rows)
+    if (secondary is not None or y != start[1] or not _crossing_floor(pos, rule, rows)
+            or not cluster or cluster - {pos} != members):
         return frozenset()
     if pos == start:
         # Only the first directed sweep may use this opening contact.
         # The later route's destination does not define its departure.
-        return frozenset((pos,)) if allow_opening and rule.opening else frozenset()
+        return cluster if allow_opening and rule.opening else frozenset()
     ex, ez = end[0]-start[0], end[2]-start[2]
     px, pz = x-start[0], z-start[2]
     if ex*dz != ez*dx or px*dz != pz*dx or not 0 < px*dx+pz*dz < ex*dx+ez*dz:
         return frozenset()
-    return frozenset((pos,))
+    return cluster
 
 
 def fit_standing(start: Cell, end: Cell, rows: Rows, *,
@@ -313,25 +340,38 @@ def fit_standing(start: Cell, end: Cell, rows: Rows, *,
     # independent sand policy and the airborne/vertical fitters stay unchanged.
     feet = frozenset(p for p in roles.body & _grass_feet if p[1]==start[1]) if sand_registered is None else frozenset()
     calibrated = set()
+    calibrated_cluster = set()
     if sand_registered is None and _calibrated_feet:
         try:
             states = _dry_states()
         except ValueError:
             return TerrainFit.UNKNOWN
         direction = end[0]-start[0], end[2]-start[2]
-        for p in roles.body & _calibrated_feet:
+        for p in roles.owners & _calibrated_feet:
             rule = _crossing_rule(_dry_primary(rows.get(p), states), states)
-            if (rule is not None and p[1] == start[1] and direction == rule.direction
-                    and _crossing_floor(p, rule, rows)):
-                calibrated.add(p)
+            if (rule is None or p[1] != start[1] or direction != rule.direction
+                    or not _crossing_floor(p, rule, rows)):
+                continue
+            if not rule.members:
+                if p in roles.body:
+                    calibrated.add(p)
+                continue
+            cluster = _crossing_members(p, rule, rows)
+            # Only this directed center-line sweep, including its adjacent
+            # halo, may use a complete observed contact cluster.
+            if (cluster and cluster <= roles.owners & _calibrated_feet
+                    and (p[0]-start[0])*direction[1] == (p[2]-start[2])*direction[0]):
+                calibrated_cluster.update(cluster)
     return fit_roles(roles, rows, _sand_backing=backing, _standing_feet=feet,
-                     _calibrated_feet=frozenset(calibrated))
+                     _calibrated_feet=frozenset(calibrated),
+                     _calibrated_cluster=frozenset(calibrated_cluster))
 
 
 def fit_roles(roles: TerrainRoles, rows: Rows, *,
               dry_body: frozenset[Cell] | None = None, _sand_backing=None,
               _standing_feet: frozenset[Cell] = frozenset(),
               _calibrated_feet: frozenset[Cell] = frozenset(),
+              _calibrated_cluster: frozenset[Cell] = frozenset(),
               _unproven: set[Cell] | None = None) -> TerrainFit:
     """Prove the full owner halo, limiting dry decorations by body role.
 
@@ -377,6 +417,9 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
                      or pos in _calibrated_feet and _crossing_rule(primary, states) is not None
                      and (pos[0],pos[1]-1,pos[2]) in roles.support)
                 and rows[pos][1] is None):
+            continue
+        if (dry_body is None and _sand_backing is None and pos in _calibrated_cluster
+                and pos not in roles.support and rows[pos][1] is None):
             continue
         if (_is_falling_block(state.name)
                 or state.unresolved_overhang and state.dry_collision_boxes is None
