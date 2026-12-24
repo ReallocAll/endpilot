@@ -632,6 +632,56 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.assertEqual(sum(type(packet) is b.PlayerAuthInputPacket for packet in wire.sent), len(frames))
         self.assertIsNone(bot.position_observation)
 
+    async def test_local_near_rise_requires_registered_current_headroom(self):
+        from unittest.mock import patch
+
+        from test_navigation_unit_height import _terrain_reply
+
+        goal = NearXZGoal((6, 8), 0)
+        for fault in (None, "missing", "dirty", "signed_boundary"):
+            with self.subTest(fault=fault):
+                y = 77 if fault == "signed_boundary" else 75
+                opening = (5.5, y + 1.62001037597656, 6.5)
+                bot, wire, plan, _, _ = await self.make_bot(near_goal=goal, opening_ready=opening)
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+                cells = ((5, y, 6), (5, y, 7), (5, y + 1, 8), (6, y + 1, 8))
+                peak = (5, y + 3, 7)
+                floors = {(x, height - 1, z) for x, height, z in cells}
+                response = _terrain_reply(p, plan, floors, actor=peak if fault == "missing" else None)
+                base = plan.read_stages[0].base_query
+                self.assertEqual(p.encode(plan.query.packet(p)), p.encode(base.packet(p)))
+                self.assertNotIn(peak, base.owners)
+                self.assertEqual(peak in plan.ordinary_owners, fault != "signed_boundary")
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if fault == "dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=peak[0], y=peak[1], z=peak[2])))
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertIn(peak, driver._watched_owners)
+
+                wire.on_send = on_send
+                clock = _VirtualInputClock()
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, timeout=5)
+                reads = [packet for packet in wire.sent if type(packet) is b.SubChunkRequestPacket]
+                inputs = [packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
+                self.assertEqual(len(reads), 1)
+                self.assertEqual((result.status, result.stand_position), ("unknown", None))
+                if fault is None:
+                    exact = DryActionPlan.from_opening(opening, (0., 0.), FootGoal(cells[-1]))
+                    _, expected = exact.compile(p, p.encode(response))
+                    self.assertEqual((result.reason, result.frames), ("effect_unobserved", len(expected)))
+                    self.assertEqual([p.encode(packet) for packet in inputs],
+                                     [p.encode(frame.packet(p, tick)) for tick, frame in enumerate(expected, 1)])
+                else:
+                    self.assertEqual((result.reason, result.frames, inputs), ("geometry_unproven", 0, []))
+                await bot.close()
+
     async def test_near_goal_reuses_registered_sand_and_watches_actual_backing(self):
         from dataclasses import replace
         from unittest.mock import patch

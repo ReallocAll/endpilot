@@ -285,8 +285,8 @@ class DryActionPlan:
         if type(goal) is NearXZGoal:
             # The center defines only the original local read rectangle.
             # The area goal remains the endpoint predicate. Keep the original
-            # read scope and flat proof. A complete ordinary descent band may
-            # be declared in that same scope before the request takes effect.
+            # read scope and flat proof. Declare complete ordinary height
+            # bands only within the same signed group and owner budget.
             try:
                 query = SectionQuery(owners)
             except ValueError:
@@ -297,9 +297,8 @@ class DryActionPlan:
                            stages=stages, near_goal=goal)
             floors = frozenset(pos for pos in owners if pos[1] == y - 1)
             query, sand_extra = _reserve_floor_backing(query, floors)
-            # No new owners or signed sections: both the ordinary height
-            # declaration and the original backing declaration are fixed
-            # before reading, never inferred from a received backing row.
+            # Lower bands already fit within the reserved owners. Classify
+            # them before reading, not from the contents of a backing row.
             level = owners
             lower = y
             for height in (y - 1, y - 2):
@@ -307,8 +306,17 @@ class DryActionPlan:
                     break
                 level |= band
                 lower = height
-            if lower != y:
-                return cls(start, target, ready, look, bounds, query, height_bounds=(lower,y),
+            upper = y
+            if y < 317:
+                rise = plane(y + 1)
+                keys = set(query.keys)
+                if (len(query.owners | rise) <= 4096
+                        and all(signed_section(pos) in keys for pos in rise - query.owners)):
+                    query = SectionQuery(query.owners | rise)
+                    level |= rise
+                    upper = y + 1
+            if lower != y or upper != y:
+                return cls(start, target, ready, look, bounds, query, height_bounds=(lower,upper),
                            base_owners=owners, sand_extra=query.owners-level, near_goal=goal)
             return cls(start, target, ready, look, bounds, query, near_goal=goal, sand_extra=sand_extra)
         height_bounds = None
@@ -408,26 +416,30 @@ class DryActionPlan:
             finish = finish_near_frontier(rows, self.near_goal, self.start, self.ready, self.look,
                                          terminal=None, forward_history=(), budget=budget,
                                          max_frames=max_frames)
-            sand = self.query.owners != base.owners and any(pos[1] == self.start[1] - 1 and row[0] == _SAND
+            y = self.start[1]
+            rise_extra = frozenset(pos for pos in ordinary.owners if pos[1] == y + 3)
+            backing_scope = self.query.owners - rise_extra
+            sand = backing_scope != base.owners and any(pos[1] == y - 1 and row[0] == _SAND
                                                             for pos, row in rows.items())
             gravel = any(pos[1] == self.start[1] - 1 and row[0] == _GRAVEL
                          for pos, row in rows.items())
-            if finish is None and not dirty and (sand or gravel):
-                expanded = self.query.decode(protocol, reply)
+            if finish is None and not (dirty & backing_scope) and (sand or gravel):
+                expanded = SectionQuery(backing_scope).decode(protocol, reply)
                 finish = finish_near_frontier(expanded, self.near_goal, self.start, self.ready, self.look,
                                              terminal=None, forward_history=(), budget=budget,
-                                             max_frames=max_frames, sand_registered=self.query.owners,
+                                             max_frames=max_frames, sand_registered=backing_scope,
                                              allow_gravel_halo=gravel)
                 if finish is None and sand and allow_adjacent_backing:
                     read = self._adjacent_backing(expanded, max_frames=max_frames, charge=budget.spend)
                     if read is not None:
                         raise NeedSandBacking(read)
             if finish is None and self.height_bounds is not None:
-                # Try only complete clean ordinary descent bands, not extra
-                # backing rows. The incumbent flat and backing proofs have
-                # already taken priority, under their original scope.
+                # Keep the incumbent descent choices ahead of a higher
+                # finish. Neither fallback may borrow optional backing rows.
                 expanded = ordinary.decode(protocol, reply)
-                for height in range(self.start[1] - 1, self.height_bounds[0] - 1, -1):
+                lower, upper = self.height_bounds
+                heights = (*range(y - 1, lower - 1, -1), *range(y + 1, upper + 1))
+                for height in heights:
                     needed = self._height_owners(height)
                     if not needed <= expanded.keys() or needed & dirty:
                         continue

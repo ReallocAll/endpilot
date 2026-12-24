@@ -398,7 +398,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
         raise NoDryRoute("frontier_drop_unavailable")
     if goal_height is not None:
         if (terminal is not None or resume_drop or sand_registered is not None
-                or goal_height not in (start[1] - 1, start[1] - 2)):
+                or goal_height not in (start[1] - 2, start[1] - 1, start[1] + 1)):
             return None
         heights = (goal_height,)
     elif resume_drop:
@@ -458,7 +458,7 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                          sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
                     allow_gravel_halo: bool = False, goal_height: int | None = None,
                     resume_drop: bool = False) -> LocalFinish | None:
-    """Propose a local finish in a typed region at the original or declared lower height.
+    """Propose a local finish in a typed region at the original or a declared height.
 
     No arrival is observed here. An already in-region start needs no movement
     proposal. A missing or incomplete view cannot be extended by this function.
