@@ -256,15 +256,27 @@ optional `reason`. The frame budget also includes landing waits and
 braking before a replan. Terminal input release can take additional
 frames within `timeout`.
 
-A result with `status="unknown"` and `reason="effect_unobserved"` means
-movement input was submitted, but arrival was not confirmed. Do not treat it
-as `reached` or infer `stand_position` from the planned endpoint.
+In an owned dry navigation, a result with `status="unknown"` and
+`reason="effect_unobserved"` means the complete nominal motion program was
+submitted without a known interruption, but its actual effect was not
+confirmed. The ordinary server need not send a final position report.
+Here `frames` counts definite local input submissions, including neutral
+stopping frames; it is not a count of server-confirmed movement frames.
+Other refusal reasons may follow a partially submitted program, so a
+positive frame count alone does not establish completion.
+
+For a `NearXZGoal`, the nominal program can finish at a column within the
+requested radius rather than at its center. Do not infer arrival or
+`stand_position` from that model endpoint, or treat `effect_unobserved` as
+`reached`. A later ordinary interaction has its own result: a confirmed
+effect proves that interaction, not arrival at the navigation goal.
 
 When present, `plan_failure` describes the final planning refusal, including
-the zero-based stage, phase, cause, and any available role or observed
-blocker position. A refusal with zero moving frames means no movement frames
-were submitted. A failure within the observed window does not establish that
-no route exists elsewhere.
+the zero-based stage, phase, cause, and any available role or relevant cell
+position. A `stance_unproven` position is not necessarily obstructed.
+A planning refusal with zero submitted frames has no submitted movement
+program. A failure within the observed window does not establish that no
+route exists elsewhere.
 
 ## Stop a route
 
