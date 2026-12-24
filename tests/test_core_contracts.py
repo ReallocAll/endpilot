@@ -1,12 +1,16 @@
 """SDK contracts exercised through public Bot calls and a local message peer."""
 
 import asyncio
+import base64
+import json
+import struct
 import unittest
 from unittest.mock import patch
 
 from endpilot import Bot, MiningAborted, MiningTarget
 from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID
-from endpilot.protocol import RawPacket, read_batch, write_batch
+from endpilot.authentication import OfflineIdentity
+from endpilot.protocol import Protocol, RawPacket, read_batch, write_batch
 
 PLAYER = 7
 TARGET = (-2, 100, 3)
@@ -402,6 +406,9 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
     async def start_break(self, wire, position):
         frame = await wire.writing(block_changes)
         self.assertEqual(block_changes(frame), (("START_DESTROY_BLOCK", position),))
+        self.assertEqual(frame.input_mode, wire.protocol.binding.InputMode.MOUSE)
+        self.assertEqual(frame.new_interaction_model, wire.protocol.binding.NewInteractionModel.CROSSHAIR)
+        self.assertIn(wire.protocol.binding.PlayerAuthInputPacket.InputData.PERFORM_BLOCK_ACTIONS, frame.input_data)
 
     async def test_eager_extension_reader_keeps_dimension_dispatch_and_join_gate(self):
         from endpilot.scoreboard import Scoreboard
@@ -491,6 +498,53 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
             except OSError as error:
                 self.assertIs(error, failure)
         self.assertEqual(wire.closes, 1)
+
+    async def test_ordinary_mouse_control_contract(self):
+        def client_modes(request):
+            # Inspect only the synthetic offline login's client-data JSON.
+            auth_len, = struct.unpack_from("<i", request)
+            start = 4 + auth_len
+            client_len, = struct.unpack_from("<i", request, start)
+            client = request[start + 4:start + 4 + client_len].split(b".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(client + b"=" * (-len(client) % 4)))
+            return claims["CurrentInputMode"], claims["DefaultInputMode"]
+
+        for number in (2193, 2225):
+            with self.subTest(protocol=number):
+                identity = OfflineIdentity("ControlContract")
+                modes = client_modes(identity.login_request("127.0.0.1:19132", protocol=number))
+                self.assertEqual(modes, (1, 1))
+                self.assertEqual(modes, (int(Protocol(number).binding.InputMode.MOUSE),) * 2)
+
+        bot, wire = await self.play()
+        b = wire.protocol.binding
+        login = next(p for p in wire.sent if isinstance(p, b.LoginPacket))
+        modes = client_modes(login.connection_request)
+        # The control contract does not change the existing local mining radius.
+        far = (-3, 101, 9)
+        await self.applied(bot, wire, self.block(far, ORE))
+        sent = len(wire.sent)
+        self.assertEqual(bot.mining_face(far).status, "excluded")
+        self.assertEqual(len(wire.sent), sent)
+        await bot.walk_forward(ticks=2)
+        await bot.set_sneaking(True)
+        await bot.set_sneaking(False)
+        await bot.set_sprinting(True)
+        await bot.walk_forward(ticks=2)
+        await bot.set_sprinting(False)
+        await bot.jump()
+        frames = [p for p in wire.sent if isinstance(p, b.PlayerAuthInputPacket)]
+        self.assertTrue(any(p.move.y > 0 for p in frames))
+        for p in frames:
+            self.assertEqual(modes, (int(p.input_mode),) * 2)
+            self.assertEqual(p.play_mode, b.ClientPlayMode.NORMAL)
+            self.assertEqual(p.new_interaction_model, b.NewInteractionModel.CROSSHAIR)
+            self.assertEqual((p.move.x, p.move.y), (p.raw_move_vector.x, p.raw_move_vector.y))
+            self.assertEqual((p.move.x, p.move.y), (p.analog_move_vector.x, p.analog_move_vector.y))
+        flags = {f.name for p in frames for f in p.input_data}
+        self.assertTrue({"START_SNEAKING", "STOP_SNEAKING", "SNEAK_PRESSED_RAW",
+                         "SNEAK_RELEASED_RAW", "SPRINT_DOWN", "START_SPRINTING",
+                         "STOP_SPRINTING", "JUMP_PRESSED_RAW", "JUMP_DOWN"} <= flags)
 
     async def test_local_walk_does_not_replace_server_observation(self):
         bot, wire = await self.play()

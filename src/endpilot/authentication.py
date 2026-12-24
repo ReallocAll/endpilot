@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Self
 from urllib.parse import urlsplit
 
+from bedrock_protocol import InputMode
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -121,7 +122,7 @@ class _ClientIdentity:
             "CapeId": "", "CapeImageHeight": 0, "CapeImageWidth": 0,
             "CapeOnClassicSkin": False, "ClientRandomId": self.random_id,
             "CompatibleWithClientSideChunkGen": False,
-            "CurrentInputMode": 1, "DefaultInputMode": 1,
+            "CurrentInputMode": int(InputMode.MOUSE), "DefaultInputMode": int(InputMode.MOUSE),
             "DeviceId": self.self_signed_id.hex, "DeviceModel": "EndPilot",
             "DeviceOS": 8, "GameVersion": "1.26.66" if protocol == 2225 else "1.26.52",
             "GraphicsMode": 0, "GuiScale": 0, "IsEditorMode": False,
