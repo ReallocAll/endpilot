@@ -19,7 +19,8 @@ from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute,
 from ._navigation_sections import SectionQuery
 from ._navigation_sand import (_SAND, _GRAVEL, UnprovedSand, adjacent_sand_need,
                                prove_sand_backing, reserve_sand_descendants, sand_route_dependencies)
-from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, section_group, signed_section, standing_box
+from ._navigation_terrain import (Cell, Rows, TerrainFit, TerrainRoles, _dry_primary, _dry_states,
+                                  fit_roles, fit_standing, section_group, signed_section, standing_box)
 from .navigation import FootGoal, NearXZGoal, XZGoal
 from .protocol import Protocol, RawPacket
 
@@ -224,6 +225,11 @@ class BackingRead:
     query: SectionQuery
     known: frozenset[Cell]
     frame_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class UpperRead(BackingRead):
+    height: int
 
 
 class NeedSupplementalRead(NoDryRoute):
@@ -793,7 +799,7 @@ class DryActionPlan:
             raise NoDryMotion("input_budget")
         return BackingRead(query, frozenset(band & self.query.owners), bound)
 
-    def _adjacent_upper(self, rows: Rows, *, max_frames: int, charge=None) -> BackingRead | None:
+    def _adjacent_upper(self, rows: Rows, *, max_frames: int, charge=None) -> UpperRead | None:
         # Discover one complete ordinary height band only after the original
         # regional choices failed. An already observed full floor and clear
         # partial stance justify observation, never movement.
@@ -805,6 +811,38 @@ class DryActionPlan:
                 or not self.query.owners <= rows.keys()
                 or fit_standing(self.start, self.start, rows) is not TerrainFit.CLEAR):
             return None
+        # Preserve the incumbent fully observed body choice first.
+        read = self._adjacent_upper_at(rows, height, max_frames=max_frames, charge=charge)
+        if read is not None:
+            return read
+        # A more elevated candidate must be indicated by existing ordinary
+        # support and an explicitly observed air feet cell. A missing head
+        # can justify a new passive view, never a partial movement proof.
+        ordinary = self.ordinary_owners
+        try:
+            states = _dry_states()
+        except ValueError:
+            return None
+        candidates = set()
+        for x,h,z in ordinary:
+            if (not height < h <= 317 or not self.near_goal._contains_column((x,z))
+                    or (x,h+1,z) in self.query.owners or (x,h-1,z) not in ordinary):
+                continue
+            if charge is not None:
+                charge()
+            support = frozenset({(x,h-1,z)})
+            if (_dry_primary(rows.get((x,h,z)), states) == states.air
+                    and fit_roles(TerrainRoles(support,support,frozenset()), rows) is TerrainFit.CLEAR):
+                candidates.add(h)
+        for h in sorted(candidates):
+            read = self._adjacent_upper_at(rows, h, max_frames=max_frames, charge=charge,
+                                           missing_head=True)
+            if read is not None:
+                return read
+        return None
+
+    def _adjacent_upper_at(self, rows: Rows, height: int, *, max_frames: int,
+                           charge=None, missing_head=False) -> UpperRead | None:
         band = self._height_owners(height)
         missing = band - self.query.owners
         oldkeys = set(self.query.keys)
@@ -814,6 +852,9 @@ class DryActionPlan:
                 or section_group(self.query.owners | missing) is None):
             return None
         known = band - missing
+        if missing_head and not known <= self.ordinary_owners:
+            return None
+        missing_keys = frozenset(map(signed_section, missing)) if missing_head else frozenset()
         if charge is not None:
             for _ in known:
                 charge()
@@ -831,26 +872,36 @@ class DryActionPlan:
             if charge is not None:
                 for _ in present:
                     charge()
-            if (not absent or not absent <= missing or not roles.support <= present
-                    or not roles.body <= present
-                    or fit_roles(TerrainRoles(present, roles.support, roles.body), rows) is not TerrainFit.CLEAR):
+            if not absent or not absent <= missing or not roles.support <= present:
+                continue
+            if missing_head:
+                states = _dry_states()
+                # A partially known target must itself justify every new
+                # signed section in the complete ordinary height band.
+                if ((x,height,z) not in present or (x,height+1,z) not in absent
+                        or _dry_primary(rows.get((x,height,z)), states) != states.air
+                        or frozenset(map(signed_section, absent)) != missing_keys):
+                    continue
+            elif not roles.body <= present:
+                continue
+            if fit_roles(TerrainRoles(present, roles.support, roles.body & present), rows) is not TerrainFit.CLEAR:
                 continue
             bound = _OPENING_NEUTRALS + abs(x-self.start[0])+abs(z-self.start[2])
             if bound > max_frames:
                 raise NoDryMotion("input_budget")
-            return BackingRead(SectionQuery(frozenset(missing)), known, bound)
+            return UpperRead(SectionQuery(frozenset(missing)), known, bound, height)
         return None
 
-    def compile_upper(self, protocol: Protocol, first: RawPacket, read: BackingRead,
+    def compile_upper(self, protocol: Protocol, first: RawPacket, read: UpperRead,
                       reply: RawPacket, *, max_frames: int, dirty: frozenset[Cell],
                       work_budget: DryWorkBudget) -> tuple[DryRoute, tuple[DryFrame, ...], Rows]:
         """Reprove the ordinary higher region from two disjoint current receipts."""
         initial = self.query.decode(protocol, first)
-        if dirty or self._adjacent_upper(initial, max_frames=max_frames, charge=work_budget.spend) != read:
+        if (type(read) is not UpperRead or dirty
+                or self._adjacent_upper(initial, max_frames=max_frames, charge=work_budget.spend) != read):
             raise NoDryRoute("upper_height_unproved")
         further = read.query.decode(protocol, reply)
-        assert self.extended_upper is not None
-        height = self.extended_upper + 1
+        height = read.height
         band = self._height_owners(height)
         if not self.query.owners.isdisjoint(read.query.owners) or not band <= initial.keys() | further.keys():
             raise NoDryRoute("upper_height_unproved")
