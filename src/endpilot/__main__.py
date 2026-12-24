@@ -392,6 +392,9 @@ def _account_add_failure_message(error: Exception) -> str:
             xbox._AccountFailureStage.DEPENDENCIES: "Xbox authorization dependencies could not be initialized.",
             xbox._AccountFailureStage.DEVICE: "Xbox account command failed during Microsoft device authorization.",
             xbox._AccountFailureStage.PROFILE: "Xbox account command failed while obtaining or verifying Xbox credentials.",
+            xbox._AccountFailureStage.CLIENT_SETUP: "Xbox account command failed while initializing the credential client.",
+            xbox._AccountFailureStage.EXCHANGE: "Xbox account command failed while obtaining Xbox credentials.",
+            xbox._AccountFailureStage.VERIFY: "Xbox account command failed while verifying Xbox credentials.",
             xbox._AccountFailureStage.CACHE: "Xbox account command failed while preparing or saving the local account cache.",
         }[stage]
     return fallback

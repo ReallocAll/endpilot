@@ -70,6 +70,9 @@ class _AccountFailureStage(Enum):
     DEPENDENCIES = "dependencies"
     DEVICE = "device"
     PROFILE = "profile"
+    CLIENT_SETUP = "client_setup"
+    EXCHANGE = "exchange"
+    VERIFY = "verify"
     CACHE = "cache"
 
 
@@ -526,14 +529,17 @@ def _authorization_dependencies():
 
 
 async def _exchange_credentials(httpx, exchange, verify, access_token, public_key):
-    try:
-        client = httpx.AsyncClient(timeout=_REQUEST_TIMEOUT, follow_redirects=False)
-    except Exception:
-        raise RuntimeError("Xbox credential exchange could not start") from None
+    with _account_failure_stage(_AccountFailureStage.CLIENT_SETUP):
+        try:
+            client = httpx.AsyncClient(timeout=_REQUEST_TIMEOUT, follow_redirects=False)
+        except Exception:
+            raise RuntimeError("Xbox credential exchange could not start") from None
     with _private_library_logs():
         async with client:
-            credentials = await exchange(client, access_token, public_key)
-            verified = await verify(client, credentials, public_key)
+            with _account_failure_stage(_AccountFailureStage.EXCHANGE):
+                credentials = await exchange(client, access_token, public_key)
+            with _account_failure_stage(_AccountFailureStage.VERIFY):
+                verified = await verify(client, credentials, public_key)
             return credentials, verified
 
 
