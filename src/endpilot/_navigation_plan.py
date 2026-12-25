@@ -176,10 +176,15 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 continue
             if used_height and (not composed or not runup):
                 continue
+            # A centered original +Z opening can launch directly from
+            # rest. It is not a runway for subsequent rises.
+            opening_rise = (allow_centered_rise and height == 1 and heading is None
+                            and cell == start and direction == (0, 0, 1)
+                            and excluded_heading == (0, 0, -1))
             if (y < ymax and (ordinary_nonmonotone or (height >= 0 and (height == 0 or y < goal[1])))
-                    and runup and (heading == direction or allow_centered_rise
+                    and (opening_rise or runup and (heading == direction or allow_centered_rise
                         and not used_height and heading is not None
-                        and sum(a*b for a,b in zip(heading,direction,strict=True)) == 0)):
+                        and sum(a*b for a,b in zip(heading,direction,strict=True)) == 0))):
                 upper = x + dx, y + 1, z + dz
                 if clear(fit_rise(cell, upper, rows)):
                     yield direction, (upper,)

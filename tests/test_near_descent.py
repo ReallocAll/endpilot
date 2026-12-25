@@ -322,6 +322,69 @@ class NearDescentOwnedContracts(IsolatedAsyncioTestCase):
                     self.assertNotEqual(result.reason, "effect_unobserved")
                 await bot.close()
 
+    async def test_centered_original_aligned_rise_needs_no_lower_runway(self):
+        from endpilot._navigation_frontier import _route_owners
+        from endpilot._navigation_motion import compile_dry_motion, NoDryMotion
+        from endpilot._navigation_plan import DryRoute
+        goal = NearXZGoal((5,11),1)
+        ready = (5.5,72.62001037597656,5.5)
+        source, support, roof = (5,71,5), (5,71,6), (5,74,6)
+        expected = (source, *tuple((5,72,z) for z in range(6,12)))
+        for fault in ("air", "grass", "wet", "missing", "roof", "dirty", "changed"):
+            with self.subTest(fault=fault):
+                bot,wire,plan,_,_=await stock.OwnedDrySessionContracts.make_bot(
+                    self,near_goal=goal,opening_ready=ready,unit_columns=((0,0),))
+                p,b=bot.protocol,bot.protocol.binding
+                driver=bot._owned_dry_session
+                materials={pos:3727763636 if pos[1] <= (70 if pos[2]<=5 else 71) else AIR
+                           for pos in plan.query.owners}
+                raw_air=p.encode(sand_reply(p,plan,depth=1,plants=materials))
+                route,model=plan.compile(p,raw_air,max_frames=80)
+                self.assertEqual((route.cells,len(model),len(_route_owners(route))),(expected,57,117))
+                self.assertEqual(tuple(f.jump_edge for f in model if f.jump_edge),(1,-1))
+                self.assertFalse(any(f.effort for f in model[:11]))
+                self.assertEqual((model[-1].effort,model[-1].delta),(0.,(0.,0.,0.)))
+                with self.assertRaises(NoDryMotion):
+                    compile_dry_motion(route,ready,(0.,-90.),allow_centered_rise=True)
+                with self.assertRaises(NoDryMotion):
+                    compile_dry_motion(DryRoute((source,(6,72,5),(7,72,5))),ready,(0.,-90.),
+                                       allow_centered_rise=True)
+                if fault != "air":
+                    materials[source]=2827903781  # already supported dry ordinary grass feet
+                if fault=="roof":
+                    materials[roof]=STONE
+                reply=sand_reply(p,plan,depth=1,plants=materials,
+                                 actor=support if fault=="missing" else None,
+                                 wet=support if fault=="wet" else None)
+                changed=asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw: changed.set() if raw.packet_id == b.UpdateBlockPacket.ID else None)
+                def change():
+                    wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=5,y=71,z=6),runtime_id=AIR))
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if fault=="dirty":
+                            change()
+                        wire.emit(reply)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertTrue(_route_owners(route)<=driver._watched_owners)
+                        if fault=="changed" and packet.client_tick==1:
+                            change()
+                            await changed.wait()
+                wire.on_send=on_send
+                clock=_VirtualInputClock()
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,ticks=80,timeout=10)
+                frames=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                count=57 if fault in ("air","grass") else 1 if fault=="changed" else 0
+                self.assertEqual((result.status,result.frames,result.stand_position),("unknown",count,None))
+                self.assertEqual([p.encode(q) for q in frames],[p.encode(f.packet(p,i)) for i,f in enumerate(model[:count],1)])
+                if count:
+                    self.assertEqual(result.reason,"effect_unobserved" if count==57 else "terrain_cell_changed")
+                self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent),1)
+                await bot.close()
+
     async def test_centered_rise_after_perpendicular_flat_approach(self):
         for fault in (None, "missing", "dirty", "wet", "budget"):
             with self.subTest(fault=fault):

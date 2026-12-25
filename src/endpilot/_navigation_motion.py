@@ -447,7 +447,7 @@ def _approach_spans(state: _State, origin: XZ, spans, heading: Heading, *,
 
 def _vertical_frames(route: DryRoute, origin: XZ, eye_offset: float, *, resume_error: float = 0.,
                      allow_centered_rise: bool = False, allow_settled_rise: bool = False,
-                     soft_departure: bool = False):
+                     opening_rise: bool = False, soft_departure: bool = False):
     """Compose proved phases using one state and one nominal input timeline."""
     cells = route.cells
     runouts = dict(route.proved_drop_runouts)
@@ -467,10 +467,12 @@ def _vertical_frames(route: DryRoute, origin: XZ, eye_offset: float, *, resume_e
                 state = yield from _approach_spans(state, origin, DryRoute(cells[start:i]).spans, heading)
                 state = yield from _rise_phase(state, origin, runway, lip, landing, eye_offset,
                                                allow_settled_rise=allow_settled_rise)
-            elif (allow_centered_rise and not resume_error and start == 0 and i > 0
-                    and cells[i - 1][1] == lip[1]
-                    and sum(a*b for a,b in zip(incoming,heading,strict=True)) == 0):
-                state = yield from _approach_spans(state, origin, DryRoute(cells[:i+1]).spans, heading)
+            elif (allow_centered_rise and not resume_error and start == 0
+                    and (i == 0 and opening_rise or i > 0
+                         and cells[i - 1][1] == lip[1]
+                         and sum(a*b for a,b in zip(incoming,heading,strict=True)) == 0)):
+                if i > 0:
+                    state = yield from _approach_spans(state, origin, DryRoute(cells[:i+1]).spans, heading)
                 lane = _lane(lip, lip)
                 for _ in range(12):
                     if state.carry == (0., 0.):
@@ -597,9 +599,16 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float,float], *,
             or any(b[1]-a[1] not in (0, 1) for a,b in zip(route.cells,route.cells[1:]))):
         raise NoDryMotion("settled rise needs ordinary ascending phases")
     if vertical:
+        # Match the calibrated stationary +Z launch, not a resumed or
+        # arbitrary-direction first edge.
+        opening_rise = (allow_centered_rise and look == (0., 0.)
+                        and route.cells[-1][1] == route.cells[0][1] + 1
+                        and route.cells[1][1] == route.cells[0][1] + 1
+                        and _heading(*route.cells[:2]) == (0, 1))
         frames = _bounded_motion(_vertical_frames(route, origin, ready[1] - route.cells[0][1],
                                                       allow_centered_rise=allow_centered_rise,
-                                                      allow_settled_rise=allow_settled_rise),
+                                                      allow_settled_rise=allow_settled_rise,
+                                                      opening_rise=opening_rise),
                                  ready, look, max_frames)
         if _forward_reentry_spans(frames[_OPENING_NEUTRALS:]):
             raise NoDryMotion("forward_reentry_unproved")
