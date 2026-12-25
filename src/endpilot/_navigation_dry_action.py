@@ -741,6 +741,22 @@ class DryActionPlan:
                                                  max_frames=max_frames, _same_height=True,
                                                  sand_registered=original.owners, goal_height=y + 1,
                                                  allow_centered_rise=True)
+                if (finish is None and allow_flat_reverse and not dirty and not fringe_dirty
+                        and budget.remaining and self.near_goal.radius == 0 and self.look == (0.,0.)
+                        and self.target == (self.start[0],y,self.start[2]-1)
+                        and self.height_bounds is not None and self.height_bounds[1] > y):
+                    # Same original centered rise and normal neutral turn,
+                    # only for the complete adjacent ordinary upper stance.
+                    needed = self._height_owners(y + 1)
+                    if needed <= incumbent.owners:
+                        view = incumbent.decode(protocol,reply)
+                        target = self.target[0],y+1,self.target[2]
+                        if needed <= view.keys():
+                            finish = finish_frontier({pos:view[pos] for pos in needed},target[::2],
+                                                     self.start,self.ready,self.look,terminal=None,
+                                                     forward_history=(),budget=budget,max_frames=max_frames,
+                                                     _same_height=True,goal_height=y+1,
+                                                     allow_centered_rise=True,reverse_rise_only=True)
                 if finish is None:
                     raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames

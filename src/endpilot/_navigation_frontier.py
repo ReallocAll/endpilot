@@ -595,7 +595,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     allow_soft_departure: bool = False,
                     turn_opening_rise: bool = False, direct_drop: bool = False,
                     flat_reverse_only: bool = False, allow_departure_cluster: bool = False,
-                    reverse_drop_only: bool = False) -> LocalFinish | None:
+                    reverse_drop_only: bool = False, reverse_rise_only: bool = False) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     backed_rise = (allow_centered_rise and not turn_opening_rise and not allow_gravel_halo
                    and look == (0., 0.) and goal_height == start[1] + 1
@@ -603,6 +603,14 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
     if (not rows or goal_xz == start[::2]
             or sand_registered is not None and (not _same_height or resume_drop
                 or terminal is not None and type(sand_registered) is not RegisteredHalo)):
+        return None
+    if reverse_rise_only and (terminal is not None or not _same_height or forward_history
+            or not allow_centered_rise or goal_height != start[1] + 1
+            or goal_xz != (start[0],start[2]-1) or look != (0.,0.) or resume_drop
+            or sand_registered is not None or allow_gravel_halo or shallow_valley or ordinary_height_band is not None
+            or allow_calibrated_crossing or settled_candidates is not None or resume_double_drop
+            or allow_soft_departure or turn_opening_rise or direct_drop or flat_reverse_only
+            or allow_departure_cluster or reverse_drop_only):
         return None
     if reverse_drop_only and (terminal is not None or not _same_height or forward_history
             or goal_height != start[1] - 1 or look != (0., 0.) or resume_drop
@@ -694,7 +702,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                                                sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo,
                                                flat_reverse_only=flat_reverse_only,
                                                allow_departure_cluster=allow_departure_cluster,
-                                               reverse_drop_only=reverse_drop_only)
+                                               reverse_drop_only=reverse_drop_only, reverse_rise_only=reverse_rise_only)
             for route in islice(candidates, min(2, 3 - attempts)):
                 attempts += 1
                 if shallow_valley and tuple(b[1] - a[1] for a, b in zip(route.cells, route.cells[1:])
@@ -713,7 +721,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     frames = (compile_dry_motion(route, ready, look, max_frames=max_frames,
                                                  allow_centered_rise=allow_centered_rise,
                                                  turn_opening_rise=turn_opening_rise, direct_drop=direct_drop,
-                                                 allow_flat_reverse=flat_reverse_only, reverse_drop_only=reverse_drop_only)
+                                                 allow_flat_reverse=flat_reverse_only, reverse_drop_only=reverse_drop_only,
+                                                 reverse_rise_only=reverse_rise_only)
                               if terminal is None else compile_dry_resume(
                                   route, terminal, max_frames=max_frames,
                                   forward_history=forward_history,

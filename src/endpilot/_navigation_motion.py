@@ -529,7 +529,7 @@ def opening_reverse(look: tuple[float, float]) -> Cell:
 
 
 def _check_opening(route, ready, look, max_frames, *, allow_flat_reverse=False, direct_drop=False,
-                   reverse_drop_only=False):
+                   reverse_drop_only=False, reverse_rise_only=False):
     if len(route.cells)<2 or type(max_frames) is not int or not _OPENING_NEUTRALS<max_frames<=_MAX_PROGRAM_FRAMES:
         raise NoDryMotion("no movement or frame budget")
     x,y,z=route.cells[0]
@@ -538,6 +538,10 @@ def _check_opening(route, ready, look, max_frames, *, allow_flat_reverse=False, 
     if (not all(map(isfinite,ready)) or ready[::2]!=origin or abs(ready[1]-1.62-y)>2**-14):
         raise NoDryMotion("not a dry centered original opening")
     changes = [b[1] - a[1] for a, b in zip(route.cells, route.cells[1:])]
+    if reverse_rise_only and (look != (0., 0.) or allow_flat_reverse or direct_drop
+            or reverse_drop_only or route.sand_dependencies
+            or route.cells != ((x,y,z),(x,y+1,z-1))):
+        raise NoDryMotion("reverse rise needs one ordinary centered adjacent step")
     if reverse_drop_only and (look != (0., 0.) or allow_flat_reverse or direct_drop
             or route.sand_dependencies or tuple(dy for dy in changes if dy) != (-1,)
             or changes[0] != 0
@@ -554,7 +558,7 @@ def _check_opening(route, ready, look, max_frames, *, allow_flat_reverse=False, 
     if drops != [i for i, _ in route.proved_drop_runouts]:
         raise NoDryMotion("drop runout is unproved")
     if (_heading(*route.cells[:2]) == reverse[::2]
-            and not reverse_drop_only and (not allow_flat_reverse or any(changes))):
+            and not (reverse_drop_only or reverse_rise_only) and (not allow_flat_reverse or any(changes))):
         raise NoDryMotion("opening turn outside the supported range")
     return origin
 
@@ -595,12 +599,14 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float,float], *,
                        max_frames: int=160, allow_flat_reverse: bool=False,
                        allow_centered_rise: bool=False, allow_settled_rise: bool=False,
                        turn_opening_rise: bool=False, direct_drop: bool=False,
-                       reverse_drop_only: bool=False) -> tuple[DryFrame,...]:
+                       reverse_drop_only: bool=False, reverse_rise_only: bool=False) -> tuple[DryFrame,...]:
     """Compile a bounded original opening; it does not observe standing or arrival."""
+    if reverse_rise_only and (not allow_centered_rise or allow_settled_rise or turn_opening_rise):
+        raise NoDryMotion("reverse rise needs ordinary centered motion")
     if reverse_drop_only and (allow_centered_rise or allow_settled_rise or turn_opening_rise):
         raise NoDryMotion("reverse descent needs ordinary motion")
     origin=_check_opening(route,ready,look,max_frames,allow_flat_reverse=allow_flat_reverse,
-                          direct_drop=direct_drop, reverse_drop_only=reverse_drop_only)
+                          direct_drop=direct_drop, reverse_drop_only=reverse_drop_only, reverse_rise_only=reverse_rise_only)
 
     def build(soft):
         return _bounded_motion(_flat_frames(route,origin,soft=soft),ready,look,max_frames)
@@ -615,14 +621,14 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float,float], *,
         raise NoDryMotion("settled rise needs ordinary ascending phases")
     if vertical:
         # Match the calibrated stationary +Z launch, or its specifically
-        # proved original right-angle turn. Neither admits a reverse launch.
+        # proved original right-angle or adjacent reverse neutral turn.
         heading = _heading(*route.cells[:2])
         forward = tuple(-v for v in opening_reverse(look)[::2])
         opening_rise = (allow_centered_rise and look == (0., 0.)
                         and route.cells[-1][1] == route.cells[0][1] + 1
                         and route.cells[1][1] == route.cells[0][1] + 1
-                        and (heading == forward or turn_opening_rise
-                             and sum(a*b for a,b in zip(heading,forward,strict=True)) == 0))
+                        and (heading == forward or reverse_rise_only and heading == opening_reverse(look)[::2]
+                             or turn_opening_rise and sum(a*b for a,b in zip(heading,forward,strict=True)) == 0))
         frames = _bounded_motion(_vertical_frames(route, origin, ready[1] - route.cells[0][1],
                                                       allow_centered_rise=allow_centered_rise,
                                                       allow_settled_rise=allow_settled_rise,

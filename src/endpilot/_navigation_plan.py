@@ -92,7 +92,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          allow_centered_rise: bool = False,
                          turn_opening_rise: bool = False, direct_drop: bool = False,
                          allow_departure_cluster: bool = False,
-                         reverse_drop_only: bool = False,
+                         reverse_drop_only: bool = False, reverse_rise_only: bool = False,
                          _observation: AdjacentSandObservation | None = None) -> Iterator[DryRoute | PendingSandRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
@@ -110,8 +110,15 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             or sand_registered is not None or allow_gravel_halo or ordinary_nonmonotone
             or ordinary_multi_rise or flat_reverse_only or allow_grass_feet or allow_calibrated_opening
             or allow_composed_opening or allow_calibrated_crossing or allow_centered_rise
-            or turn_opening_rise or direct_drop or allow_departure_cluster or reverse_drop_only):
+            or turn_opening_rise or direct_drop or allow_departure_cluster or reverse_drop_only or reverse_rise_only):
         raise NoDryRoute("sand_observation_scope_unavailable")
+    if reverse_rise_only and (not allow_centered_rise or goal != (start[0],start[1]+1,start[2]-1)
+            or height_bounds != (start[1],goal[1]) or excluded_heading != (0,0,-1)
+            or sand_registered is not None or allow_gravel_halo or ordinary_nonmonotone
+            or ordinary_multi_rise or flat_reverse_only or reverse_drop_only or turn_opening_rise
+            or allow_grass_feet or allow_calibrated_opening or allow_composed_opening
+            or allow_calibrated_crossing or direct_drop or allow_departure_cluster):
+        raise NoDryRoute("reverse_rise_scope_unavailable")
     if reverse_drop_only and (height != -1 or height_bounds != (goal[1], start[1])
             or excluded_heading != (0, 0, -1) or goal[0] != start[0] or goal[2] >= start[2]
             or ordinary_nonmonotone or ordinary_multi_rise or sand_registered is not None
@@ -211,9 +218,11 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             reverse = direction == excluded_heading
             if reverse_drop_only and not reverse:
                 continue
+            if reverse_rise_only and (heading is not None or not reverse):
+                continue
             if direct_drop and (dx * (goal[0] - start[0]) + dz * (goal[2] - start[2]) <= 0):
                 continue
-            if (heading is None and reverse != (flat_reverse_only or reverse_drop_only)
+            if (heading is None and reverse != (flat_reverse_only or reverse_drop_only or reverse_rise_only)
                     or used_height and heading == (-dx, 0, -dz)):
                 continue
             first_turn = turn_opening_rise and heading is None
@@ -246,7 +255,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             # A centered original +Z opening can launch directly from
             # rest. It is not a runway for subsequent rises.
             opening_rise = (allow_centered_rise and height == 1 and heading is None
-                            and cell == start and (direction == (0, 0, 1) or first_turn)
+                            and cell == start and (direction == (0, 0, 1) or first_turn or reverse_rise_only)
                             and excluded_heading == (0, 0, -1))
             if (y < ymax and (ordinary_nonmonotone or (height >= 0 and (height == 0 or y < goal[1])))
                     and (opening_rise or runup and (heading == direction or allow_centered_rise
