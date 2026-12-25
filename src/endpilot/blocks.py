@@ -1571,7 +1571,8 @@ class Blocks:
         state = self._vanilla_state(observation.runtime_id)
         if state is None:
             return None
-        if self._protocol == 2225 and state.name == "minecraft:acacia_door":
+        if ((self._protocol == 2225 and state.name == "minecraft:acacia_door")
+                or (self._protocol == 2259 and state.name in _WOOD_DOOR_OUTLINE_NAMES)):
             if layer != 0 or self._custom_blocks:
                 return None
             box = self._paired_wood_door_box(position, state.name, observation.runtime_id, require_dry=True)
@@ -1654,12 +1655,17 @@ class Blocks:
         self, position: tuple[int, int, int], *, include_plant_outlines: bool = True,
     ) -> OutlineObservation:
         outline = self._outline_at(position)
-        if outline[0] is not None or self._custom_blocks or self._protocol==2259:
+        if outline[0] is not None or self._custom_blocks:
             return outline
         block = self.observed_block(position)
         state = None if block is None else self._vanilla_state(block.runtime_id)
         if state is None:
             return outline
+        if self._protocol == 2259:
+            if state.name not in _WOOD_DOOR_OUTLINE_NAMES:
+                return outline
+            box = self._paired_wood_door_box(position, state.name, block.runtime_id, require_dry=True)
+            return outline if box is None else (box, False)
         if include_plant_outlines and state.name in ("minecraft:bamboo", "minecraft:dandelion", "minecraft:poppy"):
             properties = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
             extra = self.observed_block(position, layer=1)
@@ -1674,6 +1680,8 @@ class Blocks:
         self, position: tuple[int, int, int], name: str, runtime_id: int,
     ) -> tuple[tuple[int, int, int], Mapping[str, int | str], Mapping[str, int | str]] | None:
         half = _vanilla_state_properties(name, runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
+        if not half:
+            return None
         x, y, z = position
         other_position = (x, y - 1 if half["upper_block_bit"] else y + 1, z)
         other = self.observed_block_state(other_position)
@@ -1681,6 +1689,12 @@ class Blocks:
             return None
         lower, upper = (other.properties, half) if half["upper_block_bit"] else (half, other.properties)
         if lower["upper_block_bit"] or not upper["upper_block_bit"]:
+            return None
+        # Protocol 2259 reports the open bit on both halves. An inconsistent
+        # observation, including a partially received change, proves no panel.
+        if self._protocol == 2259 and (
+                name not in _WOOD_DOOR_OUTLINE_NAMES or lower["open_bit"] != upper["open_bit"]
+                or lower["minecraft:cardinal_direction"] != upper["minecraft:cardinal_direction"]):
             return None
         # Stock 2225 oak selection uses the lower facing even when the upper facing differs.
         if (name != "minecraft:wooden_door"
@@ -1695,6 +1709,12 @@ class Blocks:
         if pair is None:
             return None
         other_position, lower, upper = pair
+        if self._protocol == 2259:
+            # The ordinary open wooden panel is the only new paired shape.
+            # Closed doors and unavailable auxiliary layers remain unproved.
+            if not lower["open_bit"]:
+                return None
+            require_dry = True
         facing = lower["minecraft:cardinal_direction"]
         if require_dry or upper["minecraft:cardinal_direction"] != facing:
             for cell in (position, other_position):
@@ -2253,8 +2273,7 @@ class Blocks:
         return state is not None and state.name.endswith("_door")
 
     def _open_door_panel(self, cell: tuple[int, int, int]) -> tuple[int, bool] | Literal[False] | None:
-        if self._protocol==2259:
-            # Do not apply the older native paired-panel collision calibration.
+        if self._protocol == 2259 and not self._can_read_block_state():
             return None
         x, y, z = cell
         parts = []
@@ -2268,13 +2287,18 @@ class Blocks:
             state = None if block is None else self._vanilla_state(block.runtime_id)
             if state is None:
                 return None
-            if not state.name.endswith("_door") or (height and state.name != lower_name):
+            if (not state.name.endswith("_door") or (height and state.name != lower_name)
+                    or (self._protocol == 2259 and state.name not in _WOOD_DOOR_OUTLINE_NAMES)):
                 return False
             if height == 0:
                 lower_name = state.name
             props = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
             if props["upper_block_bit"] != height or (height == 0 and not props["open_bit"]):
                 return False
+            if (self._protocol == 2259 and height
+                    and (props["open_bit"] != parts[0]["open_bit"]
+                         or props["minecraft:cardinal_direction"] != parts[0]["minecraft:cardinal_direction"])):
+                return None
             if extra is None:
                 return None
             parts.append(props)
@@ -2493,7 +2517,11 @@ class Blocks:
                 if boxes is None and state.unit_cube and not state.unresolved_overhang:
                     boxes = (_UNIT_BOX,)
                 # A verified dry collision can resolve body clearance independently of the selection outline.
-                if boxes is None or (state.unresolved_overhang and state.dry_collision_boxes is None):
+                verified_door_panel = (
+                    self._protocol == 2259 and state.name in _WOOD_DOOR_OUTLINE_NAMES and boxes is not None
+                )
+                if boxes is None or (state.unresolved_overhang and state.dry_collision_boxes is None
+                                     and not verified_door_panel):
                     unknown = True
                     continue
                 for x0, y0, z0, x1, y1, z1 in boxes:
