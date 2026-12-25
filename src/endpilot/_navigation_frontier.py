@@ -120,7 +120,7 @@ def _cold_scope(stance, direction, required, rows, oldkeys, registered, allows, 
                           if signed_section((x,yy,z)) in keys)
     if len(registered|expanded)<=4096:
         query=SectionQuery(expanded)
-    if turn is not None:
+    if turn is not None and len({key[1] for key in oldkeys | set(query.keys)}) == 1:
         goal, opening_height = turn
         band = _turn_band(stance,direction,goal,opening_height)
         old_band = frozenset(p for p in band if signed_section(p) in oldkeys)
@@ -554,7 +554,9 @@ def initial_frontier(ready, look, goal_xz: tuple[int, int] | NearXZGoal) -> Init
                     query = SectionQuery(query.owners | extra, query.opening_fringe)
                     break
             turn_owners = frozenset()
-            if region is not None:
+            # Vertical section crossings retain the original three-cut
+            # reserve; this elbow budget applies only to horizontal groups.
+            if region is not None and len({key[1] for key in keys}) == 1:
                 direction = tuple(step if i == axis else 0 for i in range(3))
                 band = _turn_band(far,direction,region,start[1])
                 old = frozenset(p for p in band if signed_section(p)[axis] in {k[axis] for k in keys})
