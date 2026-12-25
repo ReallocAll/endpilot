@@ -20,6 +20,54 @@ AIR=3690217760
 
 
 class DynamicNearDropContracts(IsolatedAsyncioTestCase):
+    def test_single_drop_after_turn_can_soften_a_guarded_departure(self):
+        from struct import pack, unpack
+        from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_resume
+        from endpilot._navigation_plan import DryRoute
+        from endpilot.protocol import Protocol
+
+        protocol = Protocol(2225)
+        history = (1., 0., 0., 0., 0., 0., 0., 0.)
+        route = ((0, 72, 0), (0, 72, 1), (0, 72, 2),
+                 *((x, 72, 2) for x in range(1, 6)),
+                 *((x, 71, 2) for x in range(6, 11)))
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                def cell(n):
+                    return n if sign == 1 else -n - 1
+
+                turn = DryRoute(tuple((cell(x), y, cell(z)) for x, y, z in route), ((7, 2),))
+                x, z = unpack("<2f", pack("<2f", sign * .46, sign * .54))
+                look = (0., -90. if sign == 1 else 90.)
+                neutral = DryFrame(look, (x, 73.62, z), (0., 0., 0.), 0.)
+                with self.assertRaisesRegex(NoDryMotion, "continuation departure timing is unproved"):
+                    compile_dry_resume(turn, neutral, max_frames=154, forward_history=history)
+                frames = compile_dry_resume(turn, neutral, max_frames=154, forward_history=history,
+                                            allow_soft_departure=True)
+                wire = [protocol.decode(protocol.encode(frame.packet(protocol, i)))
+                        for i, frame in enumerate(frames, 1)]
+                departure = next(i for i, packet in enumerate(wire) if packet.pos_delta.y < 0.)
+                before, after = wire[departure - 1:departure + 1]
+                self.assertEqual((before.move.y, after.move.y), (.5, .5))
+                # The entire encoded .04 envelope agrees on the departure.
+                self.assertLessEqual(sign * before.pos.x + .04, 6.3)
+                self.assertGreater(sign * after.pos.x - .04, 6.3)
+                self.assertEqual(len(frames), 75)
+                self.assertAlmostEqual(wire[-1].pos.y, 72.62, places=4)
+                self.assertEqual((int(wire[-1].pos.x // 1), int(wire[-1].pos.z // 1)),
+                                 turn.cells[-1][::2])
+                self.assertEqual((wire[-1].move.y, wire[-1].pos_delta.x,
+                                  wire[-1].pos_delta.y, wire[-1].pos_delta.z), (0., 0., 0., 0.))
+                # Another valid nominal source still cannot prove a departure
+                # with the one available alternate input profile.
+                uncertain = DryFrame(look, (sign * .5, 73.62, sign * .5), (0., 0., 0.), 0.)
+                with self.assertRaisesRegex(NoDryMotion, "continuation departure timing is unproved"):
+                    compile_dry_resume(turn, uncertain, max_frames=154, forward_history=history,
+                                       allow_soft_departure=True)
+                with self.assertRaisesRegex(NoDryMotion, "continuation departure timing is unproved"):
+                    compile_dry_resume(turn, neutral, max_frames=74, forward_history=history,
+                                       allow_soft_departure=True)
+
     async def run_fixture(self, center, *, near=True, fault=None):
         area=NearXZGoal((5,center),2) if near else None
         bot,wire,_,_,goal=await stock.OwnedDrySessionContracts.make_bot(

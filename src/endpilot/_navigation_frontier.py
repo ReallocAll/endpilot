@@ -591,7 +591,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     ordinary_height_band: tuple[int, int] | None = None,
                     allow_calibrated_crossing: bool = False,
                     allow_centered_rise: bool = False, settled_candidates: list[DryRoute] | None = None,
-                    resume_double_drop: bool = False) -> LocalFinish | None:
+                    resume_double_drop: bool = False,
+                    allow_soft_departure: bool = False) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if (not rows or goal_xz == start[::2]
             or sand_registered is not None and (not _same_height or resume_drop
@@ -681,7 +682,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                               if terminal is None else compile_dry_resume(
                                   route, terminal, max_frames=max_frames,
                                   forward_history=forward_history,
-                                  allow_double_drop=resume_double_drop))
+                                  allow_double_drop=resume_double_drop,
+                                  allow_soft_departure=allow_soft_departure))
                 except NoDryMotion as error:
                     refusal = refusal or error
                     if (settled_candidates is not None and not settled_candidates and multi_rise
@@ -709,7 +711,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                     ordinary_height_band: tuple[int, int] | None = None,
                     allow_calibrated_crossing: bool = False,
                     allow_centered_rise: bool = False, allow_settled_rise: bool = False,
-                    resume_double_drop: bool = False) -> LocalFinish | None:
+                    resume_double_drop: bool = False,
+                    allow_soft_departure: bool = False) -> LocalFinish | None:
     """Propose a local finish in a typed region at the original or a declared height.
 
     No arrival is observed here. An already in-region start needs no movement
@@ -740,7 +743,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                                      shallow_valley=shallow_valley, ordinary_height_band=ordinary_height_band,
                                      allow_calibrated_crossing=allow_calibrated_crossing,
                                      allow_centered_rise=allow_centered_rise, settled_candidates=settled,
-                                     resume_double_drop=resume_double_drop)
+                                     resume_double_drop=resume_double_drop,
+                                     allow_soft_departure=allow_soft_departure)
         except NoDryMotion as error:
             refusal = refusal or error
             continue

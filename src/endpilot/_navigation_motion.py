@@ -39,6 +39,11 @@ class NoDryMotion(ValueError):
     """The bounded nominal model cannot emit a complete motion program."""
 
 
+class _UnprovedDeparture(NoDryMotion):
+    def __init__(self):
+        super().__init__("continuation departure timing is unproved")
+
+
 @dataclass(frozen=True, slots=True)
 class DryFrame:
     look: tuple[float, float]
@@ -200,10 +205,11 @@ def _fall_velocity(vertical: float) -> float:
 
 
 def _drop_phase(state: _State, origin: XZ, runway: Cell, lip: Cell, target: Cell, heading: Heading, *,
-                resume_error: float = 0., eye_offset: float = 1.62):
+                resume_error: float = 0., eye_offset: float = 1.62, soft_departure: bool = False):
     """One proved dry descent; coast without inventing a new lower origin."""
     y, dy = lip[1], 0.
     lane = _lane(runway, target)
+    soft = False
     while True:
         if dy:
             effort = 0.
@@ -212,9 +218,11 @@ def _drop_phase(state: _State, origin: XZ, runway: Cell, lip: Cell, target: Cell
             y = max(target[1], y + dy)
             dy = 0. if y == target[1] else _fall_velocity(dy)
         else:
-            previous = state.center(origin)
-            effort = _effort(state, origin, target, heading)
-            state = _ground_step(state, heading, effort, origin, lane)
+            before_step = state
+            previous = before_step.center(origin)
+            choices = _SOFT_EFFORTS if soft and y == lip[1] else _FULL_EFFORTS
+            effort = _effort(before_step, origin, target, heading, choices=choices)
+            state = _ground_step(before_step, heading, effort, origin, lane)
             center = state.center(origin)
             lip_edge = -.5 - _BODY_HALF_WIDTH
             if y == lip[1] and resume_error:
@@ -223,11 +231,20 @@ def _drop_phase(state: _State, origin: XZ, runway: Cell, lip: Cell, target: Cell
                 # The entire horizontal uncertainty must agree on the
                 # same departure tick, not just the nominal packed pose.
                 if min(before) < lip_edge + resume_error:
-                    raise NoDryMotion("continuation departure timing is unproved")
+                    raise _UnprovedDeparture()
                 if max(after) < lip_edge - resume_error:
                     dy = _fall_velocity(0.)
                 elif min(after) < lip_edge + resume_error:
-                    raise NoDryMotion("continuation departure timing is unproved")
+                    if not soft_departure or soft or effort <= .5:
+                        raise _UnprovedDeparture()
+                    # Ease off once while still entirely on the upper
+                    # support, then keep soft input until leaving it.
+                    state = _ground_step(before_step, heading, .5, origin, lane)
+                    center = state.center(origin)
+                    if any(_remaining(p, lip, heading) < lip_edge + resume_error
+                           for p in (center, _wire_center(center))):
+                        raise _UnprovedDeparture()
+                    effort, soft = .5, True
             elif y == lip[1] and _remaining(center, lip, heading) < lip_edge:
                 if _remaining(_wire_center(center), lip, heading) >= lip_edge:
                     raise NoDryMotion("descent departure is not proved at the encoded center")
@@ -429,7 +446,8 @@ def _approach_spans(state: _State, origin: XZ, spans, heading: Heading, *,
 
 
 def _vertical_frames(route: DryRoute, origin: XZ, eye_offset: float, *, resume_error: float = 0.,
-                     allow_centered_rise: bool = False, allow_settled_rise: bool = False):
+                     allow_centered_rise: bool = False, allow_settled_rise: bool = False,
+                     soft_departure: bool = False):
     """Compose proved phases using one state and one nominal input timeline."""
     cells = route.cells
     runouts = dict(route.proved_drop_runouts)
@@ -486,7 +504,8 @@ def _vertical_frames(route: DryRoute, origin: XZ, eye_offset: float, *, resume_e
                 runway, upper = upper[-1][0], upper[:-1]
             state = yield from _approach_spans(state, origin, upper, heading, eye_offset=ground_eye)
             state = yield from _drop_phase(state, origin, runway, lip, cells[stop], heading,
-                                           resume_error=resume_error, eye_offset=ground_eye)
+                                           resume_error=resume_error, eye_offset=ground_eye,
+                                           soft_departure=soft_departure)
             start = stop
         if start < len(cells) - 1:
             if _heading(cells[start], cells[start + 1]) == (-heading[0], -heading[1]):
@@ -611,7 +630,8 @@ def _packed_y(value: float) -> float:
 
 def _compile_drop_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int,
                          forward_history: tuple[float, ...],
-                         allow_double_drop: bool = False) -> tuple[DryFrame, ...]:
+                         allow_double_drop: bool = False,
+                         allow_soft_departure: bool = False) -> tuple[DryFrame, ...]:
     """Ordinary drops from a conditionally bounded previous neutral.
 
     The caller owns definite-write identity, posture, terrain and correction
@@ -660,34 +680,49 @@ def _compile_drop_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int
         if upper_wire - lower_wire != 1.:
             raise NoDryMotion("continuation packed height changes the support plane")
         planes = ((upper_eye, upper_wire), (lower_eye, lower_wire))
-    phase = 0
-    frames = []
-    for frame in _vertical_frames(route, origin, eye_offset, resume_error=error):
-        if len(frames) == max_frames:
-            raise NoDryMotion("input_budget")
-        yy = frame.position[1]
-        wire_y = _packed_y(yy)
-        top_eye, top_wire = planes[phase]
-        next_eye, next_wire = planes[phase + 1]
-        if not ((yy == top_eye and wire_y == top_wire)
-                or (yy == next_eye and wire_y == next_wire)
-                or (next_eye < yy < top_eye and next_wire < wire_y < top_wire)):
-            raise NoDryMotion("continuation packed height changes descent phase")
-        if yy == next_eye and phase + 2 < len(planes):
-            phase += 1
-        frames.append(frame)
-    if (not frames or frames[-1].position[1] != lower_eye
-            or frames[-1].effort or frames[-1].delta != (0., 0., 0.)
-            or not _resume_goal(frames[-1].position[::2], end, error)):
-        raise NoDryMotion("continuation terminal envelope exceeds the goal")
-    if _forward_reentry_spans(frames, forward_history):
-        raise NoDryMotion("forward_reentry_unproved")
-    return tuple(frames)
+
+    def build(soft_departure=False):
+        phase = 0
+        frames = []
+        for frame in _vertical_frames(route, origin, eye_offset, resume_error=error,
+                                      soft_departure=soft_departure):
+            if len(frames) == max_frames:
+                raise NoDryMotion("input_budget")
+            yy = frame.position[1]
+            wire_y = _packed_y(yy)
+            top_eye, top_wire = planes[phase]
+            next_eye, next_wire = planes[phase + 1]
+            if not ((yy == top_eye and wire_y == top_wire)
+                    or (yy == next_eye and wire_y == next_wire)
+                    or (next_eye < yy < top_eye and next_wire < wire_y < top_wire)):
+                raise NoDryMotion("continuation packed height changes descent phase")
+            if yy == next_eye and phase + 2 < len(planes):
+                phase += 1
+            frames.append(frame)
+        if (not frames or frames[-1].position[1] != lower_eye
+                or frames[-1].effort or frames[-1].delta != (0., 0., 0.)
+                or not _resume_goal(frames[-1].position[::2], end, error)):
+            raise NoDryMotion("continuation terminal envelope exceeds the goal")
+        if _forward_reentry_spans(frames, forward_history):
+            raise NoDryMotion("forward_reentry_unproved")
+        return tuple(frames)
+
+    try:
+        return build()
+    except _UnprovedDeparture as original:
+        # Only the single drop after a turn has a soft approach profile.
+        if not allow_soft_departure or allow_double_drop or len(set(headings[:drops[0]+1])) == 1:
+            raise
+        try:
+            return build(soft_departure=True)
+        except NoDryMotion:
+            raise original from None
 
 
 def compile_dry_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int,
                        forward_history: tuple[float, ...],
-                       allow_double_drop: bool = False) -> tuple[DryFrame, ...]:
+                       allow_double_drop: bool = False,
+                       allow_soft_departure: bool = False) -> tuple[DryFrame, ...]:
     """Model a bounded continuation from a predicted neutral, never observed rest."""
     if len(route.cells) < 2 or type(max_frames) is not int or not 0 < max_frames <= _MAX_PROGRAM_FRAMES:
         raise NoDryMotion("no continuation movement or frame budget")
@@ -703,7 +738,8 @@ def compile_dry_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int,
     if any(cell[1] != start[1] for cell in route.cells):
         return _compile_drop_resume(route, terminal, max_frames=max_frames,
                                     forward_history=forward_history,
-                                    allow_double_drop=allow_double_drop)
+                                    allow_double_drop=allow_double_drop,
+                                    allow_soft_departure=allow_soft_departure)
     if allow_double_drop:
         raise NoDryMotion("continuation needs two proved cardinal drops")
     if (route.proved_drop_runouts

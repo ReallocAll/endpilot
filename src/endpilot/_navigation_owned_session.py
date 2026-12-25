@@ -1328,7 +1328,12 @@ class OwnedDrySession:
                                                     terminal=terminal, forward_history=history,
                                                     budget=budget, max_frames=limit,
                                                     sand_registered=sand_registered, resume_drop=resume_drop,
-                                                    resume_double_drop=resume_double_drop)
+                                                    resume_double_drop=resume_double_drop,
+                                                    # Only a preceding level cut admits this
+                                                    # alternative. A repeated descent keeps its
+                                                    # original departure timing contract.
+                                                    allow_soft_departure=(resume_drop and previous_level
+                                                                          and not resume_double_drop))
                     return finish_frontier(view, frontier_goal, start, self.opening.ready, self.opening.look,
                                            terminal=terminal, forward_history=history,
                                            budget=budget, max_frames=limit, resume_drop=resume_drop,
