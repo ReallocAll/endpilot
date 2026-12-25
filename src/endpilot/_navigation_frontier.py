@@ -487,6 +487,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     ordinary_height_band: tuple[int, int] | None = None,
                     allow_calibrated_crossing: bool = False,
                     allow_centered_rise: bool = False, settled_candidates: list[DryRoute] | None = None,
+                    allow_settled_landing: bool = False,
                     resume_double_drop: bool = False) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if (not rows or goal_xz == start[::2]
@@ -555,6 +556,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                                                and not allow_centered_rise,
                                                ordinary_multi_rise=multi_rise,
                                                allow_centered_rise=allow_centered_rise,
+                                               allow_settled_landing=allow_settled_landing,
                                                allow_calibrated_crossing=allow_calibrated_crossing and terminal is None,
                                                sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo)
             for route in islice(candidates, min(2, 3 - attempts)):
@@ -605,7 +607,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                     ordinary_height_band: tuple[int, int] | None = None,
                     allow_calibrated_crossing: bool = False,
                     allow_centered_rise: bool = False, allow_settled_rise: bool = False,
-                    resume_double_drop: bool = False) -> LocalFinish | None:
+                    resume_double_drop: bool = False,
+                    allow_settled_landing: bool = False) -> LocalFinish | None:
     """Propose a local finish in a typed region at the original or a declared height.
 
     No arrival is observed here. An already in-region start needs no movement
@@ -636,7 +639,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                                      shallow_valley=shallow_valley, ordinary_height_band=ordinary_height_band,
                                      allow_calibrated_crossing=allow_calibrated_crossing,
                                      allow_centered_rise=allow_centered_rise, settled_candidates=settled,
-                                     resume_double_drop=resume_double_drop)
+                                     resume_double_drop=resume_double_drop,
+                                     allow_settled_landing=allow_settled_landing)
         except NoDryMotion as error:
             refusal = refusal or error
             continue

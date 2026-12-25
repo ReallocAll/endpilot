@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cache
 from itertools import product
-from typing import Mapping
+from typing import Literal, Mapping
 
 from .block_data import _lookup_state_ids, _vanilla_state_properties, vanilla_block_state
 from .blocks import _is_falling_block
@@ -100,6 +100,7 @@ class _FeetCrossing:
     members: tuple[tuple[Cell, int], ...] = ()
     repeatable: bool = False
     whole_corridor: bool = False
+    phase: Literal["level", "settled_rise_landing"] = "level"
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +191,11 @@ def _dry_states() -> _DryStates:
     if len(flower_ids) == 32 and _GRASS_FLOOR in floors:
         crossings.append(_FeetCrossing(frozenset(flower_ids), frozenset({(1, 0), (0, 1)}), frozenset({_GRASS_FLOOR}),
                                        repeatable=True, whole_corridor=True))
+    # Matched ordinary centered +X/+Z jumps land and depart as on air.
+    landed = frozenset({2174370418, 3989556902})  # west/0 and east/2
+    if landed <= flower_ids and _GRASS_FLOOR in floors:
+        crossings.append(_FeetCrossing(landed, frozenset({(1, 0), (0, 1)}),
+                                       frozenset({_GRASS_FLOOR}), phase="settled_rise_landing"))
     # Matched p2225 ordinary +X passes through one and two intact dry
     # pairs on grass without a movement difference.
     # This local contact proof does not declare either block globally empty.
@@ -287,7 +293,7 @@ def dry_grass_feet_owners(rows: Rows) -> frozenset[Cell]:
 
 def _crossing_rule(primary, states: _DryStates, *, repeated: bool = False,
                    direction: tuple[int, int] | None = None) -> _FeetCrossing | None:
-    matching = tuple(rule for rule in states.crossings if primary in rule.runtimes)
+    matching = tuple(rule for rule in states.crossings if rule.phase == "level" and primary in rule.runtimes)
     # Keep recognizing a contact when the requested direction has no proof.
     # The scope/edge checks below must refuse it, not ignore the material.
     matching = tuple(rule for rule in matching if direction in rule.directions) or matching
@@ -480,6 +486,7 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
               _standing_feet: frozenset[Cell] = frozenset(),
               _calibrated_feet: frozenset[Cell] = frozenset(),
               _calibrated_cluster: frozenset[Cell] = frozenset(),
+              _settled_landing: tuple[Cell, int] | None = None,
               _unproven: set[Cell] | None = None) -> TerrainFit:
     """Prove the full owner halo, limiting dry decorations by body role.
 
@@ -518,6 +525,8 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
                 and (pos in roles.support and pos in _sand_backing.support
                      and state.name == "minecraft:sand" and primary == 138639715
                      or pos not in roles.support | roles.body and (pos, primary) in _sand_backing.halo_primary)):
+            continue
+        if pos in roles.body and (pos, primary) == _settled_landing:
             continue
         if (dry_body is None and _sand_backing is None
                 and pos in roles.body
@@ -593,6 +602,40 @@ def drop_phases(lip: Cell, landing: Cell, stop: Cell) -> tuple[TerrainRoles, ...
 
 def fit_rise(lip: Cell, landing: Cell, rows: Rows) -> TerrainFit:
     return fit_roles(rise_envelope(lip, landing), rows, dry_body=frozenset((lip, landing)))
+
+
+def fit_settled_rise_landing(lip: Cell, landing: Cell, onward: Cell, rows: Rows) -> bool:
+    """Prove a single centered rise and straight departure through an exact feet contact."""
+    dx, dz = landing[0] - lip[0], landing[2] - lip[2]
+    if landing[1] != lip[1] + 1 or onward != (landing[0] + dx, landing[1], landing[2] + dz):
+        return False
+    states = _dry_states()
+    primary = _dry_primary(rows.get(landing), states)
+    rule = next((rule for rule in states.crossings if rule.phase == "settled_rise_landing"
+                 and primary in rule.runtimes and (dx, dz) in rule.directions), None)
+    if (rule is None or any(_dry_primary(rows.get(p), states) != states.air for p in (lip, onward))
+            or any(_dry_primary(rows.get((x, y - 1, z)), states) not in rule.floor
+                   for x, y, z in (lip, landing, onward))):
+        return False
+    contact = landing, primary
+    return (fit_roles(rise_envelope(lip, landing), rows, dry_body=frozenset((lip, landing)),
+                      _settled_landing=contact) is TerrainFit.CLEAR
+            and fit_roles(standing_box(landing, onward), rows,
+                          _settled_landing=contact) is TerrainFit.CLEAR)
+
+
+def has_settled_rise_landing(rows: Rows, height: int) -> bool:
+    """Skip the optional fallback when no complete contact geometry exists."""
+    try:
+        states = _dry_states()
+    except ValueError:
+        return False
+    return any(fit_settled_rise_landing((x - dx, height - 1, z - dz), (x, y, z),
+                                        (x + dx, height, z + dz), rows)
+               for rule in states.crossings if rule.phase == "settled_rise_landing"
+               for (x, y, z), row in rows.items()
+               if y == height and _dry_primary(row, states) in rule.runtimes
+               for dx, dz in rule.directions)
 
 
 def fit_drop(lip: Cell, landing: Cell, stop: Cell, rows: Rows) -> TerrainFit:

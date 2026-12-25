@@ -8,7 +8,7 @@ from itertools import count
 
 from ._navigation_terrain import (
     Cell, Rows, TerrainFit, RegisteredHalo, dry_grass_feet_owners, dry_calibrated_crossing,
-    fit_drop, fit_rise, fit_standing,
+    fit_drop, fit_rise, fit_settled_rise_landing, fit_standing,
 )
 
 _DIRECTIONS=((0,1),(1,0),(0,-1),(-1,0))
@@ -79,7 +79,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          flat_reverse_only: bool = False,
                          allow_grass_feet: bool = False, allow_calibrated_opening: bool = False,
                          allow_calibrated_crossing: bool = False,
-                         allow_centered_rise: bool = False) -> Iterator[DryRoute]:
+                         allow_centered_rise: bool = False,
+                         allow_settled_landing: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -92,6 +93,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if allow_centered_rise and (height < 1 or height_bounds != (start[1], goal[1])
                                 or ordinary_nonmonotone
                                 or sand_registered is not None or flat_reverse_only):
+        raise NoDryRoute("ordinary_height_band_unproved")
+    if allow_settled_landing and (not allow_centered_rise or height != 1 or ordinary_multi_rise):
         raise NoDryRoute("ordinary_height_band_unproved")
     if flat_reverse_only and (height or height_bounds is not None or sand_registered is not None):
         raise NoDryRoute("flat_reverse_scope_unavailable")
@@ -181,6 +184,10 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 upper = x + dx, y + 1, z + dz
                 if clear(fit_rise(cell, upper, rows)):
                     yield direction, (upper,)
+                elif allow_settled_landing and not used_height and heading != direction:
+                    onward = upper[0] + dx, upper[1], upper[2] + dz
+                    if inside(onward) and fit_settled_rise_landing(cell, upper, onward, rows):
+                        yield direction, (upper, onward)
             if y > ymin and (ordinary_nonmonotone or (height <= 0 and (height == 0 or y > goal[1]))):
                 # A second monotonic descent uses a fresh same-heading flat
                 # approach. Neither the preceding drop's runway nor a
@@ -220,7 +227,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             cells = [start]
             drop_runouts = []
             for edge in edges:
-                if len(edge) > 1:
+                if len(edge) > 1 and edge[0][1] < cells[-1][1]:
                     drop_runouts.append((len(cells) - 1, len(edge)))
                 cells.extend(edge)
             found = True

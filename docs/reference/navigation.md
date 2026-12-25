@@ -84,6 +84,10 @@ is still limited to 160 frames even with a larger total budget. Only supported
 multi-stage routes can use more than 160 frames in a call. `navigation_start`
 describes an eligible model opening, not an observed player position.
 `plan_navigation()` is not a preview of this experimental input program.
+A local `NearXZGoal` can use two calibrated wildflower landing states
+(west/0 and east/2) on grass after a centered single-block rise toward +X
+or +Z, with a straight departure onto an empty body cell. This does not
+grant general jumping through plants or using them as a floor.
 
 Results are `unknown`; `effect_unobserved` means a bounded program was
 submitted, not that the server confirmed arrival. The frame count is the
