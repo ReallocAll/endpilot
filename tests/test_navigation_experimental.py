@@ -39,6 +39,56 @@ class ExperimentalNavigationContracts(IsolatedAsyncioTestCase):
                 await bot.join_transport(transport,server_address="localhost",experimental_dry_navigation=1)
             join.assert_not_called()
 
+    async def test_complete_submission_exposes_model_endpoint_not_arrival(self):
+        bot,wire,plan,response,goal=await self.make_bot()
+        b=bot.protocol.binding
+
+        async def on_send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                wire.emit(response)
+
+        wire.on_send=on_send
+        refused=await bot.navigate(goal,ticks=1)
+        self.assertEqual((refused.frames,refused.predicted_end_position),(0,None))
+        self.assertFalse(any(type(packet) in (b.SubChunkRequestPacket,b.PlayerAuthInputPacket)
+                             for packet in wire.sent))
+        result=await bot.navigate(goal,timeout=3)
+        self.assertEqual((result.status,result.reason,result.stand_position),("unknown","effect_unobserved",None))
+        self.assertIsNone(bot.position_observation)
+        self.assertIsNone(bot.navigation_observation)
+        sent=[packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
+        self.assertEqual(len(sent),result.frames)
+        terminal=sent[-1].pos
+        for predicted,actual in zip(result.predicted_end_position,(terminal.x,terminal.y,terminal.z),strict=True):
+            self.assertAlmostEqual(predicted,actual,places=5)
+        await bot.close()
+
+    async def test_cancelled_partial_program_has_no_endpoint_result(self):
+        bot,wire,plan,response,goal=await self.make_bot()
+        b=bot.protocol.binding
+        pending=asyncio.Event()
+        count=0
+
+        async def on_send(packet):
+            nonlocal count
+            if type(packet) is b.SubChunkRequestPacket:
+                wire.emit(response)
+            elif type(packet) is b.PlayerAuthInputPacket:
+                count+=1
+                if count==2:
+                    pending.set()
+                    await asyncio.Future()
+
+        wire.on_send=on_send
+        task=asyncio.create_task(bot.navigate(goal,timeout=3))
+        await asyncio.wait_for(pending.wait(),1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        retired=await bot.navigate(goal)
+        self.assertEqual((retired.reason,retired.predicted_end_position),("owned_navigation_retired",None))
+        await bot.close()
+
     async def test_unused_and_repeated_stop_do_not_retire_opening(self):
         bot,wire,plan,response,goal=await self.make_bot()
         b=bot.protocol.binding
@@ -135,6 +185,7 @@ class ExperimentalNavigationContracts(IsolatedAsyncioTestCase):
                     await asyncio.wait_for(stop,1)
                 result=await asyncio.wait_for(task,1)
                 self.assertEqual(result.status,"unknown" if fault=="prior_reason" else "stopped")
+                self.assertIsNone(result.predicted_end_position)
                 self.assertEqual(result.frames,0 if fault=="uncertain" else 1)
                 self.assertEqual(result.reason,"terrain_cell_changed" if fault=="prior_reason" else "navigation_stopped")
                 self.assertEqual(len([q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]),1)

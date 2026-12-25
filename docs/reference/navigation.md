@@ -89,7 +89,11 @@ A fully submitted program returns `unknown/effect_unobserved`. This is
 input completion, not confirmation of arrival. A stock server can accept
 ordinary movement without sending the client a new own-position report;
 absence of a correction is not evidence of arrival. The frame count is the
-number of definite submissions. A correction, inconsistent observation,
+number of definite submissions. When the full program ends in a neutral
+frame, `predicted_end_position` is that frame's model eye position in world
+coordinates. It is not a feet position, a server observation, a confirmed
+`stand_position`, or authority to continue moving. It is `None` on a stop
+or another incomplete result. A correction, inconsistent observation,
 uncertain link write or exhausted budget can terminate the action early.
 
 Call `await bot.stop_moving()` to stop new submissions and wait for the

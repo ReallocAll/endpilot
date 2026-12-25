@@ -1047,7 +1047,12 @@ class OwnedDrySession:
 
     def _navigation_result(self):
         status = "stopped" if self._reason == "navigation_stopped" else "unknown"
+        terminal = self._last_definite_frame
+        predicted = (terminal.position if self._reason == "effect_unobserved"
+                     and terminal is not None and not (terminal.effort or terminal.jump_edge)
+                     and terminal.delta == (0., 0., 0.) else None)
         return NavigationResult(status, self._definite_frames, reason=self._reason,
+                                predicted_end_position=predicted,
                                 terrain_update=self._terrain_result(), plan_failure=self._plan_failure)
 
     def _observe_owner_change(self, pos):
