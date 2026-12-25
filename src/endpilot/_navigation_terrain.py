@@ -100,6 +100,7 @@ class _FeetCrossing:
     members: tuple[tuple[Cell, int], ...] = ()
     repeatable: bool = False
     whole_corridor: bool = False
+    composed_openings: frozenset[tuple[int, tuple[int, int]]] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,8 +189,11 @@ def _dry_states() -> _DryStates:
                     and state.name == flower_name and not state.is_air):
                 flower_ids.add(runtime)
     if len(flower_ids) == 32 and _GRASS_FLOOR in floors:
+        # Matched ordinary +Z departure on west/growth3 then passage on
+        # north/growth1, with independently clear non-contact halo.
         crossings.append(_FeetCrossing(frozenset(flower_ids), frozenset({(1, 0), (0, 1)}), frozenset({_GRASS_FLOOR}),
-                                       repeatable=True, whole_corridor=True))
+                                       repeatable=True, whole_corridor=True,
+                                       composed_openings=frozenset({(2504505247,(0,1))})))
     # Matched p2225 ordinary +X passes through one and two intact dry
     # pairs on grass without a movement difference.
     # This local contact proof does not declare either block globally empty.
@@ -322,7 +326,7 @@ def _crossing_members(root: Cell, rule: _FeetCrossing, rows: Rows) -> frozenset[
 
 
 def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
-                            allow_opening: bool = False) -> frozenset[Cell]:
+                            allow_opening: bool = False, allow_composed_opening: bool = False) -> frozenset[Cell]:
     """Scope a calibrated directed crossing, repeated cluster or departure."""
     if start[1] != end[1] or start[::2] == end[::2]:
         return frozenset()
@@ -364,6 +368,27 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
                 return frozenset()
             contacts = local
             members &= owners
+    composed = False
+    opening_rule = next((rule for pos,_,rule in contacts if pos == start), None)
+    if ((allow_opening or allow_composed_opening) and direction is not None
+            and opening_rule is not None
+            and (_dry_primary(rows.get(start), states),direction) in opening_rule.composed_openings
+            and opening_rule.whole_corridor):
+        roles = standing_box(start,end)
+        if not roles.owners <= rows.keys():
+            return frozenset()
+        # Separate the whole owner halo from actual feet contacts. It may
+        # use only an existing ordinary non-contact fit, never a passage
+        # certificate. Do not expand earlier unrelated profile eligibility.
+        outside = [(pos,profile) for pos,_,profile in contacts if pos not in roles.body]
+        halo = frozenset(pos for pos,_ in outside)
+        if (any(profile != opening_rule or pos not in roles.owners-roles.support-roles.body
+                or pos[1] != start[1]
+                for pos,profile in outside)
+                or halo and fit_roles(TerrainRoles(halo,frozenset(),frozenset()),rows) is not TerrainFit.CLEAR):
+            return frozenset()
+        contacts = [contact for contact in contacts if contact[0] in roles.body]
+        composed = True
     if not contacts:
         return frozenset()
     rule = contacts[0][2]
@@ -383,7 +408,7 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
                 or any(_dry_primary(rows.get(p), states) not in rule.floor for p in roles.support)
                 or _dry_primary(rows.get(end), states) != states.air):
             return frozenset()
-        if _dry_primary(rows.get(start), states) != states.air:
+        if _dry_primary(rows.get(start), states) != states.air and not composed:
             # A separately calibrated opening may start inside a continuous
             # initial contact run, not leave it and enter another run.
             run = {(start[0]+i*dx, start[1], start[2]+i*dz) for i in range(len(contacts))}
@@ -404,7 +429,8 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
         if pos == start:
             # The legacy singleton or the explicit continuous opening
             # declaration remains a first-edge proof.
-            if not allow_opening or not rule.opening or (len(contacts) != 1 and not rule.whole_corridor):
+            if not composed and (not allow_opening or not rule.opening
+                                 or len(contacts) != 1 and not rule.whole_corridor):
                 return frozenset()
         else:
             px,pz = x-start[0],z-start[2]

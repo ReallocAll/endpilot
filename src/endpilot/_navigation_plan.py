@@ -78,6 +78,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          allow_gravel_halo: bool = False,
                          flat_reverse_only: bool = False,
                          allow_grass_feet: bool = False, allow_calibrated_opening: bool = False,
+                         allow_composed_opening: bool = False,
                          allow_calibrated_crossing: bool = False,
                          allow_centered_rise: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
@@ -116,7 +117,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     grass_feet = dry_grass_feet_owners(rows) if level_feet else frozenset()
     calibrated_level = (allow_calibrated_crossing and not flat_reverse_only and not height
                         and height_bounds is None and sand_registered is None)
-    calibrated_feet = (dry_calibrated_crossing(start, goal, rows, allow_opening=allow_calibrated_opening)
+    calibrated_feet = (dry_calibrated_crossing(start, goal, rows, allow_opening=allow_calibrated_opening,
+                                                   allow_composed_opening=allow_composed_opening)
                        if (level_feet or calibrated_level) and not grass_feet else frozenset())
     opening_feet = start in calibrated_feet
     onward_feet = calibrated_feet - {start}
@@ -124,7 +126,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     # corridor; a detour cannot enter or leave a contact on its other axis.
     calibrated_direction = ((int(goal[0]>start[0])-int(goal[0]<start[0]),
                              int(goal[2]>start[2])-int(goal[2]<start[2]))
-                            if calibrated_feet and not opening_feet else None)
+                            if calibrated_feet else None)
     x0, z0, x1, z1 = bounds
 
     def inside(cell):

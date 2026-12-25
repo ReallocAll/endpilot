@@ -73,6 +73,34 @@ class WildflowerProfiles(TestCase):
             self.assertEqual(dry_calibrated_crossing(START, side, sideways), frozenset())
 
 
+    def test_composed_opening_uses_directional_body_contacts_not_halo(self):
+        start,end=(3,-60,3),(3,-60,9)
+        later=(3,-60,5)
+        opening,passage=2504505247,3295291654
+        halo={(2,-60,2),(3,-60,2),(4,-60,3),(4,-60,4)}
+        roles=standing_box(start,end)
+        base=plain(roles.owners)
+        rows=base|{start:(opening,None),later:(passage,None)}|dict.fromkeys(halo,(passage,None))
+        scope=dry_calibrated_crossing(start,end,rows,allow_composed_opening=True)
+        self.assertEqual(scope,{start,later})
+        self.assertFalse(scope & halo)
+        self.assertIs(fit_standing(start,start,rows,_calibrated_feet=scope),TerrainFit.UNKNOWN)
+        self.assertIs(fit_standing(start,(3,-60,4),rows,_calibrated_feet=scope,
+                                   _calibrated_direction=(0,1)),TerrainFit.CLEAR)
+        self.assertIsNot(fit_standing(start,(2,-60,3),rows,_calibrated_feet=scope,
+                                      _calibrated_direction=(0,1)),TerrainFit.CLEAR)
+        self.assertFalse(dry_calibrated_crossing(start,end,rows))
+        for bad in (
+                rows|{start:(passage,None)}, rows|{start:(AIR,None)},
+                rows|{later:(passage,STONE)}, rows|{(2,-60,2):(passage,STONE)},
+                rows|{(3,-61,3):(DIRT,None)}, rows|{(3,-59,5):(passage,None)},
+                rows|{(4,-60,4):(3699616834,None)},
+                {p:r for p,r in rows.items() if p!=(2,-59,4)},
+        ):
+            self.assertFalse(dry_calibrated_crossing(start,end,bad,allow_composed_opening=True))
+        for target in ((9,-60,3),(3,-59,9),(4,-60,9),(3,-60,1)):
+            self.assertFalse(dry_calibrated_crossing(start,target,rows,allow_composed_opening=True))
+
     def test_second_cardinal_direction_keeps_exact_grass_and_empty_endpoints(self):
         start, end, point = START[::-1], END[::-1], (3,-60,3)
         roles = standing_box(start,end)
@@ -125,6 +153,66 @@ class WildflowerProfiles(TestCase):
         self.assertEqual(len(clear.frames),49)
 
 class WildflowerProfileSession(IsolatedAsyncioTestCase):
+    async def test_public_near_composes_observed_opening_and_directional_passage(self):
+        start=(3,-60,3)
+        ready=(3.5,-58.37998962402344,3.5)
+        goal=NearXZGoal((3,9),1)
+        contacts={start:(2504505247,None),(3,-60,5):(3295291654,None)}
+        halo={(2,-60,2),(3,-60,2),(4,-60,3),(4,-60,4)}
+        for fault in (None,"dirty","changed","halo_changed","missing","wet","wrong_opening","air_start"):
+            with self.subTest(fault=fault):
+                bot,wire,_,_,_=await stock.OwnedDrySessionContracts.make_bot(
+                    self,opening_ready=ready,near_goal=goal,public_experimental=True)
+                driver=bot._owned_dry_session
+                p,b=bot.protocol,bot.protocol.binding
+                plan=DryActionPlan.from_opening(ready,LOOK,goal)
+                rows=plain(plan.read_stages[0].query.owners)
+                _,air=plan.compile(p,p.encode(sand_reply(p,plan,depth=1,plants={k:v[0] for k,v in rows.items()})))
+                plants=rows|contacts|dict.fromkeys(halo,(3295291654,None))
+                if fault in ("wrong_opening","air_start"):
+                    plants[start]=(3295291654 if fault=="wrong_opening" else AIR,None)
+                response=sand_reply(p,plan,depth=1,plants={k:v[0] for k,v in plants.items()},
+                                    actor=(3,-60,5) if fault=="missing" else None,
+                                    wet=(4,-60,3) if fault=="wet" else None)
+                seen=asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw:seen.set() if raw.packet_id==b.UpdateBlockPacket.ID else None)
+                async def send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if fault=="dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=4,y=-60,z=3),runtime_id=AIR))
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertTrue(contacts.keys()|halo <= driver._watched_owners)
+                        if fault in ("changed","halo_changed") and packet.client_tick==1:
+                            x,y,z=(3,-60,5) if fault=="changed" else (4,-60,3)
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=x,y=y,z=z),runtime_id=AIR))
+                            await seen.wait()
+                wire.on_send=send
+                clock=_VirtualInputClock()
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,ticks=80,timeout=8)
+                inputs=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                expected=38 if fault is None else 1 if fault in ("changed","halo_changed") else 0
+                expected_frames=air[:expected]
+                if fault=="air_start":
+                    # The original AIR opening can legally detour around
+                    # the direct refused contact line; retain that route.
+                    route,expected_frames=plan.compile(p,p.encode(response))
+                    self.assertEqual(route.cells,((3,-60,3),(2,-60,3),(2,-60,4),
+                        (2,-60,5),(2,-60,6),(2,-60,7),(2,-60,8),(2,-60,9),(3,-60,9)))
+                    expected=52
+                self.assertEqual((result.frames,result.stand_position),(expected,None))
+                self.assertEqual([p.encode(q) for q in inputs],
+                    [p.encode(frame.packet(p,i)) for i,frame in enumerate(expected_frames,1)])
+                self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent),1)
+                if fault is None:
+                    self.assertEqual(result.reason,"effect_unobserved")
+                elif fault in ("changed","halo_changed"):
+                    self.assertEqual(result.reason,"terrain_cell_changed")
+                await bot.close()
+
     async def test_public_two_actual_state_sequences_match_air_motion(self):
         for along_z in (False, True):
             end = END[::-1] if along_z else END

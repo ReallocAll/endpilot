@@ -661,6 +661,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                                                ordinary_multi_rise=multi_rise,
                                                allow_centered_rise=allow_centered_rise,
                                                allow_calibrated_crossing=allow_calibrated_crossing and terminal is None,
+                                               allow_composed_opening=allow_calibrated_crossing and terminal is None
+                                               and look == (0.,0.),
                                                sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo)
             for route in islice(candidates, min(2, 3 - attempts)):
                 attempts += 1
