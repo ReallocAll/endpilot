@@ -2649,18 +2649,20 @@ class _StandingGraph:
         else:
             goal_xz = None
         heuristic_xz = goal_xz
+        proposal_foot = destination.position if isinstance(destination, FootGoal) else None
         near_bound = (destination if isinstance(destination, NearXZGoal)
                       and self.rules.max_digs == self.rules.max_placements == 0
                       and not self.allow_water else None)
         if (heuristic_xz is None and isinstance(destination, AllGoal)
-                and self.rules.max_digs == 0 and self.rules.max_placements == 0
-                and not self.allow_parkour):
+                and self.rules.max_digs == 0 and self.rules.max_placements == 0):
             feet = tuple(child.position for child in destination.goals if isinstance(child, FootGoal))
             if len(feet) == 1 and all(isinstance(child, (FootGoal, BlockFaceGoal, BlockInteractionGoal))
                                       for child in destination.goals):
                 # The interaction conditions do not remove the exact feet requirement.
                 # Keep window/admission decisions based on goal_xz as before.
-                heuristic_xz = (feet[0][0], feet[0][2])
+                proposal_foot = feet[0]
+                if not self.allow_parkour:
+                    heuristic_xz = (feet[0][0], feet[0][2])
         required_foot = goal.required_foot() if window_origins is not None else None
         prove_across_windows = handoffs is not None
         follow_point = (goal.point if follow_partial is not None and isinstance(goal.goal, EntityNearGoal)
@@ -2744,7 +2746,10 @@ class _StandingGraph:
 
         # Explicit feasible-first opt-in. A cheap column is only a proposal:
         # the existing complete edge and final goal checks must still accept it.
-        if (self.rules.prefer_feasible_ordinary and near_bound is not None
+        exact_proposal = (proposal_foot is not None and self.in_bounds(proposal_foot)
+                          and self.rules.max_digs == self.rules.max_placements == 0
+                          and not self.allow_water)
+        if (self.rules.prefer_feasible_ordinary and (near_bound is not None or exact_proposal)
                 and stance is True and not (can_edit or water or can_use_passages
                      or prove_across_windows or preferred_exits or follow_point)
                 and self.blocks._flat_stance(start, allow_vegetation=True) is True):
@@ -2756,11 +2761,18 @@ class _StandingGraph:
             frontier_candidates = {}
             observe_frontier = accept_terrain is not None and window_origins is not None
             cheap_expanded = 0
-            radius = math.floor(near_bound.radius)
+            radius = math.floor(near_bound.radius) if near_bound is not None else 0
 
             def cheap_distance(cell):
+                if exact_proposal:
+                    # Ranking only: an exact ordinary endpoint needs the right height too.
+                    return sum(abs(a-b) for a,b in zip(cell, proposal_foot, strict=True))
                 gx, gz = near_bound.position
                 return max(0, abs(cell[0]-gx)-radius) + max(0, abs(cell[2]-gz)-radius)
+
+            def proposed_goal(cell):
+                return (cell == proposal_foot if exact_proposal
+                        else near_bound._contains_column(cell[::2]))
 
             def requested_sections(missing):
                 bounds = self.blocks._section_range(self.blocks.dimension_id)
@@ -2811,7 +2823,7 @@ class _StandingGraph:
                         continue
                     expanded += 1
                     cheap_expanded += 1
-                    if near_bound._contains_column(cell[::2]) and cell not in rejected_goals:
+                    if proposed_goal(cell) and cell not in rejected_goals:
                         proposed = cell
                         break
                     x,y,z = cell

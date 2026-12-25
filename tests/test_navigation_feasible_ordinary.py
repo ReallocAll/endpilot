@@ -3,7 +3,8 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest import TestCase
 
-from endpilot.navigation import NearXZGoal, NavigationRules, _GoalState, _StandingGraph
+from endpilot.block_raycast import _UNIT_BOX, _block_interaction_probe
+from endpilot.navigation import AllGoal, BlockInteractionGoal, FootGoal, NearXZGoal, NavigationRules, _GoalState, _StandingGraph
 
 
 class Fixture(_StandingGraph):
@@ -29,7 +30,7 @@ class Fixture(_StandingGraph):
     def walk_stance(self,cell):
         return self.columns.get(cell)
     def check_goal(self,goal,cell,**kwargs):
-        return goal.goal._contains_column(cell[::2]),()
+        return goal.check(cell, **kwargs)
     def edge(self,a,b,**kwargs):
         self.verified.append((a,b))
         return self.edges.get((a,b),False)
@@ -84,3 +85,60 @@ class FeasibleOrdinaryTests(TestCase):
         graph=Fixture([(a,True),(b,True)],[((a,b),True)],preferred=False)
         self.assertEqual(graph.solve(1,0).status,"found")
         self.assertIn(a,graph.chain_calls)
+
+    def test_exact_foot_proposal_requires_height_and_verified_edges(self):
+        a,b,c,d=column(0),column(1),column(2),column(2,y=1)
+        e=column(1,y=1)
+        path=[a,e,d]
+        graph=Fixture([(p,True) for p in (a,b,c,d,e)],
+                      (test_path_edges(path)|{(a,b):True,(b,c):True}).items(),vertical=True)
+        answer=graph.plan(a,_GoalState(FootGoal(d)),limit=100)
+        self.assertEqual((answer.status,answer.nodes),("found",tuple(path)))
+        self.assertFalse(graph.chain_calls)
+        self.assertTrue(all(edge in graph.verified for edge in zip(path,path[1:])))
+        graph=Fixture([(p,True) for p in (a,b,c)],test_path_edges([a,b,c]).items(),vertical=True)
+        self.assertNotEqual(graph.plan(a,_GoalState(FootGoal(d)),limit=100).status,"found")
+
+    def test_exact_composite_requires_original_interaction_ray(self):
+        a,b,c=column(0),column(1),column(2)
+        target=column(4)
+        foot=FootGoal(c)
+        for mode in ("clear","screened","unknown","out_of_range"):
+            with self.subTest(mode=mode):
+                interaction=BlockInteractionGoal(target,max_distance=1 if mode=="out_of_range" else 4.5)
+                def outline(cell):
+                    if cell==target:
+                        return (None,False) if mode=="unknown" else (_UNIT_BOX,False)
+                    if mode=="screened" and cell[0]==3:
+                        return _UNIT_BOX,False
+                    return (),False
+                probe=_block_interaction_probe(target,dimension_id=0,max_distance=interaction.max_distance,
+                                               outline_at=outline)
+                goal=_GoalState(AllGoal((foot,interaction)),children=(
+                    _GoalState(foot),_GoalState(interaction,interaction_probe=probe)))
+                graph=Fixture([(p,True) for p in (a,b,c)],test_path_edges([a,b,c]).items())
+                answer=graph.plan(a,goal,limit=100)
+                if mode=="clear":
+                    self.assertEqual((answer.status,answer.nodes),("found",(a,b,c)))
+                    self.assertFalse(graph.chain_calls)
+                else:
+                    self.assertNotEqual(answer.status,"found")
+                    self.assertTrue(graph.chain_calls)
+
+    def test_exact_feasible_budget_fallback_and_default(self):
+        a,b,c=column(0),column(1),column(2)
+        goal=_GoalState(FootGoal(c))
+        for preferred in (True,False):
+            graph=Fixture([(a,True),(b,None),(c,True)],[],[(a,[c])],preferred=preferred)
+            answer=graph.plan(a,goal,limit=100)
+            self.assertEqual((answer.status,answer.nodes),("found",(a,c)))
+            self.assertTrue(graph.chain_calls)
+        graph=Fixture([(a,True),(b,True),(c,True)],test_path_edges([a,b,c]).items(),preferred=False)
+        self.assertEqual(graph.plan(a,goal,limit=100).status,"found")
+        self.assertTrue(graph.chain_calls)
+        graph=Fixture([(a,True),(b,True),(c,True)],test_path_edges([a,b,c]).items())
+        answer=graph.plan(a,goal,limit=1)
+        self.assertEqual((answer.status,answer.expanded),("budget",1))
+        graph=Fixture([(a,True),(b,True),(c,True)],[((a,b),False),((b,c),True)])
+        self.assertNotEqual(graph.plan(a,goal,limit=100).status,"found")
+        self.assertIn((a,b),graph.verified)

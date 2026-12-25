@@ -195,6 +195,8 @@ See [placement results and server observations](testing.md#place-a-block).
 ## Feasible-first ordinary route preference
 
 For short or medium, dry, no-edit ordinary routes to a `NearXZGoal`,
+a precise `FootGoal`, or an `AllGoal` containing one `FootGoal` and only
+block-face/interaction conditions,
 explicitly select the feasible-first proposal on a normally joined bot:
 
 ```python
@@ -298,7 +300,7 @@ game mode and server permissions.
 | `search_radius` | `8` | Horizontal radius in blocks along each axis for one search window. |
 | `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
-| `prefer_feasible_ordinary` | `False` | Opt in to a verified ordinary route proposal for eligible dry no-edit `NearXZGoal` searches; otherwise use the complete planner. |
+| `prefer_feasible_ordinary` | `False` | Opt in to a verified ordinary route proposal for eligible dry no-edit `NearXZGoal`, `FootGoal`, and fixed-foot composite searches; otherwise use the complete planner. |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
 | `max_digs`, `max_placements` | `None` | Independent edit limits for the call. `None` means no caller-specified count limit. `0` prohibits that edit. |
