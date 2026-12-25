@@ -93,7 +93,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          turn_opening_rise: bool = False, direct_drop: bool = False,
                          allow_departure_cluster: bool = False,
                          reverse_drop_only: bool = False, reverse_rise_only: bool = False,
-                         _observation: AdjacentSandObservation | None = None) -> Iterator[DryRoute | PendingSandRoute]:
+                         _observation: AdjacentSandObservation | None = None, phase_context=None) -> Iterator[DryRoute | PendingSandRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -103,6 +103,14 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if type(max_work) is not int or not 1 <= max_work <= 2048:
         raise ValueError("invalid dry route work limit")
     height = goal[1] - start[1]
+    experiment = phase_context is not None
+    if experiment and (phase_context.rows is not rows or not reverse_rise_only or not allow_centered_rise
+            or not ordinary_nonmonotone or height != 0 or height_bounds != (start[1],start[1]+1)
+            or excluded_heading != (0,0,-1) or sand_registered is not None or allow_gravel_halo
+            or ordinary_multi_rise or flat_reverse_only or reverse_drop_only or turn_opening_rise
+            or allow_grass_feet or allow_calibrated_opening or allow_composed_opening
+            or allow_calibrated_crossing or direct_drop or allow_departure_cluster or _observation is not None):
+        raise NoDryRoute("experimental_phase_scope_unavailable")
     backed_rise = (allow_centered_rise and not turn_opening_rise and not allow_gravel_halo
                    and excluded_heading == (0, 0, -1)
                    and centered_backing_scope(start, goal, sand_registered))
@@ -112,7 +120,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             or allow_composed_opening or allow_calibrated_crossing or allow_centered_rise
             or turn_opening_rise or direct_drop or allow_departure_cluster or reverse_drop_only or reverse_rise_only):
         raise NoDryRoute("sand_observation_scope_unavailable")
-    if reverse_rise_only and (not allow_centered_rise or goal != (start[0],start[1]+1,start[2]-1)
+    if reverse_rise_only and not experiment and (not allow_centered_rise or goal != (start[0],start[1]+1,start[2]-1)
             or height_bounds != (start[1],goal[1]) or excluded_heading != (0,0,-1)
             or sand_registered is not None or allow_gravel_halo or ordinary_nonmonotone
             or ordinary_multi_rise or flat_reverse_only or reverse_drop_only or turn_opening_rise
@@ -130,7 +138,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                         or ordinary_nonmonotone or sand_registered is not None or flat_reverse_only
                         or all(a != b for a,b in zip(start[::2],goal[::2],strict=True))):
         raise NoDryRoute("direct_descent_scope_unavailable")
-    if allow_centered_rise and (height < 1 or height_bounds != (start[1], goal[1])
+    if allow_centered_rise and not experiment and (height < 1 or height_bounds != (start[1], goal[1])
                                 or ordinary_nonmonotone
                                 or sand_registered is not None and not backed_rise or flat_reverse_only):
         raise NoDryRoute("ordinary_height_band_unproved")
@@ -196,6 +204,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         return fit is TerrainFit.CLEAR
 
     def stance(cell):
+        if experiment:
+            return clear(phase_context.standing(cell,cell))
         if _observation is not None:
             return _observation.edge(cell, cell) is not None
         return clear(fit_standing(cell, cell, rows, sand_registered=sand_registered,
@@ -218,7 +228,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             reverse = direction == excluded_heading
             if reverse_drop_only and not reverse:
                 continue
-            if reverse_rise_only and (heading is not None or not reverse):
+            if reverse_rise_only and ((not experiment and heading is not None) or heading is None and not reverse):
                 continue
             if direct_drop and (dx * (goal[0] - start[0]) + dz * (goal[2] - start[2]) <= 0):
                 continue
@@ -241,11 +251,13 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 if _observation.edge(cell, level) is not None:
                     yield direction, (level,)
                 continue
-            if clear(fit_standing(cell, level, rows, sand_registered=sand_registered,
-                                  allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet,
-                                  _calibrated_feet=calibrated_feet if heading is None else onward_feet,
-                                  _calibrated_direction=calibrated_direction)):
-                if not first_turn:
+            level_fit = (phase_context.standing(cell,level) if experiment else
+                         fit_standing(cell, level, rows, sand_registered=sand_registered,
+                                      allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet,
+                                      _calibrated_feet=calibrated_feet if heading is None else onward_feet,
+                                      _calibrated_direction=calibrated_direction))
+            if clear(level_fit):
+                if not first_turn and not (experiment and heading is None):
                     yield direction, (level,)
                 # A proved flat edge's empty body and full floor contradict
                 # the support for a rise and the air needed by a drop.
@@ -254,7 +266,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 continue
             # A centered original +Z opening can launch directly from
             # rest. It is not a runway for subsequent rises.
-            opening_rise = (allow_centered_rise and height == 1 and heading is None
+            opening_rise = (allow_centered_rise and (height == 1 or experiment) and heading is None
                             and cell == start and (direction == (0, 0, 1) or first_turn or reverse_rise_only)
                             and excluded_heading == (0, 0, -1))
             if (y < ymax and (ordinary_nonmonotone or (height >= 0 and (height == 0 or y < goal[1])))
@@ -262,7 +274,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                         and not used_height and heading is not None
                         and sum(a*b for a,b in zip(heading,direction,strict=True)) == 0))):
                 upper = x + dx, y + 1, z + dz
-                fit = (fit_rise(cell, upper, rows, sand_registered=sand_registered) if backed_rise
+                fit = (phase_context.rise(cell,upper) if experiment else
+                       fit_rise(cell, upper, rows, sand_registered=sand_registered) if backed_rise
                        else fit_rise(cell, upper, rows))
                 if clear(fit):
                     yield direction, (upper,)
@@ -278,9 +291,9 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 landing = x + dx, y - drop_height, z + dz
                 runout = x + 2 * dx, y - drop_height, z + 2 * dz
                 stop = x + 3 * dx, y - drop_height, z + 3 * dz
-                if not used_height and stop == goal and clear(fit_drop(cell, landing, stop, rows)):
+                if not used_height and stop == goal and clear(phase_context.drop(cell,landing,stop) if experiment else fit_drop(cell, landing, stop, rows)):
                     yield direction, (landing, runout, stop)
-                if inside(runout) and clear(fit_drop(cell, landing, runout, rows)):
+                if inside(runout) and clear(phase_context.drop(cell,landing,runout) if experiment else fit_drop(cell, landing, runout, rows)):
                     yield direction, (landing, runout)
 
     serial = count()

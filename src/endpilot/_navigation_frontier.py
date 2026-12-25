@@ -7,9 +7,9 @@ from typing import Callable
 from ._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
-from ._navigation_sand import UnprovedSand, prove_sand_backing, sand_route_dependencies, centered_backing_scope
+from ._navigation_sand import UnprovedSand, prove_sand_backing, sand_route_dependencies, centered_backing_scope, PhaseRouteProof
 from .navigation import NavigationFrontierSummary, NavigationPlanFailure, NearXZGoal
-from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, RegisteredHalo, fit_roles, fit_standing, signed_section, standing_box, rise_envelope, drop_phases
+from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, RegisteredHalo, fit_roles, fit_standing, signed_section, standing_box, rise_envelope, drop_phases, drop_role_specs
 
 @dataclass(frozen=True, slots=True)
 class FrontierProposal:
@@ -20,21 +20,27 @@ class FrontierProposal:
     outward: Cell
     next_required: frozenset[Cell] = frozenset()
 
-def _route_phases(route):
+def _route_phase_specs(route):
     i=0
     drop=dict(route.proved_drop_runouts)
     while i+1<len(route.cells):
         a,b=route.cells[i:i+2]
+        axis = 0 if a[0]!=b[0] else 2
         if a[1]==b[1]:
-            yield standing_box(a,b)
+            yield standing_box(a,b),None,None
             i+=1
         elif b[1]==a[1]+1:
-            yield rise_envelope(a,b)
+            yield rise_envelope(a,b),frozenset((a,b)),axis
             i+=1
         else:
             n=drop[i]; stop=route.cells[i+n]
-            yield from drop_phases(a,b,stop)
+            for role,dry in drop_role_specs(a,b,stop):
+                yield role,dry,axis
             i+=n
+
+
+def _route_phases(route):
+    return (spec[0] for spec in _route_phase_specs(route))
 
 
 def _route_owners(route):
@@ -595,8 +601,17 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     allow_soft_departure: bool = False,
                     turn_opening_rise: bool = False, direct_drop: bool = False,
                     flat_reverse_only: bool = False, allow_departure_cluster: bool = False,
-                    reverse_drop_only: bool = False, reverse_rise_only: bool = False) -> LocalFinish | None:
+                    reverse_drop_only: bool = False, reverse_rise_only: bool = False, phase_context=None) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
+    experiment = phase_context is not None
+    if experiment and (phase_context.rows is not rows or terminal is not None or not _same_height
+            or forward_history or not reverse_rise_only or not allow_centered_rise or look != (0.,0.)
+            or goal_height != start[1] or ordinary_height_band != (start[1],start[1]+1)
+            or resume_drop or sand_registered is not None or allow_gravel_halo or shallow_valley
+            or allow_calibrated_crossing or settled_candidates is not None or resume_double_drop
+            or allow_soft_departure or turn_opening_rise or direct_drop or flat_reverse_only
+            or allow_departure_cluster or reverse_drop_only):
+        return None
     backed_rise = (allow_centered_rise and not turn_opening_rise and not allow_gravel_halo
                    and look == (0., 0.) and goal_height == start[1] + 1
                    and centered_backing_scope(start, (goal_xz[0], goal_height, goal_xz[1]), sand_registered))
@@ -604,7 +619,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
             or sand_registered is not None and (not _same_height or resume_drop
                 or terminal is not None and type(sand_registered) is not RegisteredHalo)):
         return None
-    if reverse_rise_only and (terminal is not None or not _same_height or forward_history
+    if reverse_rise_only and not experiment and (terminal is not None or not _same_height or forward_history
             or not allow_centered_rise or goal_height != start[1] + 1
             or goal_xz != (start[0],start[2]-1) or look != (0.,0.) or resume_drop
             or sand_registered is not None or allow_gravel_halo or shallow_valley or ordinary_height_band is not None
@@ -634,7 +649,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
             or sand_registered is not None or ordinary_height_band is not None
             or goal_height is not None or shallow_valley or allow_centered_rise):
         return None
-    if allow_centered_rise and (terminal is not None or resume_drop or sand_registered is not None and not backed_rise
+    if allow_centered_rise and not experiment and (terminal is not None or resume_drop or sand_registered is not None and not backed_rise
             or shallow_valley or goal_height is None or goal_height <= start[1]
             or (ordinary_height_band is None and goal_height != start[1] + 1)
             or (ordinary_height_band is not None
@@ -680,8 +695,10 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
         if not -63 <= y <= 317 or attempts >= 3:
             continue
         target = goal_xz[0], y, goal_xz[1]
-        if fit_standing(target, target, rows, sand_registered=sand_registered,
-                        allow_gravel_halo=allow_gravel_halo) is not TerrainFit.CLEAR:
+        fit = (phase_context.standing(target,target) if experiment else
+               fit_standing(target, target, rows, sand_registered=sand_registered,
+                            allow_gravel_halo=allow_gravel_halo))
+        if fit is not TerrainFit.CLEAR:
             continue
         band = (ordinary_height_band if ordinary_height_band is not None else
                 (y - 1, y) if shallow_valley else
@@ -691,7 +708,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
             candidates = dry_route_candidates(rows, start, target, bounds,
                                                excluded_heading=opening_reverse(look),
                                                height_bounds=band, work_budget=budget,
-                                               ordinary_nonmonotone=ordinary_height_band is not None and not multi_rise
+                                               ordinary_nonmonotone=experiment or ordinary_height_band is not None and not multi_rise
                                                and not allow_centered_rise,
                                                ordinary_multi_rise=multi_rise,
                                                allow_centered_rise=allow_centered_rise,
@@ -702,9 +719,23 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                                                sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo,
                                                flat_reverse_only=flat_reverse_only,
                                                allow_departure_cluster=allow_departure_cluster,
-                                               reverse_drop_only=reverse_drop_only, reverse_rise_only=reverse_rise_only)
+                                               reverse_drop_only=reverse_drop_only, reverse_rise_only=reverse_rise_only,
+                                               phase_context=phase_context)
             for route in islice(candidates, min(2, 3 - attempts)):
                 attempts += 1
+                phase_proof = None
+                if experiment:
+                    if tuple(b[1]-a[1] for a,b in zip(route.cells,route.cells[1:]) if a[1]!=b[1]) != (1,-1):
+                        continue
+                    proofs = [phase_context.prove_phase(*spec) for spec in _route_phase_specs(route)]
+                    proofs.extend(phase_context.prove_phase(standing_box(c,c)) for c in (start,target))
+                    if any(proof.fit is not TerrainFit.CLEAR for proof in proofs):
+                        continue
+                    backing = frozenset().union(*(proof.dependencies for proof in proofs))
+                    if not backing <= phase_context.registered:
+                        continue
+                    phase_proof = PhaseRouteProof(route.cells,backing)
+                    route = replace(route,sand_dependencies=backing)
                 if shallow_valley and tuple(b[1] - a[1] for a, b in zip(route.cells, route.cells[1:])
                                             if a[1] != b[1]) != (-1, 1):
                     continue
@@ -722,7 +753,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                                                  allow_centered_rise=allow_centered_rise,
                                                  turn_opening_rise=turn_opening_rise, direct_drop=direct_drop,
                                                  allow_flat_reverse=flat_reverse_only, reverse_drop_only=reverse_drop_only,
-                                                 reverse_rise_only=reverse_rise_only)
+                                                 reverse_rise_only=reverse_rise_only, phase_proof=phase_proof)
                               if terminal is None else compile_dry_resume(
                                   route, terminal, max_frames=max_frames,
                                   forward_history=forward_history,
@@ -759,7 +790,7 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                     allow_soft_departure: bool = False,
                     turn_opening_rise: bool = False, direct_drop: bool = False,
                     flat_reverse_only: bool = False, allow_departure_cluster: bool = False,
-                    reverse_drop_only: bool = False) -> LocalFinish | None:
+                    reverse_drop_only: bool = False, phase_context=None) -> LocalFinish | None:
     """Propose a local finish in a typed region at the original or a declared height.
 
     No arrival is observed here. An already in-region start needs no movement
@@ -797,7 +828,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                                      turn_opening_rise=turn_opening_rise, direct_drop=direct_drop,
                                      flat_reverse_only=flat_reverse_only,
                                      allow_departure_cluster=allow_departure_cluster,
-                                     reverse_drop_only=reverse_drop_only)
+                                     reverse_drop_only=reverse_drop_only, reverse_rise_only=phase_context is not None,
+                                     phase_context=phase_context)
         except NoDryMotion as error:
             refusal = refusal or error
             continue

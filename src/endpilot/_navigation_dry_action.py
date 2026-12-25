@@ -18,7 +18,7 @@ from ._navigation_motion import (DryFrame, NoDryMotion, XYZ, _MAX_PROGRAM_FRAMES
 from ._navigation_plan import (DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, PendingSandRoute,
                                dry_route_candidates)
 from ._navigation_sections import SectionQuery
-from ._navigation_sand import (_SAND, _GRAVEL, UnprovedSand, AdjacentSandObservation, adjacent_sand_need,
+from ._navigation_sand import (_SAND, _GRAVEL, UnprovedSand, AdjacentSandObservation, ExperimentalPhaseContext, adjacent_sand_need,
                                prove_sand_backing, reserve_sand_descendants, sand_route_dependencies)
 from ._navigation_terrain import (Cell, Rows, TerrainFit, TerrainRoles, _dry_primary, _dry_states,
                                   fit_roles, fit_rise, fit_standing, section_group, signed_section, standing_box, rise_envelope,
@@ -757,6 +757,22 @@ class DryActionPlan:
                                                      forward_history=(),budget=budget,max_frames=max_frames,
                                                      _same_height=True,goal_height=y+1,
                                                      allow_centered_rise=True,reverse_rise_only=True)
+                if (finish is None and allow_flat_reverse and not dirty and not fringe_dirty
+                        and budget.remaining and self.look == (0.,0.) and self.target[0] == self.start[0]
+                        and self.target[2] < self.start[2] and self.height_bounds is not None
+                        and self.height_bounds[1] > y):
+                    # Experimental complete local phases, only the current
+                    # original receipt and existing ordinary motion model.
+                    view = original.decode(protocol,reply)
+                    if (self._height_owners(y + 1) <= view.keys()
+                            and fit_rise(self.start,(self.start[0],y+1,self.start[2]-1),view) is TerrainFit.UNKNOWN):
+                        context = ExperimentalPhaseContext(view,original.owners,budget.spend)
+                        first = self.start[0],y+1,self.start[2]-1
+                        if context.rise(self.start,first) is TerrainFit.CLEAR:
+                            finish = finish_near_frontier(view,self.near_goal,self.start,self.ready,self.look,
+                                                         terminal=None,forward_history=(),budget=budget,max_frames=max_frames,
+                                                         goal_height=y,ordinary_height_band=(y,y+1),
+                                                         allow_centered_rise=True,phase_context=context)
                 if finish is None:
                     raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames
