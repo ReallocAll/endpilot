@@ -2752,12 +2752,49 @@ class _StandingGraph:
             rejected_goals = set()
             known_columns = {start: True}
             verified_edges = set()
+            missing_columns = {}
+            frontier_candidates = {}
+            observe_frontier = accept_terrain is not None and window_origins is not None
             cheap_expanded = 0
             radius = math.floor(near_bound.radius)
 
             def cheap_distance(cell):
                 gx, gz = near_bound.position
                 return max(0, abs(cell[0]-gx)-radius) + max(0, abs(cell[2]-gz)-radius)
+
+            def requested_sections(missing):
+                bounds = self.blocks._section_range(self.blocks.dimension_id)
+                if bounds is None:
+                    return frozenset()
+                return frozenset(key for key in missing
+                                 if bounds[0] <= key[1] < bounds[1]
+                                 and not self.blocks._section_observed(key)
+                                 and self.blocks._requestable_column(tuple(axis << 4 for axis in key)) is not None)
+
+            def remember_frontier(source, neighbor, previous, missing):
+                # Only a goal-directed unresolved edge is worth a request;
+                # this is not permission to execute its cheap prefix.
+                if (not observe_frontier or cheap_distance(neighbor) >= cheap_distance(source)
+                        or not requested_sections(missing)):
+                    return
+                path = [source]
+                while previous[path[-1]] is not None:
+                    path.append(previous[path[-1]])
+                path.reverse()
+                key = (source, neighbor)
+                old = frontier_candidates.get(key)
+                if old is None or len(path) < len(old):
+                    frontier_candidates[key] = tuple(path)
+
+            def verified_cost(source, destination):
+                dy = destination[1]-source[1]
+                edge_cost = up if dy > 0 else down if dy < 0 else walk
+                if (self.allow_parkour and dy in _PARKOUR_VERTICAL_COST
+                        and not self.uses_tread(source,destination)
+                        and not is_stair_ascent(source,destination)
+                        and not is_stair_ascent(destination,source)):
+                    edge_cost *= _PARKOUR_VERTICAL_COST[dy]
+                return edge_cost
 
             for _ in range(6):
                 queue = [(cheap_distance(start), 0, start)]
@@ -2785,8 +2822,17 @@ class _StandingGraph:
                                     or depth+1 >= distances.get(neighbor, float("inf"))):
                                 continue
                             if neighbor not in known_columns:
-                                known_columns[neighbor] = self.blocks._flat_stance(neighbor, allow_vegetation=True)
+                                if observe_frontier:
+                                    with self.blocks._track_missing_sections() as missing:
+                                        known_columns[neighbor] = self.blocks._flat_stance(
+                                            neighbor, allow_vegetation=True)
+                                    if known_columns[neighbor] is None and missing:
+                                        missing_columns[neighbor] = frozenset(missing)
+                                else:
+                                    known_columns[neighbor] = self.blocks._flat_stance(neighbor, allow_vegetation=True)
                             if known_columns[neighbor] is not True:
+                                if neighbor in missing_columns:
+                                    remember_frontier(cell, neighbor, previous_cheap, missing_columns[neighbor])
                                 continue
                             distances[neighbor] = depth+1
                             previous_cheap[neighbor] = cell
@@ -2807,18 +2853,18 @@ class _StandingGraph:
                         return NavigationPlan(*args, "budget", expanded=expanded)
                     if (source,destination_cell) not in verified_edges:
                         expanded += 1
-                        if walk_edge(self, source, destination_cell, first=source == start) is not True:
+                        if observe_frontier:
+                            with self.blocks._track_missing_sections() as missing:
+                                edge = walk_edge(self, source, destination_cell, first=source == start)
+                            if edge is None:
+                                remember_frontier(source, destination_cell, previous_cheap, missing)
+                        else:
+                            edge = walk_edge(self, source, destination_cell, first=source == start)
+                        if edge is not True:
                             rejected_edges.add((source,destination_cell))
                             break
                         verified_edges.add((source,destination_cell))
-                    dy = destination_cell[1]-source[1]
-                    edge_cost = up if dy > 0 else down if dy < 0 else walk
-                    if (self.allow_parkour and dy in _PARKOUR_VERTICAL_COST
-                            and not self.uses_tread(source,destination_cell)
-                            and not is_stair_ascent(source,destination_cell)
-                            and not is_stair_ascent(destination_cell,source)):
-                        edge_cost *= _PARKOUR_VERTICAL_COST[dy]
-                    cost += edge_cost
+                    cost += verified_cost(source,destination_cell)
                 else:
                     matches, faces = self.check_goal(goal, proposed, eye=start_eye if proposed == start else None,
                                                     visibility_standing=start_visibility_standing if proposed == start else None,
@@ -2828,6 +2874,34 @@ class _StandingGraph:
                     if matches is True:
                         return NavigationPlan(*args, "found", tuple(nodes), faces, cost, expanded)
                     rejected_goals.add(proposed)
+            # A complete verified route wins without speculative reads. Otherwise
+            # try only a few goal-directed frontiers, proving every prefix edge
+            # and observing the unresolved boundary with the ordinary checks.
+            for ((_, neighbor), prefix) in sorted(
+                    frontier_candidates.items(),
+                    key=lambda entry: (cheap_distance(entry[0][1]), len(entry[1]), entry[0]))[:6]:
+                cost = Fraction(0)
+                for source, destination_cell in pairwise((*prefix, neighbor)):
+                    if should_pause is not None and should_pause():
+                        yield expanded
+                    if (limit is not None and expanded >= limit) or (expired is not None and expired()):
+                        return NavigationPlan(*args, "budget", expanded=expanded)
+                    if (source,destination_cell) in verified_edges:
+                        edge = True
+                        missing = ()
+                    else:
+                        expanded += 1
+                        with self.blocks._track_missing_sections() as missing:
+                            edge = walk_edge(self, source, destination_cell, first=source == start)
+                        if edge is True:
+                            verified_edges.add((source,destination_cell))
+                    if edge is not True:
+                        sections = requested_sections(missing)
+                        if (edge is None and destination_cell == neighbor and sections
+                                and accept_terrain(_TerrainFrontier(prefix,cost,sections))):
+                            return NavigationPlan(*args, "unknown", expanded=expanded)
+                        break
+                    cost += verified_cost(source,destination_cell)
             # Fall through unchanged to the complete search. Its own ranking
             # and higher movement families remain available in the same budget.
 

@@ -200,8 +200,10 @@ prefer_feasible_ordinary=True)` to try an observed ordinary route first.
 The planner proposes using known support/feet/head clearance and verifies
 each edge with the normal complete route checks. This option may choose a
 valid route with higher cost than the default exact planner; unknown columns
-and unverified edges do not authorize motion. If no candidate can be
-verified within the bounded proposal work, the complete planner can still
+and unverified edges do not authorize motion. For a goal-directed unresolved step the executor can request only currently
+published missing sections, after verifying the preceding ordinary edges; a
+complete verified candidate wins before those additional requests. If no candidate
+can be verified within the bounded proposal work, the complete planner can still
 search using the remaining original budget. Default is off.
 
 ## Choose navigation rules
