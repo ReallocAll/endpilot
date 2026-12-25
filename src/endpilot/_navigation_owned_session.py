@@ -1046,7 +1046,8 @@ class OwnedDrySession:
         return NavigationTerrainUpdate(pos, kind, layer, state(before), state(reported))
 
     def _navigation_result(self):
-        return NavigationResult("unknown", self._definite_frames, reason=self._reason,
+        status = "stopped" if self._reason == "navigation_stopped" else "unknown"
+        return NavigationResult(status, self._definite_frames, reason=self._reason,
                                 terrain_update=self._terrain_result(), plan_failure=self._plan_failure)
 
     def _observe_owner_change(self, pos):
@@ -1625,7 +1626,7 @@ class OwnedDrySession:
                                                release_on_abort=self.movement._action_lock.release)
                 acquired = True
                 if not self._current():
-                    return NavigationResult("unknown", 0, reason=self._reason)
+                    return self._navigation_result()
                 if opening_cut is None:
                     try:
                         self._plan = early_plan or DryActionPlan.from_opening(

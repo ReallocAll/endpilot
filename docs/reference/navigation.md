@@ -85,8 +85,10 @@ multi-stage routes can use more than 160 frames in a call. `navigation_start`
 describes an eligible model opening, not an observed player position.
 `plan_navigation()` is not a preview of this experimental input program.
 
-Results are `unknown`; `effect_unobserved` means a bounded program was
-submitted, not that the server confirmed arrival. The frame count is the
+A fully submitted program returns `unknown/effect_unobserved`. This is
+input completion, not confirmation of arrival. A stock server can accept
+ordinary movement without sending the client a new own-position report;
+absence of a correction is not evidence of arrival. The frame count is the
 number of definite submissions. A correction, inconsistent observation,
 uncertain link write or exhausted budget can terminate the action early.
 
@@ -95,9 +97,9 @@ active experimental action to end. An already entered link write is not
 cancelled or retried. Calls from the navigation task, its transport callbacks
 (including their child tasks) or its reader request the stop but return
 without waiting for themselves. The navigation result reports
-`unknown/navigation_stopped` unless an earlier invalidation already supplied
-a reason. No extra neutral input is emitted; this does not establish immediate
-physical rest. Stopping before the first call does not consume the original
+`stopped/navigation_stopped` unless an earlier invalidation already supplied
+a reason. The status means no further frames will be submitted by this action,
+not that the player has physically stopped. No extra neutral input is emitted. Stopping before the first call does not consume the original
 opening. Cancellation still propagates to the navigation caller.
 
 ## Choose a goal
