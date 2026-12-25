@@ -11,14 +11,14 @@ from math import gcd
 from operator import index
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from .data.v2225.stack_limits import STACK_LIMITS
+from .item_registry import vanilla_item_stack_limits
 from .compression import PacketConnection
 from .inventory import (
     HeldItemStack, _CURSOR_CONTAINER, _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS, _CraftingGridEndpoint,
     _InventoryMoveNotSubmitted, _correct_observed_item, _exchange_receipt, _response_item, _single_cursor_receipt,
     _stack_snapshot, _valid_transfer_stack,
 )
-from .protocol import RawPacket
+from .protocol import RawPacket, _supports_feature
 
 if TYPE_CHECKING:
     from .containers import ContainerSlotChange, _ContainerSlotObserver
@@ -45,8 +45,10 @@ type RecipeCatalogFactory = Callable[[PacketConnection, tuple[RawPacket, ...]], 
 
 
 @cache
-def _vanilla_recipe_tags() -> dict[str, frozenset[str]]:
-    data = files("endpilot").joinpath("data", "v2225", "recipe-tags.json").read_text(encoding="utf-8")
+def _vanilla_recipe_tags(protocol: int = 2225) -> dict[str, frozenset[str]]:
+    if not _supports_feature(protocol, "ordinary_survival_actions"):
+        return {}
+    data = files("endpilot").joinpath("data", f"v{protocol}", "recipe-tags.json").read_text(encoding="utf-8")
     return {tag: frozenset(items) for tag, items in json.loads(data).items()}
 
 
@@ -178,7 +180,9 @@ class Recipes:
         self._observe_inventory = _observe_inventory
         self._observe_catalog = _observe_catalog
         self._game_mode_generation = game_mode_generation
-        self._tag_members = _vanilla_recipe_tags() if _observe_catalog and vanilla_recipe_tags else {}
+        protocol = getattr(packets, "protocol", None)
+        self._tag_members = (_vanilla_recipe_tags(protocol.number)
+                             if _observe_catalog and vanilla_recipe_tags else {})
         self._unlocked: set[str] = set()
         self._grid_slots = {}  # Server-described player UI slots (124), plus confirmed request slots.
         # Write-side invalidation can withdraw an actionable descriptor without changing the last observation.
@@ -192,8 +196,8 @@ class Recipes:
         # pending write can make them insufficient evidence for automatic craft.
         self._uncertain_empty_grid_slots: set[int] = set()
         self._grid_window = None if containers is None else containers.window
-        protocol = getattr(packets, "protocol", None)
-        self._first_personal_grid_seed = (_observe_inventory and getattr(protocol, "number", None) == 2225
+        self._first_personal_grid_seed = (_observe_inventory
+                                         and _supports_feature(getattr(protocol, "number", None), "ordinary_survival_actions")
                                          and self._grid_window is None and initial_inventory_packets is not None)
         self._by_id: dict[str, Recipe] = {}
         self._by_net_id: dict[int, Recipe] = {}
@@ -249,7 +253,7 @@ class Recipes:
     def _grid_layout(self, window):
         containers = self.containers
         if (containers is not None and window is not None and containers.window is window
-                and getattr(self.packets.protocol, "number", None) == 2225):
+                and _supports_feature(self.packets.protocol.number, "ordinary_survival_actions")):
             if containers._is_personal_inventory_window(window):
                 return _PERSONAL_GRID_SLOTS
             if containers._is_workbench_window(window):
@@ -1109,7 +1113,7 @@ class Recipes:
         if window is not expected_window:
             raise RuntimeError("the crafting window changed before submission")
         if not self.containers._is_workbench_window(window):
-            raise ValueError("expected_window requires a protocol 2225 workbench")
+            raise ValueError("expected_window requires an observed supported workbench")
         self.containers._require_workbench_input_anchor()
 
     async def _transfer_grid(self, player_slot, grid_slot, amount, *, into_grid, timeout, queued,
@@ -1126,7 +1130,7 @@ class Recipes:
         workbench = window.container_type == "WORKBENCH"
         personal = window.container_type == "INVENTORY"
         grid_slots = _WORKBENCH_GRID_SLOTS if workbench else _PERSONAL_GRID_SLOTS
-        checked = (personal or workbench) and getattr(self.packets.protocol, "number", None) == 2225
+        checked = (personal or workbench) and _supports_feature(self.packets.protocol.number, "ordinary_survival_actions")
         checked_workbench = workbench and checked
         if grid_slot not in grid_slots:
             raise ValueError(f"active crafting grid slots are {grid_slots.start} through {grid_slots.stop - 1}")
@@ -1380,6 +1384,8 @@ class Recipes:
             raise ValueError("grid crafting requires one destination slot per recipe result")
         multiple = len(destination_slots) > 1
         if multiple:
+            if self.packets.protocol.number == 2259:
+                raise ValueError("multiple grid results have not been verified on protocol 2259")
             if window.container_type not in ("INVENTORY", "WORKBENCH") or times != 1:
                 raise ValueError("multiple results require one craft in an open inventory screen or workbench")
             _validate_multi_result_slots(recipe, destination_slots)
@@ -1481,7 +1487,8 @@ class Recipes:
             inventory._set_slot(destination_slot, _response_item(b, previous, output, row))
 
         personal = window.container_type == "INVENTORY"
-        workbench = window.container_type == "WORKBENCH" and getattr(self.packets.protocol, "number", None) == 2225
+        workbench = (window.container_type == "WORKBENCH"
+                     and _supports_feature(self.packets.protocol.number, "ordinary_survival_actions"))
         grid_endpoints = {_CraftingGridEndpoint(id(window), slot, personal=personal) for slot in grid}
         reserved_grid = grid_endpoints
         if personal or workbench:
@@ -1662,7 +1669,8 @@ class Recipes:
 
         def current_capacity():
             name = self.item_names.get(cursor_before.item_id)
-            return STACK_LIMITS.get(name) if name == output.name else None
+            return (vanilla_item_stack_limits(self.packets.protocol.number).get(name)
+                    if name == output.name else None)
 
         if cursor_before.item_id:
             # Match the result's full item description independently of count and network ID.

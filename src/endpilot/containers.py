@@ -11,7 +11,6 @@ from bedrock_protocol import nbt
 
 from .data.v2225.stack_limits import STACK_LIMITS
 from .anvil import AnvilPreview, _anvil_catalogue, _custom_name, _estimate_anvil
-from .block_data import _vanilla_state_properties
 from .blocks import (
     FACE_OFFSETS, HASHED_UNKNOWN_RUNTIME_ID, BlockObservation, Blocks, BlockStateObservation, ColumnCoverageInvalidated,
 )
@@ -379,13 +378,15 @@ class Containers:
 
     def _is_personal_inventory_window(self, window: ContainerWindow | None) -> bool:
         return (window is not None and window.container_type == "INVENTORY" and window.position is not None
-                and getattr(self.packets.protocol, "number", None) == 2225 and (window.entity_unique_id == -1 or (
+                and _supports_feature(self.packets.protocol.number, "ordinary_survival_actions")
+                and (window.entity_unique_id == -1 or (
                     self._entities is not None and window.entity_unique_id == self._entities._own_entity_id
                 )))
 
     def _is_workbench_window(self, window: ContainerWindow | None) -> bool:
         return (window is not None and window.container_type == "WORKBENCH" and window.position is not None
-                and window.entity_unique_id == -1 and self.packets.protocol.number == 2225)
+                and window.entity_unique_id == -1
+                and _supports_feature(self.packets.protocol.number, "ordinary_survival_actions"))
 
     def _set_window(self, window: ContainerWindow | None) -> None:
         for stop in tuple(self._transfer_block_watches):
@@ -506,7 +507,8 @@ class Containers:
         """Read the active window's primary block state for utility storage writes."""
         if (self.window is window and window.entity_unique_id == -1
                 and window.position is not None and self._blocks is not None):
-            return self._blocks._observed_2225_block_state(window.position, layer=0)
+            return (self._blocks.observed_block_state(window.position, layer=0)
+                    if _supports_feature(self.packets.protocol.number, "ordinary_survival_actions") else None)
         return None
 
     def _container_slot_name(self, window: ContainerWindow, slot: int) -> str:
@@ -732,16 +734,12 @@ class Containers:
             self._slots_updated.set()
 
     def _chest_facing(self, position, *, name="minecraft:chest"):
-        if self._blocks is None:
+        if self._blocks is None or not _supports_feature(self.packets.protocol.number, "ordinary_survival_actions"):
             return None
-        observed = self._blocks.observed_block(position)
-        if observed is None or observed.runtime_id is None:
+        state = self._blocks.observed_block_state(position)
+        if state is None or state.runtime_id is None or state.name != name:
             return None
-        state = self._blocks._vanilla_state(observed.runtime_id)
-        if state is None or state.name != name:
-            return None
-        properties = _vanilla_state_properties(name, observed.runtime_id, hashed=self._blocks.hashed_runtime_ids)
-        facing = properties.get("minecraft:cardinal_direction")
+        facing = state.properties.get("minecraft:cardinal_direction")
         return facing if facing in ("north", "south", "east", "west") else None
 
     def _chest_pair_observation(self, position):
@@ -918,7 +916,7 @@ class Containers:
         # Only a storage block identified at open can provide cross-window
         # evidence. An unproven slot can still overlap an unsettled request.
         window_only = window.container_type == "SMITHING_TABLE" or (
-                       self._blocks is not None and self.packets.protocol.number == 2225
+                       self._blocks is not None and _supports_feature(self.packets.protocol.number, "ordinary_survival_actions")
                        and window.container_type == "CONTAINER"
                        and (_storage_window_domain(self._window_open_block_name) is None
                             or (trapped_pair and half is None)))
@@ -1027,7 +1025,7 @@ class Containers:
                 self._watch_transfer_block(window.position, observe_workstation)
             if block_name == "minecraft:chest":
                 # The UI cursor may arrive before the chest's full layout.
-                if self.inventory is not None and self.packets.protocol.number == 2225:
+                if self.inventory is not None and _supports_feature(self.packets.protocol.number, "ordinary_survival_actions"):
                     self.inventory._set_cursor_window(window)
             if block_name in _PAIRED_CHEST_BLOCKS:
                 facing = self._chest_facing(window.position, name=block_name)
@@ -1035,7 +1033,8 @@ class Containers:
                 if halves is not None:
                     self._window_chest_halves = halves
                     self._watch_paired_chest(halves)
-            if _storage_window_domain(block_name) is not None and self.packets.protocol.number == 2225:
+            if (_storage_window_domain(block_name) is not None
+                    and _supports_feature(self.packets.protocol.number, "ordinary_survival_actions")):
                 storage = self._storage_block_observation = _StorageBlockObservation()
 
                 if block_name in _FIXED_STORAGE_BLOCKS or block_name == _TRAPPED_CHEST:
@@ -1377,9 +1376,9 @@ class Containers:
             raise ValueError("anchor_input requires an explicit workbench and a valid block face")
         owns_window = _on_observed is not None or typed
         layout = self._layout_token
-        if typed and (self.packets.protocol.number != 2225 or timeout is None or not isfinite(timeout)
-                      or timeout <= 0):
-            raise ValueError("typed container open requires protocol 2225 and a positive finite timeout")
+        if typed and (not _supports_feature(self.packets.protocol.number, "ordinary_survival_actions")
+                      or timeout is None or not isfinite(timeout) or timeout <= 0):
+            raise ValueError("typed container open requires a supported protocol and a positive finite timeout")
 
         def require_unoccupied():
             if (self._unsubscribe is None or self.window is not None or self._layout_token is not layout
@@ -1411,7 +1410,7 @@ class Containers:
         b = protocol.binding
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
-        observe_target = observe_target and protocol.number == 2225
+        observe_target = observe_target and _supports_feature(protocol.number, "ordinary_survival_actions")
         epoch = self.movement._dimension_epoch if observe_target else None
 
         def same_dimension():
@@ -1926,7 +1925,8 @@ class Containers:
             raise ValueError("timeout must be finite and nonnegative")
         window = self.window
         width = self._ordinary_chest_width(window) if window is not None else None
-        if self.inventory is None or self.packets.protocol.number != 2225 or width is None:
+        if (self.inventory is None or not _supports_feature(self.packets.protocol.number, "ordinary_survival_actions")
+                or width is None):
             raise RuntimeError("open an observed ordinary single or verified double chest before swapping the cursor")
         if slot >= width:
             raise ValueError(f"slot must be within 0..{width - 1} for this chest")
@@ -1978,7 +1978,10 @@ class Containers:
         if not isfinite(timeout) or timeout < 0:
             raise ValueError("timeout must be finite and nonnegative")
 
-        if self.packets.protocol.number != 2225 or width is None:
+        ordinary_chest = opening_block == "minecraft:chest" and cart is None
+        supported = (self.packets.protocol.number == 2225 or (ordinary_chest
+                     and _supports_feature(self.packets.protocol.number, "ordinary_survival_actions")))
+        if not supported or width is None:
             message = ("open an observed ordinary single chest with all 27 slots "
                        "or a verified double chest with all 54 slots before swapping. "
                        "A swap can also use a bound chest minecart with all 27 slots")
@@ -2061,7 +2064,8 @@ class Containers:
         swap_tool = None
         if snapshots[0].item_id == snapshots[1].item_id:
             tool = self._item_names.get(snapshots[0].item_id)
-            if (not other_is_container and width == 27 and STACK_LIMITS.get(tool) == 1
+            if (self.packets.protocol.number == 2225 and not other_is_container
+                    and width == 27 and STACK_LIMITS.get(tool) == 1
                     and (opening_block in ("minecraft:chest", _BARREL) and tool in _PLAIN_TOOL_SWAP_NAMES
                          or trapped and tool == _IRON_PICKAXE)):
                 max_damage = _anvil_catalogue()[0][tool]["durability"]
@@ -2611,7 +2615,7 @@ class Containers:
         player_name = _PLAYER_CONTAINERS[0]
         exact_block = (block_container is None and _expected_slots is None and self._blocks is not None
                        and window.container_type == "CONTAINER" and window.entity_unique_id == -1
-                       and window.position is not None and self.packets.protocol.number == 2225)
+                       and window.position is not None and _supports_feature(self.packets.protocol.number, "ordinary_survival_actions"))
         target_name = None
         shulker = False
         if exact_block:

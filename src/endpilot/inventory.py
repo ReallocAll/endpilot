@@ -9,6 +9,7 @@ from math import isfinite
 from typing import Literal
 
 from .data.v2225.armor_values import ARMOR_VALUES
+from .protocol import _supports_feature
 
 
 @dataclass(frozen=True, slots=True)
@@ -1258,7 +1259,7 @@ class Inventory:
         """Request a selected hotbar slot; only BDS can confirm the held item."""
         if not 0 <= slot < 9:
             raise ValueError("hotbar slot must be between 0 and 8")
-        if self.packets.protocol.number == 2225:
+        if _supports_feature(self.packets.protocol.number, "ordinary_survival_actions"):
             await self.announce_equipment(slot, self.item_or_empty(slot))
             return
         b = self.packets.protocol.binding
@@ -1878,9 +1879,10 @@ class Inventory:
         workbench = (window is not None and window.container_type == "WORKBENCH"
                      and window.position is not None and window.entity_unique_id == -1)
         personal = window is not None and window.container_type == "INVENTORY" and self._cursor_window is window
-        workstation = _workstation_is_current is not None and _workstation_is_current()
-        if self.packets.protocol.number != 2225 or not (workbench or personal or workstation):
-            raise RuntimeError("open an observed protocol 2225 workbench, personal inventory or supported survival "
+        workstation = (self.packets.protocol.number == 2225 and _workstation_is_current is not None
+                       and _workstation_is_current())
+        if not _supports_feature(self.packets.protocol.number, "ordinary_survival_actions") or not (workbench or personal or workstation):
+            raise RuntimeError("open an observed supported workbench, personal inventory or survival "
                                "workstation before swapping the cursor")
         return await self._swap_cursor_with_slot(window, slot, timeout=timeout, window_check=_workstation_is_current)
 

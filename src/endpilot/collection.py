@@ -9,7 +9,8 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from ._drop_attempt import _DropAttempt
-from .data.v2225.stack_limits import STACK_LIMITS
+from .item_registry import vanilla_item_stack_limits
+from .protocol import _supports_feature
 from .block_raycast import _target_face_probe
 from .blocks import (
     BlockObservation, BlockSearchResult, Blocks, BlockUpdate, MiningFaceUnavailable, MiningTarget,
@@ -965,7 +966,9 @@ class _BlockCollector:
                 matching.append(stack)
         if not matching:
             return True
-        limit = STACK_LIMITS.get(drop.item_id) if self.blocks.packets.protocol.number == 2225 else None
+        protocol = self.blocks.packets.protocol.number
+        limit = (vanilla_item_stack_limits(protocol).get(drop.item_id)
+                 if _supports_feature(protocol, "ordinary_survival_actions") else None)
         return limit is not None and all(stack.stack_size == limit for stack in matching)
 
     def _preflight_inventory_is_observed(self, slots, *, submitting: int | None = None) -> bool:
