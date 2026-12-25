@@ -5880,7 +5880,7 @@ class Movement:
 
         def abandon(status, reason):
             invalidate(reason)
-            return outcome(status)
+            return outcome(status, reason=reason)
 
         def at_center(cell, x, z):
             return math.hypot(cell[0] + 0.5 - x, cell[2] + 0.5 - z) <= 0.12
