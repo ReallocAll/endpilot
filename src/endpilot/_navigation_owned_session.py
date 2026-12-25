@@ -1825,16 +1825,29 @@ class OwnedDrySession:
                                     except ValueError:
                                         raise ordinary_refused from None
                                 if route is None:
-                                    if (self._plan.corridor_query is None or not work_budget.remaining
-                                            or str(ordinary_refused) not in
+                                    if (self._plan.corridor_query is not None and work_budget.remaining
+                                            and str(ordinary_refused) in
                                             ("geometry_unproven", "goal_stance_blocked_in_window")):
-                                        raise ordinary_refused from None
-                                    try:
-                                        route, frames = self._plan.compile_open_corridor(
-                                            self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe),
-                                            work_budget=work_budget, rise=True)
-                                    except ValueError:
-                                        raise ordinary_refused from None
+                                        try:
+                                            route, frames = self._plan.compile_open_corridor(
+                                                self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe),
+                                                work_budget=work_budget, rise=True)
+                                        except NoDryRoute as rise_refused:
+                                            if str(rise_refused) == "planning_budget":
+                                                raise ordinary_refused from None
+                                        except ValueError:
+                                            raise ordinary_refused from None
+                                    if route is None:
+                                        if (str(ordinary_refused) != "geometry_unproven" or not work_budget.remaining
+                                                or not self._current() or self._reply is not reply or not self.publication.allows(stage.query)
+                                                or not self.packets._navigation_boundary_clear()):
+                                            raise ordinary_refused from None
+                                        try:
+                                            route, frames = self._plan.compile_phase_fallback(
+                                                self.protocol, reply, max_frames=remaining, dirty=legacy_dirty,
+                                                work_budget=work_budget)
+                                        except (NoDryRoute,ValueError):
+                                            raise ordinary_refused from None
                                 available_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
                                 if len(frames) * TICK_PERIOD_NS > available_ns:
                                     raise ordinary_refused from None

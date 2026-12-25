@@ -409,13 +409,11 @@ class ExperimentalPhaseContext:
         if owner not in self.anchors:
             x,y,z = owner
             roles = standing_box((x,y+1,z),(x,y+1,z))
-            for _ in roles.owners: self.charge()
-            value = None
-            try:
-                proof = prove_sand_backing(roles,self.rows,registered=self.registered)
-                if owner in proof.support and fit_roles(roles,self.rows,_sand_backing=proof) is TerrainFit.CLEAR:
-                    value = roles.owners | proof.dependencies
-            except UnprovedSand: pass
+            # A grounded phase uses precisely the old support/side rules.
+            # Reuse its counted receipt facts, including failed chain walks.
+            proof = self.prove_phase(roles)
+            value = (proof.dependencies if owner in roles.support
+                     and proof.fit is TerrainFit.CLEAR else None)
             self.anchors[owner] = value
         return self.anchors[owner]
 
