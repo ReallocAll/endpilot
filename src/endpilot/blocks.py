@@ -547,6 +547,7 @@ class Blocks:
         self._navigation_revision = 0
         self._navigation_terrain_reads = WeakSet()
         self._collect_navigation_reads: _NavigationTerrainReads | None = None
+        self._navigation_observation_cache = None
         if _terrain_storage is not None:
             self._terrain_encoder = _TerrainEncoder(_terrain_storage.session, self._terrain_value)
         self._block_entities: dict[tuple[int, int, int], dict[tuple[int, int, int], nbt.CompoundTag]] = {}
@@ -1210,10 +1211,21 @@ class Blocks:
         cell = (x, y, z, layer)
         if self._collect_navigation_reads is not None:
             self._collect_navigation_reads.read(cell)
+        cache = self._navigation_observation_cache
+        if cache is not None:
+            stamp, observations = cache
+            current = self.dimension_id, self._navigation_revision, self.hashed_runtime_ids
+            if stamp != current:
+                observations.clear()
+                self._navigation_observation_cache = current, observations
+            if (observation := observations.get(cell)) is not None:
+                return observation
         runtime_id = self._updates.get(cell)
+        cacheable = runtime_id is not None
         if runtime_id is None:
             key = (x >> 4, y >> 4, z >> 4)
             chunk = self._sub_chunks.get(key)
+            cacheable = chunk is not None
             if chunk is None:
                 self._read_navigation_coverage((key[0], key[2]))
                 if not self._section_observed(key):
@@ -1225,7 +1237,10 @@ class Blocks:
             if runtime_id is None:
                 if layer == 1:
                     # A complete section with no extra layer describes empty space there.
-                    return BlockObservation(position, None, layer, True)
+                    observation = BlockObservation(position, None, layer, True)
+                    if cache is not None and cacheable:
+                        observations[cell] = observation
+                    return observation
                 if layer == 0 and chunk is None:
                     runtime_id = HASHED_AIR_RUNTIME_ID if self.hashed_runtime_ids else None
                     return BlockObservation(position, runtime_id, layer, True)
@@ -1235,7 +1250,10 @@ class Blocks:
         else:
             state = self._vanilla_state(runtime_id)
             is_air = None if state is None else state.is_air
-        return BlockObservation(position, runtime_id, layer, is_air)
+        observation = BlockObservation(position, runtime_id, layer, is_air)
+        if cache is not None and cacheable and is_air is not None:
+            observations[cell] = observation
+        return observation
 
     def _terrain_value(self, runtime_id: int) -> bytes:
         state = self._vanilla_state(runtime_id)
@@ -3251,6 +3269,16 @@ class Blocks:
         reads = _NavigationTerrainReads()
         self._navigation_terrain_reads.add(reads)
         return reads
+
+    @contextmanager
+    def _cache_navigation_observations(self):
+        """Reuse immutable raw reads during a synchronous planning slice only."""
+        previous = self._navigation_observation_cache
+        self._navigation_observation_cache = ((self.dimension_id, self._navigation_revision, self.hashed_runtime_ids), {})
+        try:
+            yield
+        finally:
+            self._navigation_observation_cache = previous
 
     @contextmanager
     def _track_navigation_terrain(self, reads: _NavigationTerrainReads):

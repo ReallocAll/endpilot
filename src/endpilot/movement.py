@@ -6943,7 +6943,7 @@ class Movement:
             with closing(steps):
                 while True:
                     try:
-                        with blocks._track_navigation_terrain(terrain_reads):
+                        with blocks._track_navigation_terrain(terrain_reads), blocks._cache_navigation_observations():
                             next(steps)
                     except StopIteration as done:
                         return finish(done.value, latest_goal)
