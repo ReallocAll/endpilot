@@ -8,6 +8,7 @@ from itertools import count
 
 from ._navigation_terrain import (
     Cell, Rows, TerrainFit, RegisteredHalo, dry_grass_feet_owners, dry_calibrated_crossing,
+    complete_cluster_departure,
     fit_drop, fit_rise, fit_standing,
 )
 
@@ -81,7 +82,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          allow_composed_opening: bool = False,
                          allow_calibrated_crossing: bool = False,
                          allow_centered_rise: bool = False,
-                         turn_opening_rise: bool = False, direct_drop: bool = False) -> Iterator[DryRoute]:
+                         turn_opening_rise: bool = False, direct_drop: bool = False,
+                         allow_departure_cluster: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -128,6 +130,13 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     calibrated_feet = (dry_calibrated_crossing(start, goal, rows, allow_opening=allow_calibrated_opening,
                                                    allow_composed_opening=allow_composed_opening)
                        if (level_feet or calibrated_level) and not grass_feet else frozenset())
+    departure = None
+    if allow_departure_cluster:
+        if not flat_reverse_only or height or height_bounds is not None or sand_registered is not None:
+            raise NoDryRoute("departure_scope_unavailable")
+        departure = complete_cluster_departure(start, excluded_heading[::2], rows)
+        if departure is None:
+            raise NoDryRoute("geometry_unproven")
     opening_feet = start in calibrated_feet
     onward_feet = calibrated_feet - {start}
     # A multidirectional profile still calibrates only this directed
@@ -156,7 +165,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if not clear(fit_standing(goal, goal, rows, sand_registered=sand_registered,
                                   allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet)):
         raise NoDryRoute("geometry_unproven" if unknown else "goal_stance_blocked_in_window")
-    if not opening_feet and not clear(fit_standing(start, start, rows, sand_registered=sand_registered,
+    if departure is None and not opening_feet and not clear(fit_standing(start, start, rows, sand_registered=sand_registered,
                                   allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet)):
         raise NoDryRoute("geometry_unproven" if unknown else "opening_stance_blocked")
 
@@ -178,6 +187,12 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 continue
             level = x + dx, y, z + dz
             if not inside(level):
+                continue
+            if departure is not None and (heading is None or cell == departure[0] and heading == excluded_heading):
+                # The shared role proof owns exactly these two contiguous
+                # opening edges. Afterwards every edge is ordinary geometry.
+                if direction == excluded_heading and level == departure[int(heading is not None)]:
+                    yield direction, (level,)
                 continue
             if clear(fit_standing(cell, level, rows, sand_registered=sand_registered,
                                   allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet,

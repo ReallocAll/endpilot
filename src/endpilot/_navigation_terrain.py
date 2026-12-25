@@ -101,6 +101,9 @@ class _FeetCrossing:
     repeatable: bool = False
     whole_corridor: bool = False
     composed_openings: frozenset[tuple[int, tuple[int, int]]] = frozenset()
+    # A composed opening can prove a complete initial cluster without
+    # authorizing a later encounter or a general collision shape.
+    departure_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +209,22 @@ def _dry_states() -> _DryStates:
                     for runtime in (1203451821, 148145250))):
         crossings.append(_FeetCrossing(frozenset({1203451821}), frozenset({(1, 0)}), frozenset({_GRASS_FLOOR}),
                                        members=(((0, 1, 0), 148145250),), repeatable=True))
+    # The ordinary p2225 8012 control began inside this intact pair,
+    # turned to -Z and left it on a dry grass floor. Only that directed
+    # initial departure is calibrated, not arbitrary paired passage.
+    paired = "minecraft:tall_grass"
+    lower, upper = (18512, 4175527249), (18513, 3120220678)
+    if (_lookup_state_ids(paired, {"upper_block_bit": 0}) == lower
+            and _lookup_state_ids(paired, {"upper_block_bit": 1}) == upper
+            and _GRASS_FLOOR in floors
+            and all((state := vanilla_block_state(runtime, hashed=True)) is not None
+                    and state.name == paired and not state.is_air and state.friction == .6
+                    for _, runtime in (lower, upper))):
+        crossings.append(_FeetCrossing(frozenset({lower[1]}), frozenset({(0, -1)}),
+                                       frozenset({_GRASS_FLOOR}),
+                                       members=(((0, 1, 0), upper[1]),),
+                                       composed_openings=frozenset({(lower[1], (0, -1))}),
+                                       departure_only=True))
     return _DryStates(air, frozenset((air, short_grass)), frozenset(feet), tuple(crossings))
 
 
@@ -291,7 +310,7 @@ def dry_grass_feet_owners(rows: Rows) -> frozenset[Cell]:
 
 def _crossing_rule(primary, states: _DryStates, *, repeated: bool = False,
                    direction: tuple[int, int] | None = None) -> _FeetCrossing | None:
-    matching = tuple(rule for rule in states.crossings if primary in rule.runtimes)
+    matching = tuple(rule for rule in states.crossings if not rule.departure_only and primary in rule.runtimes)
     # Keep recognizing a contact when the requested direction has no proof.
     # The scope/edge checks below must refuse it, not ignore the material.
     matching = tuple(rule for rule in matching if direction in rule.directions) or matching
@@ -325,6 +344,43 @@ def _crossing_members(root: Cell, rule: _FeetCrossing, rows: Rows) -> frozenset[
     return frozenset(parts)
 
 
+
+def complete_cluster_departure(start: Cell, direction: tuple[int, int], rows: Rows) -> tuple[Cell, Cell] | None:
+    """Prove the first directed body sweep and its immediate rear-halo sweep.
+
+    The initial cluster is never a stationary stance or later passage
+    permission. Its members must be observed together in both role sets.
+    """
+    if abs(direction[0]) + abs(direction[1]) != 1:
+        return None
+    try:
+        states = _dry_states()
+    except ValueError:
+        return None
+    runtime = _dry_primary(rows.get(start), states)
+    rule = next((rule for rule in states.crossings if rule.departure_only
+                 and (runtime, direction) in rule.composed_openings
+                 and direction in rule.directions and rule.members and rule.floor), None)
+    if rule is None:
+        return None
+    dx, dz = direction
+    x, y, z = start
+    first, second = (x + dx, y, z + dz), (x + 2*dx, y, z + 2*dz)
+    cluster = _crossing_members(start, rule, rows)
+    contact = standing_box(start, first)
+    trailing = standing_box(first, second)
+    # Only the actually contacted floor is calibrated. Behind the opening
+    # there is an ordinary noncontact owner, not another contact floor.
+    if (not cluster or not cluster <= contact.body
+            or not cluster <= trailing.owners - trailing.body - trailing.support
+            or any(_dry_primary(rows.get(p), states) not in rule.floor for p in contact.support)
+            or any(_dry_primary(rows.get(p), states) != states.air
+                   for p in trailing.body)
+            or fit_roles(contact, rows, _calibrated_cluster=cluster) is not TerrainFit.CLEAR
+            or fit_roles(trailing, rows, _calibrated_cluster=cluster) is not TerrainFit.CLEAR):
+        return None
+    return first, second
+
 def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
                             allow_opening: bool = False, allow_composed_opening: bool = False) -> frozenset[Cell]:
     """Scope a calibrated directed crossing, repeated cluster or departure."""
@@ -340,7 +396,7 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
                  if ex == 0 or ez == 0 else None)
     contacts = []
     members = set()
-    member_ids = {runtime for rule in states.crossings for _,runtime in rule.members}
+    member_ids = {runtime for rule in states.crossings if not rule.departure_only for _,runtime in rule.members}
     for pos, row in rows.items():
         primary = _dry_primary(row, states)
         if not water or primary is None or primary in water or primary in states.dry_grass_feet:

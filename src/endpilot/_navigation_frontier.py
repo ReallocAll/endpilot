@@ -594,11 +594,13 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     resume_double_drop: bool = False,
                     allow_soft_departure: bool = False,
                     turn_opening_rise: bool = False, direct_drop: bool = False,
-                    flat_reverse_only: bool = False) -> LocalFinish | None:
+                    flat_reverse_only: bool = False, allow_departure_cluster: bool = False) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if (not rows or goal_xz == start[::2]
             or sand_registered is not None and (not _same_height or resume_drop
                 or terminal is not None and type(sand_registered) is not RegisteredHalo)):
+        return None
+    if allow_departure_cluster and not flat_reverse_only:
         return None
     if flat_reverse_only and (terminal is not None or not _same_height or forward_history
             or resume_drop or sand_registered is not None or allow_gravel_halo or goal_height is not None
@@ -679,7 +681,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                                                allow_composed_opening=allow_calibrated_crossing and terminal is None
                                                and look == (0.,0.),
                                                sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo,
-                                               flat_reverse_only=flat_reverse_only)
+                                               flat_reverse_only=flat_reverse_only,
+                                               allow_departure_cluster=allow_departure_cluster)
             for route in islice(candidates, min(2, 3 - attempts)):
                 attempts += 1
                 if shallow_valley and tuple(b[1] - a[1] for a, b in zip(route.cells, route.cells[1:])
@@ -734,7 +737,7 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                     resume_double_drop: bool = False,
                     allow_soft_departure: bool = False,
                     turn_opening_rise: bool = False, direct_drop: bool = False,
-                    flat_reverse_only: bool = False) -> LocalFinish | None:
+                    flat_reverse_only: bool = False, allow_departure_cluster: bool = False) -> LocalFinish | None:
     """Propose a local finish in a typed region at the original or a declared height.
 
     No arrival is observed here. An already in-region start needs no movement
@@ -770,7 +773,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                                      resume_double_drop=resume_double_drop,
                                      allow_soft_departure=allow_soft_departure,
                                      turn_opening_rise=turn_opening_rise, direct_drop=direct_drop,
-                                     flat_reverse_only=flat_reverse_only)
+                                     flat_reverse_only=flat_reverse_only,
+                                     allow_departure_cluster=allow_departure_cluster)
         except NoDryMotion as error:
             refusal = refusal or error
             continue

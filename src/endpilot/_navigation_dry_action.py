@@ -20,7 +20,8 @@ from ._navigation_sections import SectionQuery
 from ._navigation_sand import (_SAND, _GRAVEL, UnprovedSand, adjacent_sand_need,
                                prove_sand_backing, reserve_sand_descendants, sand_route_dependencies)
 from ._navigation_terrain import (Cell, Rows, TerrainFit, TerrainRoles, _dry_primary, _dry_states,
-                                  fit_roles, fit_rise, fit_standing, section_group, signed_section, standing_box)
+                                  fit_roles, fit_rise, fit_standing, section_group, signed_section, standing_box,
+                                  complete_cluster_departure)
 from .navigation import FootGoal, NearXZGoal, XZGoal
 from .protocol import Protocol, RawPacket
 
@@ -666,6 +667,23 @@ class DryActionPlan:
                     finish = finish_near_frontier(rows, self.near_goal, self.start, self.ready, self.look,
                                                  terminal=None, forward_history=(), budget=budget,
                                                  max_frames=max_frames, flat_reverse_only=True)
+                    if (finish is None and budget.remaining
+                            and complete_cluster_departure(self.start, opening_reverse(self.look)[::2], rows) is not None):
+                        finish = finish_near_frontier(rows, self.near_goal, self.start, self.ready, self.look,
+                                                     terminal=None, forward_history=(), budget=budget,
+                                                     max_frames=max_frames, flat_reverse_only=True,
+                                                     allow_departure_cluster=True)
+                        if finish is None and fringe and budget.remaining:
+                            scope = base.owners | fringe
+                            view = SectionQuery(scope).decode(protocol, reply)
+                            if view.keys() == scope:
+                                candidate = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
+                                                               terminal=None, forward_history=(), budget=budget,
+                                                               max_frames=max_frames, flat_reverse_only=True,
+                                                               allow_departure_cluster=True)
+                                if (candidate is not None and candidate.dependencies & fringe
+                                        and candidate.dependencies <= scope):
+                                    finish = candidate
                 if finish is None:
                     raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames
