@@ -12,7 +12,7 @@ from math import floor, isfinite
 from ._navigation_corridor import (
     LevelCorridorRoute, OpenPassageRiseRoute, compile_corridor, compile_open_passage_rise, corridor_owners,
 )
-from ._navigation_frontier import LocalFinish, finish_near_frontier, _route_owners
+from ._navigation_frontier import LocalFinish, finish_frontier, finish_near_frontier, _route_owners
 from ._navigation_motion import (DryFrame, NoDryMotion, XYZ, _MAX_PROGRAM_FRAMES, _OPENING_NEUTRALS,
                                  compile_dry_motion, compile_dry_resume, opening_reverse)
 from ._navigation_plan import (DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, PendingSandRoute,
@@ -232,6 +232,11 @@ class BackingRead:
 @dataclass(frozen=True, slots=True)
 class SandPathRead(BackingRead):
     cells: tuple[Cell, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LowerRead(BackingRead):
+    height: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -714,6 +719,12 @@ class DryActionPlan:
                                                  max_frames=max_frames, charge=budget.spend, work_budget=budget)
                     if read is not None:
                         raise NeedSandBacking(read)
+                if (finish is None and allow_adjacent_backing and not dirty and not fringe_dirty
+                        and budget.remaining):
+                    read = self._adjacent_lower(self.query.decode(protocol, reply),
+                                                 max_frames=max_frames, charge=budget.spend)
+                    if read is not None:
+                        raise NeedLowerHeight(read)
                 if finish is None:
                     raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames
@@ -859,16 +870,28 @@ class DryActionPlan:
                                max_frames=max_frames,work_budget=work_budget)
 
     def _adjacent_lower(self, rows: Rows, *, max_frames: int, charge=None) -> BackingRead | None:
-        # First unit descent only. Never add a band for an already proved
-        # endpoint, an unknown opening, a FootGoal, or a staged action.
+        # Observation only: the old exact XZ unit descent and a Near center
+        # one/two heights below the original opening. Do not change the
+        # original scope, re-read a key, or use an unknown partial stance.
         y = self.start[1]
-        if (not self.lower_discovery or self.stages or self.target[1] != y
+        near = self.near_goal is not None
+        if (not (self.lower_discovery or near) or self.stages or self.target[1] != y
                 or y <= -63 or not self.query.owners <= rows.keys()
                 or fit_standing(self.start, self.start, rows) is not TerrainFit.CLEAR
                 or fit_standing(self.target, self.target, rows) is TerrainFit.CLEAR):
             return None
-        target = self.target[0], y - 1, self.target[2]
-        band = self._height_owners(y - 1)
+        heights = (y - 1, y - 2) if near else (y - 1,)
+        for height in heights:
+            if height < -63:
+                continue
+            read = self._adjacent_lower_at(rows, height, max_frames=max_frames, charge=charge)
+            if read is not None:
+                return read
+        return None
+
+    def _adjacent_lower_at(self, rows: Rows, height: int, *, max_frames: int, charge=None):
+        target = self.target[0], height, self.target[2]
+        band = self._height_owners(height)
         missing = band - self.query.owners
         oldkeys = set(self.query.keys)
         if not missing or any(signed_section(p) in oldkeys for p in missing):
@@ -899,7 +922,9 @@ class DryActionPlan:
         bound = 4 + abs(target[0] - self.start[0]) + abs(target[2] - self.start[2])
         if bound > max_frames:
             raise NoDryMotion("input_budget")
-        return BackingRead(query, frozenset(band & self.query.owners), bound)
+        known = frozenset(band & self.query.owners)
+        return (LowerRead(query, known, bound, height) if self.near_goal is not None
+                else BackingRead(query, known, bound))
 
     def _adjacent_upper(self, rows: Rows, *, max_frames: int, charge=None) -> UpperRead | None:
         # Discover one complete ordinary height band only after the original
@@ -1021,17 +1046,29 @@ class DryActionPlan:
     def compile_lower(self, protocol: Protocol, first: RawPacket, read: BackingRead,
                       reply: RawPacket, *, max_frames: int, dirty: frozenset[Cell],
                       work_budget: DryWorkBudget) -> tuple[DryRoute, tuple[DryFrame, ...], Rows]:
-        """Prove one lower exact XZ endpoint from both current receipts."""
+        """Prove the selected lower endpoint from both current receipts."""
         initial = self.query.decode(protocol, first)
         if dirty or self._adjacent_lower(initial, max_frames=max_frames,
                                          charge=work_budget.spend) != read:
             raise NoDryRoute("lower_height_unproved")
         further = read.query.decode(protocol, reply)
-        band = self._height_owners(self.start[1] - 1)
+        height = read.height if type(read) is LowerRead else self.start[1] - 1
+        band = self._height_owners(height)
         if not self.query.owners.isdisjoint(read.query.owners) or not band <= initial.keys() | further.keys():
             raise NoDryRoute("lower_height_unproved")
         view = {pos: row for pos, row in (initial | further).items() if pos in band}
-        target = self.target[0], self.start[1] - 1, self.target[2]
+        target = self.target[0], height, self.target[2]
+        if type(read) is LowerRead:
+            # Use the same exact regional finish and ordinary calibrated
+            # descent compiler; do not choose a different pre-read center.
+            if self.near_goal is None or not self.near_goal._contains_column(target[::2]):
+                raise NoDryRoute("lower_height_unproved")
+            finish = finish_frontier(view, target[::2], self.start, self.ready, self.look,
+                                     terminal=None, forward_history=(), budget=work_budget,
+                                     max_frames=max_frames, _same_height=True, goal_height=height)
+            if finish is None:
+                raise NoDryRoute("lower_height_unproved")
+            return finish.route, finish.frames, view
         routes = dry_route_candidates(view, self.start, target, self.bounds,
                                       excluded_heading=opening_reverse(self.look),
                                       height_bounds=(target[1], self.start[1]), work_budget=work_budget)
