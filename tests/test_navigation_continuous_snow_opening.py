@@ -19,6 +19,85 @@ READY = (3.5,68.62001037597656,3.5)
 LOOK = (0.,0.)
 
 
+class ContinuousSnowTerminal(TestCase):
+    def test_terminal_contact_is_only_the_complete_directed_run(self):
+        roles=standing_box(START,END)
+        line={(3,67,z):(SNOW,None) for z in range(3,11)}
+        rows=terrain(roles.owners)|line
+        scope=dry_calibrated_crossing(START,END,rows,allow_opening=True)
+        self.assertEqual(scope,roles.body & line.keys())
+        self.assertNotIn((3,67,10),scope)
+        self.assertIs(fit_standing(END,END,rows,_calibrated_feet=scope),TerrainFit.UNKNOWN)
+        self.assertIs(fit_standing((3,67,8),END,rows,_calibrated_feet=scope-{START}),TerrainFit.CLEAR)
+        self.assertFalse(dry_calibrated_crossing(START,END,rows))
+        for bad in (
+            rows|{START:(AIR,None)},
+            rows|{(3,67,7):(AIR,None)},
+            rows|{(3,66,9):(DIRT,None)},
+            rows|{(3,66,10):(DIRT,None)},
+            rows|{END:(SNOW,WATER)},
+            rows|{(3,67,10):(SNOW,WATER)},
+            rows|{(4,67,9):(SNOW,None)},
+            rows|{(3,68,9):(SNOW,None)},
+            {p:r for p,r in rows.items() if p!=(3,68,9)},
+        ):
+            self.assertFalse(dry_calibrated_crossing(START,END,bad,allow_opening=True))
+        for goal in ((4,67,9),(3,68,9),(3,67,1)):
+            self.assertFalse(dry_calibrated_crossing(START,goal,rows,allow_opening=True))
+
+
+class ContinuousSnowTerminalSession(IsolatedAsyncioTestCase):
+    async def test_public_terminal_contact_and_original_neutral_frames(self):
+        goal=XZGoal(END[::2])
+        line={(3,67,z):(SNOW,None) for z in range(3,11)}
+        for fault in (None,"dirty","changed","halo_changed","missing","wet","gap","air_start"):
+            with self.subTest(fault=fault):
+                bot,wire,_,_,_=await stock.OwnedDrySessionContracts.make_bot(self,
+                    opening_ready=READY,public_experimental=True)
+                p,b=bot.protocol,bot.protocol.binding
+                driver=bot._owned_dry_session
+                plan=DryActionPlan.from_opening(READY,LOOK,goal)
+                rows=terrain(plan.read_stages[0].query.owners)
+                _,air_frames=plan.compile(p,p.encode(sand_reply(p,plan,depth=1,plants={k:v[0] for k,v in rows.items()})))
+                snow=rows|line
+                if fault=="gap":
+                    snow[(3,67,7)]=(AIR,None)
+                elif fault=="air_start":
+                    snow[START]=(AIR,None)
+                response=sand_reply(p,plan,depth=1,plants={k:v[0] for k,v in snow.items()},
+                    actor=END if fault=="missing" else None,wet=END if fault=="wet" else None)
+                seen=asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw:seen.set() if raw.packet_id==b.UpdateBlockPacket.ID else None)
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if fault=="dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=3,y=67,z=9),runtime_id=AIR))
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertTrue(line.keys()<=driver._watched_owners)
+                        if fault in ("changed","halo_changed") and packet.client_tick==1:
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=3,y=67,z=9 if fault=="changed" else 10),runtime_id=AIR))
+                            await seen.wait()
+                wire.on_send=on_send
+                clock=_VirtualInputClock()
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,ticks=160,timeout=8)
+                expected=38 if fault is None else 1 if fault in ("changed","halo_changed") else 0
+                inputs=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                self.assertEqual((result.frames,result.stand_position),(expected,None))
+                self.assertEqual([p.encode(q) for q in inputs],
+                                 [p.encode(f.packet(p,i)) for i,f in enumerate(air_frames[:expected],1)])
+                self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent),1)
+                if fault is None:
+                    self.assertEqual(result.reason,"effect_unobserved")
+                    self.assertEqual((air_frames[-1].effort,air_frames[-1].delta),(0.,(0.,0.,0.)))
+                elif fault in ("changed","halo_changed"):
+                    self.assertEqual(result.reason,"terrain_cell_changed")
+                await bot.close()
+
+
 class ContinuousSnowOpening(TestCase):
     def test_only_initial_intact_directed_contact_series_is_proved(self):
         roles=standing_box(START,END)

@@ -143,8 +143,10 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         unknown |= fit is TerrainFit.UNKNOWN
         return fit is TerrainFit.CLEAR
 
-    if not clear(fit_standing(goal, goal, rows, sand_registered=sand_registered,
-                                  allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet)):
+    # Only a complete directed terminal contact may defer its otherwise
+    # unknown static stance to the actual final edge's full role proof.
+    if goal not in calibrated_feet and not clear(fit_standing(goal, goal, rows,
+            sand_registered=sand_registered,allow_gravel_halo=allow_gravel_halo,_grass_feet=grass_feet)):
         raise NoDryRoute("geometry_unproven" if unknown else "goal_stance_blocked_in_window")
     if not opening_feet and not clear(fit_standing(start, start, rows, sand_registered=sand_registered,
                                   allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet)):

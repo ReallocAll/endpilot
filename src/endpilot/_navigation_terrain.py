@@ -100,6 +100,7 @@ class _FeetCrossing:
     members: tuple[tuple[Cell, int], ...] = ()
     repeatable: bool = False
     whole_corridor: bool = False
+    terminal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,7 +166,7 @@ def _dry_states() -> _DryStates:
             # establish both repeated passage and continuous departure.
             if _GRASS_FLOOR in floors:
                 crossings.append(_FeetCrossing(frozenset({snow[1]}), frozenset({(0, 1)}), frozenset({_GRASS_FLOOR}),
-                                               opening=True, repeatable=True, whole_corridor=True))
+                                               opening=True, repeatable=True, whole_corridor=True, terminal=True))
     # Matched p2225 native +X and +Z walks on exact grass covered all
     # 32 wildflower identities in consecutive runs in each direction. Keep the older singleton
     # declaration above independently; this group has only the new grass/
@@ -375,15 +376,32 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
     elif direction not in rule.directions:
         return frozenset()
     dx, dz = direction
+    terminal = False
     if rule.whole_corridor:
         if ex*dz != ez*dx or ex*dx+ez*dz <= 0:
             return frozenset()
         roles = standing_box(start, end)
         if (rule.floor is None or not roles.owners <= rows.keys()
-                or any(_dry_primary(rows.get(p), states) not in rule.floor for p in roles.support)
-                or _dry_primary(rows.get(end), states) != states.air):
+                or any(_dry_primary(rows.get(p), states) not in rule.floor for p in roles.support)):
             return frozenset()
-        if _dry_primary(rows.get(start), states) != states.air:
+        if _dry_primary(rows.get(end), states) != states.air:
+            # A matched ordinary contact-line termination may keep the last
+            # feet cell occupied, but is not an independent stance proof.
+            # Require the entire run, including opening and terminal contact.
+            length = ex*dx+ez*dz
+            run = {(start[0]+i*dx,start[1],start[2]+i*dz) for i in range(length+1)}
+            ahead = (end[0]+dx,end[1],end[2]+dz)
+            observed = {pos for pos,_,_ in contacts}
+            if (not rule.terminal or not rule.opening or not allow_opening
+                    or not run <= observed or not observed <= run | {ahead}
+                    or any(_dry_primary(rows.get(pos),states) != _dry_primary(rows.get(start),states)
+                           for pos in observed)):
+                return frozenset()
+            # One same-state forward halo owner can remain in the ordinary
+            # geometry proof without becoming a movement contact.
+            contacts = [contact for contact in contacts if contact[0] in run]
+            terminal = True
+        if _dry_primary(rows.get(start), states) != states.air and not terminal:
             # A separately calibrated opening may start inside a continuous
             # initial contact run, not leave it and enter another run.
             run = {(start[0]+i*dx, start[1], start[2]+i*dz) for i in range(len(contacts))}
@@ -408,7 +426,8 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
                 return frozenset()
         else:
             px,pz = x-start[0],z-start[2]
-            if ex*dz != ez*dx or px*dz != pz*dx or not 0 < px*dx+pz*dz < ex*dx+ez*dz:
+            if (ex*dz != ez*dx or px*dz != pz*dx
+                    or not (0 < px*dx+pz*dz < ex*dx+ez*dz or terminal and pos == end)):
                 return frozenset()
         roots.add(pos)
         combined.update(cluster)
