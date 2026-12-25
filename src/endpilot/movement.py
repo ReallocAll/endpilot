@@ -793,6 +793,12 @@ def _dry_cruise_stance(blocks, cell):
                 cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))) is True)
 
 
+def _abandon_navigation(invalidate, outcome, status, reason):
+    """Discard the unusable route and preserve why execution stopped."""
+    invalidate(reason)
+    return outcome(status, reason=reason)
+
+
 def _recent_dry_approach(blocks, source, step, plan, pose, position) -> bool:
     """Validate the latest committed level step, not the original stance."""
     if step is None or pose is None:
@@ -5893,9 +5899,7 @@ class Movement:
             if emit_event is not None and plan is not None:
                 emit_event(NavigationEvent("invalidated", original_goal, plan=plan, reason=reason))
 
-        def abandon(status, reason):
-            invalidate(reason)
-            return outcome(status)
+        abandon = partial(_abandon_navigation, invalidate, outcome)
 
         def at_center(cell, x, z):
             return math.hypot(cell[0] + 0.5 - x, cell[2] + 0.5 - z) <= 0.12
