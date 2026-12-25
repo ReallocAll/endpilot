@@ -793,6 +793,16 @@ def _dry_cruise_stance(blocks, cell):
                 cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))) is True)
 
 
+def _fresh_walk_correction(observation, position, plan_sequence, seen_cells, cell, *, remaining, expired, stopped):
+    """A current accepted own correction may invalidate one ordinary walk plan."""
+    return (remaining > 0 and not (expired or stopped)
+            and observation is not None
+            and observation.source == "CorrectPlayerMovePrediction"
+            and observation.sequence > plan_sequence
+            and observation.position is position
+            and cell not in seen_cells)
+
+
 def _recent_dry_approach(blocks, source, step, plan, pose, position) -> bool:
     """Validate the latest committed level step, not the original stance."""
     if step is None or pose is None:
@@ -5700,6 +5710,8 @@ class Movement:
         recovered_sprint = None
         last_ground_release = None
         dry_paced_step = None
+        route_observation_sequence = self._position_sequence
+        recovered_walk_cells = set()
         sprint_start = sprint_corridor = None
         used_ascents = set()
         ascent_grounding = None
@@ -5880,7 +5892,7 @@ class Movement:
 
         def abandon(status, reason):
             invalidate(reason)
-            return outcome(status)
+            return outcome(status, reason=reason)
 
         def at_center(cell, x, z):
             return math.hypot(cell[0] + 0.5 - x, cell[2] + 0.5 - z) <= 0.12
@@ -13658,6 +13670,7 @@ class Movement:
                                 # A fresh stationary correction supersedes the prior coast; centre the new start normally.
                                 rolling = False
                             anchor = current
+                            route_observation_sequence = self._position_sequence
                             walk_origin = (self.position if self._observed_ground is True
                                            and start_eye == self.position else None)
                             flat_walk_origin = (
@@ -14561,6 +14574,25 @@ class Movement:
                                     skipped_corner = (anchor, route[0])
                                     continue
                                 if not turning:
+                                    # A new own position correction can invalidate the previous
+                                    # corner corridor. Drop that proof and use the regular planner
+                                    # from the new pose, never a widened old corridor.
+                                    if (track_walk and self._tick == frame_tick
+                                            and rules.max_digs == rules.max_placements == 0
+                                            and not (rules.allow_open_doors or rules.open_passages or rules.pressure_passages)
+                                            and active_plan is not None and not (active_plan.edits or active_plan.passages)
+                                            and self._teleport_pending is None
+                                            and self._position_sequence != self._external_motion_position_sequence
+                                            and _fresh_walk_correction(
+                                                self.position_observation, self._input_position,
+                                                route_observation_sequence, recovered_walk_cells,
+                                                self._foot_cell(self._input_position), remaining=remaining,
+                                                expired=expired(), stopped=self._stop_requested)):
+                                        recovered_walk_cells.add(self._foot_cell(self._input_position))
+                                        dry_paced_step = None
+                                        rolling = False
+                                        invalidate("position_changed")
+                                        continue
                                     return abandon("unknown", "edge_unavailable")
                                 # Keep braking toward the pivot until the projected turn fits.
                                 turning = False
