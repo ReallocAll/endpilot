@@ -403,7 +403,7 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
                            self.slot(445, 1, index=0), self.slot())
         return bot, wire
 
-    async def test_screen_mining_selection_uses_current_view_and_ordinary_reach(self):
+    async def test_screen_mining_selection_uses_current_view_and_touch_reach(self):
         bot, wire = await self.play()
         stone = 2150698529
         center, side, blocker, distant = (-3, 101, 6), (-4, 101, 6), (-3, 101, 4), (-3, 101, 9)
@@ -428,8 +428,8 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(select(.5).position, blocker)
         await self.applied(bot, wire, self.block(blocker, HASHED_AIR_RUNTIME_ID),
                            self.block(center, HASHED_AIR_RUNTIME_ID))
-        missing = select(.5)
-        self.assertEqual((missing.status, missing.position), ("miss", None))
+        extended = select(.5)
+        self.assertEqual((extended.status, extended.position), ("hit", distant))
         for x, y in ((-1, .5), (.5, 2), (float("nan"), .5)):
             with self.assertRaises(ValueError):
                 select(x, y)
@@ -438,8 +438,8 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
     async def start_break(self, wire, position):
         frame = await wire.writing(block_changes)
         self.assertEqual(block_changes(frame), (("START_DESTROY_BLOCK", position),))
-        self.assertEqual(frame.input_mode, wire.protocol.binding.InputMode.MOUSE)
-        self.assertEqual(frame.new_interaction_model, wire.protocol.binding.NewInteractionModel.CROSSHAIR)
+        self.assertEqual(frame.input_mode, wire.protocol.binding.InputMode.TOUCH)
+        self.assertEqual(frame.new_interaction_model, wire.protocol.binding.NewInteractionModel.TOUCH)
         self.assertIn(wire.protocol.binding.PlayerAuthInputPacket.InputData.PERFORM_BLOCK_ACTIONS, frame.input_data)
 
     async def test_eager_extension_reader_keeps_dimension_dispatch_and_join_gate(self):
@@ -531,7 +531,15 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(error, failure)
         self.assertEqual(wire.closes, 1)
 
-    async def test_ordinary_mouse_control_contract(self):
+    def test_touch_pick_range_tracks_game_mode(self):
+        from endpilot.blocks import _touch_pick_range
+        from bedrock_protocol import GameType
+
+        self.assertEqual(_touch_pick_range(None), 6.7)
+        self.assertEqual(_touch_pick_range(GameType.SURVIVAL), 6.7)
+        self.assertEqual(_touch_pick_range(GameType.CREATIVE), 12.0)
+
+    async def test_default_touch_control_contract(self):
         def client_modes(request):
             # Inspect only the synthetic offline login's client-data JSON.
             auth_len, = struct.unpack_from("<i", request)
@@ -545,15 +553,15 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
             with self.subTest(protocol=number):
                 identity = OfflineIdentity("ControlContract")
                 modes = client_modes(identity.login_request("127.0.0.1:19132", protocol=number))
-                self.assertEqual(modes, (1, 1))
-                self.assertEqual(modes, (int(Protocol(number).binding.InputMode.MOUSE),) * 2)
+                self.assertEqual(modes, (2, 2))
+                self.assertEqual(modes, (int(Protocol(number).binding.InputMode.TOUCH),) * 2)
 
         bot, wire = await self.play()
         b = wire.protocol.binding
         login = next(p for p in wire.sent if isinstance(p, b.LoginPacket))
         modes = client_modes(login.connection_request)
-        # The control contract does not change the existing local mining radius.
-        far = (-3, 101, 9)
+        # The touch pick range now exceeds the navigation policy radius.
+        far = (-3, 101, 12)
         await self.applied(bot, wire, self.block(far, ORE))
         sent = len(wire.sent)
         self.assertEqual(bot.mining_face(far).status, "excluded")
@@ -570,7 +578,7 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         for p in frames:
             self.assertEqual(modes, (int(p.input_mode),) * 2)
             self.assertEqual(p.play_mode, b.ClientPlayMode.NORMAL)
-            self.assertEqual(p.new_interaction_model, b.NewInteractionModel.CROSSHAIR)
+            self.assertEqual(p.new_interaction_model, b.NewInteractionModel.TOUCH)
             self.assertEqual((p.move.x, p.move.y), (p.raw_move_vector.x, p.raw_move_vector.y))
             self.assertEqual((p.move.x, p.move.y), (p.analog_move_vector.x, p.analog_move_vector.y))
         flags = {f.name for p in frames for f in p.input_data}

@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import Literal
 from weakref import WeakSet
 
-from bedrock_protocol import DecodeError, nbt
+from bedrock_protocol import DecodeError, GameType, nbt
 
 from .block_catalog import _blocks_2225, _check_protocol, vanilla_blocks
 from .block_data import (
@@ -67,6 +67,13 @@ _SOURCE_WATER_MINING_TARGETS = frozenset({
 FACE_OFFSETS = {0: (0, -1, 0), 1: (0, 1, 0), 2: (0, 0, -1),
                 3: (0, 0, 1), 4: (-1, 0, 0), 5: (1, 0, 0)}
 _ORDINARY_MINING_REACH = 4.5
+
+
+# Client touch selection; server use-on range validation is separate.
+def _touch_pick_range(game_mode: GameType | None) -> float:
+    return 12.0 if game_mode == GameType.CREATIVE else 6.7
+
+
 _ORDINARY_FLUID_BLOCKS = frozenset({
     "minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava",
 })
@@ -516,6 +523,7 @@ class Blocks:
         self._verified_vanilla_palette_protocol = _verified_vanilla_palette_protocol
         self.dimension_id = dimension_id
         self._player_game_type = player_game_type
+        self._game_mode: Callable[[], GameType | None] | None = None
         self._player_unique_id = player_unique_id
         self._publish_error = _publish_error
         self._mining_lock = asyncio.Lock()
@@ -1817,6 +1825,10 @@ class Blocks:
                        range(floor(z - half_width), ceil(z + half_width)))
         return all(self._stance_clearance(cell) is True for cell in body)
 
+    @property
+    def _pick_range(self) -> float:
+        return _touch_pick_range(self._game_mode() if self._game_mode is not None else None)
+
     def _sample_mining_face(self, position, *, encoded: bool = False, outline_at=None) -> MiningFaceResult:
         position = _mining_position(position)
         if self._closed or self.packets._reader_end_result()[0]:
@@ -1831,7 +1843,7 @@ class Blocks:
             return status
 
         return trace_mining_face(eye, position, dimension_id=self.dimension_id,
-                                 max_distance=_ORDINARY_MINING_REACH, outline_at=outline_at or self._outline_at,
+                                 max_distance=self._pick_range, outline_at=outline_at or self._outline_at,
                                  check_sample=check_sample if encoded else None)
 
     def _observed_positions_in_sphere(
@@ -3458,7 +3470,7 @@ class Blocks:
         offset = FACE_OFFSETS[target.face]
         click = tuple(0.5 + value * 0.5 for value in offset)
         eye = self.movement.input_position
-        if dist(eye, tuple(base + coordinate for base, coordinate in zip(target.position, click))) > _ORDINARY_MINING_REACH:
+        if dist(eye, tuple(base + coordinate for base, coordinate in zip(target.position, click))) > self._pick_range:
             if not allow_edge_hit or not self._has_mining_view_hit(target):
                 raise ValueError("mining target is outside ordinary reach")
         return block, eye, click
@@ -3476,7 +3488,7 @@ class Blocks:
         # Use the same native float32 position and rotation as PlayerAuthInput.
         wire_eye = self.packets.protocol.binding.Vec3(x=eye[0], y=eye[1], z=eye[2])
         return trace_blocks((wire_eye.x, wire_eye.y, wire_eye.z), (aim.x, aim.y), dimension_id=self.dimension_id,
-                            max_distance=_ORDINARY_MINING_REACH, outline_at=outline_at or self._outline_at)
+                            max_distance=self._pick_range, outline_at=outline_at or self._outline_at)
 
     def _encoded_mining_aim(self, eye, point, position, face, *, outline_at=None):
         b = self.packets.protocol.binding
@@ -3497,10 +3509,10 @@ class Blocks:
             raise MiningFaceUnavailable("unknown")
         eye, _ = pose
         point = tuple(cell + local for cell, local in zip(position, click_pos, strict=True))
-        if dist(eye, point) > _ORDINARY_MINING_REACH:
+        if dist(eye, point) > self._pick_range:
             raise MiningFaceUnavailable("no_sample")
         hit = trace_blocks_towards(eye, point, dimension_id=self.dimension_id,
-                                   max_distance=_ORDINARY_MINING_REACH, outline_at=outline_at or self._outline_at)
+                                   max_distance=self._pick_range, outline_at=outline_at or self._outline_at)
         if hit.status == "unknown":
             raise MiningFaceUnavailable("unknown")
         if (hit.position != position or hit.face != face or hit.click_pos is None

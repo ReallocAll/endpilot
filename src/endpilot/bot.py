@@ -953,6 +953,7 @@ class Bot:
             session.packets, self._inventory, self._containers, session.player_unique_id,
             session.item_names, session.creative_packets, on_game_mode=observe_game_mode,
         )
+        self._blocks._game_mode = lambda: creative.game_mode
         session.creative_packets.clear()
         if self._inventory is not None:
             self._enchanting = Enchanting(
@@ -2815,7 +2816,7 @@ class Bot:
         Coordinates run from the top-left (0, 0) to bottom-right (1, 1).
         Supply the application camera's vertical field of view in degrees and
         viewport width/height ratio. It must share the current input eye and
-        facing. This read-only query uses the ordinary mining reach and first
+        facing. This read-only query uses the active touch pick range and first
         visible outline, without changing aim or submitting an action. A hit
         selects a block, not proof it can be mined or that it was broken.
         Actual actions still use the normal aiming and mining APIs.
@@ -2825,7 +2826,7 @@ class Bot:
             raise RuntimeError("player has not joined")
         eye, rotation = blocks.movement.raycast_pose
         ray = _screen_ray_rotation(rotation, screen_x, screen_y, vertical_fov, aspect_ratio)
-        return blocks._raycast_public_view((eye, ray), _ORDINARY_MINING_REACH)
+        return blocks._raycast_public_view((eye, ray), blocks._pick_range)
 
 
     def estimate_sourceless_explosion_damage(

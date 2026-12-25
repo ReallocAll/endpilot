@@ -76,8 +76,8 @@ class DryFrame:
             move=axis, analog_move_vector=axis, raw_move_vector=axis,
             pos_delta=b.Vec3(x=dx, y=dy, z=dz),
             camera_orientation=b.Vec3(x=-sin(y)*cos(p), y=-sin(p), z=cos(y)*cos(p)),
-            input_mode=b.InputMode.MOUSE, play_mode=b.ClientPlayMode.NORMAL,
-            new_interaction_model=b.NewInteractionModel.CROSSHAIR,
+            input_mode=b.InputMode.TOUCH, play_mode=b.ClientPlayMode.NORMAL,
+            new_interaction_model=b.NewInteractionModel.TOUCH,
             input_data=inputs,
             client_tick=tick,
         )
