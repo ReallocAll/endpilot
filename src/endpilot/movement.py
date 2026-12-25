@@ -5307,7 +5307,7 @@ class Movement:
         return plan if rules is public_rules else replace(plan, rules=public_rules)
 
     def _navigation_placement_boxes(self, blocks: "Blocks", *, unresolved_near: Cell | None = None,
-                                    players: bool | None = None) -> Iterator[Box]:
+                                    players: bool | None = None, passage_sweep: Box | None = None) -> Iterator[Box]:
         entities = self._entities
         if entities is None:
             return
@@ -5333,6 +5333,29 @@ class Movement:
                         if not _player_flag(words, binding.ActorFlags.BABY):
                             box = _upright_box(feet, *size)
             if box is None and unresolved_near is not None and entity.position is not None:
+                # A stock cushion is horizontally grid-aligned (Bedrock 26.50).
+                # Its observed unit-or-smaller geometry can prove *horizontal*
+                # separation from the walking sweep without proving vertical
+                # geometry or assuming a non-colliding actor is transparent.
+                if (passage_sweep is not None and self.packets.protocol.number == 2225
+                        and entity.actor_type == "minecraft:cushion" and geometry is not None
+                        and geometry.reported_scale == 1.0 and geometry.reported_width is not None
+                        and 0 < geometry.reported_width <= 1 and geometry.reported_height is not None
+                        and 0 < geometry.reported_height <= 1 and entity.reported_velocity == (0., 0., 0.)):
+                    metadata = entities.observed_entity_metadata(entity.runtime_id)
+                    x, _, z = entity.position
+                    if (all(map(math.isfinite, entity.position))
+                            and x == math.floor(x) + .5 and z == math.floor(z) + .5
+                            and metadata is not None and all(k in metadata and metadata[k].type_id == 7
+                                                             and isinstance(metadata[k].value, int) for k in (0, 92))):
+                        words = metadata[0].value, metadata[92].value
+                        flags = binding.ActorFlags
+                        lo, hi = passage_sweep
+                        if (not any(_player_flag(words, flag) for flag in
+                                    (flags.HAS_COLLISION, flags.HAS_GRAVITY, flags.RIDING))
+                                and (hi[0] <= x - .5 or x + .5 <= lo[0]
+                                     or hi[2] <= z - .5 or z + .5 <= lo[2])):
+                            continue
                 if all(abs(axis - cell - .5) <= 2 for axis, cell in zip(entity.position, unresolved_near, strict=True)):
                     # An observed nearby actor without a current box cannot verify clearance.
                     yield unresolved_near, tuple(axis + 1 for axis in unresolved_near)
@@ -8126,7 +8149,8 @@ class Movement:
         def passage_actor(cells, sweep=None):
             for players in (False, True):
                 for cell in cells:
-                    boxes = tuple(self._navigation_placement_boxes(blocks, unresolved_near=cell, players=players))
+                    boxes = tuple(self._navigation_placement_boxes(
+                        blocks, unresolved_near=cell, players=players, passage_sweep=sweep))
                     if sweep is None:
                         x, y, z = cell
                         occupied = any(_placement_blocked((x, level, z), boxes) for level in (y, y + 1))
