@@ -2835,7 +2835,9 @@ class Blocks:
         x, y, z = position
         floor = (x, y - 1, z)
         block = self.observed_block(floor)
-        state = None if block is None else self._vanilla_state(block.runtime_id)
+        if block is None:
+            return None
+        state = self._vanilla_state(block.runtime_id)
         if (state is None or state.name != "minecraft:grass_path"
                 or state.outline != (0, 0, 0, 1, 15 / 16, 1)):
             return False

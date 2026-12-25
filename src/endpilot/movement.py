@@ -4600,9 +4600,24 @@ class Movement:
                         and blocks._carpet_walk_stance(support) is None):
                     return "unknown"
         if (grass_path_walking is not None and grass_path_walking()
-                and self._at_standing_height(cell[1] - 1 / 16, tolerance=.001)
-                and blocks._dry_grass_path_stance(cell) is None):
-            return "unknown"
+                and self._at_standing_height(cell[1] - 1 / 16, tolerance=.001)):
+            if (self._unreported_ground_pose(blocks) is not None
+                    and self._settled_unreported_ground_origin()):
+                x, eye, z = self._input_position
+                footprint = _walking_footprint(cell[1], x, z)
+                if all(map(graph.in_bounds, footprint)):
+                    # A settled own pose on the lowered path plane has local
+                    # support only if every overlapping column proves that
+                    # surface and the actual body footprint is dry and clear.
+                    # This is not a server grounding report.
+                    feet = x, eye - 1.62, z
+                    evidence = (*map(blocks._dry_grass_path_stance, footprint),
+                                blocks._level_walk_clearance(feet, feet))
+                    if False in evidence:
+                        return "unreachable"
+                    return None if all(evidence) else "unknown"
+            if blocks._dry_grass_path_stance(cell) is None:
+                return "unknown"
         return "unreachable"
 
     def _navigation_edge_pose(self, level: int, blocks=None) -> bool:
