@@ -2648,6 +2648,9 @@ class _StandingGraph:
         else:
             goal_xz = None
         heuristic_xz = goal_xz
+        near_bound = (destination if isinstance(destination, NearXZGoal)
+                      and self.rules.max_digs == self.rules.max_placements == 0
+                      and not self.allow_water else None)
         if (heuristic_xz is None and isinstance(destination, AllGoal)
                 and self.rules.max_digs == 0 and self.rules.max_placements == 0
                 and not self.allow_parkour):
@@ -2764,6 +2767,14 @@ class _StandingGraph:
                     cost_per_block = min(cost_per_block, (down + walk) / 2)
             elif self.allow_ladder:
                 cost_per_block = min(cost_per_block, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
+            if near_bound is not None:
+                # The accepted integer columns lie inside this Chebyshev square.
+                # Diagonal entries move one Chebyshev unit; ordinary strides and
+                # parkour chains cost at least the cheapest per-block move.
+                near_radius = math.floor(near_bound.radius)
+                near_unit = min(cost / stride for _, stride, cost in moves)
+                if search_graph.allow_ladder:
+                    near_unit = min(near_unit, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
             moves_per_direction = len(moves) + int(water) + 3 * max(0, self._ladder_max_y - self._ladder_min_y + 1)
 
             def neighbor_moves(graph, cell, dx, dz, entering):
@@ -2779,6 +2790,10 @@ class _StandingGraph:
                     yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
 
             def lower_bound(cell):
+                if near_bound is not None:
+                    gx, gz = near_bound.position
+                    distance = max(abs(cell[0] - gx), abs(cell[2] - gz))
+                    return near_unit * max(0, distance - near_radius)
                 if heuristic_xz is None:
                     return 0
                 return cost_per_block * (abs(cell[0] - heuristic_xz[0]) + abs(cell[2] - heuristic_xz[1]))
