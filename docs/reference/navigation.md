@@ -192,6 +192,18 @@ if route.status == "reached":
 
 See [placement results and server observations](testing.md#place-a-block).
 
+## Feasible-first ordinary route preference
+
+For dry no-edit `NearXZGoal` searches, explicitly set
+`NavigationRules(max_digs=0, max_placements=0, allow_swimming=False,
+prefer_feasible_ordinary=True)` to try an observed ordinary route first.
+The planner proposes using known support/feet/head clearance and verifies
+each edge with the normal complete route checks. This option may choose a
+valid route with higher cost than the default exact planner; unknown columns
+and unverified edges do not authorize motion. If no candidate can be
+verified within the bounded proposal work, the complete planner can still
+search using the remaining original budget. Default is off.
+
 ## Choose navigation rules
 
 Both route entry points default to `NavigationRules()`. The defaults permit

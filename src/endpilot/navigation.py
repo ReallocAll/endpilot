@@ -413,6 +413,7 @@ class NavigationRules:
     allow_open_doors: bool = False
     excluded_passages: tuple[_PermissionBlock, ...] = ()
     protected_digs: tuple[_PermissionBlock, ...] = ()
+    prefer_feasible_ordinary: bool = False
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
@@ -421,7 +422,7 @@ class NavigationRules:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if not isinstance(self.costs, NavigationCosts):
             raise TypeError("expected NavigationCosts")
-        for name in ("allow_swimming", "allow_sprinting", "allow_parkour", "allow_open_doors"):
+        for name in ("allow_swimming", "allow_sprinting", "allow_parkour", "allow_open_doors", "prefer_feasible_ordinary"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be a bool")
         for name in ("max_digs", "max_placements"):
@@ -2740,6 +2741,95 @@ class _StandingGraph:
                 follow_partial.append(NavigationPlan(*args, "partial", nodes, cost=cost, expanded=expanded,
                                                      passages=passages))
             return result
+
+        # Explicit feasible-first opt-in. A cheap column is only a proposal:
+        # the existing complete edge and final goal checks must still accept it.
+        if (self.rules.prefer_feasible_ordinary and near_bound is not None
+                and stance is True and not (can_edit or water or can_use_passages
+                     or prove_across_windows or preferred_exits or follow_point)
+                and self.blocks._flat_stance(start, allow_vegetation=True) is True):
+            rejected_edges = set()
+            rejected_goals = set()
+            known_columns = {start: True}
+            verified_edges = set()
+            cheap_expanded = 0
+            radius = math.floor(near_bound.radius)
+
+            def cheap_distance(cell):
+                gx, gz = near_bound.position
+                return max(0, abs(cell[0]-gx)-radius) + max(0, abs(cell[2]-gz)-radius)
+
+            for _ in range(6):
+                queue = [(cheap_distance(start), 0, start)]
+                previous_cheap = {start: None}
+                distances = {start: 0}
+                proposed = None
+                while queue and cheap_expanded < 384:
+                    if should_pause is not None and should_pause():
+                        yield expanded
+                    if (limit is not None and expanded >= limit) or (expired is not None and expired()):
+                        return NavigationPlan(*args, "budget", expanded=expanded)
+                    _, depth, cell = heappop(queue)
+                    if depth != distances[cell]:
+                        continue
+                    expanded += 1
+                    cheap_expanded += 1
+                    if near_bound._contains_column(cell[::2]) and cell not in rejected_goals:
+                        proposed = cell
+                        break
+                    x,y,z = cell
+                    for dx,dz in _HORIZONTAL_STEPS:
+                        for dy in ((0,1,-1) if self.allow_vertical else (0,)):
+                            neighbor = (x+dx,y+dy,z+dz)
+                            if ((cell,neighbor) in rejected_edges or not self.in_bounds(neighbor)
+                                    or depth+1 >= distances.get(neighbor, float("inf"))):
+                                continue
+                            if neighbor not in known_columns:
+                                known_columns[neighbor] = self.blocks._flat_stance(neighbor, allow_vegetation=True)
+                            if known_columns[neighbor] is not True:
+                                continue
+                            distances[neighbor] = depth+1
+                            previous_cheap[neighbor] = cell
+                            heappush(queue,(depth+1+cheap_distance(neighbor),depth+1,neighbor))
+                if proposed is None:
+                    break
+                nodes = []
+                cell = proposed
+                while cell is not None:
+                    nodes.append(cell)
+                    cell = previous_cheap[cell]
+                nodes.reverse()
+                cost = Fraction(0)
+                for source, destination_cell in pairwise(nodes):
+                    if should_pause is not None and should_pause():
+                        yield expanded
+                    if (limit is not None and expanded >= limit) or (expired is not None and expired()):
+                        return NavigationPlan(*args, "budget", expanded=expanded)
+                    if (source,destination_cell) not in verified_edges:
+                        expanded += 1
+                        if walk_edge(self, source, destination_cell, first=source == start) is not True:
+                            rejected_edges.add((source,destination_cell))
+                            break
+                        verified_edges.add((source,destination_cell))
+                    dy = destination_cell[1]-source[1]
+                    edge_cost = up if dy > 0 else down if dy < 0 else walk
+                    if (self.allow_parkour and dy in _PARKOUR_VERTICAL_COST
+                            and not self.uses_tread(source,destination_cell)
+                            and not is_stair_ascent(source,destination_cell)
+                            and not is_stair_ascent(destination_cell,source)):
+                        edge_cost *= _PARKOUR_VERTICAL_COST[dy]
+                    cost += edge_cost
+                else:
+                    matches, faces = self.check_goal(goal, proposed, eye=start_eye if proposed == start else None,
+                                                    visibility_standing=start_visibility_standing if proposed == start else None,
+                                                    edge_pose=entry_edge is not None and proposed == start)
+                    if expired is not None and expired():
+                        return NavigationPlan(*args, "budget", expanded=expanded)
+                    if matches is True:
+                        return NavigationPlan(*args, "found", tuple(nodes), faces, cost, expanded)
+                    rejected_goals.add(proposed)
+            # Fall through unchanged to the complete search. Its own ranking
+            # and higher movement families remain available in the same budget.
 
         # Search verified dry and water edges together before considering edits
         # or routes that need more terrain observations.
