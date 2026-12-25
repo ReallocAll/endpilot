@@ -52,7 +52,8 @@ class ExperimentalNavigationContracts(IsolatedAsyncioTestCase):
                 await bot.stop_moving()
         wire.on_send=on_send
         result=await bot.navigate(goal,timeout=3)
-        self.assertEqual((result.frames,result.reason),(1,"navigation_stopped"))
+        self.assertEqual((result.status,result.frames,result.reason,result.stand_position),
+                         ("stopped",1,"navigation_stopped",None))
         before=len(wire.sent)
         await bot.stop_moving()
         self.assertEqual(len(wire.sent),before)
@@ -96,7 +97,7 @@ class ExperimentalNavigationContracts(IsolatedAsyncioTestCase):
                           patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now)):
                         task=asyncio.create_task(bot.navigate(goal,timeout=5))
                         result=await self.stop_after(entered,bot,task)
-                self.assertEqual((result.frames,result.reason),(0,"navigation_stopped"))
+                self.assertEqual((result.status,result.frames,result.reason),("stopped",0,"navigation_stopped"))
                 self.assertFalse(bot._movement._action_lock.locked())
                 self.assertFalse(any(type(q) is b.PlayerAuthInputPacket for q in wire.sent))
                 self.assertIs(bot.packets._input_owner,driver.owner)
@@ -133,6 +134,7 @@ class ExperimentalNavigationContracts(IsolatedAsyncioTestCase):
                     release.set()
                     await asyncio.wait_for(stop,1)
                 result=await asyncio.wait_for(task,1)
+                self.assertEqual(result.status,"unknown" if fault=="prior_reason" else "stopped")
                 self.assertEqual(result.frames,0 if fault=="uncertain" else 1)
                 self.assertEqual(result.reason,"terrain_cell_changed" if fault=="prior_reason" else "navigation_stopped")
                 self.assertEqual(len([q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]),1)
