@@ -684,6 +684,19 @@ class DryActionPlan:
                                 if (candidate is not None and candidate.dependencies & fringe
                                         and candidate.dependencies <= scope):
                                     finish = candidate
+                if (finish is None and allow_flat_reverse and not dirty and not fringe_dirty
+                        and budget.remaining and self.look == (0., 0.) and self.height_bounds is not None
+                        and self.height_bounds[0] < y):
+                    # Same original clean ordinary band; no new read or continuation.
+                    needed = self._height_owners(y - 1)
+                    if needed <= incumbent.owners:
+                        view = incumbent.decode(protocol, reply)
+                        if needed <= view.keys():
+                            finish = finish_near_frontier({pos: view[pos] for pos in needed}, self.near_goal,
+                                                         self.start, self.ready, self.look,
+                                                         terminal=None, forward_history=(), budget=budget,
+                                                         max_frames=max_frames, goal_height=y - 1,
+                                                         reverse_drop_only=True)
                 if finish is None:
                     raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames

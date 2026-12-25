@@ -83,7 +83,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          allow_calibrated_crossing: bool = False,
                          allow_centered_rise: bool = False,
                          turn_opening_rise: bool = False, direct_drop: bool = False,
-                         allow_departure_cluster: bool = False) -> Iterator[DryRoute]:
+                         allow_departure_cluster: bool = False,
+                         reverse_drop_only: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -93,6 +94,13 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if type(max_work) is not int or not 1 <= max_work <= 2048:
         raise ValueError("invalid dry route work limit")
     height = goal[1] - start[1]
+    if reverse_drop_only and (height != -1 or height_bounds != (goal[1], start[1])
+            or excluded_heading != (0, 0, -1) or goal[0] != start[0] or goal[2] >= start[2]
+            or ordinary_nonmonotone or ordinary_multi_rise or sand_registered is not None
+            or allow_gravel_halo or flat_reverse_only or allow_grass_feet or allow_calibrated_opening
+            or allow_composed_opening or allow_calibrated_crossing or allow_centered_rise
+            or turn_opening_rise or direct_drop or allow_departure_cluster):
+        raise NoDryRoute("reverse_drop_scope_unavailable")
     if direct_drop and (height != -2 or height_bounds != (goal[1], start[1])
                         or ordinary_nonmonotone or sand_registered is not None or flat_reverse_only
                         or all(a != b for a,b in zip(start[::2],goal[::2],strict=True))):
@@ -177,9 +185,11 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         for dx, dz in _DIRECTIONS:
             direction = dx, 0, dz
             reverse = direction == excluded_heading
+            if reverse_drop_only and not reverse:
+                continue
             if direct_drop and (dx * (goal[0] - start[0]) + dz * (goal[2] - start[2]) <= 0):
                 continue
-            if (heading is None and reverse != flat_reverse_only
+            if (heading is None and reverse != (flat_reverse_only or reverse_drop_only)
                     or used_height and heading == (-dx, 0, -dz)):
                 continue
             first_turn = turn_opening_rise and heading is None
@@ -221,7 +231,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 # A second monotonic descent uses a fresh same-heading flat
                 # approach. Neither the preceding drop's runway nor a
                 # direct turn into the next descent establishes it.
-                if (height == -2 or ordinary_nonmonotone and used_height) and (not runup or heading != direction):
+                if (height == -2 or reverse_drop_only or ordinary_nonmonotone and used_height) and (not runup or heading != direction):
                     continue
                 drop_height = 2 if direct_drop else 1
                 if y - drop_height < ymin:
