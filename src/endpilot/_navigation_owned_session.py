@@ -1518,7 +1518,8 @@ class OwnedDrySession:
                 route, frames, needed = proposal.route, proposal.frames, proposal.dependencies
                 next_start = route.cells[-1]
                 following = tuple(a + b for a, b in zip(next_start, proposal.outward, strict=True))
-                required = standing_box(next_start, following).owners & proposal.next_query.owners
+                required = (proposal.next_required or
+                            standing_box(next_start, following).owners & proposal.next_query.owners)
                 distance = lambda cell: _goal_progress(frontier_goal, cell)
                 if (route.cells[0] != start or next_start in visited
                         or not 0 < distance(next_start) < distance(start)

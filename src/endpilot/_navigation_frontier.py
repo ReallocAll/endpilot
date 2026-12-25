@@ -18,6 +18,7 @@ class FrontierProposal:
     dependencies: frozenset[Cell]
     next_query: SectionQuery
     outward: Cell
+    next_required: frozenset[Cell] = frozenset()
 
 def _route_phases(route):
     i=0
@@ -56,25 +57,33 @@ def _next_query(stance, direction, rows, oldkeys, registered, allows, *, backing
             return None
     if fit_roles(known_roles, rows, _sand_backing=proof) is not TerrainFit.CLEAR:
         return None
+    query = _cold_scope(stance, direction, roles.owners, rows, oldkeys, registered, allows)
+    if query is not None:
+        return query, frozenset(present) | (proof.dependencies if proof is not None else frozenset())
+    return None
+
+def _cold_scope(stance, direction, required, rows, oldkeys, registered, allows, *, height=None):
     # Scope extends along the chosen face of the next signed stripe. This is
     # a bounded observation request, not a proof that any far stance is clear.
+    dx,_,dz=direction
     axis=0 if dx else 2
     d=dx or dz
     # The first unknown halo owner lies one cell ahead of the next stance.
     # At a signed edge, next_cell can still belong to the retained section.
-    ahead_key=(next_cell[axis]+d)>>4
+    ahead_key=(stance[axis]+2*d)>>4
     edge=16*ahead_key+(14 if d>0 else 1)
-    far=(*stance[:axis],edge,*stance[axis+1:])
+    base = stance if height is None else (stance[0],height,stance[2])
+    far=(*base[:axis],edge,*base[axis+1:])
     if (edge-stance[axis])*d<=0:
         return None
-    area=standing_box(stance,far).owners
+    area=standing_box(base,far).owners | required
     # Never reacquire an old signed key; even an omitted old owner cannot be
     # reconstructed from a later query. The existing-side area must be clean.
     old=frozenset(p for p in area if signed_section(p) in oldkeys)
     if not old<=rows.keys():
         return None
     owners=area-old
-    if not missing<=owners or len(registered|owners)>4096:
+    if not (required - rows.keys()) <= owners or len(registered|owners)>4096:
         return None
     try: query=SectionQuery(owners)
     except ValueError: return None
@@ -94,7 +103,37 @@ def _next_query(stance, direction, rows, oldkeys, registered, allows, *, backing
                           if signed_section((x,yy,z)) in keys)
     if len(registered|expanded)<=4096:
         query=SectionQuery(expanded)
-    return query, frozenset(present) | (proof.dependencies if proof is not None else frozenset())
+    return query
+
+def _next_drop_query(lip, direction, rows, oldkeys, registered, allows):
+    """Ask for a cold runway, never for movement beyond the proved lip."""
+    x,y,z=lip
+    if y <= -63:
+        return None
+    dx,_,dz=direction
+    landing=(x+dx,y-1,z+dz)
+    runway=(x+2*dx,y-1,z+2*dz)
+    landing_roles=standing_box(landing,landing)
+    # The lower first contact is observed, not guessed from missing upper support.
+    if not (landing_roles.support | landing_roles.body) <= rows.keys():
+        return None
+    top,bottom,transit,coast=drop_phases(lip,landing,runway)
+    required=frozenset().union(*(phase.owners for phase in (top,bottom,transit,coast)))
+    missing=required-rows.keys()
+    if not missing or any(signed_section(p) in oldkeys for p in missing):
+        return None
+    # Project only to decide which normally published rows to ask for. The
+    # next movement must still pass the original full drop phase fitters.
+    for roles,dry_body in ((top,frozenset()),(bottom,None),
+                           (transit,transit.body & bottom.body),(coast,frozenset())):
+        present=roles.owners & rows.keys()
+        known=TerrainRoles(present, roles.support & present, roles.body & present)
+        if fit_roles(known,rows,dry_body=dry_body) is not TerrainFit.CLEAR:
+            return None
+    query=_cold_scope(lip,direction,required,rows,oldkeys,registered,allows,height=y-1)
+    if query is None:
+        return None
+    return query, required-missing, missing
 
 def _with_plan_failure(error, stage, phase, cause, role=None, position=None, *, frontier=None):
     error.plan_failure = NavigationPlanFailure(stage, phase, cause, role, position, frontier=frontier)
@@ -203,15 +242,18 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     other_motion_refusal = False
     known_no_routes = 0
     examined = stance_unknown = stance_blocked = no_next_scope = 0
+    lower_cuts = {}
+    collect_lower = (terminal is None and type(goal_xz) is NearXZGoal and backing is None)
 
-    def search(rows, heights, *, multi_rise=False, centered=False):
+    def search(rows, heights, *, multi_rise=False, centered=False, lower_cut=None):
         nonlocal attempts, searches, motion_refusal, motion_unfinished, known_no_routes
         nonlocal examined, stance_unknown, stance_blocked, no_next_scope
         nonlocal settled_candidate, other_motion_refusal
         # Candidate enumeration is bounded by the existing 4096 registered
         # owners; search work and compiler attempts are separately bounded.
-        points=sorted((p for p in rows if p[1] in heights and 0<distance(p)<initial_distance and p not in visited),
-                      key=lambda p:(distance(p),abs(p[1]-start[1]),p))
+        points=([lower_cut[0]] if lower_cut is not None else
+                sorted((p for p in rows if p[1] in heights and 0<distance(p)<initial_distance and p not in visited),
+                       key=lambda p:(distance(p),abs(p[1]-start[1]),p)))
         bounds=(min(p[0] for p in rows)+1,min(p[2] for p in rows)+1,
                 max(p[0] for p in rows)-1,max(p[2] for p in rows)-1)
         for stance in points:
@@ -226,16 +268,21 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                 else:
                     stance_blocked += 1
                 continue
-            options=[]
-            for dx,dz in ((0,1),(1,0),(0,-1),(-1,0)):
-                d=(dx,0,dz)
-                if distance((stance[0]+dx,stance[1],stance[2]+dz))>=distance(stance):
+            if lower_cut is not None:
+                options=[lower_cut[1]]
+            else:
+                directions=tuple((dx,0,dz) for dx,dz in ((0,1),(1,0),(0,-1),(-1,0))
+                                 if distance((stance[0]+dx,stance[1],stance[2]+dz))<distance(stance))
+                options=[(d,*q,frozenset()) for d in directions
+                         if (q:=_next_query(stance,d,rows,oldkeys,registered,allows,backing=backing))]
+                if not options:
+                    if collect_lower and not multi_rise and stance not in lower_cuts and len(lower_cuts)<3:
+                        for d in directions:
+                            if q:=_next_drop_query(stance,d,rows,oldkeys,registered,allows):
+                                lower_cuts[stance]=(rows,(d,*q))
+                                break
+                    no_next_scope += 1
                     continue
-                if q:=_next_query(stance,d,rows,oldkeys,registered,allows,backing=backing):
-                    options.append((d,*q))
-            if not options:
-                no_next_scope += 1
-                continue
             searches+=1
             if searches>8 or attempts>=3:
                 error = NoDryRoute("frontier_candidate_budget")
@@ -282,10 +329,10 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                     deps=_route_owners(route) | route.sand_dependencies
                     if not deps<=rows.keys():
                         continue
-                    d,q,known=options[0]
+                    d,q,known,required=options[0]
                     if backing is not None and not route.sand_dependencies and known <= standing_box(stance, tuple(a+b for a,b in zip(stance,d,strict=True))).owners:
                         continue
-                    return FrontierProposal(route,frames,deps|known,q,d)
+                    return FrontierProposal(route,frames,deps|known,q,d,required)
             except NoDryRoute as error:
                 if str(error)=="planning_budget": raise
                 if str(error)=="ordinary_plan_unavailable":
@@ -326,7 +373,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
             and searches < 8 and attempts < 3 and budget.remaining):
         # Recompile one already charged centered route after ordinary
         # candidates exhaust. Neither search nor next-read proof is renewed.
-        route, limit, clean, (d, q, known) = settled_candidate
+        route, limit, clean, (d, q, known, _) = settled_candidate
         attempts += 1
         try:
             frames = compile_dry_motion(route, ready, look, max_frames=limit,
@@ -338,6 +385,15 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                 and frames[-1].delta == (0.,0.,0.) and deps | known <= clean.keys()
                 and set(q.keys).isdisjoint(oldkeys) and allows(q)):
             return FrontierProposal(route, frames, deps | known, q, d)
+    if motion_refusal is None and not motion_unfinished and searches < 8 and attempts < 3:
+        # Preserve every incumbent continuation. On geometry exhaustion a
+        # lower observed first contact may anchor a distinct passive cut.
+        for stance,(view,option) in lower_cuts.items():
+            if not budget.remaining or searches >= 8 or attempts >= 3:
+                break
+            accepted=search(view,(),lower_cut=(stance,option))
+            if accepted is not None:
+                return accepted
     # A caller considering another height must distinguish geometry
     # exhaustion from an existing route that could not compile.
     if strict_refusal and motion_refusal is not None:

@@ -1,4 +1,5 @@
 """Synthetic recorded-view frontier only; no live transport or server."""
+from endpilot import NearXZGoal
 from endpilot.block_data import _lookup_state_ids
 from endpilot._navigation_owned_session import DryPublication
 from endpilot.protocol import Protocol
@@ -53,6 +54,45 @@ class DynamicFrontierContracts(TestCase):
             with self.subTest(scope=scope == registered):
                 self.assertIsNone(_next_query(stance,outward,view,oldkeys,scope,lambda q:True,
                                               backing=RegisteredHalo.from_owners(scope)))
+
+    def test_cold_descent_stops_on_proved_lip_and_requires_the_runway(self):
+        start = (7,67,3)
+        registered = frozenset((x,y,z) for x in range(4,11)
+                               for y in range(64,73) for z in range(2,16))
+        original = SectionQuery(registered)
+        rows = {pos:(stone if pos[1] < (67 if pos[2] < 8 else 66 if pos[2] < 15 else 65)
+                     else air,None) for pos in registered}
+        kw = dict(reads=(original,), allows=pub.allows, goal_xz=NearXZGoal((8,25),2),
+                  start=start, ready=(7.5,68.62,3.5), look=(0.,0.),
+                  visited=frozenset(), remaining_frames=160, remaining_ns=10_000_000_000)
+        p = propose_frontier(rows,budget=DryWorkBudget(),**kw)
+        x,y,z = p.route.cells[-1]
+        self.assertEqual((y,z),(66,14))
+        self.assertEqual(p.outward,(0,0,1))
+        self.assertEqual(p.next_query.keys,((0,4,1),))
+        self.assertEqual(p.frames[-1].delta,(0.,0.,0.))
+        self.assertLess(max(frame.position[2] for frame in p.frames),15)
+        self.assertTrue(p.next_required)
+        self.assertIn((x,64,16),p.next_required)
+        self.assertTrue(p.next_required <= p.next_query.owners)
+        self.assertTrue(p.dependencies <= rows.keys())
+        self.assertFalse(p.dependencies & p.next_query.owners)
+        self.assertIn((x,64,15),p.dependencies)
+
+        # Neither a missing first landing nor an unannounced cold reply
+        # substitutes for the two separately proved movement/read scopes.
+        for bad,allows in (
+            ({pos:row for pos,row in rows.items() if pos[2]!=15 or pos[1]!=64},pub.allows),
+            (rows,publication([(0,0)]).allows),
+        ):
+            with self.assertRaises(NoDryRoute):
+                propose_frontier(bad,budget=DryWorkBudget(),**(kw|dict(allows=allows)))
+
+        # A valid ordinary same-height continuation keeps priority.
+        level = {pos:(stone if pos[1]<67 else air,None) for pos in registered}
+        p = propose_frontier(level,budget=DryWorkBudget(),**kw)
+        self.assertEqual(p.route.cells[-1][1:],(67,14))
+        self.assertFalse(p.next_required)
 
     def test_opening_stance_unproven_reports_observed_owner(self):
         start = (7, 67, 10)
