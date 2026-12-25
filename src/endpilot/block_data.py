@@ -188,12 +188,32 @@ def _registry_2259():
 
 
 @cache
+def _collision_shapes_2259() -> tuple:
+    root = files("endpilot").joinpath("data", "v2259")
+    manifest = json.loads(root.joinpath("manifest.json").read_bytes())
+    raw = root.joinpath("shapes.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != manifest["sha256"]["shapes.json"]:
+        raise ValueError("2259 registry digest mismatch: shapes.json")
+    return tuple(tuple(tuple(box) for box in shape)
+                 for shape in json.loads(raw)["collision"])
+
+
+# These existing ordinary ground covers have version-2225 native dry-empty
+# evidence. Preserve it only when their exact typed identity/hash also has
+# an explicitly empty upstream 2259 shape; this is not a general rule for
+# liquid, hazards, conditional collision, or arbitrary thin layers.
+_ORDINARY_DRY_EMPTY_VEGETATION = frozenset({
+    "minecraft:short_grass", "minecraft:cornflower", "minecraft:leaf_litter",
+})
+
+
+@cache
 def _state_2259(runtime_id: int) -> VanillaBlockState | None:
     entry = _registry_2259()[1].get(runtime_id)
     if entry is None or entry[0] == "minecraft:unknown":
         return None
     name, _, row = entry
-    _, old_index, flags, _, _, friction, _, _, _ = row
+    _, old_index, flags, collision_id, _, friction, _, _, _ = row
     old = _catalog()[0][old_index] if old_index >= 0 else None
     if old is None:
         # A new typed network identity is real registry data, not proof of
@@ -203,13 +223,19 @@ def _state_2259(runtime_id: int) -> VanillaBlockState | None:
     collision = bool(flags & 1)
     outline = bool(flags & 2)
     mining = bool(flags & 4)
+    dry_empty = (
+        name in _ORDINARY_DRY_EMPTY_VEGETATION
+        and old.dry_collision_boxes == () and not old.unsafe_support
+        and friction == old.friction == 0.6
+        and _collision_shapes_2259()[collision_id] == ()
+    )
     return replace(old, mining_rule=old.mining_rule if mining else None,
-                   unit_cube=old.unit_cube and collision, unsafe_support=old.unsafe_support or not collision,
+                   unit_cube=old.unit_cube and collision, unsafe_support=old.unsafe_support or not (collision or dry_empty),
                    bed=old.bed if outline else None, outline=old.outline if outline else None,
                    unresolved_overhang=old.unresolved_overhang if outline else True,
                    plain_masonry=old.plain_masonry and collision and outline,
-                   collision_boxes=old.collision_boxes if collision else None, friction=friction,
-                   dry_collision_boxes=None, dry_feet_collision_boxes=None,
+                   collision_boxes=old.collision_boxes if collision else () if dry_empty else None,
+                   friction=friction, dry_collision_boxes=() if dry_empty else None, dry_feet_collision_boxes=None,
                    dry_owner_contained=False)
 
 
