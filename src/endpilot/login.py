@@ -466,8 +466,8 @@ class JoinSession:
                 raise ValueError(f"server advertised unsupported Bedrock protocol {number}") from error
             if isinstance(identity, _OnlineIdentity) and not _supports_feature(number, "xbox_login"):
                 raise ValueError(f"online login requires protocol 2225 or 2259, server advertised {number}")
-            if number == DEFAULT_PROTOCOL:
-                await _prepare_block_palette()
+            if number in (2225, 2259):
+                await _prepare_block_palette(protocol=number)
 
         progress = _JoinProgress()
         progress_token = _join_progress.set(progress)
@@ -653,7 +653,7 @@ class JoinSession:
             elif raw.packet_id in packs.packet_ids:
                 packet = protocol.decode(raw)
                 await packs.handle(packet)
-                if protocol.number == 2225 and raw.packet_id == binding.ResourcePackStackPacket.ID:
+                if protocol.number in (2225, 2259) and raw.packet_id == binding.ResourcePackStackPacket.ID:
                     stack_allows_vanilla_recipe_tags = _experiments_allow_vanilla_recipe_tags(
                         packet.experiments,
                     )
@@ -807,22 +807,26 @@ class JoinSession:
                                              else mode.name)
                 self.dimension_id = int(game.settings.spawn_settings.dimension)
                 self.block_network_ids_are_hashes = bool(game.block_network_ids_are_hashes)
-                self.vanilla_recipe_tags = (
-                    protocol.number == 2225 and self.reported_server_version in _VANILLA_RECIPE_TAG_VERSIONS
-                    and packs.plain_pack_info and stack_allows_vanilla_recipe_tags
-                    and not packs.index.builtin_packs
-                    and _experiments_allow_vanilla_recipe_tags(game.settings.experiments)
-                )
-                if protocol.number in (2193, 2225):
+                if protocol.number in (2193, 2225, 2259):
                     # Vanilla announces data-driven blocks in both ID modes.
-                    self.has_custom_blocks = not matches_vanilla_palette(
-                        game.server_block_type_registry_checksum, game.block_properties, protocol=protocol.number,
+                    self.has_custom_blocks = (
+                        protocol.number == 2259 and not self.block_network_ids_are_hashes
+                        or not matches_vanilla_palette(
+                            game.server_block_type_registry_checksum, game.block_properties, protocol=protocol.number,
+                        )
                     )
                     self._verified_vanilla_palette_protocol = None if self.has_custom_blocks else protocol.number
                     if self._verified_vanilla_palette_protocol == 2193:
                         await asyncio.to_thread(_block_identities_2193)
                 else:
                     self.has_custom_blocks = bool(game.block_properties)
+                self.vanilla_recipe_tags = (
+                    ((protocol.number == 2225 and self.reported_server_version in _VANILLA_RECIPE_TAG_VERSIONS)
+                     or self._verified_vanilla_palette_protocol == protocol.number == 2259)
+                    and packs.plain_pack_info and stack_allows_vanilla_recipe_tags
+                    and not packs.index.builtin_packs
+                    and _experiments_allow_vanilla_recipe_tags(game.settings.experiments)
+                )
                 if capture is not None:
                     capture.opening.start_game(game, self.player_uuid, verified_stock=(
                         raw.header == binding.StartGamePacket.ID

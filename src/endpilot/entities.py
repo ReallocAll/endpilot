@@ -23,7 +23,7 @@ from .entity_registry import vanilla_entity_dimensions
 from .expression import animation
 from .inventory import HeldItemStack, _stack_snapshot
 from .player_state import PlayerEffect, _effect_from_packet
-from .protocol import RawPacket, _read_uint
+from .protocol import RawPacket, _read_uint, _supports_feature
 from .skin import PlayerSkinSnapshot, _player_skin_snapshot
 
 
@@ -855,6 +855,17 @@ def _painting_snapshot(packet) -> PaintingSnapshot:
     )
 
 
+def _player_list_color(color) -> int:
+    if isinstance(color, int):
+        return color
+    # The native decoder exposes normalized RGBA in newer bindings. On the
+    # wire the old signed packed int was little-endian BGRA (0xAARRGGBB).
+    # Round the decoded normalized bytes to undo float32 representation error.
+    return int.from_bytes(bytes(round(channel * 255) for channel in (
+        color.b, color.g, color.r, color.a,
+    )), "little", signed=True)
+
+
 def _player_list_change(entry) -> PlayerListChange:
     if entry.action == PlayerListPacketType.REMOVE:
         return PlayerListChange("remove", entry.uuid)
@@ -869,7 +880,7 @@ def _player_list_change(entry) -> PlayerListChange:
         is_teacher=entry.is_teacher,
         is_host=entry.is_host,
         is_sub_client=entry.is_sub_client,
-        color=int(entry.color),
+        color=_player_list_color(entry.color),
         skin=_player_skin_snapshot(getattr(entry, "skin", None)),
     ))
 
@@ -2848,7 +2859,7 @@ class Entities:
             state = self._item_state(packet)
             metadata = getattr(getattr(packet, "data", None), "data", ())
             self._record(state, spawn_metadata=metadata, lifecycle_events=lifecycle_events)
-            if getattr(self.packets.protocol, "number", None) == 2225:
+            if _supports_feature(self.packets.protocol.number, "ordinary_survival_actions"):
                 body = _cursor_body(metadata, b)
                 if not _player_flag(body.flags, b.ActorFlags.RIDING):
                     self._actor_instances[state.runtime_id].feet_known = True
@@ -2999,7 +3010,8 @@ class Entities:
             if state is None:
                 return
             protocol_2225 = getattr(self.packets.protocol, "number", None) == 2225
-            item = state.actor_type == "minecraft:item" and protocol_2225
+            item = (state.actor_type == "minecraft:item"
+                    and _supports_feature(self.packets.protocol.number, "ordinary_survival_actions"))
             spawn_only = protocol_2225 and state.actor_type == _ARMOR_STAND
             instance = (self._actor_instances.get(runtime_id)
                         if item or spawn_only or state.actor_type in _ACTOR_SPAWN_FEET_TYPES else None)

@@ -75,7 +75,7 @@ from .inventory import (
     CursorObservation, EquipmentSlotChange, HeldItemSnapshot, HeldItemStack, Inventory, InventorySlotChange, _EquipmentSlot,
     _InventoryMoveNotSubmitted, _MAIN_INVENTORY_SIZE, _stack_snapshot,
 )
-from .item_registry import ItemRegistrySnapshot
+from .item_registry import ItemRegistrySnapshot, _matches_2259_item_registry
 from .item_use import ItemConsumption, ItemCooldownEvent, ItemUse
 from .item_user_data import read_item_user_data
 from .login import (
@@ -116,7 +116,7 @@ from .terrain_storage import TerrainColumnSnapshot, TerrainStorage, _TerrainWrit
 from .titles import TitleEvent, TitleKind, Titles, TitlesFactory, TitlesHandler
 from .trading import TradeManyResult, TradeOffers, Trading
 from .transport import MessageTransport
-from .protocol import DEFAULT_PROTOCOL, Protocol, RawPacket
+from .protocol import DEFAULT_PROTOCOL, Protocol, RawPacket, _supports_feature
 from .world_environment import Weather, WorldEnvironment, WorldRule, WorldSpawn, WorldTime
 from .world_feedback import (
     BlockEvent, ParticleEvent, SoundEvent, SoundKind, WorldFeedback, WorldFeedbackFactory, WorldFeedbackHandler,
@@ -647,9 +647,9 @@ class Bot:
                     raise ConnectionError("player closed while joining")
             if self._skin is not None:
                 identity = identity._with_skin(self._skin)
-            if protocol is not None and protocol.number == DEFAULT_PROTOCOL:
+            if protocol is not None and protocol.number in (2225, 2259):
                 # Prepare local block state lookups before the session starts.
-                await _prepare_block_palette()
+                await _prepare_block_palette(protocol=protocol.number)
                 if self._attempt is not attempt:
                     raise ConnectionError("player closed while joining")
             session = await connect(
@@ -1060,7 +1060,9 @@ class Bot:
             self._recipes = Recipes(
                 session.packets, session.item_names, session.crafting_data_packets if observe_recipe_catalog else (),
                 inventory=self._inventory, containers=self._containers, environment=self._environment,
-                vanilla_recipe_tags=session.vanilla_recipe_tags, initial_inventory_packets=initial_grid_packets,
+                vanilla_recipe_tags=(session.vanilla_recipe_tags and (
+                    session.packets.protocol.number != 2259 or _matches_2259_item_registry(session.item_names)
+                )), initial_inventory_packets=initial_grid_packets,
                 game_mode_generation=lambda: creative._game_mode_generation,
                 _observe_inventory=self._inventory_enabled, _observe_catalog=observe_recipe_catalog,
             )
@@ -2172,7 +2174,15 @@ class Bot:
         return "sent"
 
     def _navigation_edits_supported(self):
-        return self.protocol.number == 2225 and self.game_mode == GameType.SURVIVAL and self._inventory is not None
+        return (self._ordinary_survival_actions_supported() and self.game_mode == GameType.SURVIVAL
+                and self._inventory is not None)
+
+    def _ordinary_survival_actions_supported(self):
+        number = self.protocol.number
+        return (_supports_feature(number, "ordinary_survival_actions")
+                and (number != 2259 or self._blocks is not None
+                     and self._blocks._verified_vanilla_palette_protocol == number
+                     and self._blocks.hashed_runtime_ids and not self._blocks._custom_blocks))
 
     def _navigation_edit_permission_denied(self, kind):
         player = self._player_state
@@ -4825,7 +4835,7 @@ class Bot:
 
     def _ordinary_mining_effects(self) -> tuple[PlayerEffect, ...] | None:
         state = self._player_state
-        if (self.protocol.number != 2225 or self.game_mode != GameType.SURVIVAL
+        if (not self._ordinary_survival_actions_supported() or self.game_mode != GameType.SURVIVAL
                 or state is None or state._closed or state._disconnected or state.is_dead
                 or state.abilities.flying is not False or state.flight_target(require_permission=False)[0] is not False):
             return None

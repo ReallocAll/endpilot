@@ -68,9 +68,21 @@ Automatic selection works with `join_address`, `join_raknet`, and
 pong. NetherNet reads the optional `protocol` field from its existing signaling
 response. A candidate with no usable announcement uses 2225. If the server
 announces a protocol number missing from the installed codec, the join raises
-`ValueError` with that number. Xbox login requires protocol 2225. Older packet
-bindings can support the opening exchange, with gameplay support depending on
-the selected protocol.
+`ValueError` with that number. The SDK accepts Xbox login on protocols 2225
+and 2259 using the normal credential provider. For a known protocol when no
+usable server advertisement is returned, select it explicitly, for example
+`Bot("Knight", protocol=2259)`. Protocol selection is based on the numeric wire
+protocol, not the reported game build string. Older bindings can support the
+opening exchange; gameplay coverage depends on the selected protocol.
+
+Protocol 2259's bundled data is the pinned hashed registry described in
+[block data](block-data.md). The SDK verifies the actual registry checksum and
+declaration digest before enabling those vanilla terrain identities; it does not
+assume every server with the same protocol exposes identical terrain. Known
+ordinary movement and item transactions use the native versioned codec; the
+experimental dry-navigation and specialized 2225-only operations retain their
+existing limits. New virtual containers, signed-chat behavior and other new
+gameplay features are not implicitly supported by protocol selection.
 
 Before the first successful automatic join, `bot.protocol.number` is 2225.
 The joined protocol is available in initial spawn callbacks and stays available

@@ -20,6 +20,7 @@ from .inventory import (
 )
 from .item_user_data import read_item_user_data
 from .player_state import PlayerEffect, _effect_from_packet
+from .protocol import _supports_feature
 from .range_transfer import (
     RangeTransferResult, _check_range, _DOUBLE_CHEST_SIZE, _known_slots, _receipt_stack,
     _SINGLE_CONTAINER_SIZE, _transfer_range,
@@ -271,7 +272,7 @@ class HarvestTools:
         self._unsubscribe = None
 
     def start(self) -> None:
-        if self._blocks.packets.protocol.number == 2225:
+        if _supports_feature(self._blocks.packets.protocol.number, "ordinary_survival_actions"):
             self._unsubscribe = self._blocks.packets.subscribe_raw(self._observe_mining_packet)
 
     def close(self) -> None:
@@ -281,7 +282,7 @@ class HarvestTools:
 
     def _observe_mining_packet(self, raw, *, startup: bool = False) -> None:
         protocol = self._blocks.packets.protocol
-        if protocol.number != 2225:
+        if not _supports_feature(protocol.number, "ordinary_survival_actions"):
             return
         b = protocol.binding
         movement = self._blocks.movement
@@ -361,10 +362,10 @@ class HarvestTools:
         target = blocks.observed_block(position)
         state = None if target is None else blocks._vanilla_state(target.runtime_id)
         if state is None or state.mining_rule is None or not _vanilla_state_survival_break_observed(
-            target.runtime_id, hashed=blocks.hashed_runtime_ids,
+            target.runtime_id, hashed=blocks.hashed_runtime_ids, protocol=blocks._protocol,
         ):
             return None
-        known = vanilla_blocks().get(state.name)
+        known = vanilla_blocks(blocks._protocol).get(state.name)
         if known is None or not isfinite(known.hardness) or known.hardness < 0:
             return None
 
@@ -473,7 +474,8 @@ class HarvestTools:
     def _first_tick_held_tool(self, target, rule, slots, best, *, prefer_held_on_tie) -> HarvestTool | None:
         blocks, inventory = self._blocks, self._inventory
         slot = inventory.selected_slot
-        if slot == best.slot or blocks._custom_blocks or self._ordinary_mining is None:
+        if (blocks._protocol != 2225 or slot == best.slot or blocks._custom_blocks
+                or self._ordinary_mining is None):
             return None
         current = slots.get(slot)
         if not (inventory._has_confirmed_selection(slot, current)
@@ -499,7 +501,7 @@ class HarvestTools:
                 effect == "no_observed_effect" and family == "pickaxe" and state.name == "minecraft:netherrack"
             ):
                 return None
-        known = vanilla_blocks().get(state.name)
+        known = vanilla_blocks(blocks._protocol).get(state.name)
         if known is None or not isfinite(known.hardness) or known.hardness <= 0:
             return None
         enchant_type = inventory.packets.protocol.binding.Enchant.Type

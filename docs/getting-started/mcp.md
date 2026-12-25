@@ -62,9 +62,9 @@ HTTPS, HTTP, then RakNet selection rules. A port number alone does not
 identify the transport. [Server addresses](../tutorials/login.md#choose-a-server-address)
 
 `connect` defaults to the player name `EndPilot`, locale `en_US` and Bedrock
-protocol 2225. Pass an integer such as `{"protocol": 2193}` along with the URL
+protocol 2225. Pass an integer such as `{"protocol": 2259}` along with the URL
 to select another protocol supported by the installed codec. Gameplay support
-depends on the protocol. Xbox login requires 2225.
+depends on the protocol. The SDK accepts Xbox login on protocols 2225 and 2259.
 [Protocol selection](../reference/session.md#select-a-protocol-for-one-server)
 
 For a stable offline identity, pass both `offline_uuid` and

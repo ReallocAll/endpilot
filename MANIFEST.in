@@ -14,3 +14,4 @@ include scripts/generate_harvest_data.py
 include scripts/generate_outline_data.py
 include scripts/generate_painting_motifs.py
 include tests/*.py
+include scripts/generate_registry_2259.py

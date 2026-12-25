@@ -96,7 +96,7 @@ performs Bedrock login on that connection.
 
 ## Sign in to Xbox with the CLI
 
-Xbox login requires protocol 2225. Install the `xbox` extra alongside your
+The SDK accepts Xbox login on protocols 2225 and 2259. Install the `xbox` extra alongside your
 transport. For RakNet, install `.[xbox,raknet]` from the checkout root. For
 NetherNet, use `.[xbox,nethernet]` and follow the Windows pins if applicable.
 [Installation guide](../getting-started/install.md)

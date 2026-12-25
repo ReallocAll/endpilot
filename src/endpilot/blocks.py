@@ -18,6 +18,7 @@ from bedrock_protocol import DecodeError, GameType, nbt
 from .block_catalog import _blocks_2225, _check_protocol, vanilla_blocks
 from .block_data import (
     BlockCollisionBoxes, VanillaBlockState, _catalog, _lookup_state_ids, _state_lookup, _vanilla_state_light,
+    _registry_2259, _hashes_for_name,
     _vanilla_block_identity_2193, _vanilla_state_properties, _vanilla_state_survival_break_observed, vanilla_block_state,
 )
 from .block_raycast import (
@@ -161,7 +162,14 @@ _EXPLOSION_COLLISION_SHAPES = {
     21904: ((0., 0.5, 0., 1., 1., 1.),),  # Top smooth stone slab.
 }
 
-async def _prepare_block_palette() -> None:
+async def _prepare_block_palette(protocol: int = 2225) -> None:
+    if protocol == 2259:
+        if not _registry_2259.cache_info().currsize:
+            def load_2259():
+                _registry_2259()
+                vanilla_blocks(2259)
+            await asyncio.to_thread(load_2259)
+        return
     if (_catalog.cache_info().currsize and _state_lookup.cache_info().currsize
             and _blocks_2225.cache_info().currsize):
         return
@@ -252,13 +260,16 @@ def vanilla_block_state_from_properties(
     _check_protocol(protocol)
     if type(name) is not str or not isinstance(properties, Mapping) or type(hashed) is not bool:
         return None
-    ids = _lookup_state_ids(name, properties)
+    ids = _lookup_state_ids(name, properties, protocol=protocol)
     if ids is None:
         return None
     index, network_hash = ids
-    canonical = _vanilla_state_properties(name, index, hashed=False)
-    emission, light_filter = _vanilla_state_light(index, hashed=False)
-    return BlockState(network_hash if hashed else index, name, canonical,
+    runtime = network_hash if hashed else index
+    if runtime is None:
+        return None
+    canonical = _vanilla_state_properties(name, runtime, hashed=hashed, protocol=protocol)
+    emission, light_filter = _vanilla_state_light(runtime, hashed=hashed, protocol=protocol)
+    return BlockState(runtime, name, canonical,
                       light_emission=emission, light_filter=light_filter)
 
 
@@ -832,7 +843,7 @@ class Blocks:
                 if bounds.dimension_id == dimension:
                     return bounds
         bounds = self._dimension_definitions.get(dimension)
-        if bounds is None and self._protocol == 2225:
+        if bounds is None and (self._protocol == 2225 or self._verified_vanilla_palette_protocol == self._protocol == 2259):
             sections = _VANILLA_SECTION_RANGES.get(dimension)
             if sections is not None:
                 lower, upper = sections
@@ -1247,7 +1258,7 @@ class Blocks:
             return _state_bytes(runtime_id, True, "minecraft:air", {})
         if state is None:
             return _state_bytes(runtime_id, is_air, None, {})
-        properties = _vanilla_state_properties(state.name, runtime_id, hashed=self.hashed_runtime_ids)
+        properties = _vanilla_state_properties(state.name, runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
         return _state_bytes(runtime_id, is_air, state.name, properties)
 
     def _current_terrain_column(self, column: tuple[int, int]) -> dict[int, TerrainSectionData]:
@@ -1266,12 +1277,14 @@ class Blocks:
     def _observed_2225_block_state(
         self, position: tuple[int, int, int], *, layer: int = 0,
     ) -> BlockStateObservation | None:
-        """Read state for actions with a protocol 2225 contract."""
-        return self.observed_block_state(position, layer=layer) if self._protocol == 2225 else None
+        """Read state for ordinary actions with a supported hashed registry."""
+        return self.observed_block_state(position, layer=layer) if self._protocol in (2225,2259) else None
 
     def _can_read_block_state(self) -> bool:
         return self._protocol == getattr(self.packets.protocol, "number", None) and (
             self._protocol == 2225 or self._protocol == self._verified_vanilla_palette_protocol == 2193
+            or (self._protocol == self._verified_vanilla_palette_protocol == 2259
+                and self.hashed_runtime_ids and not self._custom_blocks)
         )
 
     def observed_block_state(
@@ -1318,9 +1331,10 @@ class Blocks:
         return BlockState(runtime_id, *state, light_emission=emission, light_filter=light_filter)
 
     def _state_light(self, runtime_id: int) -> tuple[int | None, int | None]:
-        if self._protocol != 2225 or self._custom_blocks:
+        if (self._protocol not in (2225,2259) or self._custom_blocks
+                or (self._protocol==2259 and not self._can_read_block_state())):
             return None, None
-        return _vanilla_state_light(runtime_id, hashed=self.hashed_runtime_ids)
+        return _vanilla_state_light(runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
 
     def _block_state_details(self, runtime_id: int) -> tuple[str, dict[str, int | str]] | None:
         if not self._can_read_block_state():
@@ -1330,7 +1344,7 @@ class Blocks:
         state = self._vanilla_state(runtime_id)
         if state is None:
             return None
-        properties = _vanilla_state_properties(state.name, runtime_id, hashed=self.hashed_runtime_ids)
+        properties = _vanilla_state_properties(state.name, runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
         return state.name, properties
 
     def _block_light_material(
@@ -1428,6 +1442,7 @@ class Blocks:
             supported = _SKY_LIGHT_LIQUID_STATES.get(name)
             if supported is None or _vanilla_state_properties(
                 name, primary.runtime_id, hashed=self.hashed_runtime_ids,
+                protocol=self._protocol,
             ) not in supported:
                 return None
             return light_filter, False
@@ -1439,6 +1454,7 @@ class Blocks:
             return 1, False
         if name == "minecraft:sculk_shrieker" and _vanilla_state_properties(
             name, primary.runtime_id, hashed=self.hashed_runtime_ids,
+            protocol=self._protocol,
         ) == {"active": 0, "can_summon": 0}:
             return 1, True
         # Native column heights also check HalfSlab, which the palette does not expose.
@@ -1544,7 +1560,8 @@ class Blocks:
     def observed_block_collision_boxes(
         self, position: tuple[int, int, int], *, layer: int = 0,
     ) -> BlockCollisionBoxes | None:
-        if self._protocol != 2225 or layer < 0:
+        if (self._protocol not in (2225,2259) or layer < 0
+                or (self._protocol==2259 and not self._can_read_block_state())):
             return None
         observation = self.observed_block(position, layer=layer)
         if observation is None:
@@ -1554,7 +1571,7 @@ class Blocks:
         state = self._vanilla_state(observation.runtime_id)
         if state is None:
             return None
-        if state.name == "minecraft:acacia_door":
+        if self._protocol == 2225 and state.name == "minecraft:acacia_door":
             if layer != 0 or self._custom_blocks:
                 return None
             box = self._paired_wood_door_box(position, state.name, observation.runtime_id, require_dry=True)
@@ -1570,7 +1587,8 @@ class Blocks:
         self, position: tuple[int, int, int],
     ) -> tuple[BlockCollisionBoxes, BlockCollisionBoxes] | Literal[False] | None:
         """Return support and body shapes for ordinary dry movement through a cell."""
-        if self._protocol != 2225 or self._custom_blocks:
+        if (self._protocol not in (2225,2259) or self._custom_blocks
+                or (self._protocol==2259 and not self._can_read_block_state())):
             return None
         support, body = [], []
         for layer in (0, 1):
@@ -1580,7 +1598,7 @@ class Blocks:
             if observed.is_air is True:
                 continue
             state = self._vanilla_state(observed.runtime_id)
-            if state is None:
+            if state is None or (self._protocol==2259 and state.collision_boxes is None):
                 return None
             if (state.unsafe_support or state.piston_face is not None or _is_falling_block(state.name)
                     or state.name in _CONDITIONAL_TRAVERSAL_BLOCKS
@@ -1617,10 +1635,11 @@ class Blocks:
         return state.biomes[section].get(x & 15, y & 15, z & 15)
 
     def _vanilla_state(self, runtime_id: int | None) -> VanillaBlockState | None:
-        if (runtime_id is None or self._protocol != 2225
-                or (self._custom_blocks and not self.hashed_runtime_ids)):
+        if (runtime_id is None or self._protocol not in (2225,2259)
+                or (self._custom_blocks and not self.hashed_runtime_ids)
+                or (self._protocol==2259 and not self._can_read_block_state())):
             return None
-        return vanilla_block_state(runtime_id, hashed=self.hashed_runtime_ids)
+        return vanilla_block_state(runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
 
     def _outline_at(self, position: tuple[int, int, int]) -> OutlineObservation:
         observation = self.observed_block(position)
@@ -1635,14 +1654,14 @@ class Blocks:
         self, position: tuple[int, int, int], *, include_plant_outlines: bool = True,
     ) -> OutlineObservation:
         outline = self._outline_at(position)
-        if outline[0] is not None or self._custom_blocks:
+        if outline[0] is not None or self._custom_blocks or self._protocol==2259:
             return outline
         block = self.observed_block(position)
         state = None if block is None else self._vanilla_state(block.runtime_id)
         if state is None:
             return outline
         if include_plant_outlines and state.name in ("minecraft:bamboo", "minecraft:dandelion", "minecraft:poppy"):
-            properties = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
+            properties = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
             extra = self.observed_block(position, layer=1)
             return _plant_raycast_outline(position, state.name, properties,
                                           empty_extra_layer=extra is not None and extra.is_air is True)
@@ -1654,7 +1673,7 @@ class Blocks:
     def _paired_wood_door_properties(
         self, position: tuple[int, int, int], name: str, runtime_id: int,
     ) -> tuple[tuple[int, int, int], Mapping[str, int | str], Mapping[str, int | str]] | None:
-        half = _vanilla_state_properties(name, runtime_id, hashed=self.hashed_runtime_ids)
+        half = _vanilla_state_properties(name, runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
         x, y, z = position
         other_position = (x, y - 1 if half["upper_block_bit"] else y + 1, z)
         other = self.observed_block_state(other_position)
@@ -1766,7 +1785,8 @@ class Blocks:
     def can_mine_block(self, position: tuple[int, int, int], *, creative: bool = False,
                        creative_hand: Literal["minecraft:air", "minecraft:diamond_sword"] | None = None,
                        creative_size: tuple[float | None, float | None] = (None, None)) -> bool | None:
-        if (self._protocol != 2225 or self._custom_blocks or self._closed
+        if (self._protocol not in (2225,2259) or self._custom_blocks or self._closed
+                or (self._protocol==2259 and (creative or not self._can_read_block_state()))
                 or self.packets._reader_end_result()[0] or self.movement._changing_dimension):
             return None
         block = self.observed_block(position)
@@ -1782,9 +1802,9 @@ class Blocks:
         if creative:
             if (creative_hand is None or state.name not in ("minecraft:dirt", "minecraft:obsidian")
                     or (creative_hand == "minecraft:diamond_sword" and state.name != "minecraft:dirt")
-                    or _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)):
+                    or _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)):
                 return None
-        elif state.name in _ORDINARY_FLUID_BLOCKS or vanilla_blocks(2225)[state.name].hardness < 0:
+        elif state.name in _ORDINARY_FLUID_BLOCKS or vanilla_blocks(self._protocol)[state.name].hardness < 0:
             return False
         if not self.movement._can_send_input or self.movement._stationary_mining_pose() is None:
             return None
@@ -1795,7 +1815,7 @@ class Blocks:
             return creative_hand == "minecraft:air" if status == "hit" else None
         if status == "excluded":
             return False
-        if status == "hit" and _vanilla_state_survival_break_observed(block.runtime_id, hashed=self.hashed_runtime_ids):
+        if status == "hit" and _vanilla_state_survival_break_observed(block.runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol):
             return True
         return None
 
@@ -2189,7 +2209,7 @@ class Blocks:
         body = None if block is None else block.is_air
         if body is False:
             state = self._vanilla_state(block.runtime_id)
-            if state is None:
+            if state is None or (self._protocol==2259 and state.collision_boxes is None):
                 body = None
             elif state.name == "minecraft:snow_layer":
                 body = state.collision_boxes == ()
@@ -2197,6 +2217,10 @@ class Blocks:
                   and (state.collision_boxes == () or state.dry_collision_boxes == ())):
                 shapes = self._static_traversal_shapes(position)
                 body = shapes if shapes is None or shapes is False else not shapes[1]
+            elif allow_vegetation and self._protocol==2259:
+                # Only a matching known general empty collision is usable;
+                # historical thin-cover traversal calibration is version-local.
+                body = state.collision_boxes == () and not state.unsafe_support
             elif allow_vegetation:
                 body = state.name in (
                     "minecraft:dandelion", "minecraft:fern", "minecraft:short_grass", "minecraft:wildflowers",
@@ -2229,6 +2253,9 @@ class Blocks:
         return state is not None and state.name.endswith("_door")
 
     def _open_door_panel(self, cell: tuple[int, int, int]) -> tuple[int, bool] | Literal[False] | None:
+        if self._protocol==2259:
+            # Do not apply the older native paired-panel collision calibration.
+            return None
         x, y, z = cell
         parts = []
         lower_name = None
@@ -2245,7 +2272,7 @@ class Blocks:
                 return False
             if height == 0:
                 lower_name = state.name
-            props = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
+            props = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
             if props["upper_block_bit"] != height or (height == 0 and not props["open_bit"]):
                 return False
             if extra is None:
@@ -2274,6 +2301,8 @@ class Blocks:
         self, state: VanillaBlockState, runtime_id: int,
     ) -> tuple[tuple[float, ...], ...] | None:
         name = state.name
+        if self._protocol==2259:
+            return state.collision_boxes
         if state.unit_cube:
             return ((0, 0, 0, 1, 1, 1),)
         if name.endswith("_slab") and state.outline is not None:
@@ -2287,7 +2316,7 @@ class Blocks:
         if not (name == "minecraft:pitcher_crop" or name.endswith(("_fence", "fence_gate"))):
             return None
 
-        properties = _vanilla_state_properties(name, runtime_id, hashed=self.hashed_runtime_ids)
+        properties = _vanilla_state_properties(name, runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
 
         if name == "minecraft:pitcher_crop":
             if properties["upper_block_bit"]:
@@ -2456,7 +2485,7 @@ class Blocks:
                 if state.name in _ORDINARY_FLUID_BLOCKS:
                     if (shore and state.name == "minecraft:water" and y + 1 <= feet_y + _POSE_TOLERANCE
                             and _vanilla_state_properties(state.name, block.runtime_id,
-                                                          hashed=self.hashed_runtime_ids) == {"liquid_depth": 0}):
+                                                          hashed=self.hashed_runtime_ids, protocol=self._protocol) == {"liquid_depth": 0}):
                         water.append((x, x + 1, z, z + 1))
                         continue
                     return False
@@ -2652,7 +2681,7 @@ class Blocks:
         if floor is not None and floor.is_air is True:
             return False
         support = None if floor is None else self._vanilla_state(floor.runtime_id)
-        if support is None:
+        if support is None or (self._protocol==2259 and support.collision_boxes is None):
             return None
         if support.unit_cube:
             return not support.unsafe_support
@@ -2677,6 +2706,8 @@ class Blocks:
         if (main is not None and main.is_air is True) or (extra is not None and extra.is_air is False):
             return False
         state = None if main is None else self._vanilla_state(main.runtime_id)
+        if self._protocol==2259 and state is not None and state.collision_boxes is None:
+            return None
         if state is not None and (not state.unit_cube or state.outline not in (None, _UNIT_BOX)):
             return False
         if state is None or state.outline is None or extra is None or extra.is_air is None:
@@ -2684,15 +2715,21 @@ class Blocks:
         return True
 
     def _navigation_support_state(self, name: str, *, ordinary_friction: bool = False) -> BlockState | None:
-        if self._protocol != 2225 or _is_falling_block(name):
+        if self._protocol not in (2225,2259) or _is_falling_block(name):
             return None
-        _, by_name, hashes, *_ = _state_lookup()
-        entry = by_name.get(name)
-        if entry is None:
-            return None
-        first, layout = entry
-        stop = first + prod(len(values) for _, _, values in layout)
-        ids = hashes[first:stop] if self.hashed_runtime_ids else range(first, stop)
+        if self._protocol == 2259:
+            if not self._can_read_block_state():
+                return None
+            ids = _hashes_for_name(name, protocol=2259)
+            if not ids:return None
+        else:
+            _, by_name, hashes, *_ = _state_lookup()
+            entry = by_name.get(name)
+            if entry is None:
+                return None
+            first, layout = entry
+            stop = first + prod(len(values) for _, _, values in layout)
+            ids = hashes[first:stop] if self.hashed_runtime_ids else range(first, stop)
         sample = self._vanilla_state(ids[0])
         if sample is None or ordinary_friction and (sample.friction != 0.6 or name == "minecraft:soul_soil"):
             return None
@@ -2804,12 +2841,15 @@ class Blocks:
         state = None if block is None else self._vanilla_state(block.runtime_id)
         if state is None:
             return False
+        if self._protocol==2259:
+            return (state.name.endswith("_carpet") and not state.unsafe_support
+                    and state.collision_boxes == ((0, 0, 0, 1, 1 / 16, 1),))
         if state.name == "minecraft:moss_carpet":
             return True
         if state.name != "minecraft:pale_moss_carpet":
             return (state.name.endswith("_carpet")
                     and state.collision_boxes == ((0, 0, 0, 1, 1 / 16, 1),))
-        properties = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
+        properties = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
         sides = tuple(properties[f"pale_moss_carpet_side_{side}"]
                       for side in ("north", "east", "south", "west"))
         return properties["upper_block_bit"] == 0 and "tall" not in sides and sides.count("short") <= 1
@@ -2839,7 +2879,8 @@ class Blocks:
             return None
         state = self._vanilla_state(block.runtime_id)
         if (state is None or state.name != "minecraft:grass_path"
-                or state.outline != (0, 0, 0, 1, 15 / 16, 1)):
+                or state.outline != (0, 0, 0, 1, 15 / 16, 1)
+                or (self._protocol==2259 and state.collision_boxes != ((0,0,0,1,15/16,1),))):
             return False
         clearance = (self._stance_air(self.observed_block(floor, layer=1)),
                      self._stance_clearance(position), self._stance_clearance((x, y + 1, z)))
@@ -3013,7 +3054,7 @@ class Blocks:
                                "minecraft:deepslate_brick_slab")
                 or state.collision_boxes != ((0, 0, 0, 1, 0.5, 1),)):
             return False
-        properties = _vanilla_state_properties(state.name, floor.runtime_id, hashed=self.hashed_runtime_ids)
+        properties = _vanilla_state_properties(state.name, floor.runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
         return extra if properties.get("minecraft:vertical_half") == "bottom" else False
 
     def _lower_slab_lane(self, source: tuple[int, int, int], dx: int, dz: int, stride: int) -> bool | None:
