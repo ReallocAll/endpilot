@@ -154,7 +154,7 @@ def _validate_chunk_radius(radius: int) -> None:
 
 def _validate_join(protocol: Protocol | None, chunk_radius: int, locale: str, timeout: float, *, online: bool) -> None:
     if online and protocol is not None and not _supports_feature(protocol.number, "xbox_login"):
-        raise ValueError("online login requires protocol 2225")
+        raise ValueError("online login requires protocol 2225 or 2259")
     _validate_chunk_radius(chunk_radius)
     _validate_locale(locale)
     # Validate the existing timeout argument without starting its deadline.
@@ -264,7 +264,7 @@ class JoinSession:
         self.entity_registry: EntityRegistrySnapshot | None = None
         self.biome_definitions: Mapping[str, BiomeDefinition] | None = None
         self._biome_definition_packet_id = (packets.protocol.binding.BiomeDefinitionListPacket.ID
-                                            if packets.protocol.number == 2225 else None)
+                                            if packets.protocol.number in (2225, 2259) else None)
         self._definition_subscriptions = ()
         self._end_state = _SessionEndState()
         self._end_subscriptions = ()
@@ -465,7 +465,7 @@ class JoinSession:
                     raise
                 raise ValueError(f"server advertised unsupported Bedrock protocol {number}") from error
             if isinstance(identity, _OnlineIdentity) and not _supports_feature(number, "xbox_login"):
-                raise ValueError(f"online login requires protocol 2225, server advertised {number}")
+                raise ValueError(f"online login requires protocol 2225 or 2259, server advertised {number}")
             if number == DEFAULT_PROTOCOL:
                 await _prepare_block_palette()
 

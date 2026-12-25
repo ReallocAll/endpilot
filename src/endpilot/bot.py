@@ -15,8 +15,7 @@ from typing import Any, Literal, cast
 from uuid import UUID
 from weakref import ref
 
-from bedrock_protocol import GameType, GeneratorType, nbt
-from bedrock_protocol.v712 import CommandOutputPacket
+from bedrock_protocol import CommandOutputPacket, GameType, GeneratorType, nbt, v898
 
 from ._join_address import _parse_join_address
 from ._join_failure import _note_join_cleanup_failure
@@ -5116,7 +5115,7 @@ class Bot:
             raise RuntimeError("player has not joined")
         return await self._commands.execute(command, timeout=timeout)
 
-    async def execute_command_output(self, command: str, *, timeout: float = 15) -> CommandOutputPacket:
+    async def execute_command_output(self, command: str, *, timeout: float = 15) -> CommandOutputPacket | v898.CommandOutputPacket:
         """Submit a player command and wait for matching native output on protocol 2225.
 
         A leading slash is optional. The server must send a CommandOutputPacket

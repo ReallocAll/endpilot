@@ -15,6 +15,8 @@ from typing import Self
 from urllib.parse import urlsplit
 
 from bedrock_protocol import InputMode
+
+from .protocol import _supports_feature
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -124,7 +126,7 @@ class _ClientIdentity:
             "CompatibleWithClientSideChunkGen": False,
             "CurrentInputMode": int(InputMode.TOUCH), "DefaultInputMode": int(InputMode.TOUCH),
             "DeviceId": self.self_signed_id.hex, "DeviceModel": "EndPilot",
-            "DeviceOS": 8, "GameVersion": "1.26.66" if protocol == 2225 else "1.26.52",
+            "DeviceOS": 8, "GameVersion": {2259: "1.26.70", 2225: "1.26.66"}.get(protocol, "1.26.52"),
             "GraphicsMode": 0, "GuiScale": 0, "IsEditorMode": False,
             "LanguageCode": locale, "MaxViewDistance": chunk_radius,
             "MemoryTier": 0, "OverrideSkin": False,
@@ -221,8 +223,8 @@ class _OnlineIdentity(_ClientIdentity):
     def login_request(
         self, address: str, *, protocol: int = 2225, chunk_radius: int = 8, locale: str = DEFAULT_LOCALE,
     ) -> bytes:
-        if protocol != 2225:
-            raise ValueError("online login requires protocol 2225")
+        if not _supports_feature(protocol, "xbox_login"):
+            raise ValueError("online login requires protocol 2225 or 2259")
         _validate_locale(locale)
         now = time.time()
         if now >= self._expires_at:

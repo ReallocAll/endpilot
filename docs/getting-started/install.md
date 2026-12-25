@@ -1,9 +1,9 @@
 # Install EndPilot
 
 Use a standard CPython 3.12 or later build. The SDK requires the
-`bedrock-protocol==0.5.1` native wheel. Wheels are available for Windows x86-64
+`bedrock-protocol==0.5.2` native wheel. Wheels are available for Windows x86-64
 and Linux x86-64 with glibc 2.27 or later.
-[Codec release files](https://pypi.org/project/bedrock-protocol/0.5.1/#files)
+[Codec release files](https://pypi.org/project/bedrock-protocol/0.5.2/#files)
 
 ## Create a virtual environment
 

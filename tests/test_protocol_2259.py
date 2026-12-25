@@ -1,0 +1,80 @@
+"""Pinned native multi-version negotiation and representative packet contracts."""
+import base64
+import json
+import struct
+from unittest import IsolatedAsyncioTestCase, TestCase
+
+from endpilot.authentication import OfflineIdentity
+from endpilot.login import _validate_join, request_network_settings
+from endpilot.protocol import DEFAULT_PROTOCOL, Protocol, read_batch, write_batch
+
+
+class Protocol2259Tests(TestCase):
+    def test_versioned_packet_families_and_helpers(self):
+        self.assertEqual(DEFAULT_PROTOCOL, 2225)
+        self.assertFalse(Protocol(2193).supports_feature("xbox_login"))
+        for number in (2193, 2225, 2259):
+            with self.subTest(number=number):
+                protocol = Protocol(number)
+                b = protocol.binding
+                output = b.CommandOutput(success_count=1, messages=[
+                    b.CommandOutputMessage(message_id="test", successful=True, params=["result"])
+                ])
+                updates = ([b.DataStoreUpdate(variable_name="a", data=1., update_count=1),
+                            b.DataStoreChange(variable_name="a", update_count=2, new_data=True),
+                            b.DataStoreRemoval(variable_name="a")] if number == 2259 else [
+                            b.DataStoreUpdate(data_store_name="a", property="test", data=1., property_update_count=1),
+                            b.DataStoreChange(data_store_name="a", property="test", update_count=2, new_data=True),
+                            b.DataStoreRemoval(data_store_name="a")])
+                packets = [
+                    b.CommandOutputPacket(output=output),
+                    b.StartGamePacket(settings=b.LevelSettings(), server_configuration_join_info=b.ServerConfigurationJoinInfo()),
+                    b.ClientboundDataStorePacket(updates=updates),
+                    b.PlayerAuthInputPacket(client_tick=5, input_mode=b.InputMode.TOUCH),
+                    b.InventoryTransactionPacket(),
+                    b.ItemStackRequestPacket(),
+                ]
+                for packet in packets:
+                    self.assertEqual(protocol.decode(protocol.encode(packet)), packet)
+        old, new = Protocol(2225), Protocol(2259)
+        self.assertTrue(new.supports_feature("xbox_login"))
+        self.assertTrue(new.supports_feature("ordinary_survival_actions"))
+        for name in ("NetworkSettingsPacket", "ResourcePackStackPacket", "StartGamePacket", "CommandOutputPacket", "AddPlayerPacket"):
+            self.assertIsNot(getattr(old.binding,name),getattr(new.binding,name))
+        for name in ("PlayerAuthInputPacket","InventoryTransactionPacket","ItemStackRequestPacket","SubChunkPacket"):
+            self.assertIs(getattr(old.binding,name),getattr(new.binding,name))
+
+    def test_new_wire_fields_and_local_login_version(self):
+        old, new = Protocol(2225), Protocol(2259)
+        old_pack=old.binding.ResourcePackStackPacket(include_editor_packs=True)
+        new_pack=new.binding.ResourcePackStackPacket(editor_pack_types=new.binding.EditorPackType.ANNOTATION)
+        self.assertEqual(old.decode(old.encode(old_pack)),old_pack)
+        self.assertEqual(new.decode(new.encode(new_pack)),new_pack)
+        self.assertNotEqual(old.encode(old_pack).body,new.encode(new_pack).body)
+        for protocol, version in ((old,"1.26.66"),(new,"1.26.70")):
+            raw=OfflineIdentity("LocalUser").login_request("localhost:19132",protocol=protocol.number)
+            length=struct.unpack_from("<i",raw)[0]
+            client_length=struct.unpack_from("<i",raw,4+length)[0]
+            token=raw[8+length:8+length+client_length].decode()
+            encoded=token.split(".")[1]
+            claims=json.loads(base64.urlsafe_b64decode(encoded+"="*(-len(encoded)%4)))
+            self.assertEqual(claims["GameVersion"],version)
+
+
+class NetworkSettings2259Tests(IsolatedAsyncioTestCase):
+    async def test_native_network_settings_negotiation(self):
+        for number in (2193,2225,2259):
+            protocol=Protocol(number)
+            b=protocol.binding
+            _validate_join(protocol,8,"en_US",5,online=number!=2193)
+            extra={"sctp_recovery_profile":b.SctpRecoveryProfile.FAST} if number==2259 else {}
+            response=b.NetworkSettingsPacket(compression_threshold=256,**extra)
+            sent=[]
+            class Connection:
+                async def send(self,batch):
+                    sent.extend(read_batch(batch))
+                async def recv(self):
+                    return write_batch([protocol.encode(response)])
+            self.assertEqual(await request_network_settings(Connection(),protocol),response)
+            self.assertEqual(len(sent),1)
+            self.assertEqual(protocol.decode(sent[0]).client_network_version,number)

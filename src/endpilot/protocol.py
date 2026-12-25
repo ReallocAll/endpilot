@@ -5,14 +5,15 @@ from dataclasses import dataclass
 from importlib import import_module
 
 import bedrock_protocol
-from bedrock_protocol import v712, v924, v2168
+from bedrock_protocol import v407, v568, v898, v924, v2168
 
 
 DEFAULT_PROTOCOL = 2225
 
 _FEATURE_PROTOCOLS = {
     "preview_anvil": (2225,),
-    "xbox_login": (2225,),
+    "xbox_login": (2225, 2259),
+    "ordinary_survival_actions": (2225, 2259),
 }
 
 
@@ -23,18 +24,18 @@ def _supports_feature(number: int, name: str) -> bool:
 # These packet constructors use helper types declared in earlier codec modules.
 _HELPER_OWNERS = {
     "ActorDataFlagComponent": {2193: v2168, 2225: v2168},
-    "CommandOutput": {2193: v712, 2225: v712},
-    "CommandOutputMessage": {2193: v712, 2225: v712},
-    "DataStoreChange": {2193: v712, 2225: v712},
-    "DataStoreRemoval": {2193: v712, 2225: v712},
-    "DataStoreUpdate": {2193: v924, 2225: v924},
+    "CommandOutput": {1001: v898, 2193: v898, 2225: v898},
+    "CommandOutputMessage": {1001: v407, 2193: v407, 2225: v407},
+    "DataStoreChange": {1001: v407, 2193: v407, 2225: v407},
+    "DataStoreRemoval": {1001: v407, 2193: v407, 2225: v407},
+    "DataStoreUpdate": {1001: v924, 2193: v924, 2225: v924},
     "ItemReleaseInventoryTransaction": {2193: v2168},
     "ItemStackRequestCereal": {2193: v2168},
     "ItemStackRequestPacketData": {2193: v2168},
     "ItemUseOnActorInventoryTransaction": {2193: v2168},
     "LevelSettings": {2193: v2168},
-    "PassengerOfBlockArguments": {2193: v712, 2225: v712},
-    "SerializedSkinRef": {1001: v712, 2193: v2168},
+    "PassengerOfBlockArguments": {2193: v407, 2225: v407},
+    "SerializedSkinRef": {1001: v568, 2193: v2168},
     "ServerConfigurationJoinInfo": {2193: v2168, 2225: v2168},
 }
 
@@ -136,7 +137,8 @@ class Protocol:
     def supports_feature(self, name: str) -> bool:
         """Report SDK support for a feature on this protocol.
 
-        Supported names are `preview_anvil` and `xbox_login`. An unknown
+        Supported names are `preview_anvil`, `xbox_login` and
+        `ordinary_survival_actions` (ordinary wire-level action support). An unknown
         name raises KeyError. The query needs only the selected protocol number.
         """
         return _supports_feature(self.number, name)

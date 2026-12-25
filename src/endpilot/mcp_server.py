@@ -42,7 +42,7 @@ _XBOX_JOIN_HELP = (
     "account_list to find a remembered Xbox XUID, then call switch_account(xuid=...) for this server "
     "or connect(url=..., xuid=...)."
 )
-_XBOX_PROTOCOL_HELP = f"Xbox login requires Bedrock protocol {DEFAULT_PROTOCOL}."
+_XBOX_PROTOCOL_HELP = "Xbox login requires Bedrock protocol 2225 or 2259."
 
 
 def _validate_offline_identity_fields(
@@ -918,7 +918,7 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
         Set accept_resource_packs to true to download and verify the server's resource packs.
         Set locale to the Bedrock language code for this connection.
         Set protocol to a Bedrock protocol number supported by the installed codec. The
-        default is 2225, which is required for Xbox login.
+        default is 2225. Xbox login supports 2225 and 2259.
         Set skin_path to a host-local PNG, single-entry .mcpack, or single-entry skin-pack
         directory for offline login. Use account_skin_set for a remembered Xbox account.
         Pass offline_uuid and offline_self_signed_id together to keep an offline player's
