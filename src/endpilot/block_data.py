@@ -85,7 +85,7 @@ def _dry_exterior_indices(raw: object, names: list[str]) -> frozenset[int]:
         "orange_tulip oxeye_daisy pink_tulip poppy red_tulip white_tulip"
     ).split()
     expected = {"minecraft:bush": 1, "minecraft:fern": 1, "minecraft:vine": 16,
-                "minecraft:deadbush": 1, "minecraft:short_dry_grass": 1,
+                "minecraft:brown_mushroom": 1, "minecraft:deadbush": 1, "minecraft:short_dry_grass": 1,
                 "minecraft:tall_dry_grass": 1, "minecraft:wildflowers": 32, **{"minecraft:" + name: 4 for name in leaves},
                 **{"minecraft:" + name: 1 for name in small_flowers}}
     if (type(raw) is not list or len(raw) != sum(expected.values())

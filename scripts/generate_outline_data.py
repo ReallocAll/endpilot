@@ -351,9 +351,10 @@ def _sampled_dry_owner_contained(rows, block_types):
                           if row["material_type"] == 8 and "fertilize_area" in row["tags"]}:
         raise ValueError("unexpected stock small-flower family")
     # Exact stock singletons physically witnessed outside the protected sweep
-    # in the p2225 dry sand-plant-halo contrast. Selection offset is not a
+    # in the p2225 dry noncontact plant-halo contrasts. Selection offset is not a
     # collision shape or permission for body/support contact.
     dry_plants = {
+        "minecraft:brown_mushroom": (1548623150, False, False),
         "minecraft:deadbush": (4209375573, False, True),
         "minecraft:short_dry_grass": (1208577191, True, False),
         "minecraft:tall_dry_grass": (935230755, True, False),

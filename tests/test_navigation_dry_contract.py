@@ -174,7 +174,8 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
         support = (1, 63, 1)
         self.assertIn(halo, roles.owners - roles.body - roles.support)
         self.assertEqual(fit_roles(roles, dry), TerrainFit.CLEAR)
-        for name, runtime_id in (("deadbush", 4209375573),
+        for name, runtime_id in (("brown_mushroom", 1548623150),
+                                 ("deadbush", 4209375573),
                                  ("short_dry_grass", 1208577191),
                                  ("tall_dry_grass", 935230755)):
             with self.subTest(name=name):
@@ -194,6 +195,11 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
                                  TerrainFit.UNKNOWN)
                 self.assertEqual(fit_roles(roles, {p: row for p, row in dry.items() if p != halo}),
                                  TerrainFit.UNKNOWN)
+
+        red = _lookup_state_ids("minecraft:red_mushroom", {})[1]
+        self.assertEqual(red, 2302531115)
+        self.assertFalse(vanilla_block_state(red, hashed=True).dry_owner_contained)
+        self.assertEqual(fit_roles(roles, dry | {halo: (red, None)}), TerrainFit.UNKNOWN)
 
     def test_short_dry_grass_proof_is_only_for_dry_same_height_feet(self):
         self._assert_grass_feet_boundary("short_dry_grass", (17496, 1208577191))

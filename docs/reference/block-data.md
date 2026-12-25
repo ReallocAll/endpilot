@@ -42,6 +42,12 @@ collision table takes the ordered `collision_shapes` arrays for its supported
 states from `block_palette.json`, including boxes that extend outside a block.
 Both block network ID modes use the same palette entries.
 
+Some exact sampled states have a separate dry noncontact exterior bound.
+For example, the default brown mushroom has pinned empty collision and
+owner-contained visual and outline bounds, with a stock-BDS same-level
+noncontact side-halo contrast. This is not a body-contact or footing proof
+and does not change either collision-shape table or other mushroom states.
+
 The harvest table packages each state's `light_emission` and `light` values
 from `block_palette.json`. It also uses the mining observations included in
 the source distribution. The data records tool qualification and survival
