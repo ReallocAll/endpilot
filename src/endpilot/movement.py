@@ -28,7 +28,7 @@ from .stair_motion import (
 )
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationEvent, NavigationGoal,
-    NavigationEdit, NavigationPassage, NavigationPlan, NavigationResult, NavigationRules, Point,
+    NavigationEdit, NavigationPassage, NavigationPlan, NavigationResult, NavigationRules, NearXZGoal, Point,
     _GoalState, _LADDER_APPROACH, _LADDER_STRIDE, _ParkourChain, _STANDING_HEAD_HEIGHT,
     _StandingGraph, _TerrainFrontier,
     _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_SHORT_SPAN, _aim_point,
@@ -791,6 +791,22 @@ def _dry_cruise_stance(blocks, cell):
     return (_dry_cruise_floor(blocks, (x, y - 1, z))
             and blocks._flat_stance(cell, allow_vegetation=(
                 cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))) is True)
+
+
+def _recent_dry_approach(blocks, source, step, plan, pose, position) -> bool:
+    """Validate the latest committed level step, not the original stance."""
+    if step is None or pose is None:
+        return False
+    walked_plan, stamp, before, after = step
+    if walked_plan is not plan or stamp != pose or after is not position or before[1] != after[1]:
+        return False
+    x, y, z = before
+    nx, _, nz = after
+    if not all(_dry_cruise_stance(blocks, cell)
+               for cell in _walking_sweep(source[1], x, z, nx - x, nz - z)):
+        return False
+    feet_y = y - 1.62
+    return blocks._level_walk_clearance((x, feet_y, z), (nx, feet_y, nz)) is True
 
 
 def _dry_ice_stance(blocks, cell):
@@ -5683,6 +5699,7 @@ class Movement:
         skipped_corner = None
         recovered_sprint = None
         last_ground_release = None
+        dry_paced_step = None
         sprint_start = sprint_corridor = None
         used_ascents = set()
         ascent_grounding = None
@@ -9108,15 +9125,24 @@ class Movement:
                     return abandon("unknown", "edge_unavailable")
                 def descent_departure():
                     initial = ordinary_departure()
-                    if (initial is not None or not terminal or not isinstance(goal, FootGoal)
+                    complete_terminal = terminal and isinstance(goal, FootGoal) and active_plan is not None and active_plan.endpoint == landing
+                    # Only continue down into the unchanged, already planned suffix.
+                    complete_suffix = (not terminal and isinstance(goal, NearXZGoal)
+                                       and active_plan is not None and route and route[0] == landing
+                                       and route[-1] == active_plan.endpoint)
+                    if (initial is not None or not (complete_terminal or complete_suffix)
                             or active_plan is None or active_plan is not plan or active_plan.status != "found"
-                            or active_plan.endpoint != landing or active_plan.edits or active_plan.passages
+                            or active_plan.edits or active_plan.passages
                             or proof_handoffs or terrain_prefix
                             or self._unreported_ground_pose(blocks) is None
                             or not reached_cell(source, *self._input_position[::2])
-                            or max(map(abs, self._velocity)) >= _REST_SPEED
-                            or not walked_flat_to(source, self.position)):
+                            or max(map(abs, self._velocity)) >= _REST_SPEED):
                         return initial
+                    if not walked_flat_to(source, self.position) and not (
+                            complete_suffix and _recent_dry_approach(
+                                blocks, source, dry_paced_step, active_plan,
+                                self._unreported_ground_pose(blocks), self._input_position)):
+                        return None
                     x, y, z = self._input_position
                     feet = x, y - 1.62, z
                     if (not _walking_footprint(source[1], x, z).issubset({source})
@@ -14497,6 +14523,10 @@ class Movement:
                                 walk_pose = self._last_correction_tick, self._pose_generation
                             frame_tick = self._tick
                             track_walk = paced_walk and walk_height is None and not (descent_walk or water_walk)
+                            walk_pos = self._input_position
+                            walk_contact = (self._unreported_ground_pose(blocks)
+                                            if track_walk and isinstance(goal, NearXZGoal)
+                                            and not parkour_ground_cells and contact_cruise is None else None)
                             try:
                                 if not parkour_ground_cells:
                                     send_slot_ns = await send_ground_frame(
@@ -14547,6 +14577,14 @@ class Movement:
                                 if walk_height is not None and walk_height is path_walk_height and self._tick != frame_tick:
                                     release_input = True
                                     release_walk_height = walk_height
+                            walk_end = self._input_position
+                            if walk_contact is not None and walk_contact == self._unreported_ground_pose(blocks):
+                                if walk_pos != walk_end:
+                                    dry_paced_step = active_plan, walk_contact, walk_pos, walk_end
+                                elif dry_paced_step is not None and dry_paced_step[-1] is walk_pos:
+                                    dry_paced_step = (*dry_paced_step[:-1], walk_end)
+                            else:
+                                dry_paced_step = None
                             if chained_proposal is not None and self._input_position is not chained_proposal:
                                 # A synchronized pose superseded the proposed turn during its send.
                                 turning = False
