@@ -283,6 +283,7 @@ class DryActionPlan:
     corridor_query: SectionQuery | None = None
     near_goal: NearXZGoal | None = None
     extended_upper: int | None = None
+    lower_observation: bool = False
 
     @property
     def incumbent_query(self) -> SectionQuery:
@@ -466,6 +467,51 @@ class DryActionPlan:
                    base_owners=base_owners, sand_extra=sand_extra,
                    lower_discovery=type(goal) is XZGoal, corridor_query=alternate)
 
+    def with_lower_observation(self, allows: Callable[[SectionQuery], bool]) -> "DryActionPlan":
+        """Trade optional high planes for the complete, already published low view."""
+        y = self.start[1]
+        keys = set(self.query.keys)
+        if (self.near_goal is None or self.stages or self.lower_observation
+                or y & 15 != 2 or y - 2 < -63
+                or self.height_bounds != (y-1,y+1)
+                or self.extended_upper is None or self.extended_upper <= y+2
+                or self.base_owners is None or len(keys) != 4
+                or {key[1] for key in keys} != {y >> 4}):
+            return self
+        lower = self._height_owners(y-2)
+        future_keys = keys | {(x,h-1,z) for x,h,z in keys}
+        expanded = self.query.owners | lower
+        if {signed_section(p) for p in expanded} != future_keys:
+            return self
+        # A complete possible chain is reserved only under the current
+        # stance's owner columns, never under guessed future material.
+        floors = frozenset(p for p in standing_box(self.start,self.start).owners if p[1] == y-1)
+        required = (self.base_owners | self._height_owners(y-1) | self._height_owners(y+1)
+                    | self.query.opening_fringe | lower)
+        highest = self.extended_upper
+        while True:
+            try:
+                extra = reserve_sand_descendants(expanded,floors,global_remaining=4096-len(expanded))
+            except UnprovedSand:
+                if highest <= y+2:
+                    return self
+                expanded -= self._height_owners(highest)-self._height_owners(highest-1)
+                highest -= 1
+                if not required <= expanded:
+                    return self
+                continue
+            break
+        owners = expanded|extra
+        try:
+            query = SectionQuery(owners,opening_fringe=self.query.opening_fringe)
+        except ValueError:
+            return self
+        if set(query.keys) != future_keys or not allows(query):
+            return self
+        ordinary = (self.ordinary_owners | lower) & owners
+        return replace(self,query=query,height_bounds=(y-2,y+1),extended_upper=highest,
+                       sand_extra=owners-ordinary-query.opening_fringe,lower_observation=True)
+
     def _height_owners(self, height: int):
         y = self.start[1]
         return frozenset().union(*(standing_box((self.start[0], h, self.start[2]),
@@ -502,7 +548,14 @@ class DryActionPlan:
         original = self.incumbent_query
         ordinary = original if not self.sand_extra else SectionQuery(self.ordinary_owners)
         base = ordinary if self.base_owners is None else SectionQuery(self.base_owners)
-        rows = base.decode(protocol, reply)
+        # The optional lower view has more signed keys than some of its
+        # projections. Validate exactly the registered full reply once, never
+        # pretend its entries were the reply to a smaller signed request.
+        full = self.query.decode(protocol, reply) if self.lower_observation else None
+        def decode(query):
+            return (query.decode(protocol, reply) if full is None else
+                    {pos: full[pos] for pos in query.owners if pos in full})
+        rows = decode(base)
         budget = work_budget if work_budget is not None else DryWorkBudget()
         if self.near_goal is not None:
             fringe = self.query.opening_fringe
@@ -528,7 +581,7 @@ class DryActionPlan:
             gravel = any(pos[1] == self.start[1] - 1 and row[0] == _GRAVEL
                          for pos, row in rows.items())
             if finish is None and not (dirty & backing_scope) and (sand or gravel):
-                expanded = SectionQuery(backing_scope).decode(protocol, reply)
+                expanded = decode(SectionQuery(backing_scope))
                 finish = finish_near_frontier(expanded, self.near_goal, self.start, self.ready, self.look,
                                              terminal=None, forward_history=(), budget=budget,
                                              max_frames=max_frames, sand_registered=backing_scope,
@@ -540,7 +593,7 @@ class DryActionPlan:
             if finish is None and self.height_bounds is not None:
                 # Keep the incumbent descent choices ahead of a higher
                 # finish. Neither fallback may borrow optional backing rows.
-                expanded = incumbent.decode(protocol, reply)
+                expanded = decode(incumbent)
                 lower, upper = self.height_bounds
                 heights = (*range(y - 1, lower - 1, -1), *range(y + 1, upper + 1))
                 for height in heights:
@@ -577,7 +630,7 @@ class DryActionPlan:
                                 break
             if (finish is None and self.extended_upper is not None and budget.remaining
                     and type(max_frames) is int and max_frames > _OPENING_NEUTRALS + 1):
-                expanded = ordinary.decode(protocol, reply)
+                expanded = decode(ordinary)
                 upper = min(self.extended_upper, y + max_frames - _OPENING_NEUTRALS)
                 for height in range(y + 2, upper + 1):
                     needed = self._height_owners(height)
@@ -621,7 +674,7 @@ class DryActionPlan:
                 # ordinary level view of the same signed receipt. No new
                 # height band, backing proof, or calibrated crossing.
                 scope = base.owners | fringe
-                view = SectionQuery(scope).decode(protocol, reply)
+                view = decode(SectionQuery(scope))
                 if view.keys() == scope:
                     candidate = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
                                                    terminal=None, forward_history=(), budget=budget,
@@ -632,7 +685,7 @@ class DryActionPlan:
             if finish is None:
                 if (allow_adjacent_backing and self.extended_upper is not None
                         and not dirty and not fringe_dirty and budget.remaining):
-                    read = self._adjacent_upper(self.query.decode(protocol, reply),
+                    read = self._adjacent_upper(decode(self.query),
                                                 max_frames=max_frames, charge=budget.spend)
                     if read is not None:
                         raise NeedUpperHeight(read)

@@ -1639,6 +1639,10 @@ class OwnedDrySession:
                     if self._reason is None:
                         self._invalidate("effect_unobserved")
                     return self._navigation_result()
+                if type(self._plan) is DryActionPlan:
+                    # Only already announced signed sections can replace the
+                    # original plan. Never wait for the optional expansion.
+                    self._plan = self._plan.with_lower_observation(self.publication.allows)
                 stages = self._plan.read_stages
                 self._read_cuts.extend(_ReadCut(stage.query, stage.required_owners) for stage in stages)
                 rows = {}
