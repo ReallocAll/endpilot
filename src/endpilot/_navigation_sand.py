@@ -101,6 +101,12 @@ def _standing_side_halo(roles: TerrainRoles) -> frozenset[Cell]:
                      if p[1] == y and (a == b or p[across] != a[across]))
 
 
+
+def _backed_halo_owner(owner: Cell, lowest_feet: int | None, side_halo: frozenset[Cell]) -> bool:
+    # Observation and final proof must agree on the same noncontact roles.
+    return (lowest_feet is not None and owner[1] + 1 <= lowest_feet
+            or owner in side_halo)
+
 def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
                        registered: frozenset[Cell] | RegisteredHalo,
                        dirty: frozenset[Cell] = frozenset(),
@@ -162,8 +168,7 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
             if value != _SAND:
                 raise UnprovedSand("sand_support_unproved")
             support.add(owner)
-        elif (lowest_feet is not None and owner[1] + 1 <= lowest_feet
-              or value == _SAND and owner in side_halo):
+        elif _backed_halo_owner(owner, lowest_feet, side_halo if value == _SAND else frozenset()):
             halo.add(owner)
             halo_primary.add((owner, value))
         else:
@@ -224,6 +229,7 @@ def adjacent_sand_need(roles: TerrainRoles, rows: Rows, *,
     known = set(roles.owners)
     missing = set()
     lowest = min((y for _, y, _ in roles.body), default=None)
+    side_halo = _standing_side_halo(roles)
     for owner in sorted(roles.owners):
         if charge is not None:
             charge()
@@ -240,7 +246,7 @@ def adjacent_sand_need(roles: TerrainRoles, rows: Rows, *,
                 return None
             continue
         if (owner in roles.body or owner not in roles.support
-                and (lowest is None or owner[1] + 1 > lowest)):
+                and not _backed_halo_owner(owner, lowest, side_halo)):
             return None
         x, y, z = owner
         while True:

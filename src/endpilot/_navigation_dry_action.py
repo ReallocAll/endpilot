@@ -524,8 +524,8 @@ class DryActionPlan:
                                          max_frames=max_frames, allow_calibrated_crossing=not incumbent_dirty)
             rise_extra = frozenset(pos for pos in ordinary.owners if pos[1] >= y + 3)
             backing_scope = original.owners - rise_extra
-            sand = backing_scope != base.owners and any(pos[1] == y - 1 and row[0] == _SAND
-                                                            for pos, row in rows.items())
+            sand_in_base = any(pos[1] == y - 1 and row[0] == _SAND for pos, row in rows.items())
+            sand = backing_scope != base.owners and sand_in_base
             gravel = any(pos[1] == self.start[1] - 1 and row[0] == _GRAVEL
                          for pos, row in rows.items())
             if finish is None and not (dirty & backing_scope) and (sand or gravel):
@@ -697,6 +697,16 @@ class DryActionPlan:
                                                          terminal=None, forward_history=(), budget=budget,
                                                          max_frames=max_frames, goal_height=y - 1,
                                                          reverse_drop_only=True)
+                if (finish is None and allow_adjacent_backing and not sand and sand_in_base
+                        and not dirty and not fringe_dirty and budget.remaining):
+                    # A floor at the bottom of its signed section has no
+                    # in-section backing reservation. Only after the original
+                    # choices fail, let the existing observation-only proof
+                    # ask for its adjacent lower chain from this same receipt.
+                    read = self._adjacent_backing(original.decode(protocol, reply),
+                                                 max_frames=max_frames, charge=budget.spend)
+                    if read is not None:
+                        raise NeedSandBacking(read)
                 if finish is None:
                     raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames

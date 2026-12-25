@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from endpilot._navigation_dry_action import DryActionPlan, NeedSandBacking
 from endpilot._navigation_plan import DryWorkBudget, NoDryRoute
-from endpilot._navigation_sand import adjacent_sand_need, prove_sand_backing
+from endpilot._navigation_sand import adjacent_sand_need, prove_sand_backing, UnprovedSand
 from endpilot._navigation_sections import SectionQuery
 from endpilot._navigation_terrain import standing_box
 from endpilot.client_clock import TICK_PERIOD_NS
@@ -295,6 +295,83 @@ class AdjacentBackingContracts(IsolatedAsyncioTestCase):
                 await bot.close()
 
 
+    async def test_bottom_of_section_side_halo_uses_existing_backing_read(self):
+        opening=(3.5,66.62001037597656,3.5)
+        goal=NearXZGoal((3,7),1)
+        side=(2,65,5); cap=(2,61,5)
+        for fault in (None, "missing", "wet", "dirty_prefix", "changed_prefix", "changed"):
+            with self.subTest(fault=fault):
+                bot,wire,plan,_,_=await self.make_bot(near_goal=goal,opening_ready=opening,
+                                                    unit_columns=((0,0),))
+                p,b=bot.protocol,bot.protocol.binding; driver=bot._owned_dry_session
+                self.assertEqual(plan.sand_extra,frozenset())
+                first=sand_reply(p,plan,depth=3,plants={side:_SAND[0]})
+                raw=p.encode(first)
+                with self.assertRaises(NoDryRoute):
+                    plan.compile(p,raw)
+                with self.assertRaises(NeedSandBacking) as needed:
+                    plan.compile(p,raw,allow_adjacent_backing=True)
+                read=needed.exception.read
+                self.assertEqual(read.query.keys,((0,3,0),))
+                self.assertIn(side,read.known)
+                self.assertIn(cap,read.query.owners)
+                self.assertTrue(set(read.query.keys).isdisjoint(plan.query.keys))
+                second=sand_reply(p,SimpleNamespace(query=read.query,start=plan.start),depth=3,
+                                  unsupported=cap if fault=="missing" else None,
+                                  wet=cap if fault=="wet" else None)
+                if fault in (None,"changed"):
+                    route,frames,_=plan.compile_backed(p,raw,read,p.encode(second),max_frames=160,
+                                                       dirty=frozenset(),work_budget=DryWorkBudget())
+                    self.assertIn(side,route.sand_dependencies)
+                    self.assertIn(cap,route.sand_dependencies)
+                    self.assertTrue(goal._contains_column(route.cells[-1][::2]))
+                    self.assertEqual((frames[-1].effort,frames[-1].delta),(0.,(0.,0.,0.)))
+                cuts=[]; clock=_VirtualInputClock(); updated=asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw:updated.set() if raw.packet_id==b.UpdateBlockPacket.ID else None)
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        self.assertFalse(any(type(q) is b.PlayerAuthInputPacket for q in wire.sent))
+                        cuts.append(driver._query)
+                        if len(cuts)==1:
+                            self.assertEqual(cuts[0],plan.query)
+                            if fault=="dirty_prefix":
+                                wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=2,y=65,z=5),runtime_id=_AIR[0]),first)
+                            else:
+                                wire.emit(first)
+                        else:
+                            self.assertEqual((len(cuts),cuts[-1]),(2,read.query))
+                            self.assertIn(side,driver._watched_owners)
+                            self.assertIn(cap,driver._registered_owners)
+                            self.assertFalse(driver._backing_ready)
+                            if fault=="changed_prefix":
+                                wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=2,y=65,z=5),runtime_id=_AIR[0]),second)
+                            else:
+                                wire.emit(second)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertTrue(driver._backing_ready)
+                        self.assertIn(side,driver._watched_owners)
+                        self.assertIn(cap,driver._watched_owners)
+                        if fault=="changed" and packet.client_tick==1:
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=2,y=61,z=5),runtime_id=_AIR[0]))
+                            await updated.wait()
+                wire.on_send=on_send
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,timeout=5)
+                inputs=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                count=len(frames) if fault is None else 1 if fault=="changed" else 0
+                self.assertEqual((result.status,result.frames,result.stand_position),("unknown",count,None))
+                self.assertEqual(len(cuts),1 if fault=="dirty_prefix" else 2)
+                self.assertLessEqual(len(driver._registered_owners),4096)
+                if fault in (None,"changed"):
+                    self.assertEqual(result.reason,"effect_unobserved" if fault is None else "terrain_cell_changed")
+                    self.assertEqual([p.encode(q) for q in inputs],[p.encode(f.packet(p,i)) for i,f in enumerate(frames[:count],1)])
+                else:
+                    self.assertFalse(inputs)
+                await bot.close()
+
+
 class PendingBackingContracts(TestCase):
     def test_observation_request_respects_roles_and_budgets(self):
         roles = standing_box((3, 84, 3), (3, 84, 6))
@@ -313,3 +390,27 @@ class PendingBackingContracts(TestCase):
             self.assertIsNone(adjacent_sand_need(roles, invalid, registered=small))
         with self.assertRaises(NoDryRoute):
             adjacent_sand_need(roles, rows, registered=small, charge=DryWorkBudget(1).spend)
+
+    def test_same_height_side_is_only_an_observation_request_until_complete_chain(self):
+        roles=standing_box((3,65,3),(3,65,7))
+        registered=roles.owners
+        rows={p:_SAND if p[1]==64 else _AIR for p in registered}
+        side=(2,65,5); rows[side]=_SAND
+        pending=adjacent_sand_need(roles,rows,registered=registered)
+        self.assertIsNotNone(pending)
+        self.assertIn(side,pending.known)
+        self.assertEqual({p[1] for p in pending.owners},set(range(48,64)))
+        self.assertEqual(pending.known,registered)
+        with self.assertRaises(UnprovedSand):
+            prove_sand_backing(roles,rows,registered=registered)
+        lower={p:_SAND if p[1]==63 else (2754680827,None) if p[1]==62 else _AIR for p in pending.owners}
+        extended=registered|pending.owners
+        proof=prove_sand_backing(roles,rows|lower,registered=extended)
+        self.assertIn(side,proof.halo)
+        self.assertNotIn(side,proof.support)
+        self.assertIn((2,62,5),proof.dependencies)
+        with self.assertRaises(UnprovedSand):
+            prove_sand_backing(roles,rows|{p:_SAND for p in lower},registered=extended)
+        for invalid in (rows|{(3,65,5):_SAND},rows|{(3,65,8):_SAND},
+                        rows|{(2,66,5):_SAND},rows|{side:(_SAND[0],0)}):
+            self.assertIsNone(adjacent_sand_need(roles,invalid,registered=registered))
