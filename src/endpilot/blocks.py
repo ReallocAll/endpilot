@@ -1554,6 +1554,24 @@ class Blocks:
         state = self._vanilla_state(observation.runtime_id)
         if state is None:
             return None
+        if state.name in _WOOD_DOOR_OUTLINE_NAMES and layer == 0 and not self._custom_blocks:
+            pair = self._paired_wood_door_properties(position, state.name, observation.runtime_id)
+            if pair is not None:
+                other_position, lower, upper = pair
+                if (lower["open_bit"]
+                        and lower["minecraft:cardinal_direction"] == upper["minecraft:cardinal_direction"]):
+                    base = position if position[1] < other_position[1] else other_position
+                    panel = self._open_door_panel(base)
+                    if isinstance(panel, tuple):
+                        # The ordinary door executor already uses a 3/16-wide
+                        # grounded collision panel (not the raycast outline).
+                        axis, low_side = panel
+                        box = list(_UNIT_BOX)
+                        if low_side:
+                            box[axis + 3] = 3 / 16
+                        else:
+                            box[axis] = 1 - 3 / 16
+                        return (tuple(box),)
         if state.name == "minecraft:acacia_door":
             if layer != 0 or self._custom_blocks:
                 return None
@@ -1582,6 +1600,13 @@ class Blocks:
             state = self._vanilla_state(observed.runtime_id)
             if state is None:
                 return None
+            if state.name.endswith("trapdoor"):
+                panel = self._open_trapdoor_panel(position) if layer == 0 else False
+                if panel is None or panel is False:
+                    return panel
+                # An open leaf is a vertical obstacle, not an ordinary floor.
+                body.append(panel)
+                continue
             if (state.unsafe_support or state.piston_face is not None or _is_falling_block(state.name)
                     or state.name in _CONDITIONAL_TRAVERSAL_BLOCKS
                     or state.name.endswith(_CONDITIONAL_TRAVERSAL_SUFFIXES)):
@@ -2256,6 +2281,43 @@ class Blocks:
         axis = 0 if facing in ("east", "west") else 2
         low_side = (facing in ("east", "south")) != bool(parts[1]["door_hinge_bit"])
         return axis, low_side
+
+    def _open_trapdoor_panel(
+        self, cell: tuple[int, int, int],
+    ) -> tuple[float, ...] | Literal[False] | None:
+        """Return the observed dry vertical panel of an already-open vanilla trapdoor."""
+        if self._protocol != 2225 or self._custom_blocks:
+            return None
+        block = self.observed_block(cell)
+        if block is None:
+            return None
+        if block.is_air is True:
+            return False
+        state = self._vanilla_state(block.runtime_id)
+        if state is None:
+            return None
+        if not state.name.endswith("trapdoor"):
+            return False
+        properties = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
+        if not properties["open_bit"]:
+            return False
+        dry = self._stance_air(self.observed_block(cell, layer=1))
+        if dry is not True:
+            return dry
+        boxes = self.observed_block_collision_boxes(cell)
+        if boxes is None:
+            return None
+        if len(boxes) != 1:
+            return False
+        panel, = boxes
+        if (panel[1], panel[4]) != (0, 1):
+            return False
+        for axis, along in ((0, 2), (2, 0)):
+            if ((panel[along], panel[along + 3]) == (0, 1)
+                    and 0 < panel[axis + 3] - panel[axis] < .5
+                    and (panel[axis] == 0 or panel[axis + 3] == 1)):
+                return panel
+        return False
 
     def _door_walk_support(self, cell: tuple[int, int, int]) -> bool | None:
         x, y, z = cell

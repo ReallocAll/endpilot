@@ -6645,12 +6645,20 @@ class Movement:
                             shared_passages[cell] = (state,)
                             deferred_shared_passages.add(cell)
                     check_passage_actors((cell,), origin, end)
+                elif isinstance(panel := blocks._open_trapdoor_panel(cell), tuple):
+                    axis = 0 if panel[3] - panel[0] < .5 else 2
+                    low_side = panel[axis] == 0
+                    thickness = panel[axis + 3] - panel[axis]
+                    check_level_panel(cell, origin, end, axis, low_side, thickness + _PLAYER_HALF_WIDTH)
 
         def check_door_panel(cell, origin, end):
             panel = blocks._open_door_panel(cell)
             if not isinstance(panel, tuple):
                 raise _StraightWalkUnsafe
             axis, low_side = panel
+            check_level_panel(cell, origin, end, axis, low_side, _DOOR_PANEL_INSET)
+
+        def check_level_panel(cell, origin, end, axis, low_side, inset):
             along = 2 - axis
             low = cell[along] - _PLAYER_HALF_WIDTH
             high = cell[along] + 1 + _PLAYER_HALF_WIDTH
@@ -6660,8 +6668,8 @@ class Movement:
             enter, leave = (0, 1) if a == b else sorted(((low - a) / (b - a), (high - a) / (b - a)))
             x0 = origin[axis] + (end[axis] - origin[axis]) * max(0, enter)
             x1 = origin[axis] + (end[axis] - origin[axis]) * min(1, leave)
-            clear = (min(x0, x1) >= cell[axis] + _DOOR_PANEL_INSET if low_side
-                     else max(x0, x1) <= cell[axis] + 1 - _DOOR_PANEL_INSET)
+            clear = (min(x0, x1) >= cell[axis] + inset if low_side
+                     else max(x0, x1) <= cell[axis] + 1 - inset)
             if not clear:
                 raise _StraightWalkUnsafe
 

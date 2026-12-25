@@ -1829,6 +1829,11 @@ class _StandingGraph:
                 if self.is_door(cell):
                     panel = self.blocks._open_door_panel(cell)
                     checks.append(panel if not isinstance(panel, tuple) else source[panel[0]] == destination[panel[0]])
+                elif isinstance(panel := self.blocks._open_trapdoor_panel(cell), tuple):
+                    # Crossing a door and an adjacent open trapdoor needs
+                    # clearance parallel to both physical panels.
+                    axis = 0 if panel[3] - panel[0] < .5 else 2
+                    checks.append(source[axis] == destination[axis])
             return False if False in checks else True if all(checks) else None
         if any(plate in (source, destination) for plate, _ in self.rules.pressure_passages):
             if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
