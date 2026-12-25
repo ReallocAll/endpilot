@@ -18,7 +18,7 @@ from .client_clock import ClientClock, TICK_PERIOD_NS, _next_input_slot, _skip_e
 from .compression import PacketConnection
 from .entities import (
     Entities, EntityLifecycleEvent, EntityState, VehicleLinkChange, _PLAYER, _VILLAGER, _VILLAGER_CURSOR_SIZE,
-    _player_flag, _upright_box,
+    _player_flag, _reported_dimension, _upright_box,
 )
 from .entity_cursor import Box
 from .expression import animation
@@ -5337,14 +5337,24 @@ class Movement:
                 # Its observed unit-or-smaller geometry can prove *horizontal*
                 # separation from the walking sweep without proving vertical
                 # geometry or assuming a non-colliding actor is transparent.
-                if (passage_sweep is not None and self.packets.protocol.number == 2225
-                        and entity.actor_type == "minecraft:cushion" and geometry is not None
-                        and geometry.reported_scale == 1.0 and geometry.reported_width is not None
-                        and 0 < geometry.reported_width <= 1 and geometry.reported_height is not None
-                        and 0 < geometry.reported_height <= 1 and entity.reported_velocity == (0., 0., 0.)):
+                protocol = self.packets.protocol.number
+                if (passage_sweep is not None and entity.actor_type == "minecraft:cushion"
+                        and entity.reported_velocity == (0., 0., 0.)
+                        and ((protocol == 2225 and geometry is not None)
+                             or (protocol == 2259 and blocks is not None and blocks._protocol == protocol
+                                 and blocks._can_read_block_state()))):
                     metadata = entities.observed_entity_metadata(entity.runtime_id)
+                    if geometry is not None:
+                        width, height, scale = geometry.reported_width, geometry.reported_height, geometry.reported_scale
+                    else:
+                        # The 2259 cursor geometry remains unavailable; only the
+                        # actual typed dimensions of this observed cushion are used.
+                        width, height, scale = (None if metadata is None else _reported_dimension(metadata, key)
+                                                for key in (53, 54, 38))
                     x, _, z = entity.position
-                    if (all(map(math.isfinite, entity.position))
+                    if (scale == 1.0 and width is not None and 0 < width <= 1
+                            and height is not None and 0 < height <= 1
+                            and all(map(math.isfinite, entity.position))
                             and x == math.floor(x) + .5 and z == math.floor(z) + .5
                             and metadata is not None and all(k in metadata and metadata[k].type_id == 7
                                                              and isinstance(metadata[k].value, int) for k in (0, 92))):
