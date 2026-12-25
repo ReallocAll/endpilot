@@ -194,17 +194,95 @@ See [placement results and server observations](testing.md#place-a-block).
 
 ## Feasible-first ordinary route preference
 
-For dry no-edit `NearXZGoal` searches, explicitly set
-`NavigationRules(max_digs=0, max_placements=0, allow_swimming=False,
-prefer_feasible_ordinary=True)` to try an observed ordinary route first.
-The planner proposes using known support/feet/head clearance and verifies
-each edge with the normal complete route checks. This option may choose a
-valid route with higher cost than the default exact planner; unknown columns
-and unverified edges do not authorize motion. For a goal-directed unresolved step the executor can request only currently
-published missing sections, after verifying the preceding ordinary edges; a
-complete verified candidate wins before those additional requests. If no candidate
-can be verified within the bounded proposal work, the complete planner can still
-search using the remaining original budget. Default is off.
+For short or medium, dry, no-edit ordinary routes to a `NearXZGoal`,
+explicitly select the feasible-first proposal on a normally joined bot:
+
+```python
+from endpilot import NavigationRules, NearXZGoal
+
+rules = NavigationRules(
+    max_digs=0, max_placements=0, allow_swimming=False,
+    allow_open_doors=False, prefer_feasible_ordinary=True,
+)
+result = await bot.navigate(NearXZGoal((10, 10), 1), rules=rules,
+                            ticks=80, timeout=10)
+```
+
+The preference is available for an eligible observed ordinary stance and
+search without terrain edits, swimming or authorized passage operations.
+It does not enable experimental dry navigation. Other goal types and
+searches outside the proposal's applicability use the complete planner.
+The default remains `False`: the exact planner and ordinary default rules
+are unchanged by this opt-in. The preference may choose a valid route with
+higher cost than the exact planner; it is not a shortest-path guarantee.
+
+The planner proposes routes from known support and feet/head clearance,
+then verifies every edge and the final goal with the complete route
+checks. Unknown terrain and unverified edges do not authorize motion. A
+goal-directed unresolved step may request currently published missing
+sections only after verifying its preceding ordinary edges; a complete
+verified proposal wins before those additional requests. If a proposal
+cannot be verified, the complete planner can search with the remaining
+original budget. Proposal and fallback work, terrain requests and replans
+share the call's limits; the option does not restart the movement, search
+or time budget. The normal terminal input-release and
+[stop/cancellation contract](#stop-a-route) still applies.
+
+Check `result.status` and `result.reason`. A found plan is not arrival.
+`reached` requires the executor's latest settled stance to satisfy the
+original goal; it does not imply a fresh server-authoritative position
+report. A budget expiry, uncertain observation or stopped route is not a
+successful arrival. Cancellation propagates to the caller, with normal
+input cleanup.
+
+### Bounded ordinary-route acceptance
+
+Source under test:
+[`76ebc389`](https://github.com/ReallocAll/endpilot/commit/76ebc389b536279abf5b94cd1825a4806dd50847);
+[320 offline SDK contracts passed](https://github.com/ReallocAll/endpilot/actions/runs/51777852925).
+Eight previously unused natural-world routes were qualified on two local
+offline BDS 1.26.65.1 / Endstone 0.11.16 servers (protocol 2225, RakNet).
+For each category and server the first actually successful ordinary
+reference was frozen before the navigation trial. Both arms used the
+same start, goal, terrain and preassigned budget. The references and the
+navigation trials did not edit the terrain or teleport during the route.
+
+The short budget was 80 frames / 10 s for a reference requiring at most
+60 planned movement frames and a target at most eight horizontal
+Manhattan blocks away. Otherwise the medium budget was 160 frames /
+20 s (at most 140 planned reference frames and 16 Manhattan blocks).
+Every test used a radius-one `NearXZGoal`.
+
+| Synthetic seed suffix | Qualified reference | Frames / seconds budget | Result | Movement frames / expanded | Duration (s) |
+| --- | --- | --- | --- | --- | ---: |
+| 9603 | Level turn | 80 / 10 | reached | 33 / 21 | 2.898 |
+| 9607 | One-block ascent | 80 / 10 | reached | 23 / 14 | 2.828 |
+| 9609 | One-block descent | 80 / 10 | budget | 0 / 584 | 10.016 |
+| 9611 | Turn with ascent and descent | 160 / 20 | reached | 44 / 50 | 2.808 |
+| 9701 | Level turn | 80 / 10 | reached | 18 / 18 | 1.231 |
+| 9702 | Descent | 80 / 10 | reached | 37 / 264 | 3.347 |
+| 9712 | One-block ascent | 80 / 10 | reached | 28 / 16 | 3.072 |
+| 9713 | Turn with ascent | 80 / 10 | reached | 28 / 154 | 3.429 |
+
+Independent server observations required the actual player to finish
+inside the goal, dry and grounded, with at least one second of stable
+feet positions. Seven of eight trials satisfied both this criterion and
+`reached`, with no false arrival reports or false negatives. Every route
+category had a successful trial. Case 9609 exhausted the planning budget
+before any movement; it is an observed failure, not proof that the route
+is impossible. The elapsed times describe these runs, not a performance
+benchmark.
+
+A separate fixed regression set of eight previously qualified routes
+achieved eight physical arrivals, seven with matching `reached` status,
+and no false arrival reports. One physically successful route still
+returned `budget`; the regression set is not additional independent
+acceptance evidence.
+
+These bounded dry routes do not establish general reliability for complex
+doors or mechanisms, wet terrain, long-distance routes or composite and
+close-range interaction goals. Use the ordinary result and verify the
+effect needed by the application separately.
 
 ## Choose navigation rules
 
@@ -220,6 +298,7 @@ game mode and server permissions.
 | `search_radius` | `8` | Horizontal radius in blocks along each axis for one search window. |
 | `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
+| `prefer_feasible_ordinary` | `False` | Opt in to a verified ordinary route proposal for eligible dry no-edit `NearXZGoal` searches; otherwise use the complete planner. |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
 | `max_digs`, `max_placements` | `None` | Independent edit limits for the call. `None` means no caller-specified count limit. `0` prohibits that edit. |
