@@ -14591,6 +14591,11 @@ class Movement:
                                         recovered_walk_cells.add(self._foot_cell(self._input_position))
                                         dry_paced_step = None
                                         rolling = False
+                                        if self._observed_ground is True and self._ordinary_prediction_pose() is not None:
+                                            # Release on the freshly corrected ground pose using
+                                            # the existing live dry-coast proof, not the old corridor.
+                                            release_ground_step = check_dry_planning_coast
+                                            release_direct_coast = True
                                         invalidate("position_changed")
                                         continue
                                     return abandon("unknown", "edge_unavailable")
