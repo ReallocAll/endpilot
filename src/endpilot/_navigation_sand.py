@@ -6,7 +6,7 @@ from typing import Callable
 
 from ._navigation_terrain import (
     Cell, Rows, TerrainRoles, RegisteredHalo, _dry_primary, _dry_states, _full_dry_floor,
-    TerrainFit, fit_roles, section_group, signed_section, standing_box, rise_envelope,
+    TerrainFit, fit_roles, section_group, signed_section, standing_box, rise_envelope, drop_role_specs,
 )
 from .block_data import vanilla_block_state
 
@@ -79,6 +79,24 @@ def _ordinary_cube(primary: int, expected: int, name: str) -> bool:
 
 def _stable_backing_floor(primary: int, caps: tuple[tuple[int, str], ...]) -> bool:
     return any(_ordinary_cube(primary, runtime, name) for runtime, name in caps)
+
+
+def _backing_chain(owner, primary, material, name, caps, already=frozenset()):
+    """Exact ordinary cube chain; no contact/phase qualification."""
+    x,y,z = owner
+    chain = set()
+    while True:
+        pos = x,y,z
+        if pos in already:
+            break
+        value = primary(pos)
+        chain.add(pos)
+        if _stable_backing_floor(value, caps):
+            break
+        if not _ordinary_cube(value, material, name):
+            raise UnprovedSand("sand_backing_unproved")
+        y -= 1
+    return frozenset(chain)
 
 
 def _standing_side_halo(roles: TerrainRoles) -> frozenset[Cell]:
@@ -175,19 +193,7 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
             raise UnprovedSand("sand_halo_unproved")
         material = value
         name, caps = materials[material]
-        x, y, z = owner
-        chain = set()
-        while True:
-            pos = x, y, z
-            if pos in proved[material]:
-                break
-            value = primary(pos)
-            chain.add(pos)
-            if _stable_backing_floor(value, caps):
-                break
-            if not _ordinary_cube(value, material, name):
-                raise UnprovedSand("sand_backing_unproved")
-            y -= 1
+        chain = _backing_chain(owner, primary, material, name, caps, proved[material])
         proved[material].update(chain)
         dependencies.update(chain)
     return SandBacking(frozenset(support), frozenset(halo), frozenset(dependencies), frozenset(halo_primary))
@@ -363,3 +369,110 @@ class AdjacentSandObservation:
         if not missing or len(self.registered | missing) > 4096 or section_group(self.registered | missing) is None:
             return None
         return AdjacentSandNeed(frozenset(missing), frozenset(known))
+
+@dataclass(frozen=True, slots=True)
+class PhaseProof:
+    fit: TerrainFit
+    dependencies: frozenset[Cell]
+    refusal: tuple[str, Cell | None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PhaseRouteProof:
+    cells: tuple[Cell,...]
+    dependencies: frozenset[Cell]
+
+
+@dataclass(slots=True)
+class ExperimentalPhaseContext:
+    """One current registered receipt, experimental exact phase geometry only."""
+    rows: Rows
+    registered: frozenset[Cell]
+    charge: Callable[[], None]
+    facts: dict = field(default_factory=dict, init=False)
+    anchors: dict = field(default_factory=dict, init=False)
+    proofs: dict = field(default_factory=dict, init=False)
+
+    def chain(self, owner):
+        def primary(pos):
+            self.charge()
+            value = _dry_primary(self.rows.get(pos), _dry_states())
+            if pos not in self.registered or value is None:
+                raise UnprovedSand("sand_dry_row_unavailable")
+            return value
+        if owner not in self.facts:
+            try: self.facts[owner] = _backing_chain(owner, primary, _SAND, "minecraft:sand", _SAND_BACKING_CAPS)
+            except UnprovedSand: self.facts[owner] = None
+        return self.facts[owner]
+
+    def anchor(self, owner):
+        if owner not in self.anchors:
+            x,y,z = owner
+            roles = standing_box((x,y+1,z),(x,y+1,z))
+            # A grounded phase uses precisely the old support/side rules.
+            # Reuse its counted receipt facts, including failed chain walks.
+            proof = self.prove_phase(roles)
+            value = (proof.dependencies if owner in roles.support
+                     and proof.fit is TerrainFit.CLEAR else None)
+            self.anchors[owner] = value
+        return self.anchors[owner]
+
+    def prove_phase(self, roles, dry_body=None, axis=None):
+        key = roles,dry_body,axis
+        if key not in self.proofs:
+            self.proofs[key] = self._prove(roles,dry_body,axis)
+        return self.proofs[key]
+
+    def _prove(self, roles, dry_body, axis):
+        self.charge()
+        missing = roles.owners - (self.registered & self.rows.keys())
+        if (not roles.body or missing or not self.rows.keys() <= self.registered
+                or roles.support & roles.body or not roles.body|roles.support <= roles.owners):
+            return PhaseProof(TerrainFit.UNKNOWN,frozenset(),("owner",min(missing) if missing else None))
+        lowest = {}
+        for x,y,z in roles.body: lowest[x,z] = min(y,lowest.get((x,z),y))
+        low = min(lowest.values()); sides = _standing_side_halo(roles)
+        if axis is not None:
+            cross = 2-axis
+            sidecols = {q[cross] for q in roles.body}
+            longcols = {q[axis] for q in roles.body}
+        support,halo,deps = set(),set(),set(roles.owners)
+        def refuse(kind,q): return PhaseProof(TerrainFit.UNKNOWN,frozenset(deps),(kind,q))
+        for q in sorted(roles.owners):
+            self.charge()
+            if _dry_primary(self.rows.get(q),_dry_states()) != _SAND: continue
+            if q in roles.body: return refuse("body",q)
+            chain = self.chain(q)
+            if chain is None: return refuse("chain",q)
+            deps.update(chain)
+            if q in roles.support: support.add(q); continue
+            # Existing grounded/low halo roles stay unchanged. Only generated
+            # cardinal vertical phases can qualify their own exterior cells.
+            if not _backed_halo_owner(q,low,sides):
+                if axis is None: return refuse("halo",q)
+                if q[1]+1 <= lowest.get((q[0],q[2]),-999) or len(sidecols)==1 and q[cross] not in sidecols:
+                    pass
+                elif q[cross] in sidecols and (q[axis]<min(longcols) or q[axis]>max(longcols)):
+                    anchor = self.anchor(q)
+                    if anchor is None: return refuse("anchor",q)
+                    deps.update(anchor)
+                else: return refuse("halo",q)
+            halo.add(q)
+        backing = (SandBacking(frozenset(support),frozenset(halo),frozenset(deps),
+                               frozenset((q,_SAND) for q in halo)) if support or halo else None)
+        unknown = set()
+        fit = fit_roles(roles,self.rows,dry_body=dry_body,_sand_backing=backing,_unproven=unknown)
+        q = min(unknown) if unknown else None
+        return PhaseProof(fit,frozenset(deps),None if fit is TerrainFit.CLEAR else
+                          ("body" if q in roles.body else "support" if q in roles.support else "halo",q))
+
+    def standing(self,a,b): return self.prove_phase(standing_box(a,b)).fit
+
+    def rise(self,a,b):
+        return self.prove_phase(rise_envelope(a,b),frozenset((a,b)),0 if a[0]!=b[0] else 2).fit
+
+    def drop(self,a,b,c):
+        axis = 0 if a[0]!=b[0] else 2
+        states = [self.prove_phase(role,dry,axis).fit for role,dry in drop_role_specs(a,b,c)]
+        return (TerrainFit.UNKNOWN if TerrainFit.UNKNOWN in states else
+                TerrainFit.BLOCKED if TerrainFit.BLOCKED in states else TerrainFit.CLEAR)
