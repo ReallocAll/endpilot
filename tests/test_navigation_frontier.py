@@ -7,7 +7,7 @@ from endpilot._navigation_motion import forward_tail
 from endpilot._navigation_plan import DryWorkBudget,NoDryRoute
 from endpilot._navigation_sections import SectionQuery
 from unittest import TestCase
-from endpilot._navigation_frontier import _next_query, propose_frontier
+from endpilot._navigation_frontier import _next_query, propose_frontier, initial_frontier, finish_near_frontier
 from endpilot._navigation_terrain import RegisteredHalo, signed_section, standing_box
 air=_lookup_state_ids('minecraft:air',{})[1];stone=_lookup_state_ids('minecraft:stone',{})[1]
 owners=frozenset((x,y,z) for x in range(1,15) for z in range(1,16) for y in range(66,73))
@@ -93,6 +93,70 @@ class DynamicFrontierContracts(TestCase):
         p = propose_frontier(level,budget=DryWorkBudget(),**kw)
         self.assertEqual(p.route.cells[-1][1:],(67,14))
         self.assertFalse(p.next_required)
+
+    def test_adjacent_regional_elbow_keeps_first_cut_and_observes_lateral_finish(self):
+        for sign in (1,-1):
+            with self.subTest(sign=sign):
+                coord=lambda n:n if sign==1 else -n-1
+                start=(coord(0),71,coord(0))
+                ready=(start[0]+.5,72.62,start[2]+.5)
+                look=(0.,0. if sign==1 else 180.)
+                goal=NearXZGoal((coord(12),coord(16)),2)
+                cut=initial_frontier(ready,look,goal)
+                self.assertTrue(cut.turn_owners)
+                self.assertLessEqual(len(cut.query.owners),4096-2*896)
+                first=SectionQuery(cut.query.owners-cut.turn_owners,
+                                   cut.query.opening_fringe-cut.turn_owners)
+                self.assertEqual(first.keys,cut.query.keys)
+                def stock(owners):
+                    return {p:(stone if p[1]<71 else air,None) for p in owners}
+                outcomes=[]
+                for query in (first,cut.query):
+                    # The additional elbow owners are inactive in the first
+                    # movement view; only the ordinary registered view plans it.
+                    rows=stock(first.owners-cut.higher_owners)
+                    budget=DryWorkBudget()
+                    kw=dict(visited=frozenset(),budget=budget,
+                            remaining_frames=240,remaining_ns=25_000_000_000,
+                            higher_rows=stock(first.owners),
+                            optional_backing=query.owners-rows.keys())
+                    proposal=propose_frontier(rows,(query,),lambda q:True,goal,start,ready,look,**kw)
+                    self.assertTrue(set(query.keys).isdisjoint(proposal.next_query.keys))
+                    self.assertTrue(proposal.dependencies <= rows.keys())
+                    combined=stock(query.owners | proposal.next_query.owners)
+                    local=finish_near_frontier(combined,goal,proposal.route.cells[-1],ready,look,
+                                               terminal=proposal.frames[-1],
+                                               forward_history=forward_tail((),proposal.frames),
+                                               budget=budget,max_frames=160)
+                    outcomes.append((proposal,local))
+                old,old_finish=outcomes[0]
+                new,new_finish=outcomes[1]
+                self.assertEqual((old.route,old.frames),(new.route,new.frames))
+                self.assertEqual(old.next_query.keys,new.next_query.keys)
+                self.assertIsNone(old_finish)
+                self.assertIsNotNone(new_finish)
+                self.assertTrue(goal._contains_column(new_finish.route.cells[-1][::2]))
+                self.assertTrue(new_finish.dependencies <= cut.query.owners|new.next_query.owners)
+                # A new key that was never announced remains unavailable.
+                with self.assertRaises(NoDryRoute):
+                    propose_frontier(stock(first.owners-cut.higher_owners),(cut.query,),
+                                     lambda q:q.keys==first.keys,goal,start,ready,look,
+                                     visited=frozenset(),budget=DryWorkBudget(),
+                                     remaining_frames=240,remaining_ns=25_000_000_000,
+                                     higher_rows=stock(first.owners),
+                                     optional_backing=cut.higher_owners|cut.turn_owners)
+                # Missing old owners cannot be manufactured from the cold read.
+                self.assertFalse(old.next_query.owners & cut.turn_owners)
+                # Leave room for a further normal stripe; optional lateral
+                # expansion disappears rather than spending its reserve.
+                padding = sorted({(16*x+a,16*y+h,16*z+c) for x,y,z in first.keys
+                                  for a in range(16) for h in range(16) for c in range(16)}
+                                 - cut.query.owners)
+                registered = cut.query.owners | frozenset(padding[:2500-len(cut.query.owners)])
+                bounded,_ = _next_query(new.route.cells[-1],new.outward,
+                                        stock(first.owners-cut.higher_owners),
+                                        set(first.keys),registered,lambda q:True,turn=(goal,71))
+                self.assertEqual(bounded.owners,old.next_query.owners)
 
     def test_opening_stance_unproven_reports_observed_owner(self):
         start = (7, 67, 10)

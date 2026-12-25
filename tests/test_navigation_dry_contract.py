@@ -2618,6 +2618,45 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                          (0., 0., 0., 0.))
         self.assertIsNone(bot.position_observation)
 
+    async def test_adjacent_elbow_observation_waits_for_first_neutral_cut(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from endpilot._navigation_frontier import initial_frontier
+        from test_navigation_unit_height import _terrain_reply
+
+        goal = NearXZGoal((12,16),2)
+        opening = (.5,72.62001037597656,.5)
+        cut = initial_frontier(opening,(0.,0.),goal)
+        columns = tuple(sorted({(x,z) for x,y,z in cut.query.keys} | {(0,1)}))
+        bot,wire,*_ = await self.make_bot(dynamic_goal=goal.position,opening_ready=opening,
+                                         dynamic_columns=columns)
+        driver = bot._owned_dry_session
+        p,b = bot.protocol,bot.protocol.binding
+        cuts,handoff = [],[]
+        async def send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                q = driver._query
+                cuts.append(q)
+                if len(cuts)==2:
+                    inputs = [e for e in wire.sent if type(e) is b.PlayerAuthInputPacket]
+                    handoff.append(len(inputs))
+                    self.assertEqual((inputs[-1].move.y,inputs[-1].pos_delta.z),(0.,0.))
+                wire.emit(_terrain_reply(p,SimpleNamespace(query=q),
+                                          {pos for pos in q.owners if pos[1]<71}))
+            elif type(packet) is b.PlayerAuthInputPacket and len(cuts)==1:
+                self.assertFalse(cut.turn_owners & driver._watched_owners)
+        wire.on_send = send
+        clock = _VirtualInputClock()
+        with (patch.object(bot._session,"clock",clock),
+              patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+              patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+            result = await bot.navigate(goal,ticks=240,timeout=8)
+        self.assertEqual((result.frames,result.reason,handoff),(150,"effect_unobserved",[86]))
+        self.assertIsNone(result.stand_position)
+        self.assertEqual([len(q.owners) for q in cuts],[1494,864])
+        self.assertTrue(set(cuts[0].keys).isdisjoint(cuts[1].keys))
+        await bot.close()
+
     async def test_dynamic_near_goal_finishes_on_backed_sand_in_first_registered_cut(self):
         from types import SimpleNamespace
         from unittest.mock import patch

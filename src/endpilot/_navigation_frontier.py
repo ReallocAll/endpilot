@@ -40,7 +40,7 @@ def _route_phases(route):
 def _route_owners(route):
     return frozenset().union(*(phase.owners for phase in _route_phases(route)))
 
-def _next_query(stance, direction, rows, oldkeys, registered, allows, *, backing=None):
+def _next_query(stance, direction, rows, oldkeys, registered, allows, *, backing=None, turn=None):
     dx,_,dz=direction
     next_cell=(stance[0]+dx,stance[1],stance[2]+dz)
     roles=standing_box(stance,next_cell)
@@ -57,12 +57,29 @@ def _next_query(stance, direction, rows, oldkeys, registered, allows, *, backing
             return None
     if fit_roles(known_roles, rows, _sand_backing=proof) is not TerrainFit.CLEAR:
         return None
-    query = _cold_scope(stance, direction, roles.owners, rows, oldkeys, registered, allows)
+    query = _cold_scope(stance, direction, roles.owners, rows, oldkeys, registered, allows, turn=turn)
     if query is not None:
         return query, frozenset(present) | (proof.dependencies if proof is not None else frozenset())
     return None
 
-def _cold_scope(stance, direction, required, rows, oldkeys, registered, allows, *, height=None):
+def _turn_band(lip, direction, goal, height):
+    """A bounded regional elbow owner box, not a route or a new signed key."""
+    if type(goal) is not NearXZGoal:
+        return frozenset()
+    axis = 0 if direction[0] else 2
+    step = direction[axis]
+    target = (goal.position[0], height, goal.position[1])
+    if ((target[axis] >> 4) != (lip[axis] >> 4) + step
+            or abs(target[2-axis] - lip[2-axis]) > 15
+            or abs(target[2-axis] - lip[2-axis]) <= 4):
+        return frozenset()
+    x0,x1=sorted((lip[0],target[0]))
+    z0,z1=sorted((lip[2],target[2]))
+    return frozenset((x,y,z) for x in range(x0-1,x1+2)
+                     for z in range(z0-1,z1+2)
+                     for y in range(max(-64,height-3),min(319,height+2)+1))
+
+def _cold_scope(stance, direction, required, rows, oldkeys, registered, allows, *, height=None, turn=None):
     # Scope extends along the chosen face of the next signed stripe. This is
     # a bounded observation request, not a proof that any far stance is clear.
     dx,_,dz=direction
@@ -103,9 +120,21 @@ def _cold_scope(stance, direction, required, rows, oldkeys, registered, allows, 
                           if signed_section((x,yy,z)) in keys)
     if len(registered|expanded)<=4096:
         query=SectionQuery(expanded)
+    if turn is not None:
+        goal, opening_height = turn
+        band = _turn_band(stance,direction,goal,opening_height)
+        old_band = frozenset(p for p in band if signed_section(p) in oldkeys)
+        new_band = band-old_band
+        # Never add a new signed key for the elbow or reacquire an old one.
+        if (band and old_band <= registered and new_band
+                and {signed_section(p) for p in new_band} <= set(query.keys)
+                and len(registered|query.owners|new_band) <= 4096-896):
+            extra = new_band-query.owners
+            if extra:
+                query = SectionQuery(query.owners|extra)
     return query
 
-def _next_drop_query(lip, direction, rows, oldkeys, registered, allows):
+def _next_drop_query(lip, direction, rows, oldkeys, registered, allows, *, turn=None):
     """Ask for a cold runway, never for movement beyond the proved lip."""
     x,y,z=lip
     if y <= -63:
@@ -130,7 +159,7 @@ def _next_drop_query(lip, direction, rows, oldkeys, registered, allows):
         known=TerrainRoles(present, roles.support & present, roles.body & present)
         if fit_roles(known,rows,dry_body=dry_body) is not TerrainFit.CLEAR:
             return None
-    query=_cold_scope(lip,direction,required,rows,oldkeys,registered,allows,height=y-1)
+    query=_cold_scope(lip,direction,required,rows,oldkeys,registered,allows,height=y-1,turn=turn)
     if query is None:
         return None
     return query, required-missing, missing
@@ -244,6 +273,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     examined = stance_unknown = stance_blocked = no_next_scope = 0
     lower_cuts = {}
     collect_lower = (terminal is None and type(goal_xz) is NearXZGoal and backing is None)
+    turn = (goal_xz, start[1]) if collect_lower else None
 
     def search(rows, heights, *, multi_rise=False, centered=False, lower_cut=None):
         nonlocal attempts, searches, motion_refusal, motion_unfinished, known_no_routes
@@ -274,11 +304,11 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                 directions=tuple((dx,0,dz) for dx,dz in ((0,1),(1,0),(0,-1),(-1,0))
                                  if distance((stance[0]+dx,stance[1],stance[2]+dz))<distance(stance))
                 options=[(d,*q,frozenset()) for d in directions
-                         if (q:=_next_query(stance,d,rows,oldkeys,registered,allows,backing=backing))]
+                         if (q:=_next_query(stance,d,rows,oldkeys,registered,allows,backing=backing,turn=turn))]
                 if not options:
                     if collect_lower and not multi_rise and stance not in lower_cuts and len(lower_cuts)<3:
                         for d in directions:
-                            if q:=_next_drop_query(stance,d,rows,oldkeys,registered,allows):
+                            if q:=_next_drop_query(stance,d,rows,oldkeys,registered,allows,turn=turn):
                                 lower_cuts[stance]=(rows,(d,*q))
                                 break
                     no_next_scope += 1
@@ -416,6 +446,7 @@ class InitialFrontier:
     higher_owners: frozenset[Cell] = frozenset()
     near_finish_owners: frozenset[Cell] = frozenset()
     near_finish_column: tuple[int, int] | None = None
+    turn_owners: frozenset[Cell] = frozenset()
 
 
 def initial_frontier(ready, look, goal_xz: tuple[int, int] | NearXZGoal) -> InitialFrontier:
@@ -522,7 +553,22 @@ def initial_frontier(ready, look, goal_xz: tuple[int, int] | NearXZGoal) -> Init
                     finish_extra, finish_column = extra, column
                     query = SectionQuery(query.owners | extra, query.opening_fringe)
                     break
-            return InitialFrontier(start, query, required, higher, finish_extra, finish_column)
+            turn_owners = frozenset()
+            if region is not None:
+                direction = tuple(step if i == axis else 0 for i in range(3))
+                band = _turn_band(far,direction,region,start[1])
+                old = frozenset(p for p in band if signed_section(p)[axis] in {k[axis] for k in keys})
+                new = band-old
+                # Only a complete old-side elbow inside the original signed
+                # request. The future band's signed projection stays adjacent.
+                next_keys = {signed_section(p) for p in new}
+                if (old and new and all(signed_section(p) in keys for p in old)
+                        and all((*(k[:axis]),k[axis]-step,*k[axis+1:]) in keys for k in next_keys)
+                        and len(query.owners|old) <= 4096-2*896):
+                    turn_owners = old-query.owners
+                    if turn_owners:
+                        query = SectionQuery(query.owners|turn_owners,query.opening_fringe|turn_owners)
+            return InitialFrontier(start, query, required, higher, finish_extra, finish_column,turn_owners)
     raise NoDryRoute("frontier_opening_scope_unavailable")
 
 

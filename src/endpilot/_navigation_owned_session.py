@@ -1303,6 +1303,11 @@ class OwnedDrySession:
             all_clean = ({pos: row for pos, row in observed.items() if pos not in near_finish_extra}
                          if near_finish_extra else observed)
             higher = getattr(opening_cut, "higher_owners", frozenset()) if index == 0 else frozenset()
+            turn = getattr(opening_cut, "turn_owners", frozenset()) if index == 0 else frozenset()
+            if turn:
+                # Reserved elbow rows enter the normal view only after the
+                # first proved cut and its separate current reply.
+                all_clean = {pos: row for pos, row in all_clean.items() if pos not in turn}
             higher_rows = all_clean
             if higher:
                 all_clean = {pos: row for pos, row in all_clean.items() if pos not in higher}
@@ -1340,7 +1345,7 @@ class OwnedDrySession:
                     visited=frozenset(visited), budget=budget, remaining_frames=remaining,
                     remaining_ns=remaining_ns, terminal=terminal, forward_history=history,
                     resume_drop=resume_drop, strict_refusal=previous_level or previous_bounded_descent, backing=backing,
-                    optional_backing=near_finish_extra | ((backing_extra | higher) if backing is None else frozenset()),
+                    optional_backing=near_finish_extra | turn | ((backing_extra | higher) if backing is None else frozenset()),
                     higher_rows=higher_rows if higher and backing is None and not resume_drop
                     and not backing_extra and not has_registered_halo_candidate(clean, start[1]) else None)
 
