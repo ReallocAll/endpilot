@@ -6,7 +6,7 @@ from decimal import Context, Decimal
 from fractions import Fraction
 from functools import cache
 from itertools import product
-from math import copysign, cos, floor, inf, isfinite, nextafter, radians, remainder, sin, sqrt
+from math import atan2, copysign, cos, degrees, floor, hypot, inf, isfinite, nextafter, radians, remainder, sin, sqrt, tan
 from struct import Struct
 from typing import Literal
 
@@ -146,6 +146,30 @@ def _direction(rotation: tuple[float, float]) -> Point:
     pitch_sin, pitch_cos = _sin_cos(rotation[0])
     yaw_sin, yaw_cos = _sin_cos(rotation[1])
     return -yaw_sin * pitch_cos, -pitch_sin, yaw_cos * pitch_cos
+
+
+def _screen_ray_rotation(rotation: tuple[float, float], screen_x: float, screen_y: float,
+                         vertical_fov: float, aspect_ratio: float) -> tuple[float, float]:
+    """Resolve an application perspective viewport point to a normal view ray."""
+    if not (0 <= screen_x <= 1 and 0 <= screen_y <= 1):
+        raise ValueError("screen coordinates must be normalized to [0, 1]")
+    if not (0 < vertical_fov < 180 and isfinite(aspect_ratio) and aspect_ratio > 0):
+        raise ValueError("invalid perspective projection")
+    scale = tan(radians(vertical_fov) / 2)
+    horizontal = (2 * screen_x - 1) * scale * aspect_ratio
+    vertical = (1 - 2 * screen_y) * scale
+    if not isfinite(horizontal):
+        raise ValueError("invalid perspective projection")
+    if not all(map(isfinite, rotation)) or (horizontal == 0 and vertical == 0):
+        return rotation
+    pitch_sin, pitch_cos = _sin_cos(rotation[0])
+    yaw_sin, yaw_cos = _sin_cos(rotation[1])
+    dx, dy, dz = _direction(rotation)
+    # Camera right and up form the other two axes of the view plane.
+    dx += horizontal * -yaw_cos + vertical * -yaw_sin * pitch_sin
+    dy += vertical * pitch_cos
+    dz += horizontal * -yaw_sin + vertical * yaw_cos * pitch_sin
+    return degrees(-atan2(dy, hypot(dx, dz))), degrees(atan2(-dx, dz))
 
 
 def _intersection(

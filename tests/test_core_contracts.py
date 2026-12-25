@@ -403,6 +403,38 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
                            self.slot(445, 1, index=0), self.slot())
         return bot, wire
 
+    async def test_screen_mining_selection_uses_current_view_and_ordinary_reach(self):
+        bot, wire = await self.play()
+        stone = 2150698529
+        center, side, blocker, distant = (-3, 101, 6), (-4, 101, 6), (-3, 101, 4), (-3, 101, 9)
+        await self.applied(
+            bot, wire, *(self.block((x, y, z), HASHED_AIR_RUNTIME_ID)
+                         for x in range(-6, 1) for y in range(100, 104) for z in range(2, 11)),
+            self.block(center, stone), self.block(side, stone), self.block(distant, stone),
+        )
+        facing = bot.rotation
+        writes = len(wire.sent)
+        def select(x, y=.5):
+            return bot.raycast_mining_screen(x, y, vertical_fov=90, aspect_ratio=1)
+        crosshair = select(.5)
+        self.assertEqual((crosshair.status, crosshair.position), ("hit", center))
+        self.assertEqual(crosshair, bot.raycast_block(max_distance=4.5))
+        side_hit = select(.7)
+        self.assertEqual((side_hit.status, side_hit.position), ("hit", side))
+        self.assertEqual(bot.rotation, facing)
+        self.assertEqual(len(wire.sent), writes)
+
+        await self.applied(bot, wire, self.block(blocker, stone))
+        self.assertEqual(select(.5).position, blocker)
+        await self.applied(bot, wire, self.block(blocker, HASHED_AIR_RUNTIME_ID),
+                           self.block(center, HASHED_AIR_RUNTIME_ID))
+        missing = select(.5)
+        self.assertEqual((missing.status, missing.position), ("miss", None))
+        for x, y in ((-1, .5), (.5, 2), (float("nan"), .5)):
+            with self.assertRaises(ValueError):
+                select(x, y)
+
+
     async def start_break(self, wire, position):
         frame = await wire.writing(block_changes)
         self.assertEqual(block_changes(frame), (("START_DESTROY_BLOCK", position),))

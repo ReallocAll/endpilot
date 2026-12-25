@@ -29,11 +29,11 @@ from .authentication import (
 from .beds import BedObservation, Beds, PlayerRespawnPoint, _BedEvent
 from .biome_data import BiomeDefinition
 from .block_data import BlockCollisionBoxes
-from .block_raycast import BlockRaycastResult, MiningFaceResult, _UNIT_BOX
+from .block_raycast import BlockRaycastResult, MiningFaceResult, _UNIT_BOX, _screen_ray_rotation
 from .blocks import (
     Blocks, BlockChange, BlockEntityUpdate, BlockMatch, BlockObservation, BlockSearchResult, BlockState, BlockStateObservation,
     BlockUpdate, ColumnCoverage, ColumnCoverageEvent, ColumnCoverageInvalidated, DimensionBounds, MiningEvent,
-    MiningAborted, MiningFaceUnavailable, MiningTarget, _mining_position, _prepare_block_palette,
+    MiningAborted, MiningFaceUnavailable, MiningTarget, _ORDINARY_MINING_REACH, _mining_position, _prepare_block_palette,
 )
 from .books import BookEdit, BookSnapshot, Books
 from .boss_bars import BossBar, BossBarEvent, BossBarEventKind, BossBars, BossBarsFactory, BossBarsHandler
@@ -2806,6 +2806,27 @@ class Bot:
         if blocks is None:
             raise RuntimeError("player has not joined")
         return blocks._raycast_public_view(self._own_view_pose(blocks.movement, source), max_distance)
+
+    def raycast_mining_screen(
+        self, screen_x: float, screen_y: float, *, vertical_fov: float, aspect_ratio: float,
+    ) -> BlockRaycastResult:
+        """Select a block at a normalized point in the application's perspective view.
+
+        Coordinates run from the top-left (0, 0) to bottom-right (1, 1).
+        Supply the application camera's vertical field of view in degrees and
+        viewport width/height ratio. It must share the current input eye and
+        facing. This read-only query uses the ordinary mining reach and first
+        visible outline, without changing aim or submitting an action. A hit
+        selects a block, not proof it can be mined or that it was broken.
+        Actual actions still use the normal aiming and mining APIs.
+        """
+        blocks = self._blocks
+        if blocks is None:
+            raise RuntimeError("player has not joined")
+        eye, rotation = blocks.movement.raycast_pose
+        ray = _screen_ray_rotation(rotation, screen_x, screen_y, vertical_fov, aspect_ratio)
+        return blocks._raycast_public_view((eye, ray), _ORDINARY_MINING_REACH)
+
 
     def estimate_sourceless_explosion_damage(
         self, center: tuple[float, float, float], radius: float, *,
