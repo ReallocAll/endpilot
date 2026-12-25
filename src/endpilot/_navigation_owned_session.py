@@ -13,6 +13,7 @@ from bedrock_protocol import DecodeError
 
 from ._navigation_corridor import OpenPassageRiseRoute
 from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedUpperHeight, NeedSupplementalRead, dry_opening_cell
+from ._navigation_dry_sequence import DryWaypointPlan, submit_dry_waypoint_legs
 from ._navigation_frontier import (
     InitialFrontier, _goal_progress, _route_owners, _route_phases, _with_plan_failure, finish_frontier, finish_near_frontier,
     initial_frontier, propose_frontier,
@@ -198,6 +199,7 @@ class OwnedDrySession:
         self._resume_unsubscribe = None
         self._ordinary = False
         self._last_definite_frame = None
+        self._predicted_waypoints = ()
         self._last_definite_slot = None
         self._prediction = None
         self._placement = None
@@ -1046,7 +1048,14 @@ class OwnedDrySession:
         return NavigationTerrainUpdate(pos, kind, layer, state(before), state(reported))
 
     def _navigation_result(self):
-        return NavigationResult("unknown", self._definite_frames, reason=self._reason,
+        status = "stopped" if self._reason == "navigation_stopped" else "unknown"
+        terminal = self._last_definite_frame
+        predicted = (terminal.position if self._reason == "effect_unobserved"
+                     and terminal is not None and not (terminal.effort or terminal.jump_edge)
+                     and terminal.delta == (0., 0., 0.) else None)
+        return NavigationResult(status, self._definite_frames, reason=self._reason,
+                                predicted_end_position=predicted,
+                                predicted_waypoints=self._predicted_waypoints if predicted is not None else (),
                                 terrain_update=self._terrain_result(), plan_failure=self._plan_failure)
 
     def _observe_owner_change(self, pos):
@@ -1586,12 +1595,34 @@ class OwnedDrySession:
             start = next_start
             self._handoff = terminal, self._definite_frames
 
-    async def navigate(self, goal, *, ticks: int, timeout: float) -> NavigationResult:
+    async def _drive_waypoints(self, plan, ticks):
+        self._dynamic = True
+        self._append_read_cut(plan.query, standing_box(plan.start, plan.start).owners)
+        reply = await self._read_stage(plan.query)
+        await self._wait_boundary()
+        rows = {pos: row for pos, row in plan.query.decode(self.protocol, reply).items()
+                if pos not in self._dirty_fringe}
+        available_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
+        # One initial clock slot and three extra ticks per neutral handoff.
+        available_frames = available_ns // TICK_PERIOD_NS - 1 - 3 * (len(plan.goals) - 1)
+        legs = plan.compile(rows, max_frames=min(ticks, available_frames))
+        self._predicted_waypoints = await submit_dry_waypoint_legs(self, legs, rows)
+
+    async def navigate(self, goal, *, ticks: int, timeout: float, ordered=False) -> NavigationResult:
         if self._used:
             return NavigationResult("unknown", 0, reason="owned_navigation_retired")
-        if type(goal) not in (XZGoal, FootGoal, NearXZGoal) or type(ticks) is not int or not 4 < ticks < 2**64:
+        if (type(ticks) is not int or not 4 < ticks < 2**64
+                or not ordered and type(goal) not in (XZGoal, FootGoal, NearXZGoal)):
             return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
-        frontier_goal = goal if type(goal) is NearXZGoal else goal.position
+        waypoint_plan = None
+        if ordered:
+            if ticks > _MAX_PROGRAM_FRAMES or self.opening is None:
+                return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
+            try:
+                waypoint_plan = DryWaypointPlan.from_opening(self.opening.ready, self.opening.look, goal)
+            except ValueError as error:
+                return NavigationResult("unknown", 0, reason=str(error))
+        frontier_goal = None if ordered else goal if type(goal) is NearXZGoal else goal.position
         early_plan = None
         opening_cut = None
         # The caller's total budget may exceed a single program's limit.
@@ -1625,7 +1656,12 @@ class OwnedDrySession:
                                                release_on_abort=self.movement._action_lock.release)
                 acquired = True
                 if not self._current():
-                    return NavigationResult("unknown", 0, reason=self._reason)
+                    return self._navigation_result()
+                if waypoint_plan is not None:
+                    await self._drive_waypoints(waypoint_plan, ticks)
+                    if self._reason is None:
+                        self._invalidate("effect_unobserved")
+                    return self._navigation_result()
                 if opening_cut is None:
                     try:
                         self._plan = early_plan or DryActionPlan.from_opening(

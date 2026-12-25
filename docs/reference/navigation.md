@@ -85,9 +85,15 @@ multi-stage routes can use more than 160 frames in a call. `navigation_start`
 describes an eligible model opening, not an observed player position.
 `plan_navigation()` is not a preview of this experimental input program.
 
-Results are `unknown`; `effect_unobserved` means a bounded program was
-submitted, not that the server confirmed arrival. The frame count is the
-number of definite submissions. A correction, inconsistent observation,
+A fully submitted program returns `unknown/effect_unobserved`. This is
+input completion, not confirmation of arrival. A stock server can accept
+ordinary movement without sending the client a new own-position report;
+absence of a correction is not evidence of arrival. The frame count is the
+number of definite submissions. When the full program ends in a neutral
+frame, `predicted_end_position` is that frame's model eye position in world
+coordinates. It is not a feet position, a server observation, a confirmed
+`stand_position`, or authority to continue moving. It is `None` on a stop
+or another incomplete result. A correction, inconsistent observation,
 uncertain link write or exhausted budget can terminate the action early.
 
 Call `await bot.stop_moving()` to stop new submissions and wait for the
@@ -95,10 +101,28 @@ active experimental action to end. An already entered link write is not
 cancelled or retried. Calls from the navigation task, its transport callbacks
 (including their child tasks) or its reader request the stop but return
 without waiting for themselves. The navigation result reports
-`unknown/navigation_stopped` unless an earlier invalidation already supplied
-a reason. No extra neutral input is emitted; this does not establish immediate
-physical rest. Stopping before the first call does not consume the original
+`stopped/navigation_stopped` unless an earlier invalidation already supplied
+a reason. The status means no further frames will be submitted by this action,
+not that the player has physically stopped. No extra neutral input is emitted. Stopping before the first call does not consume the original
 opening. Cancellation still propagates to the navigation caller.
+
+## Submit ordered experimental dry waypoints
+
+`Bot.navigate_dry_waypoints((first, second, ...), *, ticks=160, timeout=15)`
+is an explicit option for joined experimental dry sessions. Each waypoint is
+a `NearXZGoal`. The sequence shares one original terrain observation, one
+same-height planning window, one input owner and one frame/time budget. It
+proves every leg before sending movement, and starts a later leg only after
+the prior neutral frame is definitely submitted. Stop, correction, invalid
+terrain, session change and uncertain input end the action. It does not
+fall back to ordinary navigation.
+
+A complete submission remains `unknown/effect_unobserved`. Its
+`predicted_waypoints` lists the ordered neutral model eye positions; it is
+empty for inconsistent or incomplete submissions. The field does not certify
+arrival, grounding, or control after the action. Use independent
+observation to verify an actual arrival in a test. The ordinary
+`Bot.navigate()` API is unchanged.
 
 ## Choose a goal
 

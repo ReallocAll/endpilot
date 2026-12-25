@@ -659,7 +659,9 @@ class NavigationObservation:
 class NavigationResult:
     """An execution outcome, submitted moving frames and final block faces.
 
-    A rejected terrain edit carries the known denial in reason.
+    A rejected terrain edit carries the known denial in reason. The
+    experimental dry executor may provide a model eye position after a
+    full input submission, without an observed arrival.
     """
 
     status: Literal["reached", "unknown", "unreachable", "range_limited", "budget", "stopped", "rejected"]
@@ -668,6 +670,8 @@ class NavigationResult:
     stand_position: Cell | None = None
     matches: tuple[BlockFaceMatch, ...] = ()
     reason: str | None = None
+    predicted_end_position: Point | None = field(default=None, kw_only=True, compare=False)
+    predicted_waypoints: tuple[Point, ...] = field(default=(), kw_only=True, compare=False)
     terrain_update: NavigationTerrainUpdate | None = field(
         default=None, kw_only=True, compare=False, repr=False)
     plan_failure: NavigationPlanFailure | None = field(

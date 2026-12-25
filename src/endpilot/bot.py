@@ -88,7 +88,7 @@ from .movement import (
     PredictionStep, _Control, _NavigationEditResources,
 )
 from .navigation import (
-    BlockPlacementGoal, NavigationEdit, NavigationEvent, NavigationGoal, NavigationObservation, NavigationPlan, NavigationResult, NavigationRules, NavigationStart,
+    BlockPlacementGoal, NavigationEdit, NavigationEvent, NavigationGoal, NavigationObservation, NavigationPlan, NavigationResult, NavigationRules, NavigationStart, NearXZGoal,
     _DEFAULT_SUPPORT_BLOCKS, _block_placement_probe, _tower_top_probe,
 )
 from .passages import _PassageClickUnavailable, _PassageObservation, _read_passage
@@ -2114,6 +2114,19 @@ class Bot:
             edit_resources=self._navigation_edit_resources, apply_edit=self._apply_navigation_edit,
             click_passage=self._click_navigation_passage, passage_permission=self._navigation_passage_permission,
         )
+
+    async def navigate_dry_waypoints(
+        self, goals: tuple[NearXZGoal, ...], *, ticks: int = 160, timeout: float = 15,
+    ) -> NavigationResult:
+        """Submit an ordered set of local dry goals in one experimental action.
+
+        All legs must fit one observed, same-height window and share the frame
+        budget. Model endpoints are not confirmed arrivals or fresh positions.
+        The ordinary navigation backend is not used as a fallback.
+        """
+        if self._owned_dry_session is None:
+            return NavigationResult("unknown", 0, reason="owned_navigation_required")
+        return await self._owned_dry_session.navigate(goals, ticks=ticks, timeout=timeout, ordered=True)
 
     def _navigation_passage_permission(self) -> bool | None:
         if self._player_state is not None:
