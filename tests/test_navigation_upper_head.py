@@ -177,8 +177,8 @@ class UpperHeadOwned(IsolatedAsyncioTestCase):
                     self.assertEqual(result.reason,"effect_unobserved")
                     self.assertEqual([p.encode(q) for q in inputs],[p.encode(f.packet(p,i)) for i,f in enumerate(model,1)])
                     if old:
-                        self.assertEqual(sha256(b"".join(p.encode(q).body for q in inputs)).hexdigest(),
-                                         "3c29a7d5b53d6476e9cade6f0cdf9b3ae44cdedada8d1fada1f20583dbc7b009")
+                        stock.assert_navigation_input_tape(
+                            self, p, inputs, "3c29a7d5b53d6476e9cade6f0cdf9b3ae44cdedada8d1fada1f20583dbc7b009")
                         self.assertEqual(sha256(b"".join(p.encode(q).body for q in requests)).hexdigest(),
                                          "df66e84a47cea05879b74585ee4cecc1bb02573dcd182b8576c5658a72c5e27f")
                 elif mode=="changed":
