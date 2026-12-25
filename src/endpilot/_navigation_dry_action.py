@@ -20,7 +20,7 @@ from ._navigation_sections import SectionQuery
 from ._navigation_sand import (_SAND, _GRAVEL, UnprovedSand, adjacent_sand_need,
                                prove_sand_backing, reserve_sand_descendants, sand_route_dependencies)
 from ._navigation_terrain import (Cell, Rows, TerrainFit, TerrainRoles, _dry_primary, _dry_states,
-                                  fit_roles, fit_standing, section_group, signed_section, standing_box)
+                                  fit_roles, fit_rise, fit_standing, section_group, signed_section, standing_box)
 from .navigation import FootGoal, NearXZGoal, XZGoal
 from .protocol import Protocol, RawPacket
 
@@ -629,6 +629,20 @@ class DryActionPlan:
                     if (candidate is not None and candidate.dependencies & fringe
                             and candidate.dependencies <= scope):
                         finish = candidate
+            if (finish is None and self.height_bounds is not None and self.height_bounds[1] > y
+                    and budget.remaining and self.look == (0., 0.)):
+                # Ordinary centered and all other original candidates take
+                # priority; a first right-angle launch uses the same clean band.
+                needed = self._height_owners(y + 1)
+                if needed <= incumbent.owners & expanded.keys() and not needed & dirty:
+                    view = {pos: expanded[pos] for pos in needed}
+                    x, _, z = self.start
+                    if any(fit_rise(self.start, (x + dx, y + 1, z), view) is TerrainFit.CLEAR
+                           for dx in (-1, 1)):
+                        finish = finish_near_frontier(view, self.near_goal, self.start, self.ready, self.look,
+                                                     terminal=None, forward_history=(), budget=budget,
+                                                     max_frames=max_frames, goal_height=y + 1,
+                                                     allow_centered_rise=True, turn_opening_rise=True)
             if finish is None:
                 if (allow_adjacent_backing and self.extended_upper is not None
                         and not dirty and not fringe_dirty and budget.remaining):

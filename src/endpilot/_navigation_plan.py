@@ -80,7 +80,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          allow_grass_feet: bool = False, allow_calibrated_opening: bool = False,
                          allow_composed_opening: bool = False,
                          allow_calibrated_crossing: bool = False,
-                         allow_centered_rise: bool = False) -> Iterator[DryRoute]:
+                         allow_centered_rise: bool = False,
+                         turn_opening_rise: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -93,6 +94,9 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if allow_centered_rise and (height < 1 or height_bounds != (start[1], goal[1])
                                 or ordinary_nonmonotone
                                 or sand_registered is not None or flat_reverse_only):
+        raise NoDryRoute("ordinary_height_band_unproved")
+    if turn_opening_rise and (not allow_centered_rise or height != 1
+                              or excluded_heading != (0, 0, -1)):
         raise NoDryRoute("ordinary_height_band_unproved")
     if flat_reverse_only and (height or height_bounds is not None or sand_registered is not None):
         raise NoDryRoute("flat_reverse_scope_unavailable")
@@ -163,6 +167,9 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             if (heading is None and reverse != flat_reverse_only
                     or used_height and heading == (-dx, 0, -dz)):
                 continue
+            first_turn = turn_opening_rise and heading is None
+            if first_turn and sum(a*b for a,b in zip(direction,excluded_heading,strict=True)):
+                continue
             level = x + dx, y, z + dz
             if not inside(level):
                 continue
@@ -170,7 +177,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                                   allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet,
                                   _calibrated_feet=calibrated_feet if heading is None else onward_feet,
                                   _calibrated_direction=calibrated_direction)):
-                yield direction, (level,)
+                if not first_turn:
+                    yield direction, (level,)
                 # A proved flat edge's empty body and full floor contradict
                 # the support for a rise and the air needed by a drop.
                 continue
@@ -179,7 +187,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             # A centered original +Z opening can launch directly from
             # rest. It is not a runway for subsequent rises.
             opening_rise = (allow_centered_rise and height == 1 and heading is None
-                            and cell == start and direction == (0, 0, 1)
+                            and cell == start and (direction == (0, 0, 1) or first_turn)
                             and excluded_heading == (0, 0, -1))
             if (y < ymax and (ordinary_nonmonotone or (height >= 0 and (height == 0 or y < goal[1])))
                     and (opening_rise or runup and (heading == direction or allow_centered_rise

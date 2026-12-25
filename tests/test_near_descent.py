@@ -385,6 +385,75 @@ class NearDescentOwnedContracts(IsolatedAsyncioTestCase):
                 self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent),1)
                 await bot.close()
 
+    async def test_original_right_angle_rise_reuses_centered_launch(self):
+        from endpilot._navigation_frontier import _route_owners
+        from endpilot._navigation_motion import compile_dry_motion, NoDryMotion
+        from endpilot._navigation_plan import DryRoute
+        ready = (3.5,70.62001037597656,3.5)
+        source = (3,69,3)
+        for dx in (-1,1):
+            goal = NearXZGoal((3+dx,7),1)
+            support = (3+dx,69,3)
+            expected = (source,*tuple((3+dx,70,z) for z in range(3,8)))
+            for fault in ("ordinary", "missing", "wet", "roof", "dirty", "changed", "budget"):
+                with self.subTest(dx=dx,fault=fault):
+                    bot,wire,plan,_,_=await stock.OwnedDrySessionContracts.make_bot(
+                        self,near_goal=goal,opening_ready=ready,unit_columns=((0,0),))
+                    p,b=bot.protocol,bot.protocol.binding
+                    driver=bot._owned_dry_session
+                    floor={(3,68,3),*((3+dx,69,z) for z in range(3,8))}
+                    materials={pos:3727763636 if pos in floor else AIR for pos in plan.query.owners}
+                    route,model=plan.compile(p,p.encode(sand_reply(p,plan,depth=1,plants=materials)),max_frames=80)
+                    self.assertEqual((route.cells,len(model),len(_route_owners(route))),(expected,52,105))
+                    self.assertEqual(tuple(f.jump_edge for f in model if f.jump_edge),(1,-1))
+                    self.assertTrue(all(not f.effort for f in model[:11]))
+                    self.assertEqual((model[-1].effort,model[-1].delta),(0.,(0.,0.,0.)))
+                    self.assertTrue(all(f.look==(0.,90. if dx<0 else -90.) for f in model[4:11]))
+                    with self.assertRaises(NoDryMotion):
+                        compile_dry_motion(route,ready,(0.,0.),allow_centered_rise=True)
+                    with self.assertRaises(NoDryMotion):
+                        compile_dry_motion(route,ready,(0.,90. if dx<0 else -90.),
+                                           allow_centered_rise=True,turn_opening_rise=True)
+                    reverse=DryRoute((source,(3,70,2),(3,70,1)))
+                    with self.assertRaises(NoDryMotion):
+                        compile_dry_motion(reverse,ready,(0.,0.),allow_centered_rise=True,turn_opening_rise=True)
+                    with self.assertRaises(NoDryMotion):
+                        compile_dry_motion(route,(3.6,ready[1],3.5),(0.,0.),
+                                           allow_centered_rise=True,turn_opening_rise=True)
+                    if fault=="roof":
+                        materials[(3+dx,72,3)]=STONE
+                    reply=sand_reply(p,plan,depth=1,plants=materials,
+                                     actor=support if fault=="missing" else None,
+                                     wet=support if fault=="wet" else None)
+                    changed=asyncio.Event()
+                    bot.packets.subscribe_raw(lambda raw: changed.set() if raw.packet_id==b.UpdateBlockPacket.ID else None)
+                    def change():
+                        wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=support[0],y=support[1],z=support[2]),runtime_id=AIR))
+                    async def send(packet):
+                        if type(packet) is b.SubChunkRequestPacket:
+                            if fault=="dirty":
+                                change()
+                            wire.emit(reply)
+                        elif type(packet) is b.PlayerAuthInputPacket:
+                            self.assertTrue(_route_owners(route)<=driver._watched_owners)
+                            if fault=="changed" and packet.client_tick==1:
+                                change()
+                                await changed.wait()
+                    wire.on_send=send
+                    clock=_VirtualInputClock()
+                    with (patch.object(bot._session,"clock",clock),
+                          patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                          patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                        result=await bot.navigate(goal,ticks=10 if fault=="budget" else 80,timeout=10)
+                    frames=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                    count=52 if fault=="ordinary" else 1 if fault=="changed" else 0
+                    self.assertEqual((result.status,result.frames,result.stand_position),("unknown",count,None))
+                    self.assertEqual([p.encode(q) for q in frames],[p.encode(f.packet(p,i)) for i,f in enumerate(model[:count],1)])
+                    if count:
+                        self.assertEqual(result.reason,"effect_unobserved" if count==52 else "terrain_cell_changed")
+                    self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent),1)
+                    await bot.close()
+
     async def test_centered_rise_after_perpendicular_flat_approach(self):
         for fault in (None, "missing", "dirty", "wet", "budget"):
             with self.subTest(fault=fault):

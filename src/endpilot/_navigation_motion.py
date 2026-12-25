@@ -583,7 +583,8 @@ def _forward_reentry_spans(frames, tail=()):
 
 def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float,float], *,
                        max_frames: int=160, allow_flat_reverse: bool=False,
-                       allow_centered_rise: bool=False, allow_settled_rise: bool=False) -> tuple[DryFrame,...]:
+                       allow_centered_rise: bool=False, allow_settled_rise: bool=False,
+                       turn_opening_rise: bool=False) -> tuple[DryFrame,...]:
     """Compile a bounded original opening; it does not observe standing or arrival."""
     origin=_check_opening(route,ready,look,max_frames,allow_flat_reverse=allow_flat_reverse)
 
@@ -599,12 +600,15 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float,float], *,
             or any(b[1]-a[1] not in (0, 1) for a,b in zip(route.cells,route.cells[1:]))):
         raise NoDryMotion("settled rise needs ordinary ascending phases")
     if vertical:
-        # Match the calibrated stationary +Z launch, not a resumed or
-        # arbitrary-direction first edge.
+        # Match the calibrated stationary +Z launch, or its specifically
+        # proved original right-angle turn. Neither admits a reverse launch.
+        heading = _heading(*route.cells[:2])
+        forward = tuple(-v for v in opening_reverse(look)[::2])
         opening_rise = (allow_centered_rise and look == (0., 0.)
                         and route.cells[-1][1] == route.cells[0][1] + 1
                         and route.cells[1][1] == route.cells[0][1] + 1
-                        and _heading(*route.cells[:2]) == (0, 1))
+                        and (heading == forward or turn_opening_rise
+                             and sum(a*b for a,b in zip(heading,forward,strict=True)) == 0))
         frames = _bounded_motion(_vertical_frames(route, origin, ready[1] - route.cells[0][1],
                                                       allow_centered_rise=allow_centered_rise,
                                                       allow_settled_rise=allow_settled_rise,

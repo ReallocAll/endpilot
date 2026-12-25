@@ -592,7 +592,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     allow_calibrated_crossing: bool = False,
                     allow_centered_rise: bool = False, settled_candidates: list[DryRoute] | None = None,
                     resume_double_drop: bool = False,
-                    allow_soft_departure: bool = False) -> LocalFinish | None:
+                    allow_soft_departure: bool = False,
+                    turn_opening_rise: bool = False) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if (not rows or goal_xz == start[::2]
             or sand_registered is not None and (not _same_height or resume_drop
@@ -607,6 +608,9 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
             or (ordinary_height_band is None and goal_height != start[1] + 1)
             or (ordinary_height_band is not None
                 and ordinary_height_band != (start[1], goal_height))):
+        return None
+    if turn_opening_rise and (not allow_centered_rise or goal_height != start[1] + 1
+                              or look != (0., 0.)):
         return None
     if terminal is not None:
         look = terminal.look
@@ -660,6 +664,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                                                and not allow_centered_rise,
                                                ordinary_multi_rise=multi_rise,
                                                allow_centered_rise=allow_centered_rise,
+                                               turn_opening_rise=turn_opening_rise,
                                                allow_calibrated_crossing=allow_calibrated_crossing and terminal is None,
                                                allow_composed_opening=allow_calibrated_crossing and terminal is None
                                                and look == (0.,0.),
@@ -680,7 +685,8 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     route = replace(route, sand_dependencies=backing)
                 try:
                     frames = (compile_dry_motion(route, ready, look, max_frames=max_frames,
-                                                 allow_centered_rise=allow_centered_rise)
+                                                 allow_centered_rise=allow_centered_rise,
+                                                 turn_opening_rise=turn_opening_rise)
                               if terminal is None else compile_dry_resume(
                                   route, terminal, max_frames=max_frames,
                                   forward_history=forward_history,
@@ -714,7 +720,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                     allow_calibrated_crossing: bool = False,
                     allow_centered_rise: bool = False, allow_settled_rise: bool = False,
                     resume_double_drop: bool = False,
-                    allow_soft_departure: bool = False) -> LocalFinish | None:
+                    allow_soft_departure: bool = False,
+                    turn_opening_rise: bool = False) -> LocalFinish | None:
     """Propose a local finish in a typed region at the original or a declared height.
 
     No arrival is observed here. An already in-region start needs no movement
@@ -746,7 +753,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                                      allow_calibrated_crossing=allow_calibrated_crossing,
                                      allow_centered_rise=allow_centered_rise, settled_candidates=settled,
                                      resume_double_drop=resume_double_drop,
-                                     allow_soft_departure=allow_soft_departure)
+                                     allow_soft_departure=allow_soft_departure,
+                                     turn_opening_rise=turn_opening_rise)
         except NoDryMotion as error:
             refusal = refusal or error
             continue
