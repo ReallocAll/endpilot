@@ -18,6 +18,32 @@ python examples/network_settings.py
 RequestNetworkSettingsPacket 2225 06c101000008b1
 ```
 
+[`pointer_walk.py`](pointer_walk.py) demonstrates a short application gesture
+using a simulated pointer event stream. It produces one ordinary forward-walking
+intent after a completed gesture; it does not connect to a game server.
+
+```sh
+python examples/pointer_walk.py
+```
+
+For an application with a connected `Bot`, pass events in order to
+`await submit_event(bot, gesture, kind, pointer_id, direction)`, using one
+`ForwardGesture` per input surface. The UI maps its own pointer movements
+to `"forward"` or `None`. Duplicate movement events do not send extra
+actions. An empty gesture, cancellation, or lost pointer capture before
+release sends no action. Only one active pointer is recognized at a time.
+
+This example submits a fixed 20-frame walk on release, using the normal
+SDK API. It does not implement hold-to-walk or cancel an action that was
+already submitted; the app must serialize ordinary Bot actions. An app
+that implements ongoing movement can use the public `await bot.stop_moving()`
+when a release or cancellation ends that movement. This requests normal
+movement release, not instantaneous physical stillness. Returned walk
+frames indicate input submission, not confirmed arrival. The example is
+independent of the pointing device and changes neither the game's input
+mode nor interaction reach. Actual touchscreen-client behavior is outside
+its scope.
+
 The [MCP servers below](#mcp) can also start and list their tools without a game
 server. Their game actions require a live connection.
 
