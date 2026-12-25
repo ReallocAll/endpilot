@@ -671,6 +671,7 @@ class NavigationResult:
     matches: tuple[BlockFaceMatch, ...] = ()
     reason: str | None = None
     predicted_end_position: Point | None = field(default=None, kw_only=True, compare=False)
+    predicted_waypoints: tuple[Point, ...] = field(default=(), kw_only=True, compare=False)
     terrain_update: NavigationTerrainUpdate | None = field(
         default=None, kw_only=True, compare=False, repr=False)
     plan_failure: NavigationPlanFailure | None = field(

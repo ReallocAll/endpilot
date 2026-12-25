@@ -106,6 +106,24 @@ a reason. The status means no further frames will be submitted by this action,
 not that the player has physically stopped. No extra neutral input is emitted. Stopping before the first call does not consume the original
 opening. Cancellation still propagates to the navigation caller.
 
+## Submit ordered experimental dry waypoints
+
+`Bot.navigate_dry_waypoints((first, second, ...), *, ticks=160, timeout=15)`
+is an explicit option for joined experimental dry sessions. Each waypoint is
+a `NearXZGoal`. The sequence shares one original terrain observation, one
+same-height planning window, one input owner and one frame/time budget. It
+proves every leg before sending movement, and starts a later leg only after
+the prior neutral frame is definitely submitted. Stop, correction, invalid
+terrain, session change and uncertain input end the action. It does not
+fall back to ordinary navigation.
+
+A complete submission remains `unknown/effect_unobserved`. Its
+`predicted_waypoints` lists the ordered neutral model eye positions; it is
+empty for inconsistent or incomplete submissions. The field does not certify
+arrival, grounding, or control after the action. Use independent
+observation to verify an actual arrival in a test. The ordinary
+`Bot.navigate()` API is unchanged.
+
 ## Choose a goal
 
 | Constructor | Arrival condition |
