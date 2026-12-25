@@ -692,14 +692,14 @@ def fit_rise(lip: Cell, landing: Cell, rows: Rows, *,
                      _sand_backing=backing)
 
 
-def fit_drop(lip: Cell, landing: Cell, stop: Cell, rows: Rows) -> TerrainFit:
+def drop_role_specs(lip: Cell, landing: Cell, stop: Cell):
     top, bottom, transit, coast = drop_phases(lip, landing, stop)
     direct = lip[1] - landing[1] == 2
-    states = (
-        fit_roles(top, rows, dry_body=frozenset()),
-        fit_roles(bottom, rows, dry_body=frozenset() if direct else None),
-        fit_roles(transit, rows, dry_body=frozenset() if direct else transit.body & bottom.body),
-        fit_roles(coast, rows, dry_body=frozenset()),
-    )
+    return ((top,frozenset()),(bottom,frozenset() if direct else None),
+            (transit,frozenset() if direct else transit.body & bottom.body),(coast,frozenset()))
+
+
+def fit_drop(lip: Cell, landing: Cell, stop: Cell, rows: Rows) -> TerrainFit:
+    states = tuple(fit_roles(role,rows,dry_body=dry) for role,dry in drop_role_specs(lip,landing,stop))
     return (TerrainFit.UNKNOWN if TerrainFit.UNKNOWN in states else
             TerrainFit.BLOCKED if TerrainFit.BLOCKED in states else TerrainFit.CLEAR)
