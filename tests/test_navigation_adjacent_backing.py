@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
-from endpilot._navigation_dry_action import DryActionPlan, NeedSandBacking
+from endpilot._navigation_dry_action import DryActionPlan, NeedSandBacking, SandPathRead
 from endpilot._navigation_plan import DryWorkBudget, NoDryRoute
 from endpilot._navigation_sand import adjacent_sand_need, prove_sand_backing, UnprovedSand
 from endpilot._navigation_sections import SectionQuery
@@ -414,3 +414,89 @@ class PendingBackingContracts(TestCase):
         for invalid in (rows|{(3,65,5):_SAND},rows|{(3,65,8):_SAND},
                         rows|{(2,66,5):_SAND},rows|{side:(_SAND[0],0)}):
             self.assertIsNone(adjacent_sand_need(roles,invalid,registered=registered))
+
+class AdjacentPathContracts(IsolatedAsyncioTestCase):
+    make_bot = dry_contract.OwnedDrySessionContracts.make_bot
+    cancel_task = dry_contract.OwnedDrySessionContracts.cancel_task
+
+    async def test_same_height_path_reuses_adjacent_observation(self):
+        opening = (3.5, 66.62001037597656, 3.5)
+        goal = NearXZGoal((7, 7), 1)
+        for fault in (None, "missing_cap", "wet_cap", "dirty_prefix"):
+            with self.subTest(fault=fault):
+                bot, wire, plan, _, _ = await self.make_bot(
+                    near_goal=goal, opening_ready=opening, unit_columns=((0,0),))
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+                # Ordinary same-height mixed terrain, with an actual turn.
+                grass = {(x, 64, z): 3727763636 for x in range(3,9) for z in range(6,9)}
+                first = sand_reply(p, plan, depth=3, plants=grass)
+                raw = p.encode(first)
+                with self.assertRaises(NoDryRoute):
+                    plan.compile(p, raw)
+                if fault is None:
+                    with self.assertRaisesRegex(NoDryRoute, "planning_budget"):
+                        plan._adjacent_path(plan.incumbent_query.decode(p, raw), max_frames=160,
+                                            work_budget=DryWorkBudget(1))
+                    blocked = sand_reply(p, plan, depth=3, plants={plan.start: _SAND[0]})
+                    with self.assertRaises(NoDryRoute) as blocked_error:
+                        plan.compile(p, p.encode(blocked), allow_adjacent_backing=True)
+                    self.assertNotIsInstance(blocked_error.exception, NeedSandBacking)
+                budget = DryWorkBudget()
+                with self.assertRaises(NeedSandBacking) as needed:
+                    plan.compile(p, raw, allow_adjacent_backing=True, work_budget=budget)
+                read = needed.exception.read
+                self.assertIs(type(read), SandPathRead)
+                self.assertTrue(set(read.query.keys).isdisjoint(plan.query.keys))
+                self.assertEqual(read.cells[0], plan.start)
+                self.assertTrue(goal._contains_column(read.cells[-1][::2]))
+                self.assertEqual({c[1] for c in read.cells}, {plan.start[1]})
+                self.assertGreater(len({(b[0]-a[0], b[2]-a[2]) for a,b in zip(read.cells,read.cells[1:])}), 1)
+                cap = (3,61,4)
+                self.assertIn(cap, read.query.owners)
+                second = sand_reply(p, SimpleNamespace(query=read.query, start=plan.start), depth=3,
+                    unsupported=cap if fault == "missing_cap" else None,
+                    wet=cap if fault == "wet_cap" else None)
+                if fault is None:
+                    route, frames, _ = plan.compile_backed(p, raw, read, p.encode(second),
+                        max_frames=160, dirty=frozenset(), work_budget=budget)
+                    self.assertEqual(route.cells, read.cells)
+                    self.assertIn(cap, route.sand_dependencies)
+                    self.assertEqual(len(frames), read.frame_count)
+                    self.assertGreater(budget.remaining, 0)
+                elif fault in ("missing_cap", "wet_cap"):
+                    with self.assertRaises(NoDryRoute):
+                        plan.compile_backed(p, raw, read, p.encode(second),
+                            max_frames=160, dirty=frozenset(), work_budget=budget)
+                else:
+                    with self.assertRaises(NoDryRoute):
+                        plan.compile_backed(p, raw, read, p.encode(second),
+                            max_frames=160, dirty=frozenset({(3,64,4)}), work_budget=budget)
+                cuts = []
+                clock = _VirtualInputClock()
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        self.assertFalse(any(type(q) is b.PlayerAuthInputPacket for q in wire.sent))
+                        cuts.append(driver._query)
+                        if len(cuts) == 1:
+                            wire.emit(first)
+                        else:
+                            self.assertEqual(cuts, [plan.query, read.query])
+                            self.assertTrue(read.known <= driver._watched_owners)
+                            self.assertFalse(driver._backing_ready)
+                            if fault == "dirty_prefix":
+                                wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=64, z=4), runtime_id=_AIR[0]), second)
+                            else:
+                                wire.emit(second)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertTrue(driver._backing_ready)
+                        self.assertTrue(route.sand_dependencies <= driver._watched_owners)
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, timeout=10)
+                self.assertEqual(cuts, [plan.query, read.query])
+                self.assertEqual(result.frames, len(frames) if fault is None else 0)
+                self.assertEqual(result.status, "unknown")
+                await bot.close()

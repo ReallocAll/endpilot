@@ -15,9 +15,10 @@ from ._navigation_corridor import (
 from ._navigation_frontier import LocalFinish, finish_near_frontier, _route_owners
 from ._navigation_motion import (DryFrame, NoDryMotion, XYZ, _MAX_PROGRAM_FRAMES, _OPENING_NEUTRALS,
                                  compile_dry_motion, compile_dry_resume, opening_reverse)
-from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, dry_route_candidates
+from ._navigation_plan import (DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, PendingSandRoute,
+                               dry_route_candidates)
 from ._navigation_sections import SectionQuery
-from ._navigation_sand import (_SAND, _GRAVEL, UnprovedSand, adjacent_sand_need,
+from ._navigation_sand import (_SAND, _GRAVEL, UnprovedSand, AdjacentSandObservation, adjacent_sand_need,
                                prove_sand_backing, reserve_sand_descendants, sand_route_dependencies)
 from ._navigation_terrain import (Cell, Rows, TerrainFit, TerrainRoles, _dry_primary, _dry_states,
                                   fit_roles, fit_rise, fit_standing, section_group, signed_section, standing_box,
@@ -226,6 +227,11 @@ class BackingRead:
     query: SectionQuery
     known: frozenset[Cell]
     frame_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class SandPathRead(BackingRead):
+    cells: tuple[Cell, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -535,7 +541,8 @@ class DryActionPlan:
                                              max_frames=max_frames, sand_registered=backing_scope,
                                              allow_gravel_halo=gravel)
                 if finish is None and sand and allow_adjacent_backing:
-                    read = self._adjacent_backing(expanded, max_frames=max_frames, charge=budget.spend)
+                    read = self._adjacent_backing(expanded, max_frames=max_frames, charge=budget.spend,
+                                                  work_budget=budget)
                     if read is not None:
                         raise NeedSandBacking(read)
             if finish is None and self.height_bounds is not None:
@@ -704,7 +711,7 @@ class DryActionPlan:
                     # choices fail, let the existing observation-only proof
                     # ask for its adjacent lower chain from this same receipt.
                     read = self._adjacent_backing(original.decode(protocol, reply),
-                                                 max_frames=max_frames, charge=budget.spend)
+                                                 max_frames=max_frames, charge=budget.spend, work_budget=budget)
                     if read is not None:
                         raise NeedSandBacking(read)
                 if finish is None:
@@ -1038,15 +1045,19 @@ class DryActionPlan:
         raise refusal or NoDryRoute("lower_height_unproved")
 
 
-    def _adjacent_backing(self, rows: Rows, *, max_frames: int, charge=None) -> BackingRead | None:
+    def _adjacent_backing(self, rows: Rows, *, max_frames: int, charge=None,
+                          work_budget: DryWorkBudget | None = None) -> BackingRead | None:
         # A single straight same-height corridor has a complete, bounded
         # necessary sweep. No unproved detour or vertical movement may
         # solicit another packet.
         dx = self.target[0] - self.start[0]
         dz = self.target[2] - self.start[2]
         direction = (dx > 0) - (dx < 0), 0, (dz > 0) - (dz < 0)
-        if (self.stages or self.sand_extra is None or self.start[1] != self.target[1]
-                or bool(dx) == bool(dz) or direction == opening_reverse(self.look)):
+        if self.stages or self.sand_extra is None or self.start[1] != self.target[1]:
+            return None
+        if dx and dz and self.near_goal is not None and work_budget is not None:
+            return self._adjacent_path(rows, max_frames=max_frames, work_budget=work_budget)
+        if bool(dx) == bool(dz) or direction == opening_reverse(self.look):
             return None
         pending = adjacent_sand_need(standing_box(self.start, self.target), rows,
                                      registered=self.incumbent_query.owners, charge=charge)
@@ -1065,6 +1076,32 @@ class DryActionPlan:
         count = len(compile_dry_motion(direct, self.ready, self.look, max_frames=max_frames))
         return BackingRead(query, pending.known, count)
 
+    def _adjacent_path(self, rows: Rows, *, max_frames: int, work_budget: DryWorkBudget):
+        # One ordinary same-height candidate in the original rectangle.
+        # A pending edge informs only the passive query, never movement.
+        registered = self.incumbent_query.owners
+        if self.near_goal is None or not rows.keys() <= registered:
+            return None
+        scope = AdjacentSandObservation(rows, registered, work_budget.spend)
+        try:
+            candidate = next(dry_route_candidates(rows, self.start, self.target, self.bounds,
+                excluded_heading=opening_reverse(self.look), work_budget=work_budget, _observation=scope), None)
+        except NoDryRoute as error:
+            if str(error) == "planning_budget":
+                raise
+            return None
+        if type(candidate) is not PendingSandRoute or not self.near_goal._contains_column(candidate.cells[-1][::2]):
+            return None
+        try:
+            query = SectionQuery(candidate.need.owners)
+        except ValueError:
+            return None
+        if not set(query.keys).isdisjoint(self.query.keys):
+            return None
+        # Same existing neutral-ended budget preflight; discard all nominal frames.
+        count = len(compile_dry_motion(DryRoute(candidate.cells), self.ready, self.look, max_frames=max_frames))
+        return SandPathRead(query, candidate.need.known, count, candidate.cells)
+
     def compile_backed(self, protocol: Protocol, first: RawPacket, read: BackingRead,
                        reply: RawPacket, *, max_frames: int, dirty: frozenset[Cell],
                        work_budget: DryWorkBudget
@@ -1074,7 +1111,17 @@ class DryActionPlan:
         initial = original.decode(protocol, first)
         dirty -= self.query.opening_fringe
         clean = {pos: row for pos, row in initial.items() if pos not in dirty}
-        if self._adjacent_backing(clean, max_frames=max_frames, charge=work_budget.spend) != read:
+        if type(read) is SandPathRead:
+            cells = read.cells
+            if (self.near_goal is None or len(cells) < 2 or cells[0] != self.start
+                    or not self.near_goal._contains_column(cells[-1][::2])):
+                raise NoDryRoute("sand_backing_unproved")
+            # Reprove only the selected original path/prefix, not a new search.
+            scope = AdjacentSandObservation(clean, original.owners, work_budget.spend)
+            pending = scope.request(cells)
+            if pending is None or pending.owners != read.query.owners or pending.known != read.known:
+                raise NoDryRoute("sand_backing_unproved")
+        elif self._adjacent_backing(clean, max_frames=max_frames, charge=work_budget.spend) != read:
             raise NoDryRoute("sand_backing_unproved")
         further = read.query.decode(protocol, reply)
         registered = original.owners | read.query.owners
@@ -1082,6 +1129,25 @@ class DryActionPlan:
                 or len(self.query.owners | read.query.owners) > 4096):
             raise NoDryRoute("sand_registration_unavailable")
         clean.update({pos: row for pos, row in further.items() if pos not in dirty})
+        if type(read) is SandPathRead:
+            # New actual receipt: no eligibility cache survives. Prove every
+            # selected edge and its entire dependency chain before compiling.
+            deps = set()
+            for a, b in pairwise(read.cells):
+                work_budget.spend()
+                roles = standing_box(a, b)
+                try:
+                    proof = prove_sand_backing(roles, clean, registered=registered)
+                except UnprovedSand as error:
+                    raise NoDryRoute("sand_backing_unproved") from error
+                if fit_standing(a, b, clean, sand_registered=registered) is not TerrainFit.CLEAR:
+                    raise NoDryRoute("sand_backing_unproved")
+                deps.update(roles.owners | proof.dependencies)
+            route = DryRoute(read.cells, sand_dependencies=frozenset(deps))
+            frames = compile_dry_motion(route, self.ready, self.look, max_frames=max_frames)
+            if len(frames) != read.frame_count:
+                raise NoDryMotion("sand_backing_program_changed")
+            return route, frames, clean
         roles = standing_box(self.start, self.target)
         try:
             proof = prove_sand_backing(roles, clean, registered=registered)

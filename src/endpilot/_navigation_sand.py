@@ -1,6 +1,6 @@
 """Proof of bounded ordinary dry sand backing, not a movement grant."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Callable
 
@@ -211,7 +211,8 @@ class AdjacentSandNeed:
 
 def adjacent_sand_need(roles: TerrainRoles, rows: Rows, *,
                        registered: frozenset[Cell],
-                       charge: Callable[[], None] | None = None) -> AdjacentSandNeed | None:
+                       charge: Callable[[], None] | None = None,
+                       _observation: "AdjacentSandObservation | None" = None) -> AdjacentSandNeed | None:
     """Observation-only need for one adjacent lower signed group.
 
     This deliberately does not return SandBacking or TerrainFit.CLEAR.
@@ -224,6 +225,8 @@ def adjacent_sand_need(roles: TerrainRoles, rows: Rows, *,
             or not roles.owners <= rows.keys() <= registered
             or len(registered) > 4096 or section_group(registered) is None):
         return None
+    if _observation is not None and (_observation.rows is not rows or _observation.registered != registered):
+        return None
     keys = {signed_section(p) for p in registered}
     states = _dry_states()
     known = set(roles.owners)
@@ -231,18 +234,21 @@ def adjacent_sand_need(roles: TerrainRoles, rows: Rows, *,
     lowest = min((y for _, y, _ in roles.body), default=None)
     side_halo = _standing_side_halo(roles)
     for owner in sorted(roles.owners):
-        if charge is not None:
-            charge()
-        primary = _dry_primary(rows.get(owner), states)
+        # Observation eligibility is stricter than the full role fitter.
+        # A singleton cannot claim lower exterior water.
+        singleton = frozenset({owner})
+        role = TerrainRoles(singleton, roles.support & singleton, roles.body & singleton)
+        if _observation is None:
+            if charge is not None:
+                charge()
+            primary = _dry_primary(rows.get(owner), states)
+            ordinary = primary not in (None, _SAND) and fit_roles(role, rows) is TerrainFit.CLEAR
+        else:
+            primary, ordinary = _observation.role(role, owner)
         if primary is None:
             return None
         if primary != _SAND:
-            # Observation eligibility is stricter than the full role
-            # fitter: a singleton cannot claim lower exterior water.
-            # No pending sand is ever presented as a proved floor.
-            singleton = frozenset({owner})
-            role = TerrainRoles(singleton, roles.support & singleton, roles.body & singleton)
-            if fit_roles(role, rows) is not TerrainFit.CLEAR:
+            if not ordinary:
                 return None
             continue
         if (owner in roles.body or owner not in roles.support
@@ -250,10 +256,12 @@ def adjacent_sand_need(roles: TerrainRoles, rows: Rows, *,
             return None
         x, y, z = owner
         while True:
-            if charge is not None:
+            if _observation is None and charge is not None:
                 charge()
             pos = (x, y, z)
             if pos not in rows:
+                if _observation is not None:
+                    _observation.chain(pos)
                 # Only an intact chain ending on the last registered
                 # signed row can request one adjacent lower section.
                 if (pos in registered or signed_section(pos) in keys or y < -64
@@ -263,13 +271,73 @@ def adjacent_sand_need(roles: TerrainRoles, rows: Rows, *,
                 if len(registered | missing) > 4096:
                     return None
                 break
-            value = _dry_primary(rows[pos], states)
             known.add(pos)
-            if _stable_backing_floor(value, _SAND_BACKING_CAPS):
+            if _observation is None:
+                value = _dry_primary(rows[pos], states)
+                cap = _stable_backing_floor(value, _SAND_BACKING_CAPS)
+                sand = _ordinary_cube(value, _SAND, "minecraft:sand")
+            else:
+                cap, sand = _observation.chain(pos)
+            if cap:
                 break
-            if not _ordinary_cube(value, _SAND, "minecraft:sand"):
+            if not sand:
                 return None
             y -= 1
-    if not missing or section_group(registered | missing) is None:
+    if (_observation is None and not missing) or section_group(registered | missing) is None:
         return None
     return AdjacentSandNeed(frozenset(missing), frozenset(known))
+
+@dataclass(slots=True)
+class AdjacentSandObservation:
+    """One immutable receipt's observation-only edge facts, not movement."""
+    rows: Rows
+    registered: frozenset[Cell]
+    charge: Callable[[], None]
+    _primary: dict = field(default_factory=dict, init=False)
+    _roles: dict = field(default_factory=dict, init=False)
+    _chain: dict = field(default_factory=dict, init=False)
+    _edges: dict = field(default_factory=dict, init=False)
+
+    def primary(self, pos):
+        if pos not in self._primary:
+            self._primary[pos] = _dry_primary(self.rows.get(pos), _dry_states())
+        return self._primary[pos]
+
+    def role(self, roles, pos):
+        key = pos, pos in roles.support, pos in roles.body
+        if key not in self._roles:
+            self.charge()
+            primary = self.primary(pos)
+            self._roles[key] = primary, (
+                primary not in (None, _SAND) and fit_roles(roles, self.rows) is TerrainFit.CLEAR)
+        return self._roles[key]
+
+    def chain(self, pos):
+        if pos not in self._chain:
+            self.charge()
+            value = self.primary(pos)
+            self._chain[pos] = (_stable_backing_floor(value, _SAND_BACKING_CAPS),
+                                _ordinary_cube(value, _SAND, "minecraft:sand"))
+        return self._chain[pos]
+
+    def edge(self, a, b):
+        if a[1] != b[1] or abs(a[0]-b[0]) + abs(a[2]-b[2]) > 1:
+            return None
+        self.charge()
+        key = tuple(sorted((a, b)))
+        if key not in self._edges:
+            self._edges[key] = adjacent_sand_need(standing_box(a, b), self.rows,
+                registered=self.registered, _observation=self)
+        return self._edges[key]
+
+    def request(self, cells):
+        known, missing = set(), set()
+        for a, b in pairwise(cells):
+            need = self.edge(a, b)
+            if need is None:
+                return None
+            known.update(need.known)
+            missing.update(need.owners)
+        if not missing or len(self.registered | missing) > 4096 or section_group(self.registered | missing) is None:
+            return None
+        return AdjacentSandNeed(frozenset(missing), frozenset(known))

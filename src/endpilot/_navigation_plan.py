@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
 
+from ._navigation_sand import AdjacentSandObservation, AdjacentSandNeed
 from ._navigation_terrain import (
     Cell, Rows, TerrainFit, RegisteredHalo, dry_grass_feet_owners, dry_calibrated_crossing,
     complete_cluster_departure,
@@ -43,6 +44,13 @@ class DryRoute:
                 first,heading=previous,next_heading
             previous=node
         return tuple(out)+((first,previous),)
+
+
+@dataclass(frozen=True, slots=True)
+class PendingSandRoute:
+    """Observation candidate only; never a DryRoute or a movement proof."""
+    cells: tuple[Cell, ...]
+    need: AdjacentSandNeed
 
 
 class NoDryRoute(ValueError):
@@ -84,7 +92,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          allow_centered_rise: bool = False,
                          turn_opening_rise: bool = False, direct_drop: bool = False,
                          allow_departure_cluster: bool = False,
-                         reverse_drop_only: bool = False) -> Iterator[DryRoute]:
+                         reverse_drop_only: bool = False,
+                         _observation: AdjacentSandObservation | None = None) -> Iterator[DryRoute | PendingSandRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -94,6 +103,12 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if type(max_work) is not int or not 1 <= max_work <= 2048:
         raise ValueError("invalid dry route work limit")
     height = goal[1] - start[1]
+    if _observation is not None and (_observation.rows is not rows or height or height_bounds is not None
+            or sand_registered is not None or allow_gravel_halo or ordinary_nonmonotone
+            or ordinary_multi_rise or flat_reverse_only or allow_grass_feet or allow_calibrated_opening
+            or allow_composed_opening or allow_calibrated_crossing or allow_centered_rise
+            or turn_opening_rise or direct_drop or allow_departure_cluster or reverse_drop_only):
+        raise NoDryRoute("sand_observation_scope_unavailable")
     if reverse_drop_only and (height != -1 or height_bounds != (goal[1], start[1])
             or excluded_heading != (0, 0, -1) or goal[0] != start[0] or goal[2] >= start[2]
             or ordinary_nonmonotone or ordinary_multi_rise or sand_registered is not None
@@ -170,11 +185,15 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         unknown |= fit is TerrainFit.UNKNOWN
         return fit is TerrainFit.CLEAR
 
-    if not clear(fit_standing(goal, goal, rows, sand_registered=sand_registered,
-                                  allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet)):
+    def stance(cell):
+        if _observation is not None:
+            return _observation.edge(cell, cell) is not None
+        return clear(fit_standing(cell, cell, rows, sand_registered=sand_registered,
+                                 allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet))
+
+    if not stance(goal):
         raise NoDryRoute("geometry_unproven" if unknown else "goal_stance_blocked_in_window")
-    if departure is None and not opening_feet and not clear(fit_standing(start, start, rows, sand_registered=sand_registered,
-                                  allow_gravel_halo=allow_gravel_halo, _grass_feet=grass_feet)):
+    if departure is None and not opening_feet and not stance(start):
         raise NoDryRoute("geometry_unproven" if unknown else "opening_stance_blocked")
 
     # A calibrated opening is not a stationary stance permission: the first
@@ -202,6 +221,10 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 # The shared role proof owns exactly these two contiguous
                 # opening edges. Afterwards every edge is ordinary geometry.
                 if direction == excluded_heading and level == departure[int(heading is not None)]:
+                    yield direction, (level,)
+                continue
+            if _observation is not None:
+                if _observation.edge(cell, level) is not None:
                     yield direction, (level,)
                 continue
             if clear(fit_standing(cell, level, rows, sand_registered=sand_registered,
@@ -273,7 +296,13 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                     drop_runouts.append((len(cells) - 1, len(edge)))
                 cells.extend(edge)
             found = True
-            yield DryRoute(tuple(cells), tuple(drop_runouts))
+            if _observation is None:
+                yield DryRoute(tuple(cells), tuple(drop_runouts))
+            else:
+                need = _observation.request(cells)
+                if need is not None:
+                    yield PendingSandRoute(tuple(cells), need)
+                return
             continue
         for direction, edge in successors(cell, heading, runup, used_height):
             changed = edge[-1][1] != cell[1]
