@@ -660,7 +660,14 @@ class DryActionPlan:
                                                 max_frames=max_frames, charge=budget.spend)
                     if read is not None:
                         raise NeedUpperHeight(read)
-                raise NoDryRoute("geometry_unproven")
+                if allow_flat_reverse and not dirty and not fringe_dirty and budget.remaining:
+                    # Original finishes and supplemental reads took priority.
+                    # Reuse the same clean, observed base and ordinary flat motion.
+                    finish = finish_near_frontier(rows, self.near_goal, self.start, self.ready, self.look,
+                                                 terminal=None, forward_history=(), budget=budget,
+                                                 max_frames=max_frames, flat_reverse_only=True)
+                if finish is None:
+                    raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames
         refusal = None
         attempts = 0
