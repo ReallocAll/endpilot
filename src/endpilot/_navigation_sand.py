@@ -81,6 +81,26 @@ def _stable_backing_floor(primary: int, caps: tuple[tuple[int, str], ...]) -> bo
     return any(_ordinary_cube(primary, runtime, name) for runtime, name in caps)
 
 
+def _standing_side_halo(roles: TerrainRoles) -> frozenset[Cell]:
+    # The ordinary grounded centerline stays apart from a full side cube.
+    # Do not infer this for projected, airborne or diagonally swept roles.
+    if not roles.body or not roles.support:
+        return frozenset()
+    y = min(p[1] for p in roles.body)
+    feet = frozenset(p for p in roles.body if p[1] == y)
+    a,b = min(feet),max(feet)
+    if a[0] != b[0] and a[2] != b[2]:
+        return frozenset()
+    try:
+        if roles != standing_box(a,b):
+            return frozenset()
+    except ValueError:
+        return frozenset()
+    across = 2 if a[0] != b[0] else 0
+    return frozenset(p for p in roles.owners-roles.body-roles.support
+                     if p[1] == y and (a == b or p[across] != a[across]))
+
+
 def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
                        registered: frozenset[Cell] | RegisteredHalo,
                        dirty: frozenset[Cell] = frozenset(),
@@ -124,6 +144,7 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
         materials.update(_REGISTERED_HALO_MATERIALS)
     proved = {material: set() for material in materials}
     lowest_feet = min((y for _, y, _ in roles.body), default=None)
+    side_halo = _standing_side_halo(roles) if _SAND in materials else frozenset()
     # Deterministic finite walks: descend through distinct, pre-registered
     # owners only. A known missing owner is not evidence of an arbitrary cap.
     for owner in sorted(roles.owners):
@@ -141,7 +162,8 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
             if value != _SAND:
                 raise UnprovedSand("sand_support_unproved")
             support.add(owner)
-        elif lowest_feet is not None and owner[1] + 1 <= lowest_feet:
+        elif (lowest_feet is not None and owner[1] + 1 <= lowest_feet
+              or value == _SAND and owner in side_halo):
             halo.add(owner)
             halo_primary.add((owner, value))
         else:

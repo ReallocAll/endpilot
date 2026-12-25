@@ -5,7 +5,7 @@ from unittest import TestCase
 from endpilot._navigation_sand import (
     UnprovedSand, prove_sand_backing, reserve_sand_descendants,
 )
-from endpilot._navigation_terrain import TerrainFit, RegisteredHalo, fit_standing, standing_box, signed_section
+from endpilot._navigation_terrain import TerrainFit, TerrainRoles, RegisteredHalo, fit_standing, standing_box, signed_section
 
 _AIR = (3690217760, None)
 _SAND = (138639715, None)
@@ -47,6 +47,48 @@ class SandBackingContracts(TestCase):
             alternate[x, y - depth, z] = _SANDSTONE
             result = prove_sand_backing(roles, alternate, registered=registered)
             self.assertIn((x, y - depth, z), result.dependencies)
+
+    def test_grounded_side_sand_uses_same_observed_backing_not_contact(self):
+        source,rows,registered,_ = self.setup_strip()
+        for swap in (False,True):
+            for sign in (-1,1):
+                with self.subTest(swap=swap,sign=sign):
+                    def rotate(p):
+                        x,y,z=p
+                        return (sign*z if swap else sign*x,y,sign*x if swap else sign*z)
+                    start,goal=rotate((0,77,0)),rotate((0,77,1))
+                    roles=standing_box(start,goal)
+                    view={rotate(p):row for p,row in rows.items()}
+                    scope=frozenset(rotate(p) for p in registered)
+                    side=rotate((1,77,0))
+                    base=rotate((1,71,0))
+                    observed=view|{side:_SAND}
+                    backing=RegisteredHalo.from_owners(scope,ordinary_sand_support=True)
+                    proof=prove_sand_backing(roles,observed,registered=backing)
+                    self.assertIn(side,proof.halo)
+                    self.assertTrue({side,base}<=proof.dependencies)
+                    self.assertNotIn(side,proof.support)
+                    self.assertEqual(fit_standing(start,goal,observed,sand_registered=backing),TerrainFit.CLEAR)
+                    self.assertEqual(fit_standing(start,start,observed,sand_registered=backing),TerrainFit.CLEAR)
+                    for bad in (start,rotate((0,77,2)),rotate((1,78,0))):
+                        with self.assertRaises(UnprovedSand):
+                            prove_sand_backing(roles,observed|{bad:_SAND},registered=backing)
+                    for view_bad,scope_bad,dirty in (
+                        (observed|{base:_AIR},scope,frozenset()),
+                        (observed,scope-{base},frozenset()),
+                        (observed,scope,frozenset({base})),
+                    ):
+                        with self.assertRaises(UnprovedSand):
+                            prove_sand_backing(roles,view_bad,
+                                registered=RegisteredHalo.from_owners(scope_bad,ordinary_sand_support=True),
+                                dirty=dirty)
+                    self.assertEqual(fit_standing(start,goal,observed|{side:_GRAVEL},sand_registered=backing),TerrainFit.UNKNOWN)
+                    # A partial owner projection is not a complete centerline
+                    # proof, even when the candidate's own chain is intact.
+                    omitted=rotate((-1,79,-1))
+                    projection=TerrainRoles(roles.owners-{omitted},roles.support,roles.body)
+                    with self.assertRaises(UnprovedSand):
+                        prove_sand_backing(projection,observed,registered=backing)
 
     def test_gravel_requires_observed_low_halo_backing(self):
         start, goal = (0, 77, 0), (0, 77, 1)

@@ -703,6 +703,45 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                     self.assertEqual((result.reason, result.frames, inputs), ("geometry_unproven", 0, []))
                 await bot.close()
 
+    async def test_grounded_side_sand_keeps_motion_and_watches_chain(self):
+        from unittest.mock import patch
+
+        goal=NearXZGoal((5,8),1)
+        opening=(5.5,68.62001037597656,5.5)
+        side,cap=(6,67,6),(6,65,6)
+        for changed in (False,True):
+            with self.subTest(changed=changed):
+                bot,wire,plan,_,_=await self.make_bot(near_goal=goal,opening_ready=opening)
+                driver=bot._owned_dry_session
+                p,b=bot.protocol,bot.protocol.binding
+                _,control=plan.compile(p,p.encode(sand_reply(p,plan,depth=1)))
+                response=sand_reply(p,plan,depth=1,plants={side:138639715})
+                route,frames=plan.compile(p,p.encode(response))
+                self.assertEqual(frames,control)
+                self.assertTrue({side,cap} <= route.sand_dependencies)
+                observed=asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw:observed.set() if raw.packet_id==b.UpdateBlockPacket.ID else None)
+
+                async def send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertTrue({side,cap} <= driver._watched_owners)
+                        if changed and packet.client_tick==1:
+                            x,y,z=cap
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=x,y=y,z=z),runtime_id=_AIR))
+                            await observed.wait()
+                wire.on_send=send
+                clock=_VirtualInputClock()
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,timeout=5)
+                self.assertEqual((result.frames,result.reason),
+                    (1,"terrain_cell_changed") if changed else (len(frames),"effect_unobserved"))
+                self.assertIsNone(result.stand_position)
+                await bot.close()
+
     async def test_near_goal_reuses_registered_sand_and_watches_actual_backing(self):
         from dataclasses import replace
         from unittest.mock import patch
