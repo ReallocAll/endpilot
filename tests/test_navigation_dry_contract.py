@@ -1,6 +1,7 @@
 """One signed dry route produces typed inputs, not evidence of an effect."""
 
 import asyncio
+from hashlib import sha256
 from math import hypot
 from struct import pack
 from unittest import IsolatedAsyncioTestCase
@@ -20,6 +21,26 @@ from endpilot.protocol import Protocol, read_batch
 
 _AIR=3690217760
 _STONE=_lookup_state_ids("minecraft:stone", {})[1]
+
+
+def assert_navigation_input_tape(test, protocol, packets, expected):
+    """Require current input metadata and compare the rest to the original tape."""
+    b = protocol.binding
+    digest = sha256()
+    for packet in packets:
+        test.assertEqual(
+            (packet.input_mode, packet.new_interaction_model),
+            (b.InputMode.TOUCH, b.NewInteractionModel.TOUCH),
+        )
+        # PR #36 intentionally changed just these two fields on movement frames.
+        # Normalize a decoded copy, not the packet recorded by the wire fixture.
+        encoded = protocol.encode(packet)
+        normalized = protocol.decode(encoded)
+        test.assertEqual(protocol.encode(normalized), encoded)
+        normalized.input_mode = b.InputMode.MOUSE
+        normalized.new_interaction_model = b.NewInteractionModel.CROSSHAIR
+        digest.update(protocol.encode(normalized).body)
+    test.assertEqual(digest.hexdigest(), expected)
 
 
 def signed_varint(value):

@@ -19,8 +19,8 @@ STONE=_lookup_state_ids("minecraft:stone",{})[1]
 TARGET_BODY=(6,70,30)
 OPENING_KEYS=((0,4,0),(0,4,1))
 NEXT_KEYS=((0,4,2),)
-# Exact public input bodies recorded on the original main, excluding the new
-# single-rise positive. Each fallback must retain both its result and tape.
+# Original input tapes, with device metadata checked separately by the helper.
+# Each fallback must retain both its result and motion bytes.
 EMPTY="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 OLD_READ="59ff1bdf574012a5847c75c9a5992bccb85523cef7f6d25d10f0f64a5cbd0387"
 FIRST_READ="fa98eb139ecba9a2d9e9322702c2df6035fc53af414015e22ecf61755a295b46"
@@ -116,7 +116,7 @@ class InitialHeightOwned(IsolatedAsyncioTestCase):
                 self.assertEqual(sha256(b"".join(p.encode(q).body for q in requests)).hexdigest(),
                                  FIRST_READ if read_count==1 else OLD_READ)
                 if tape is not None:
-                    self.assertEqual(sha256(b"".join(p.encode(q).body for q in inputs)).hexdigest(),tape)
+                    stock.assert_navigation_input_tape(self, p, inputs, tape)
                 if mode=="rise":
                     self.assertEqual([p.encode(q) for q in inputs],
                         [p.encode(f.packet(p,i)) for i,f in enumerate(model.frames,1)])

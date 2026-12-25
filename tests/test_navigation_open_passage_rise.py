@@ -1,5 +1,4 @@
 """Synthetic open portal, ordinary rise and upper turn on one original cut."""
-from hashlib import sha256
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
@@ -67,8 +66,8 @@ class PassageRiseGeometry(TestCase):
             (rise, 62, "434a29aa2dccbdcff658494c90e623eea57c738fa7618237905a833e0e6d8a11"),
         ):
             self.assertEqual(len(frames), count)
-            self.assertEqual(sha256(b"".join(p.encode(f.packet(p, i)).body
-                                             for i, f in enumerate(frames, 1))).hexdigest(), digest)
+            stock.assert_navigation_input_tape(
+                self, p, (f.packet(p, i) for i, f in enumerate(frames, 1)), digest)
 
 
 class PassageRiseSession(IsolatedAsyncioTestCase):
