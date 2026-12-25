@@ -419,6 +419,43 @@ class AdjacentPathContracts(IsolatedAsyncioTestCase):
     make_bot = dry_contract.OwnedDrySessionContracts.make_bot
     cancel_task = dry_contract.OwnedDrySessionContracts.cancel_task
 
+    async def test_original_height_route_wins_before_observation_search(self):
+        opening = (3.5, 69.62001037597656, 3.5)
+        goal = NearXZGoal((7, 7), 1)
+        bot, wire, plan, _, _ = await self.make_bot(
+            near_goal=goal, opening_ready=opening, unit_columns=((0,0),))
+        p, b = bot.protocol, bot.protocol.binding
+        # The destination is one higher after a normal approach; a sand
+        # owner elsewhere in the original floor makes the backing fallback eligible.
+        raised = frozenset((x,68,z) for x in range(2,9) for z in range(6,9))
+        sand = (8,67,2)
+        first = dry_contract.dry_reply(p, plan, extra_obstacles=raised, material=(sand,_SAND[0]))
+        raw = p.encode(first)
+        self.assertIn(sand, plan.base_owners)
+        rise_extra = frozenset(pos for pos in plan.ordinary_owners if pos[1] >= 71)
+        self.assertNotEqual(plan.incumbent_query.owners - rise_extra, plan.base_owners)
+        original, enabled = DryWorkBudget(), DryWorkBudget()
+        expected = plan.compile(p, raw, work_budget=original)
+        self.assertEqual(expected[0].cells[-1][1], 69)
+        with patch.object(DryActionPlan, "_adjacent_path", side_effect=AssertionError("unnecessary observation")):
+            self.assertEqual(plan.compile(p, raw, allow_adjacent_backing=True, work_budget=enabled), expected)
+            self.assertEqual(enabled.remaining, original.remaining)
+            cuts = []
+            clock = _VirtualInputClock()
+            async def on_send(packet):
+                if type(packet) is b.SubChunkRequestPacket:
+                    cuts.append(bot._owned_dry_session._query)
+                    self.assertEqual(cuts, [plan.query])
+                    wire.emit(first)
+            wire.on_send = on_send
+            with (patch.object(bot._session, "clock", clock),
+                  patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                  patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                result = await bot.navigate(goal, timeout=10)
+            self.assertEqual(cuts, [plan.query])
+            self.assertEqual(result.frames, len(expected[1]))
+        await bot.close()
+
     async def test_same_height_path_reuses_adjacent_observation(self):
         opening = (3.5, 66.62001037597656, 3.5)
         goal = NearXZGoal((7, 7), 1)

@@ -541,8 +541,7 @@ class DryActionPlan:
                                              max_frames=max_frames, sand_registered=backing_scope,
                                              allow_gravel_halo=gravel)
                 if finish is None and sand and allow_adjacent_backing:
-                    read = self._adjacent_backing(expanded, max_frames=max_frames, charge=budget.spend,
-                                                  work_budget=budget)
+                    read = self._adjacent_backing(expanded, max_frames=max_frames, charge=budget.spend)
                     if read is not None:
                         raise NeedSandBacking(read)
             if finish is None and self.height_bounds is not None:
@@ -704,12 +703,13 @@ class DryActionPlan:
                                                          terminal=None, forward_history=(), budget=budget,
                                                          max_frames=max_frames, goal_height=y - 1,
                                                          reverse_drop_only=True)
-                if (finish is None and allow_adjacent_backing and not sand and sand_in_base
+                if (finish is None and allow_adjacent_backing and sand_in_base
+                        and (not sand or (self.start[0] != self.target[0] and self.start[2] != self.target[2]))
                         and not dirty and not fringe_dirty and budget.remaining):
                     # A floor at the bottom of its signed section has no
-                    # in-section backing reservation. Only after the original
-                    # choices fail, let the existing observation-only proof
-                    # ask for its adjacent lower chain from this same receipt.
+                    # in-section backing reservation. A turning route likewise
+                    # gets an observation-only candidate only after every
+                    # original proved choice has failed.
                     read = self._adjacent_backing(original.decode(protocol, reply),
                                                  max_frames=max_frames, charge=budget.spend, work_budget=budget)
                     if read is not None:
