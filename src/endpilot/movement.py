@@ -4826,6 +4826,18 @@ class Movement:
                 # With unreported grounding, MovePlayer can only be an acknowledged teleport.
                 and (observation is None or observation.source in ("Respawn", "MovePlayer")))
 
+    def _settled_unreported_descent_origin(self, blocks, source: Cell) -> bool:
+        """Prove an accepted stationary origin without inventing a ground report."""
+        if (self._stop_requested or self._unreported_ground_pose(blocks) is None
+                or not self._settled_unreported_ground_origin()):
+            return False
+        x, y, z = self._input_position
+        feet = x, y - 1.62, z
+        return (math.hypot(x - source[0] - .5, z - source[2] - .5) <= .12
+                and _walking_footprint(source[1], x, z).issubset({source})
+                and self._at_standing_height(source[1], tolerance=.001)
+                and blocks._level_walk_clearance(feet, feet) is True)
+
     def _navigation_tread_footing(self, graph: _StandingGraph, *, predicted=False, traversal=False):
         if ((self._observed_ground is False or self._fall_velocity is not None)
                 and self._idle_contact_at(graph.blocks) is None):
@@ -9173,9 +9185,10 @@ class Movement:
                             or max(map(abs, self._velocity)) >= _REST_SPEED):
                         return initial
                     if not walked_flat_to(source, self.position) and not (
-                            complete_suffix and _recent_dry_approach(
-                                blocks, source, dry_paced_step, active_plan,
-                                self._unreported_ground_pose(blocks), self._input_position)):
+                            complete_suffix and (self._settled_unreported_descent_origin(blocks, source)
+                                or _recent_dry_approach(
+                                    blocks, source, dry_paced_step, active_plan,
+                                    self._unreported_ground_pose(blocks), self._input_position))):
                         return None
                     x, y, z = self._input_position
                     feet = x, y - 1.62, z
