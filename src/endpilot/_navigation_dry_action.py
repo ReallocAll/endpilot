@@ -870,9 +870,9 @@ class DryActionPlan:
                                max_frames=max_frames,work_budget=work_budget)
 
     def _adjacent_lower(self, rows: Rows, *, max_frames: int, charge=None) -> BackingRead | None:
-        # Observation only: the old exact XZ unit descent and a Near center
-        # one/two heights below the original opening. Do not change the
-        # original scope, re-read a key, or use an unknown partial stance.
+        # Observation only: the old exact XZ unit descent, or a Near
+        # second descent with its entire intermediate band already read.
+        # Do not re-read a key or use an unknown partial stance.
         y = self.start[1]
         near = self.near_goal is not None
         if (not (self.lower_discovery or near) or self.stages or self.target[1] != y
@@ -880,14 +880,14 @@ class DryActionPlan:
                 or fit_standing(self.start, self.start, rows) is not TerrainFit.CLEAR
                 or fit_standing(self.target, self.target, rows) is TerrainFit.CLEAR):
             return None
-        heights = (y - 1, y - 2) if near else (y - 1,)
-        for height in heights:
-            if height < -63:
-                continue
-            read = self._adjacent_lower_at(rows, height, max_frames=max_frames, charge=charge)
-            if read is not None:
-                return read
-        return None
+        if near and not self._height_owners(y - 1) <= self.query.owners:
+            # A missing first lower band cannot distinguish an ordinary
+            # descent from a deeper unobserved valley. Keep that boundary.
+            return None
+        height = y - (2 if near else 1)
+        if height < -63:
+            return None
+        return self._adjacent_lower_at(rows, height, max_frames=max_frames, charge=charge)
 
     def _adjacent_lower_at(self, rows: Rows, height: int, *, max_frames: int, charge=None):
         target = self.target[0], height, self.target[2]

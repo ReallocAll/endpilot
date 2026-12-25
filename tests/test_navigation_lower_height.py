@@ -243,7 +243,7 @@ class LowerHeightContracts(IsolatedAsyncioTestCase):
                                      [p.encode(f.packet(p,i)) for i,f in enumerate(model,1)])
                 await bot.close()
 
-    def test_near_lower_boundary_unit_remains_shared(self):
+    def test_near_lower_boundary_requires_the_first_lower_band(self):
         from endpilot.protocol import Protocol
         p = Protocol(2225)
         goal = NearXZGoal((3,10),1)
@@ -251,13 +251,8 @@ class LowerHeightContracts(IsolatedAsyncioTestCase):
         solids = {(x,y,z) for x in range(16) for z in range(16)
                   for y in range(60,(64 if z<=5 else 63)+1)}
         raw = p.encode(_terrain_reply(p,plan,solids))
-        budget = DryWorkBudget()
-        with self.assertRaises(NeedLowerHeight) as needed:
-            plan.compile(p,raw,allow_adjacent_backing=True,work_budget=budget)
-        read = needed.exception.read
-        self.assertEqual((read.height,read.query.keys),(64,((0,3,0),)))
-        second = p.encode(_terrain_reply(p,SimpleNamespace(query=read.query),solids))
-        route,frames,_ = plan.compile_lower(p,raw,read,second,max_frames=160,
-            dirty=frozenset(),work_budget=budget)
-        self.assertEqual(route.cells[-1],(3,64,10))
-        self.assertEqual(len(frames),52)
+        self.assertFalse(plan._height_owners(64) <= plan.query.owners)
+        self.assertIsNone(plan._adjacent_lower(plan.query.decode(p,raw),max_frames=160))
+        with self.assertRaises(NoDryRoute) as refused:
+            plan.compile(p,raw,allow_adjacent_backing=True,work_budget=DryWorkBudget())
+        self.assertNotIsInstance(refused.exception,NeedLowerHeight)
