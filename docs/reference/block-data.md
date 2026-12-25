@@ -99,3 +99,35 @@ python scripts/generate_block_states.py /path/to/bds/data --base /path/to/harves
 ```
 
 Omit `--check` to write the delta to `src/endpilot/data/v2193/block-states.json`.
+
+## Protocol 2259 vanilla registry
+
+The 2259 hashed identity registry is generated from
+[EndstoneMC/bedrock-data, r26_u7](https://github.com/EndstoneMC/bedrock-data/tree/6a4ae4634be8e2b4e9f3889f6b7cc9dc30175855)
+for Bedrock Dedicated Server 1.26.71.1, with block-state serialization
+version 18168865. The upstream export identifies network hashes; its
+generated internal row order is **not** a native runtime palette index.
+Pass `protocol=2259` and `hashed=True` to offline block state lookup.
+Unhashed lookup is unavailable for this export.
+
+The generated registry has 1,507 block names and 25,047 unique hashed
+states, 2,109 item stack capacities and 90 biome definitions. Item
+recipe-tag and entity identity data uses the same pinned upstream export.
+Runtime terrain interpretation is tied to the observed matching hashed
+vanilla StartGame registry, not just the reported game version. Geometry
+and previously measured mining rules are retained only when their exact
+typed state and corresponding static comparison qualify. New or changed
+states are identifiable without claiming measured movement, collision
+support or mining behavior; special older dry traversal calibrations are
+not silently transferred. Live server action results remain the evidence
+for success.
+
+Reproduce the data with `python scripts/generate_registry_2259.py
+/path/to/bedrock-data-checkout --check` (omit `--check` to write). The
+generator verifies the exact upstream Git tree and comparison base
+digests; the generated manifest records source and output digests.
+
+Attribution: Bedrock Data by EndstoneMC, generated from Minecraft Bedrock
+Dedicated Server with bedrock-dumper, licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Not an official
+Minecraft product. Not approved by or associated with Mojang or Microsoft.

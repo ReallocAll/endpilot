@@ -60,8 +60,17 @@ def _biomes_2225() -> Mapping[int, VanillaBiome]:
     })
 
 
+@cache
+def _biomes_2259() -> Mapping[int, VanillaBiome]:
+    data = json.loads(files("endpilot").joinpath("data", "v2259", "biomes.json").read_bytes())
+    return MappingProxyType({
+        biome_id: VanillaBiome(biome_id, name, float(temperature), float(downfall), rain, tuple(tags))
+        for biome_id, name, temperature, downfall, rain, tags in data["biomes"]
+    })
+
+
 def vanilla_biomes(protocol: int = 2225) -> Mapping[int, VanillaBiome]:
     """Return the read-only vanilla catalog by numeric biome ID for this protocol."""
-    if type(protocol) is not int or protocol != 2225:
+    if type(protocol) is not int or protocol not in (2225,2259):
         raise ValueError(f"unsupported vanilla biome protocol {protocol!r}")
-    return _biomes_2225()
+    return _biomes_2259() if protocol==2259 else _biomes_2225()

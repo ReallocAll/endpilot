@@ -7,7 +7,7 @@ from importlib.resources import files
 import json
 from types import MappingProxyType
 
-from .block_data import _state_lookup
+from .block_data import _state_lookup, _registry_2259, _lookup_state_ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,14 +67,30 @@ def _blocks_2225() -> Mapping[str, VanillaBlock]:
 
 
 def _check_protocol(protocol: int) -> None:
-    if type(protocol) is not int or protocol != 2225:
+    if type(protocol) is not int or protocol not in (2225,2259):
         raise ValueError(f"unsupported vanilla block protocol {protocol!r}")
+
+
+@cache
+def _blocks_2259() -> Mapping[str, VanillaBlock]:
+    by_name, by_hash = _registry_2259()
+    prior = _blocks_2225()
+    blocks = {}
+    for name, (_, ids) in by_name.items():
+        rows = [by_hash[value][2] for value in ids]
+        # Exact upstream raw hardness is independent of empirical tool
+        # speeds. The latter is reused only for a completely compatible family.
+        hardness = rows[0][-1]
+        old = prior.get(name)
+        tools = old._tools if (old is not None and all(row[2]&4 and row[-1]==hardness for row in rows)) else MappingProxyType({})
+        blocks[name] = VanillaBlock(name, float(hardness), tools)
+    return MappingProxyType(blocks)
 
 
 def vanilla_blocks(protocol: int = 2225) -> Mapping[str, VanillaBlock]:
     """Return the read-only vanilla catalog by namespaced block name."""
     _check_protocol(protocol)
-    return _blocks_2225()
+    return _blocks_2259() if protocol==2259 else _blocks_2225()
 
 
 @cache
@@ -97,6 +113,16 @@ def vanilla_block_drops(
     _check_protocol(protocol)
     if type(name) is not str or (tool is not None and type(tool) is not str) or not isinstance(states, Mapping):
         return None
+    if protocol == 2259:
+        ids = _lookup_state_ids(name, states, protocol=2259)
+        if ids is None:
+            return None
+        entry = _registry_2259()[1][ids[1]]
+        if not entry[2][2]&4:
+            return None
+        # Only old evidence whose exact new state still agrees with the
+        # old mining metadata is applicable; no new drop fact is inferred.
+        return vanilla_block_drops(name, entry[1], tool=tool, protocol=2225)
     wheat = name == "minecraft:wheat"
     columns, blocks = _block_drops_2225()
     column, fact = columns.get(tool), blocks.get(name)
