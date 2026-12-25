@@ -81,7 +81,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          allow_composed_opening: bool = False,
                          allow_calibrated_crossing: bool = False,
                          allow_centered_rise: bool = False,
-                         turn_opening_rise: bool = False) -> Iterator[DryRoute]:
+                         turn_opening_rise: bool = False, direct_drop: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -91,6 +91,10 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if type(max_work) is not int or not 1 <= max_work <= 2048:
         raise ValueError("invalid dry route work limit")
     height = goal[1] - start[1]
+    if direct_drop and (height != -2 or height_bounds != (goal[1], start[1])
+                        or ordinary_nonmonotone or sand_registered is not None or flat_reverse_only
+                        or all(a != b for a,b in zip(start[::2],goal[::2],strict=True))):
+        raise NoDryRoute("direct_descent_scope_unavailable")
     if allow_centered_rise and (height < 1 or height_bounds != (start[1], goal[1])
                                 or ordinary_nonmonotone
                                 or sand_registered is not None or flat_reverse_only):
@@ -164,6 +168,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         for dx, dz in _DIRECTIONS:
             direction = dx, 0, dz
             reverse = direction == excluded_heading
+            if direct_drop and (dx * (goal[0] - start[0]) + dz * (goal[2] - start[2]) <= 0):
+                continue
             if (heading is None and reverse != flat_reverse_only
                     or used_height and heading == (-dx, 0, -dz)):
                 continue
@@ -202,9 +208,12 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 # direct turn into the next descent establishes it.
                 if (height == -2 or ordinary_nonmonotone and used_height) and (not runup or heading != direction):
                     continue
-                landing = x + dx, y - 1, z + dz
-                runout = x + 2 * dx, y - 1, z + 2 * dz
-                stop = x + 3 * dx, y - 1, z + 3 * dz
+                drop_height = 2 if direct_drop else 1
+                if y - drop_height < ymin:
+                    continue
+                landing = x + dx, y - drop_height, z + dz
+                runout = x + 2 * dx, y - drop_height, z + 2 * dz
+                stop = x + 3 * dx, y - drop_height, z + 3 * dz
                 if not used_height and stop == goal and clear(fit_drop(cell, landing, stop, rows)):
                     yield direction, (landing, runout, stop)
                 if inside(runout) and clear(fit_drop(cell, landing, runout, rows)):

@@ -603,9 +603,9 @@ def rise_envelope(lip: Cell, landing: Cell) -> TerrainRoles:
 def drop_phases(lip: Cell, landing: Cell, stop: Cell) -> tuple[TerrainRoles, ...]:
     """Prove the whole lower runout, transit and airborne coast separately."""
     dx, dy, dz = (b - a for a, b in zip(lip, landing, strict=True))
-    if (dy != -1 or abs(dx) + abs(dz) != 1
+    if (dy not in (-1, -2) or abs(dx) + abs(dz) != 1
             or stop not in tuple((lip[0] + n * dx, landing[1], lip[2] + n * dz) for n in (2, 3))):
-        raise ValueError("expected a cardinal one-block drop with a short lower runway")
+        raise ValueError("expected a cardinal one- or two-block drop with a short lower runway")
     upper_landing = landing[0], lip[1], landing[2]
     upper_stop = stop[0], lip[1], stop[2]
     top = standing_box(lip, lip)
@@ -613,6 +613,12 @@ def drop_phases(lip: Cell, landing: Cell, stop: Cell) -> tuple[TerrainRoles, ...
     upper = standing_box(lip, upper_landing)
     fall = standing_box(landing, landing)
     coast = standing_box(lip, upper_stop)
+    if dy == -2:
+        # The body can pass through the intermediate height along the lower
+        # runway; it does not stand on an intermediary support plane.
+        middle = standing_box((landing[0], landing[1] + 1, landing[2]),
+                              (stop[0], stop[1] + 1, stop[2]))
+        fall = TerrainRoles(fall.owners | middle.owners, frozenset(), fall.body | middle.body)
     return (top, bottom, TerrainRoles(upper.owners | fall.owners, frozenset(), upper.body | fall.body),
             TerrainRoles(coast.owners, frozenset(), coast.body))
 
@@ -623,10 +629,11 @@ def fit_rise(lip: Cell, landing: Cell, rows: Rows) -> TerrainFit:
 
 def fit_drop(lip: Cell, landing: Cell, stop: Cell, rows: Rows) -> TerrainFit:
     top, bottom, transit, coast = drop_phases(lip, landing, stop)
+    direct = lip[1] - landing[1] == 2
     states = (
         fit_roles(top, rows, dry_body=frozenset()),
-        fit_roles(bottom, rows),
-        fit_roles(transit, rows, dry_body=transit.body & bottom.body),
+        fit_roles(bottom, rows, dry_body=frozenset() if direct else None),
+        fit_roles(transit, rows, dry_body=frozenset() if direct else transit.body & bottom.body),
         fit_roles(coast, rows, dry_body=frozenset()),
     )
     return (TerrainFit.UNKNOWN if TerrainFit.UNKNOWN in states else

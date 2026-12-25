@@ -643,6 +643,16 @@ class DryActionPlan:
                                                      terminal=None, forward_history=(), budget=budget,
                                                      max_frames=max_frames, goal_height=y + 1,
                                                      allow_centered_rise=True, turn_opening_rise=True)
+            if (finish is None and self.height_bounds is not None and self.height_bounds[0] <= y - 2
+                    and budget.remaining):
+                needed = self._height_owners(y - 2)
+                if needed <= incumbent.owners and not needed & dirty:
+                    view = incumbent.decode(protocol, reply)
+                    if needed <= view.keys():
+                        finish = finish_near_frontier({pos: view[pos] for pos in needed}, self.near_goal,
+                                                     self.start, self.ready, self.look, terminal=None,
+                                                     forward_history=(), budget=budget, max_frames=max_frames,
+                                                     goal_height=y - 2, direct_drop=True)
             if finish is None:
                 if (allow_adjacent_backing and self.extended_upper is not None
                         and not dirty and not fringe_dirty and budget.remaining):

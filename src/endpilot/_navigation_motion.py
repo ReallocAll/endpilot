@@ -528,7 +528,7 @@ def opening_reverse(look: tuple[float, float]) -> Cell:
     raise NoDryMotion("not a dry centered original opening")
 
 
-def _check_opening(route, ready, look, max_frames, *, allow_flat_reverse=False):
+def _check_opening(route, ready, look, max_frames, *, allow_flat_reverse=False, direct_drop=False):
     if len(route.cells)<2 or type(max_frames) is not int or not _OPENING_NEUTRALS<max_frames<=_MAX_PROGRAM_FRAMES:
         raise NoDryMotion("no movement or frame budget")
     x,y,z=route.cells[0]
@@ -537,10 +537,14 @@ def _check_opening(route, ready, look, max_frames, *, allow_flat_reverse=False):
     if (not all(map(isfinite,ready)) or ready[::2]!=origin or abs(ready[1]-1.62-y)>2**-14):
         raise NoDryMotion("not a dry centered original opening")
     changes = [b[1] - a[1] for a, b in zip(route.cells, route.cells[1:])]
+    if direct_drop and (tuple(dy for dy in changes if dy) != (-2,)
+                        or changes[0] != 0 or len(set(_heading(a,b) for a,b in pairwise(route.cells))) != 1):
+        raise NoDryMotion("direct descent needs one straight approach and runout")
+    allowed = (-2, 0) if direct_drop else (-1, 0, 1)
     if (any(abs(a[0]-b[0])+abs(a[2]-b[2])!=1 for a,b in zip(route.cells,route.cells[1:]))
-            or any(dy not in (-1, 0, 1) for dy in changes)):
+            or any(dy not in allowed for dy in changes)):
         raise NoDryMotion("unsupported dry route transition")
-    drops = [i for i, dy in enumerate(changes) if dy == -1]
+    drops = [i for i, dy in enumerate(changes) if dy < 0]
     if drops != [i for i, _ in route.proved_drop_runouts]:
         raise NoDryMotion("drop runout is unproved")
     if (_heading(*route.cells[:2]) == reverse[::2]
@@ -584,9 +588,9 @@ def _forward_reentry_spans(frames, tail=()):
 def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float,float], *,
                        max_frames: int=160, allow_flat_reverse: bool=False,
                        allow_centered_rise: bool=False, allow_settled_rise: bool=False,
-                       turn_opening_rise: bool=False) -> tuple[DryFrame,...]:
+                       turn_opening_rise: bool=False, direct_drop: bool=False) -> tuple[DryFrame,...]:
     """Compile a bounded original opening; it does not observe standing or arrival."""
-    origin=_check_opening(route,ready,look,max_frames,allow_flat_reverse=allow_flat_reverse)
+    origin=_check_opening(route,ready,look,max_frames,allow_flat_reverse=allow_flat_reverse, direct_drop=direct_drop)
 
     def build(soft):
         return _bounded_motion(_flat_frames(route,origin,soft=soft),ready,look,max_frames)
