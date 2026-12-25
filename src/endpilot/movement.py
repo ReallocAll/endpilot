@@ -5437,6 +5437,20 @@ class Movement:
                     pending.cancel()
                     await asyncio.gather(pending, return_exceptions=True)
 
+    async def _refresh_navigation_stance_terrain(self, blocks, missing, refreshed, current) -> bool:
+        """Observe a new, requestable part of an unresolved initial stance."""
+        bounds = blocks._section_range(blocks.dimension_id)
+        if bounds is None or not current():
+            return False
+        needed = {key for key in missing - refreshed
+                  if bounds[0] <= key[1] < bounds[1] and not blocks._section_observed(key)
+                  and blocks._requestable_column(tuple(axis << 4 for axis in key)) is not None}
+        if not needed or not await self._observe_navigation_terrain(blocks, needed, current):
+            return False
+        progress = {key for key in needed if blocks._section_observed(key)}
+        refreshed.update(progress)
+        return bool(progress) and current()
+
     async def _navigate_goal(self, blocks, goal, rules, ticks, *, deadline=None, legacy=False, preferred_goal=None,
                              follow: bool = False, local_windows: bool = False,
                              on_plan: Callable[[NavigationPlan], None] | None = None,
@@ -5710,6 +5724,7 @@ class Movement:
         follow_search = None
         follow_approach = None
         route = None
+        refreshed_stance_sections = set()
         original_goal = goal
         active_plan = None
         terrain_prefix = False
@@ -13190,8 +13205,24 @@ class Movement:
                         elif graph.carpet_walking and blocks._walking_carpet(current) and self._observed_ground is True:
                             standing = self._at_standing_height(current_y + 1 / 16, tolerance=.001)
                         elif graph.tread_kind(current) is not None or offset_tread or traversal_standing:
-                            footing = tread_contact(traversal=traversal_standing)
+                            with blocks._track_missing_sections() if local_windows and not submitted and route is None else nullcontext(()) as missing_stance:
+                                footing = tread_contact(traversal=traversal_standing)
                             if footing is None:
+                                if missing_stance:
+                                    pose = self._pose_generation, self._position_sequence, self._input_position
+
+                                    def current_stance():
+                                        return (interrupted() is None and self._ray_pose_current
+                                                and pose == (self._pose_generation, self._position_sequence,
+                                                             self._input_position))
+
+                                    refreshed = await self._refresh_navigation_stance_terrain(
+                                        blocks, missing_stance, refreshed_stance_sections, current_stance,
+                                    )
+                                    if (result := interrupted()) is not None:
+                                        return result
+                                    if refreshed:
+                                        continue
                                 return abandon("unknown", "stance_unavailable")
                             standing = footing is not False
                             tread_standing = standing and not offset_tread
