@@ -2712,6 +2712,8 @@ class Blocks:
         if support is None or (self._protocol==2259 and support.collision_boxes is None):
             return None
         if support.unit_cube:
+            if self._protocol == 2259 and support.dry_collision_boxes == (_UNIT_BOX,):
+                return self._stance_air(self.observed_block(position, layer=1))
             return not support.unsafe_support
         # A dry upper slab has the same standing plane as a full cube.
         if support.name.endswith("_slab") and support.outline == (0, 0.5, 0, 1, 1, 1):

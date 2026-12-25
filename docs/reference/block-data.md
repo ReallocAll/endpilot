@@ -119,8 +119,19 @@ and previously measured mining rules are retained only when their exact
 typed state and corresponding static comparison qualify. New or changed
 states are identifiable without claiming measured movement, collision
 support or mining behavior; special older dry traversal calibrations are
-not silently transferred. Live server action results remain the evidence
-for success.
+not silently transferred. Ordinary static geometry does not require a
+new collision measurement when the existing exact state already proves
+the ordinary stance and the pinned current shape agrees: the 14 vanilla
+leaf families have full-cube bodies and dry support, and known state-free
+non-liquid-containing ordinary flowers, fungi and ground plants with
+explicitly empty current collision remain clear in the dry layer.
+This uses the matching typed identity/hash, ordinary friction and known
+old terrain classification, and still requires the observed auxiliary
+layer. It does not treat leaf bodies or unknown states as air, broaden
+conditional or multi-state thin-layer behavior, or infer selection
+outlines from empty body collision. Some plants have world-position
+dependent outlines; their unresolved selection remains separate.
+Live server action results remain the evidence for success.
 
 Reproduce the data with `python scripts/generate_registry_2259.py
 /path/to/bedrock-data-checkout --check` (omit `--check` to write). The

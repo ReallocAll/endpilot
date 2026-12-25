@@ -198,13 +198,21 @@ def _collision_shapes_2259() -> tuple:
                  for shape in json.loads(raw)["collision"])
 
 
-# These existing ordinary ground covers have version-2225 native dry-empty
-# evidence. Preserve it only when their exact typed identity/hash also has
-# an explicitly empty upstream 2259 shape; this is not a general rule for
-# liquid, hazards, conditional collision, or arbitrary thin layers.
-_ORDINARY_DRY_EMPTY_VEGETATION = frozenset({
-    "minecraft:short_grass", "minecraft:cornflower", "minecraft:leaf_litter",
-})
+# Exact r26_u7 state-free, non-liquid-containing plants already accepted
+# by the 2225 ordinary stance classifier. The pinned source exports empty
+# collision, is_solid=false, friction=0.6, connections_from=0 and no
+# permutation shape overrides for these names. This excludes conditional
+# collision, fluids, hazards and multi-state thin covers.
+_ORDINARY_STATE_FREE_DRY_VEGETATION = frozenset(
+    "minecraft:" + name for name in (
+        "allium", "azure_bluet", "blue_orchid", "brown_mushroom", "bush",
+        "cornflower", "crimson_fungus", "crimson_roots", "dandelion", "fern",
+        "firefly_bush", "lily_of_the_valley", "nether_sprouts", "oxeye_daisy",
+        "poppy", "red_mushroom", "red_tulip", "short_dry_grass", "short_grass",
+        "torchflower", "warped_fungus", "warped_roots",
+    )
+)
+_UNIT_COLLISION = ((0, 0, 0, 1, 1, 1),)
 
 
 @cache
@@ -212,7 +220,7 @@ def _state_2259(runtime_id: int) -> VanillaBlockState | None:
     entry = _registry_2259()[1].get(runtime_id)
     if entry is None or entry[0] == "minecraft:unknown":
         return None
-    name, _, row = entry
+    name, properties, row = entry
     _, old_index, flags, collision_id, _, friction, _, _, _ = row
     old = _catalog()[0][old_index] if old_index >= 0 else None
     if old is None:
@@ -223,20 +231,45 @@ def _state_2259(runtime_id: int) -> VanillaBlockState | None:
     collision = bool(flags & 1)
     outline = bool(flags & 2)
     mining = bool(flags & 4)
+    ordinary_friction = friction == old.friction == 0.6
+    # Existing leaf families all export one complete cube in r26_u7,
+    # regardless of persistent/update bits. The old stance and outline
+    # already agreed; a missing older general collision is not an unknown
+    # current shape. Verify exact typed identity (old_index), unchanged
+    # outline, ordinary friction and the current raw shape. Leaf cells may
+    # contain liquid: the normal traversal still verifies the extra layer.
+    full_leaf = (
+        (name.endswith("_leaves") or name == "minecraft:azalea_leaves_flowered")
+        and properties.keys() == {"persistent_bit", "update_bit"}
+        and old.unit_cube and not old.unsafe_support and ordinary_friction
+        and outline and old.outline == _UNIT_COLLISION[0]
+        and old.collision_boxes in (None, _UNIT_COLLISION)
+        and old.dry_collision_boxes in (None, _UNIT_COLLISION)
+        and _collision_shapes_2259()[collision_id] == _UNIT_COLLISION
+    )
+    # Preserve existing calibrated leaf_litter behavior. Other newly
+    # supported plants are state-free ordinary ground covers whose current
+    # explicitly empty shape and old ordinary-clearance evidence agree.
     dry_empty = (
-        name in _ORDINARY_DRY_EMPTY_VEGETATION
-        and old.dry_collision_boxes == () and not old.unsafe_support
-        and friction == old.friction == 0.6
+        not old.unsafe_support and not old.unit_cube and ordinary_friction
+        and old.collision_boxes in (None, ())
+        and old.dry_collision_boxes in (None, ())
+        and old.dry_feet_collision_boxes in (None, ())
+        and (not properties and name in _ORDINARY_STATE_FREE_DRY_VEGETATION
+             or name == "minecraft:leaf_litter" and old.dry_collision_boxes == ())
         and _collision_shapes_2259()[collision_id] == ()
     )
+    boxes = (_UNIT_COLLISION if full_leaf else () if dry_empty
+             else old.collision_boxes if collision else None)
     return replace(old, mining_rule=old.mining_rule if mining else None,
-                   unit_cube=old.unit_cube and collision, unsafe_support=old.unsafe_support or not (collision or dry_empty),
+                   unit_cube=old.unit_cube and (collision or full_leaf),
+                   unsafe_support=old.unsafe_support or not (collision or dry_empty or full_leaf),
                    bed=old.bed if outline else None, outline=old.outline if outline else None,
                    unresolved_overhang=old.unresolved_overhang if outline else True,
                    plain_masonry=old.plain_masonry and collision and outline,
-                   collision_boxes=old.collision_boxes if collision else () if dry_empty else None,
-                   friction=friction, dry_collision_boxes=() if dry_empty else None, dry_feet_collision_boxes=None,
-                   dry_owner_contained=False)
+                   collision_boxes=boxes, friction=friction,
+                   dry_collision_boxes=boxes if dry_empty or full_leaf else None,
+                   dry_feet_collision_boxes=None, dry_owner_contained=False)
 
 
 def _hashes_for_name(name: str, *, protocol: int = 2225) -> tuple[int,...]:
