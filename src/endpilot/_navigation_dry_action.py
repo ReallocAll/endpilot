@@ -878,11 +878,6 @@ class DryActionPlan:
         if missing_head and not known <= self.ordinary_owners:
             return None
         missing_keys = frozenset(map(signed_section, missing)) if missing_head else frozenset()
-        if charge is not None:
-            for _ in known:
-                charge()
-        if fit_roles(TerrainRoles(known, frozenset(), frozenset()), rows) is not TerrainFit.CLEAR:
-            return None
         # Only columns with a complete observed floor and known clear body
         # may justify a missing upper owner. The requested region is intact.
         columns = sorted({(x,z) for x,h,z in known if h == height-1
@@ -909,6 +904,13 @@ class DryActionPlan:
                 continue
             if fit_roles(TerrainRoles(present, roles.support, roles.body & present), rows) is not TerrainFit.CLEAR:
                 continue
+            # Only an eligible target can justify inspecting the complete
+            # retained band. Charge and reprove that scope exactly as before.
+            if charge is not None:
+                for _ in known:
+                    charge()
+            if fit_roles(TerrainRoles(known, frozenset(), frozenset()), rows) is not TerrainFit.CLEAR:
+                return None
             bound = _OPENING_NEUTRALS + abs(x-self.start[0])+abs(z-self.start[2])
             if bound > max_frames:
                 raise NoDryMotion("input_budget")

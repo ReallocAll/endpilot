@@ -20,6 +20,17 @@ AIR = 3690217760
 
 
 class UpperHeightScope(TestCase):
+    def test_unsupported_upper_region_does_not_spend_full_scope(self):
+        plan = DryActionPlan.from_opening((-60.5, 68.62001037597656, 52.5),
+                                          (0., 0.), NearXZGoal((-53, 64), 2))
+        rows = {pos: (2150698529 if pos[1] == 66 else AIR, None)
+                for pos in plan.query.owners}
+        band = plan._height_owners(78)
+        self.assertEqual((len(band & rows.keys()), len(band - rows.keys())), (2310, 165))
+        budget = DryWorkBudget(1607)
+        self.assertIsNone(plan._adjacent_upper_at(rows, 78, max_frames=160, charge=budget.spend))
+        self.assertGreater(budget.remaining, 1000)
+
     def test_shared_budget_and_observed_dry_roles(self):
         p=Protocol(2225)
         plan=DryActionPlan.from_opening(READY,(0.,0.),GOAL)
