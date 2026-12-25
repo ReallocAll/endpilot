@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
 
-from ._navigation_sand import AdjacentSandObservation, AdjacentSandNeed
+from ._navigation_sand import AdjacentSandObservation, AdjacentSandNeed, centered_backing_scope
 from ._navigation_terrain import (
     Cell, Rows, TerrainFit, RegisteredHalo, dry_grass_feet_owners, dry_calibrated_crossing,
     complete_cluster_departure,
@@ -103,6 +103,9 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if type(max_work) is not int or not 1 <= max_work <= 2048:
         raise ValueError("invalid dry route work limit")
     height = goal[1] - start[1]
+    backed_rise = (allow_centered_rise and not turn_opening_rise and not allow_gravel_halo
+                   and excluded_heading == (0, 0, -1)
+                   and centered_backing_scope(start, goal, sand_registered))
     if _observation is not None and (_observation.rows is not rows or height or height_bounds is not None
             or sand_registered is not None or allow_gravel_halo or ordinary_nonmonotone
             or ordinary_multi_rise or flat_reverse_only or allow_grass_feet or allow_calibrated_opening
@@ -122,7 +125,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         raise NoDryRoute("direct_descent_scope_unavailable")
     if allow_centered_rise and (height < 1 or height_bounds != (start[1], goal[1])
                                 or ordinary_nonmonotone
-                                or sand_registered is not None or flat_reverse_only):
+                                or sand_registered is not None and not backed_rise or flat_reverse_only):
         raise NoDryRoute("ordinary_height_band_unproved")
     if turn_opening_rise and (not allow_centered_rise or height != 1
                               or excluded_heading != (0, 0, -1)):
@@ -131,7 +134,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         raise NoDryRoute("flat_reverse_scope_unavailable")
     if ordinary_nonmonotone and (height_bounds is None or sand_registered is not None or flat_reverse_only):
         raise NoDryRoute("ordinary_height_band_unproved")
-    if sand_registered is not None and (height or height_bounds is not None):
+    if sand_registered is not None and (height or height_bounds is not None) and not backed_rise:
         raise NoDryRoute("sand_height_unproved")
     band = height_bounds if height_bounds is not None else (min(start[1], goal[1]), max(start[1], goal[1]))
     ymin, ymax = band
@@ -202,6 +205,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     def successors(cell, heading, runup, used_height):
         x, y, z = cell
         for dx, dz in _DIRECTIONS:
+            if backed_rise and (cell != start or (dx, dz) != (0, 1)):
+                continue
             direction = dx, 0, dz
             reverse = direction == excluded_heading
             if reverse_drop_only and not reverse:
@@ -248,7 +253,9 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                         and not used_height and heading is not None
                         and sum(a*b for a,b in zip(heading,direction,strict=True)) == 0))):
                 upper = x + dx, y + 1, z + dz
-                if clear(fit_rise(cell, upper, rows)):
+                fit = (fit_rise(cell, upper, rows, sand_registered=sand_registered) if backed_rise
+                       else fit_rise(cell, upper, rows))
+                if clear(fit):
                     yield direction, (upper,)
             if y > ymin and (ordinary_nonmonotone or (height <= 0 and (height == 0 or y > goal[1]))):
                 # A second monotonic descent uses a fresh same-heading flat

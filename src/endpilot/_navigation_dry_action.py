@@ -21,7 +21,7 @@ from ._navigation_sections import SectionQuery
 from ._navigation_sand import (_SAND, _GRAVEL, UnprovedSand, AdjacentSandObservation, adjacent_sand_need,
                                prove_sand_backing, reserve_sand_descendants, sand_route_dependencies)
 from ._navigation_terrain import (Cell, Rows, TerrainFit, TerrainRoles, _dry_primary, _dry_states,
-                                  fit_roles, fit_rise, fit_standing, section_group, signed_section, standing_box,
+                                  fit_roles, fit_rise, fit_standing, section_group, signed_section, standing_box, rise_envelope,
                                   complete_cluster_departure)
 from .navigation import FootGoal, NearXZGoal, XZGoal
 from .protocol import Protocol, RawPacket
@@ -725,6 +725,22 @@ class DryActionPlan:
                                                  max_frames=max_frames, charge=budget.spend)
                     if read is not None:
                         raise NeedLowerHeight(read)
+                if (finish is None and not dirty and not fringe_dirty and budget.remaining
+                        and self.near_goal.radius == 0 and self.look == (0., 0.)
+                        and self.target == (self.start[0], y, self.start[2] + 1)
+                        and self.height_bounds is not None and self.height_bounds[1] > y):
+                    # Existing backed support, existing centered rise, and
+                    # only the same clean original receipt. Ordinary choices
+                    # retain priority; no supplemental read is requested.
+                    target = self.target[0], y + 1, self.target[2]
+                    view = original.decode(protocol, reply)
+                    if (self._height_owners(y + 1) <= view.keys()
+                            and any(view[p][0] == _SAND for p in rise_envelope(self.start, target).support)):
+                        finish = finish_frontier(view, target[::2], self.start, self.ready, self.look,
+                                                 terminal=None, forward_history=(), budget=budget,
+                                                 max_frames=max_frames, _same_height=True,
+                                                 sand_registered=original.owners, goal_height=y + 1,
+                                                 allow_centered_rise=True)
                 if finish is None:
                     raise NoDryRoute("geometry_unproven")
             return finish.route, finish.frames

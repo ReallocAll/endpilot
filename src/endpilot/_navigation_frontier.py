@@ -7,7 +7,7 @@ from typing import Callable
 from ._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
-from ._navigation_sand import UnprovedSand, prove_sand_backing, sand_route_dependencies
+from ._navigation_sand import UnprovedSand, prove_sand_backing, sand_route_dependencies, centered_backing_scope
 from .navigation import NavigationFrontierSummary, NavigationPlanFailure, NearXZGoal
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, RegisteredHalo, fit_roles, fit_standing, signed_section, standing_box, rise_envelope, drop_phases
 
@@ -597,6 +597,9 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                     flat_reverse_only: bool = False, allow_departure_cluster: bool = False,
                     reverse_drop_only: bool = False) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
+    backed_rise = (allow_centered_rise and not turn_opening_rise and not allow_gravel_halo
+                   and look == (0., 0.) and goal_height == start[1] + 1
+                   and centered_backing_scope(start, (goal_xz[0], goal_height, goal_xz[1]), sand_registered))
     if (not rows or goal_xz == start[::2]
             or sand_registered is not None and (not _same_height or resume_drop
                 or terminal is not None and type(sand_registered) is not RegisteredHalo)):
@@ -623,7 +626,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
             or sand_registered is not None or ordinary_height_band is not None
             or goal_height is not None or shallow_valley or allow_centered_rise):
         return None
-    if allow_centered_rise and (terminal is not None or resume_drop or sand_registered is not None
+    if allow_centered_rise and (terminal is not None or resume_drop or sand_registered is not None and not backed_rise
             or shallow_valley or goal_height is None or goal_height <= start[1]
             or (ordinary_height_band is None and goal_height != start[1] + 1)
             or (ordinary_height_band is not None
@@ -653,7 +656,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
             return None
         heights = (start[1],)
     elif goal_height is not None:
-        if (terminal is not None or resume_drop or sand_registered is not None
+        if (terminal is not None or resume_drop or sand_registered is not None and not backed_rise
                 or goal_height not in (start[1] - 2, start[1] - 1, start[1] + 1)):
             return None
         heights = (goal_height,)
@@ -700,7 +703,7 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
                 if sand_registered is not None:
                     try:
                         backing = sand_route_dependencies(route.cells, rows, registered=sand_registered,
-                                                          allow_gravel_halo=allow_gravel_halo)
+                                                          allow_gravel_halo=allow_gravel_halo, centered_rise=backed_rise)
                     except UnprovedSand:
                         continue
                     if not backing:

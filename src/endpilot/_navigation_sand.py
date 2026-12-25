@@ -6,7 +6,7 @@ from typing import Callable
 
 from ._navigation_terrain import (
     Cell, Rows, TerrainRoles, RegisteredHalo, _dry_primary, _dry_states, _full_dry_floor,
-    TerrainFit, fit_roles, section_group, signed_section, standing_box,
+    TerrainFit, fit_roles, section_group, signed_section, standing_box, rise_envelope,
 )
 from .block_data import vanilla_block_state
 
@@ -193,10 +193,32 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
     return SandBacking(frozenset(support), frozenset(halo), frozenset(dependencies), frozenset(halo_primary))
 
 
+def centered_backing_scope(start: Cell, target: Cell, registered) -> bool:
+    # Only the already calibrated original positive adjacent rise. No
+    # dynamic/halo view, approach, turn, descent or further height phase.
+    return (type(registered) is frozenset
+            and target == (start[0], start[1] + 1, start[2] + 1))
+
+
+def prove_rise_support(lip: Cell, landing: Cell, rows: Rows, *, registered) -> SandBacking:
+    if not centered_backing_scope(lip, landing, registered):
+        raise UnprovedSand("sand_rise_scope_unavailable")
+    proof = prove_sand_backing(rise_envelope(lip, landing), rows, registered=registered)
+    # The physical comparison proves only stable actual support. No
+    # new vertical noncontact or body role gets a backing exception.
+    if not proof.support or proof.halo:
+        raise UnprovedSand("sand_rise_support_unproved")
+    return proof
+
+
 def sand_route_dependencies(cells: tuple[Cell, ...], rows: Rows, *,
                             registered: frozenset[Cell] | RegisteredHalo,
-                            allow_gravel_halo: bool = False) -> frozenset[Cell]:
-    """Re-prove the exact backing chains of the selected level sweeps."""
+                            allow_gravel_halo: bool = False, centered_rise: bool = False) -> frozenset[Cell]:
+    """Re-prove the exact backing chains of the selected ordinary sweeps."""
+    if centered_rise:
+        if len(cells) != 2 or allow_gravel_halo:
+            raise UnprovedSand("sand_rise_scope_unavailable")
+        return prove_rise_support(*cells, rows, registered=registered).dependencies
     return frozenset().union(*(
         prove_sand_backing(standing_box(a, b), rows, registered=registered,
                            allow_gravel_halo=allow_gravel_halo).dependencies

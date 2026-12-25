@@ -679,8 +679,17 @@ def drop_phases(lip: Cell, landing: Cell, stop: Cell) -> tuple[TerrainRoles, ...
             TerrainRoles(coast.owners, frozenset(), coast.body))
 
 
-def fit_rise(lip: Cell, landing: Cell, rows: Rows) -> TerrainFit:
-    return fit_roles(rise_envelope(lip, landing), rows, dry_body=frozenset((lip, landing)))
+def fit_rise(lip: Cell, landing: Cell, rows: Rows, *,
+             sand_registered: frozenset[Cell] | None = None) -> TerrainFit:
+    backing = None
+    if sand_registered is not None:
+        from ._navigation_sand import UnprovedSand, prove_rise_support
+        try:
+            backing = prove_rise_support(lip, landing, rows, registered=sand_registered)
+        except UnprovedSand:
+            return TerrainFit.UNKNOWN
+    return fit_roles(rise_envelope(lip, landing), rows, dry_body=frozenset((lip, landing)),
+                     _sand_backing=backing)
 
 
 def fit_drop(lip: Cell, landing: Cell, stop: Cell, rows: Rows) -> TerrainFit:
