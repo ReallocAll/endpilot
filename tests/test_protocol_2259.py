@@ -2,11 +2,14 @@
 import base64
 import json
 import struct
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, patch
 
 from endpilot.authentication import OfflineIdentity
-from endpilot.login import _validate_join, request_network_settings
+from endpilot.login import JoinSession, _validate_join, request_network_settings
 from endpilot.protocol import DEFAULT_PROTOCOL, Protocol, read_batch, write_batch
+from endpilot.transport._nethernet_http import _protocol_number
 
 
 class Protocol2259Tests(TestCase):
@@ -78,3 +81,30 @@ class NetworkSettings2259Tests(IsolatedAsyncioTestCase):
             self.assertEqual(await request_network_settings(Connection(),protocol),response)
             self.assertEqual(len(sent),1)
             self.assertEqual(protocol.decode(sent[0]).client_network_version,number)
+
+    async def test_advertised_protocol_not_build_name(self):
+        for version in ("1.26.70.1","1.26.71.1"):
+            selected=[]
+            transport=SimpleNamespace()
+            async def dial(_on_protocol):
+                number=_protocol_number({"protocol":2259,"version":version})
+                await _on_protocol(number)
+                return transport
+            async def joined(link,identity,address,protocol,timeline,clock,**kwargs):
+                self.assertIs(link,transport)
+                selected.append(protocol.number)
+                return SimpleNamespace()
+            with patch.object(JoinSession,"_join_connected",side_effect=joined):
+                await JoinSession._connect_transport(
+                    dial,OfflineIdentity("LocalUser"),"localhost:19132",None,5,None,None,
+                    _online_join=None,_candidate_transport=None)
+            self.assertEqual(selected,[2259])
+        async def unknown(_on_protocol):
+            await _on_protocol(_protocol_number({"protocol":999999,"version":"1.26.70.1"}))
+            self.fail("Unsupported protocol must be rejected before linking")
+        with patch.object(JoinSession,"_join_connected",new_callable=AsyncMock) as joined:
+            with self.assertRaisesRegex(ValueError,"unsupported Bedrock protocol 999999"):
+                await JoinSession._connect_transport(
+                    unknown,OfflineIdentity("LocalUser"),"localhost:19132",None,5,None,None,
+                    _online_join=None,_candidate_transport=None)
+            joined.assert_not_called()
