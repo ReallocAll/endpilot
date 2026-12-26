@@ -223,7 +223,11 @@ face. Pass the current dry grounded foot cell in Survival and the registered
 network ID of the expected drop. The SDK checks the observed block, pose and
 face again before mining starts. It does not approach the block, follow the
 drop, change targets, or retry. The stance check uses client observations,
-not a fresh server acknowledgement.
+not a fresh server acknowledgement. In observed Survival mode, collection
+uses the same 6.7-block Touch face-selection budget as direct mining. This is
+a limit for selecting an unobstructed block face, not a guarantee that the
+server accepts a break anywhere in that range. Normal approach collection may
+still prefer an adjacent stance for the subsequent pickup.
 
 The returned `BlockCollection` can record a break even when the item does not
 reach the player. `collected` requires an identified expected drop, the player's
