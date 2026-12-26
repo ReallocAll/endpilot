@@ -1051,6 +1051,20 @@ class _IdleFallContact:
 
 
 @dataclass(frozen=True, slots=True)
+class _RespawnIdleFall:
+    """A short dry gravity sequence anchored to an actual unreported Respawn."""
+    blocks: "Blocks"
+    observation: PositionObservation
+    epoch: int
+    pose: tuple
+    prediction_pose: tuple
+    terrain: "_NavigationTerrainReads"
+    position: Point
+    velocity: Point
+    frames: tuple[PlayerSimulationState, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _IdleFallRelease:
     position: Point
     velocity: Point
@@ -1157,6 +1171,8 @@ class Movement:
         self._fall_velocity: float | None = None
         self._idle_fall_contact: _IdleFallContact | None = None
         self._idle_fall_release: _IdleFallRelease | None = None
+        self._respawn_idle_fall: _RespawnIdleFall | None = None
+        self._respawn_fall_requests: set[Cell] = set()
         self._actor_flag_words: dict[int, int] = {}
         self._pose_intents: dict[int, _PoseIntent] = {}
         self._pending_glide_starts = 0
@@ -1746,6 +1762,8 @@ class Movement:
         self._discard_predicted_jump()
         self._idle_fall_contact = None
         self._idle_fall_release = None
+        self._respawn_idle_fall = None
+        self._respawn_fall_requests.clear()
         if drop_predicted_position_state or (self._predicted_descent is not None
                 and (source != "CorrectPlayerMovePrediction" or self._predicted_descent.landed)):
             self._predicted_descent = None
@@ -2463,6 +2481,21 @@ class Movement:
             while (remaining := self._selected_input_earliest_ns - perf_counter_ns()) > 0:
                 await asyncio.sleep(remaining / 1_000_000_000)
                 self._require_input()
+        release_before = self._unconfirmed_ground_release_tick
+        respawn_idle = (idle_fall and manual_input and control_update is None and ordinary_step is None
+                        and not (hold_position or forward or backward or strafe or jump_pressed or any(move_vector or ()))
+                        and not (item_use_transaction or block_actions or supplied or flight or pose_action))
+        if not respawn_idle and self._respawn_idle_fall is not None:
+            self._abandon_respawn_idle_fall(self._respawn_idle_fall, self._tick)
+        respawn_fall = await self._prepare_respawn_idle_fall() if respawn_idle else None
+        # A normal terrain write can coincide with a real dimension/respawn
+        # event. Do not build an input from the old pose after such a yield.
+        if idle_fall and not self._can_send_input:
+            return self._tick
+        if respawn_fall is not None:
+            ordinary_step = respawn_fall.frames[0]
+        elif respawn_idle and release_before is None and self._unconfirmed_ground_release_tick is not None:
+            hold_position = True
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
         held = self._held_controls
         if control_update is not None:
@@ -2484,7 +2517,7 @@ class Movement:
         ordinary_fall_carry = False
         fall_motion = self._velocity
         idle_contact = self._idle_contact_at(self._predicted_jump_blocks) if idle_fall else self._idle_fall_contact
-        if idle_fall and idle_contact is None:
+        if idle_fall and idle_contact is None and respawn_fall is None:
             fall = self._idle_fall_step()
             if fall is not None:
                 tread_release = self._idle_fall_release
@@ -2951,7 +2984,7 @@ class Movement:
         )
         may_have_sent = False
         track_tread_fall = (tread_fall or (tread_release is not None and ordinary_step is not None)
-                            or ordinary_fall_carry)
+                            or ordinary_fall_carry or respawn_fall is not None)
 
         def current_fall_carry():
             fall_blocks, dimension, revision, pose, sequence, grounding = fall_pose
@@ -2972,6 +3005,8 @@ class Movement:
                     if direction_guard is not None:
                         direction_guard()
                     if ordinary_fall_carry and not current_fall_carry():
+                        raise _IdleFallStale
+                    if respawn_fall is not None and not self._respawn_idle_fall_current(respawn_fall):
                         raise _IdleFallStale
                     if leaves_speed_stance and not self._navigation_speed_walk_current(speed_request):
                         raise _NavigationGroundSpeedLost
@@ -3009,11 +3044,15 @@ class Movement:
         except _IdleFallStale:
             # No stale frame was enqueued. Let the next ordinary idle input
             # reconsider the latest accepted position/terrain.
+            if respawn_fall is not None:
+                self._abandon_respawn_idle_fall(respawn_fall, tick)
             return tick
         except (Exception, asyncio.CancelledError) as error:
             cancelled_before_transport = (isinstance(error, asyncio.CancelledError) and not transport_started
                                           and asyncio.current_task().cancelling())
             target_lost_before_transport = isinstance(error, _FollowTargetLost) and not transport_started
+            if respawn_fall is not None:
+                self._abandon_respawn_idle_fall(respawn_fall, tick, uncertain=transport_started)
             if track_tread_fall and not (cancelled_before_transport or target_lost_before_transport):
                 # A failed write can be an external rejection or leave delivery unknown.
                 # Suspend the coast until a fresh server report confirms the stop.
@@ -3055,6 +3094,9 @@ class Movement:
             grounding = self._server_grounding
             if grounding is not None and grounding[2] is self.position:
                 self._observe_ground_release(grounding)
+        if respawn_fall is not None and not self._respawn_idle_fall_current(respawn_fall):
+            self._abandon_respawn_idle_fall(respawn_fall, tick, uncertain=True)
+            return tick
         if fall_pose is not None:
             if ordinary_fall_carry and not current_fall_carry():
                 # The frame may have reached transport, but its local proof is
@@ -3093,6 +3135,12 @@ class Movement:
                     self._grounded_move_landing = None
             if self._last_correction_tick == correction_tick:
                 self._velocity = next_velocity
+        if respawn_fall is not None and self._respawn_idle_fall is respawn_fall and self._input_position is next_pos:
+            # The transport accepted this frame and the observation/read proof
+            # survived it. Continue only from the committed local input pose.
+            self._respawn_idle_fall = (replace(respawn_fall, position=next_pos, velocity=next_velocity,
+                                               frames=respawn_fall.frames[1:])
+                                       if len(respawn_fall.frames) > 1 else None)
         if fall_pose is not None and ordinary_step is not None and self._input_position is next_pos:
             settled = ordinary_step.on_ground and next_velocity == (0., 0., 0.)
             if ordinary_fall_carry and tread_release is None:
@@ -3218,6 +3266,111 @@ class Movement:
         end = position[0], position[1] - 1.62, position[2]
         return (isinstance(step, PlayerSimulationState) and step.on_ground
                 and math.dist(step.feet_position, end) <= _POSE_TOLERANCE)
+
+    def _respawn_idle_fall_origin(self, blocks):
+        observation = self.position_observation
+        if (blocks is None or observation is None or observation.source != "Respawn"
+                or observation.position is not self.position or observation.sequence != self._position_sequence
+                or self._observed_ground is not None or self._server_grounding is not None
+                or self._active_done is not None or self._input_source is not None or self._move_target is not None
+                or self._held_controls or any(self._manual_vector or ()) or self._idle_fall_release is not None
+                or self._sprint_release_pending or self._sneak_release_pending
+                or self._boat_input is not None or self._horse_input is not None or self._awaiting_dismount_pose
+                or not self._standard_ground_motion(blocks)):
+            return None
+        return self._unreported_ground_pose(blocks)
+
+    def _respawn_idle_fall_current(self, attempt: _RespawnIdleFall) -> bool:
+        return (self._respawn_idle_fall is attempt and self._predicted_jump_blocks is attempt.blocks
+                and self.position_observation is attempt.observation and self._dimension_epoch == attempt.epoch
+                and self._respawn_idle_fall_origin(attempt.blocks) == attempt.pose
+                and self._dry_prediction_pose(self._ordinary_prediction_pose()) == attempt.prediction_pose
+                and self._input_position is attempt.position and self._velocity == attempt.velocity
+                and attempt.blocks._navigation_terrain_current(attempt.terrain))
+
+    def _abandon_respawn_idle_fall(self, attempt: _RespawnIdleFall, tick: int, *, uncertain=False):
+        if self._respawn_idle_fall is not attempt:
+            return
+        self._respawn_idle_fall = None
+        if (self.position_observation is attempt.observation and self._dimension_epoch == attempt.epoch
+                and (uncertain or attempt.position is not attempt.observation.position
+                     or attempt.velocity != (0., 0., 0.))):
+            self._unconfirmed_ground_release_tick = tick
+            self._unpredicted_release_tick = tick
+
+    async def _prepare_respawn_idle_fall(self) -> _RespawnIdleFall | None:
+        previous = self._respawn_idle_fall
+        if previous is not None:
+            if self._respawn_idle_fall_current(previous):
+                return previous
+            self._abandon_respawn_idle_fall(previous, self._tick)
+            return None
+        blocks = self._predicted_jump_blocks
+        pose = self._respawn_idle_fall_origin(blocks)
+        observation = self.position_observation
+        if (pose is None or observation is None or self._input_position is not observation.position
+                or self._velocity != (0., 0., 0.)):
+            return None
+        x, eye_y, z = self._input_position
+        feet = (x, eye_y - 1.62, z)
+        if abs(feet[1] - round(feet[1])) <= _POSE_TOLERANCE:
+            return None
+        prediction_pose = self._dry_prediction_pose(self._ordinary_prediction_pose())
+        if prediction_pose is None:
+            return None
+        reads = blocks._new_navigation_terrain_reads()
+        with blocks._track_navigation_terrain(reads), blocks._track_missing_sections() as missing:
+            terrain = _capture_terrain(blocks, feet, (.6, 1.8), ordinary=True)
+            normalized = _collision_pose(terrain, feet)
+            if normalized is not None and math.dist(normalized, feet) <= _POSE_TOLERANCE:
+                start = _capture_pose(blocks, normalized, (.6, 1.8), self._rotation[1],
+                                      ordinary=True, on_ground=False)
+                if isinstance(start, PlayerSimulationState):
+                    coast = _ordinary_coast(start, feet[1] - 1.)
+                    if isinstance(coast, tuple) and coast:
+                        landing = coast[-1][1]
+                        fx, fy, fz = landing.feet_position
+                        if (landing.on_ground and landing.velocity == (0., 0., 0.)
+                                and _POSE_TOLERANCE < feet[1] - fy <= 1.
+                                and blocks._level_walk_clearance(landing.feet_position, landing.feet_position) is True
+                                and all(_dry_cruise_stance(blocks, cell) for cell in _walking_footprint(
+                                    math.floor(fy + _POSE_TOLERANCE), fx, fz))):
+                            self._respawn_idle_fall = _RespawnIdleFall(
+                                blocks, observation, self._dimension_epoch, pose, prediction_pose,
+                                reads, self._input_position, self._velocity, tuple(frame for _, frame in coast))
+                            return self._respawn_idle_fall
+        # Only actual missing local snapshot sections, at most one submitted
+        # request per idle tick; never wait for a response on the input clock.
+        # The dry integrator's possible body sweep spans at most one block
+        # down plus its collision halo (0.5 above / 1/16 below a cell).
+        lower = tuple(math.floor(value) >> 4 for value in (
+            x - _PLAYER_HALF_WIDTH - _POSE_TOLERANCE, feet[1] - 1. - .5 - _POSE_TOLERANCE,
+            z - _PLAYER_HALF_WIDTH - _POSE_TOLERANCE))
+        upper = tuple(math.floor(value) >> 4 for value in (
+            x + _PLAYER_HALF_WIDTH + _POSE_TOLERANCE, feet[1] + 1.8 + .0625 + _POSE_TOLERANCE,
+            z + _PLAYER_HALF_WIDTH + _POSE_TOLERANCE))
+        for section in sorted(missing):
+            cx, sy, cz = section
+            if (not all(a <= v <= b for a, v, b in zip(lower, section, upper, strict=True))
+                    or section in self._respawn_fall_requests or blocks._section_observed(section)
+                    or len(self._respawn_fall_requests) >= 8):
+                continue
+            position = cx << 4, sy << 4, cz << 4
+            state = blocks._requestable_column(position)
+            if state is None or not state.announced or sy in state.requested or sy in state.pending:
+                continue
+            self._respawn_fall_requests.add(section)
+            state.pending.add(sy)
+            epoch = self._dimension_epoch
+            try:
+                await blocks.request_sub_chunk(position)
+            except ConnectionError:
+                if epoch == self._dimension_epoch and not self._changing_dimension:
+                    raise
+            finally:
+                state.pending.discard(sy)
+            break
+        return None
 
     def _idle_fall_allowed(self, blocks, *, walking=False, read_only=False) -> bool:
         grounding = self._server_grounding
