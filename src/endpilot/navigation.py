@@ -1327,6 +1327,7 @@ class _TerrainFrontier:
     cost: Fraction
     sections: frozenset[tuple[int, int, int]]
     exit_to: Cell | None = None
+    observation_only: bool = False
 
 
 class _EditedBlocks(Blocks):
@@ -2615,7 +2616,8 @@ class _StandingGraph:
             return (nodes, tuple(action for action in ordered if isinstance(action, NavigationEdit)),
                     tuple(action for action in ordered if isinstance(action, NavigationPassage)))
 
-        def capture_frontier(state, previous, ranks, *, using_states, exit_to=None, goal_missing=()):
+        def capture_frontier(state, previous, ranks, *, using_states, exit_to=None, goal_missing=(),
+                             observation_only=False):
             if stance is None:
                 return capture_start_frontier()
             path = []
@@ -2651,7 +2653,17 @@ class _StandingGraph:
                     else:
                         edge = walk_edge(graph, source, destination, first=first, bounded=index < len(nodes) - 1)
                 if edge is not True:
-                    return bool(edge is None and missing and accept_terrain(
+                    if edge is not None or not missing:
+                        return False
+                    if observation_only:
+                        # A real missing section, not an executable or waiting prefix.
+                        section = next((key for key in sorted(missing)
+                                        if not self.blocks._section_observed(key)
+                                        and self.blocks._requestable_column(tuple(a << 4 for a in key)) is not None), None)
+                        return bool(section is not None and accept_terrain(
+                            _TerrainFrontier((start,), Fraction(0), frozenset({section}),
+                                             observation_only=True)))
+                    return bool(accept_terrain(
                         _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(missing), exit_to)))
                 if not edits.opened:
                     approach = min(index + 1, len(nodes) - 1)
@@ -3311,12 +3323,31 @@ class _StandingGraph:
                     distance = distance_to_goal(neighbor)
                     if distance < progress_limit:
                         unknown_exits.append((distance, ranks[state].cost, cell, neighbor, state))
+                accepted = False
                 for _, _, _, neighbor, state in sorted(unknown_exits, key=lambda item: item[:4]):
                     if (yield from capture_frontier(state, previous, ranks, using_states=using_states,
                                                     exit_to=neighbor)):
+                        accepted = True
                         if not goal_in_window:
                             return (yield from finish_without_route("unknown"))
                         break
+                # A usable detour can begin sideways or uphill. Only examine
+                # first unknown edges from the verified graph, without movement.
+                if (not accepted and not optimistic and not allow_edits and stance is True
+                        and accept_terrain is not None and self.rules.prefer_feasible_ordinary
+                        and isinstance(goal.goal, FootGoal) and not self._in_horizontal_bounds(goal.goal.position)
+                        and not (self.rules.allow_open_doors or self.rules.open_passages
+                                 or self.rules.pressure_passages or self.rules.allow_swimming
+                                 or self.rules.max_digs or self.rules.max_placements)):
+                    sides = ((distance_to_goal(neighbor), ranks[state].cost, cell, neighbor, state)
+                             for (state, neighbor), cell in unknown_steps.items()
+                             if distance_to_goal(neighbor) >= progress_limit)
+                    for _, _, _, neighbor, state in sorted(sides, key=lambda item: item[:4])[:32]:
+                        if expired is not None and expired():
+                            return NavigationPlan(*args, "budget", expanded=expanded)
+                        if (yield from capture_frontier(state, previous, ranks, using_states=using_states,
+                                                        exit_to=neighbor, observation_only=True)):
+                            return (yield from finish_without_route("unknown"))
             if not optimistic:
                 confirmed = ({cell for cell, edits, _ in ranks if not edits.opened} if using_states else ranks.keys())
         if partial is not None:

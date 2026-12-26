@@ -6003,6 +6003,7 @@ class Movement:
         terrain_prefix = False
         pending_error = None
         window_origins = {start} if local_windows else None
+        side_observation_used = False
         moving_anchors = ()
         planned_edit = None
         planned_passage = None
@@ -7258,7 +7259,7 @@ class Movement:
                         and blocks._navigation_section_observed((fx, fy, fz))
                         and any((sx, sz) != (fx, fz) and not blocks.column_coverage((sx, sz)).announced
                                 for sx, _, sz in frontier.sections))
-            return announced, approach
+            return announced, approach and not frontier.observation_only
 
         def interrupted(*, check_deadline=True):
             if self._server_disconnected:
@@ -13970,6 +13971,9 @@ class Movement:
                             def accept_terrain(frontier: _TerrainFrontier):
                                 nonlocal terrain, waiting_terrain
                                 requestable, approach = terrain_coverage(frontier, start_confirmed=stance is True)
+                                if frontier.observation_only:
+                                    if side_observation_used or not requestable:
+                                        return False
                                 if requestable:
                                     terrain = frontier
                                     return True
@@ -14103,6 +14107,8 @@ class Movement:
                                         checked_points = latest_points
                                         return not expired()
 
+                                    if frontier.observation_only:
+                                        side_observation_used = True
                                     if await self._observe_navigation_terrain(
                                             blocks, frontier.sections, current_frontier,
                                             await_announcement=wait_for_announcement,
