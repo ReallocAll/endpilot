@@ -755,6 +755,10 @@ class _StraightWalkUnsafe(Exception):
     pass
 
 
+class _IdleFallStale(Exception):
+    """A checked idle frame ceased to be current before transport submission."""
+
+
 class _PassagePlayerBlocked(_StraightWalkUnsafe):
     pass
 
@@ -1047,15 +1051,17 @@ class _IdleFallContact:
 
 
 @dataclass(frozen=True, slots=True)
-class _TreadFallRelease:
+class _IdleFallRelease:
     position: Point
     velocity: Point
     pose: tuple
     grounding: _PlayerCorrection
     floor: float
     columns: frozenset[tuple[int, int]]
-    forward: tuple[int, int]
+    # None is a committed ordinary dry landing, rather than a tread runout.
+    forward: tuple[int, int] | None
     grounded: bool = False
+    revision: int | None = None
 
 
 @dataclass(slots=True)
@@ -1150,7 +1156,7 @@ class Movement:
         self._observed_ground: bool | None = None
         self._fall_velocity: float | None = None
         self._idle_fall_contact: _IdleFallContact | None = None
-        self._tread_fall_release: _TreadFallRelease | None = None
+        self._idle_fall_release: _IdleFallRelease | None = None
         self._actor_flag_words: dict[int, int] = {}
         self._pose_intents: dict[int, _PoseIntent] = {}
         self._pending_glide_starts = 0
@@ -1504,7 +1510,7 @@ class Movement:
         self._discard_predicted_jump()
         self._predicted_descent = None
         self._idle_fall_contact = None
-        self._tread_fall_release = None
+        self._idle_fall_release = None
 
     def _nonordinary_prediction_flags(self) -> bool:
         flags = self.packets.protocol.binding.ActorFlags
@@ -1739,7 +1745,7 @@ class Movement:
             self._jump_descent_correction = None
         self._discard_predicted_jump()
         self._idle_fall_contact = None
-        self._tread_fall_release = None
+        self._idle_fall_release = None
         if drop_predicted_position_state or (self._predicted_descent is not None
                 and (source != "CorrectPlayerMovePrediction" or self._predicted_descent.landed)):
             self._predicted_descent = None
@@ -2475,16 +2481,20 @@ class Movement:
         origin = self._input_position
         fall_pose = None
         tread_release = None
+        ordinary_fall_carry = False
+        fall_motion = self._velocity
         idle_contact = self._idle_contact_at(self._predicted_jump_blocks) if idle_fall else self._idle_fall_contact
         if idle_fall and idle_contact is None:
             fall = self._idle_fall_step()
             if fall is not None:
-                tread_release = self._tread_fall_release
+                tread_release = self._idle_fall_release
                 fall_velocity = self._velocity[1]
                 if fall is False:
                     hold_position = True
                 else:
                     ordinary_step = fall
+                    ordinary_fall_carry = (tread_release.forward is None if tread_release is not None
+                                           else bool(fall_motion[0] or fall_motion[2]))
                 blocks = self._predicted_jump_blocks
                 fall_pose = (blocks, blocks.dimension_id, blocks._navigation_revision,
                              self._ordinary_prediction_pose(), self._position_sequence, self._server_grounding)
@@ -2940,7 +2950,17 @@ class Movement:
             not stationary or jump_down or flight is not None or swim_change is True or boat is not None
         )
         may_have_sent = False
-        track_tread_fall = tread_fall or (tread_release is not None and ordinary_step is not None)
+        track_tread_fall = (tread_fall or (tread_release is not None and ordinary_step is not None)
+                            or ordinary_fall_carry)
+
+        def current_fall_carry():
+            fall_blocks, dimension, revision, pose, sequence, grounding = fall_pose
+            return (self._idle_fall_allowed(fall_blocks) and self._input_position is origin
+                    and self._velocity == fall_motion and fall_blocks.dimension_id == dimension
+                    and self._ordinary_prediction_pose() == pose and self._position_sequence == sequence
+                    and self._last_correction_tick == correction_tick and self._server_grounding is grounding
+                    and self._idle_fall_release is tread_release and fall_blocks._navigation_revision == revision)
+
         transport_started = False
         try:
             if moves and not leaves_speed_stance and direction_guard is None:
@@ -2951,6 +2971,8 @@ class Movement:
                     nonlocal may_have_sent, transport_started
                     if direction_guard is not None:
                         direction_guard()
+                    if ordinary_fall_carry and not current_fall_carry():
+                        raise _IdleFallStale
                     if leaves_speed_stance and not self._navigation_speed_walk_current(speed_request):
                         raise _NavigationGroundSpeedLost
                     if leaves_speed_stance or (direction_guard is not None and moves):
@@ -2966,7 +2988,7 @@ class Movement:
             else:
                 await self._send_typed_input(packet)
             if tread_fall:
-                self._tread_fall_release = None
+                self._idle_fall_release = None
             # An asynchronous transport may suspend before enqueueing the frame.
             if speed_input is not None and (self._ground_speed_input_current(speed_input)
                     or ground_stop is not None and self._ground_speed_corrected_follow_stop(ground_stop)):
@@ -2984,6 +3006,10 @@ class Movement:
                     if look is self._look_submission and rotation == look.target:
                         self._finish_look(tick)
             landing = self._landing_candidate
+        except _IdleFallStale:
+            # No stale frame was enqueued. Let the next ordinary idle input
+            # reconsider the latest accepted position/terrain.
+            return tick
         except (Exception, asyncio.CancelledError) as error:
             cancelled_before_transport = (isinstance(error, asyncio.CancelledError) and not transport_started
                                           and asyncio.current_task().cancelling())
@@ -2991,7 +3017,7 @@ class Movement:
             if track_tread_fall and not (cancelled_before_transport or target_lost_before_transport):
                 # A failed write can be an external rejection or leave delivery unknown.
                 # Suspend the coast until a fresh server report confirms the stop.
-                self._tread_fall_release = None
+                self._idle_fall_release = None
                 if (generation == self._pose_generation and not self._changing_dimension
                         and self._teleport_pending == teleport_pending):
                     grounding = self._server_grounding
@@ -3030,11 +3056,21 @@ class Movement:
             if grounding is not None and grounding[2] is self.position:
                 self._observe_ground_release(grounding)
         if fall_pose is not None:
+            if ordinary_fall_carry and not current_fall_carry():
+                # The frame may have reached transport, but its local proof is
+                # no longer current. Do not commit or publish its contact.
+                if self._idle_fall_release is tread_release:
+                    self._idle_fall_release = None
+                if (self._pose_generation == generation and self._position_sequence == fall_pose[4]
+                        and self._server_grounding is fall_pose[5] and self._last_correction_tick == correction_tick):
+                    self._unconfirmed_ground_release_tick = tick
+                    self._unpredicted_release_tick = tick
+                return tick
             fall_blocks, dimension, revision, pose, sequence, grounding = fall_pose
             if (not self._idle_fall_allowed(fall_blocks) or self._input_position is not origin
                     or fall_blocks.dimension_id != dimension or self._ordinary_prediction_pose() != pose
                     or self._position_sequence != sequence or self._last_correction_tick != correction_tick
-                    or self._server_grounding is not grounding or self._tread_fall_release is not tread_release):
+                    or self._server_grounding is not grounding or self._idle_fall_release is not tread_release):
                 return tick
             if ordinary_step is not None and fall_blocks._navigation_revision != revision:
                 updated = self._idle_fall_step()
@@ -3059,13 +3095,28 @@ class Movement:
                 self._velocity = next_velocity
         if fall_pose is not None and ordinary_step is not None and self._input_position is next_pos:
             settled = ordinary_step.on_ground and next_velocity == (0., 0., 0.)
-            if tread_release is not None:
-                self._tread_fall_release = (None if settled else replace(
-                    tread_release, position=next_pos, velocity=next_velocity, grounded=ordinary_step.on_ground,
-                ))
-            if (settled and (tread_release is not None or next_pos[1] - origin[1] > fall_velocity + 1e-9)
-                    and fall_blocks._level_walk_clearance(ordinary_step.feet_position, ordinary_step.feet_position) is True):
-                self._idle_fall_contact = _IdleFallContact(fall_blocks, dimension, pose, sequence, grounding, next_pos)
+            if ordinary_fall_carry and tread_release is None:
+                if (ordinary_step.on_ground and next_pos[1] - origin[1] > fall_velocity + 1e-9
+                        and fall_blocks._level_walk_clearance(ordinary_step.feet_position,
+                                                              ordinary_step.feet_position) is True):
+                    # A collision has now actually been submitted. Confirm its
+                    # stationary contact with the next checked neutral frame.
+                    self._idle_fall_release = _IdleFallRelease(
+                        next_pos, next_velocity, pose, grounding, ordinary_step.feet_position[1],
+                        frozenset(cell[::2] for cell in _walking_footprint(
+                            self._foot_cell(next_pos)[1], next_pos[0], next_pos[2])),
+                        None, True, revision)
+            else:
+                if tread_release is not None:
+                    self._idle_fall_release = (None if settled else replace(
+                        tread_release, position=next_pos, velocity=next_velocity, grounded=ordinary_step.on_ground,
+                    ))
+                if (settled and (tread_release is not None or next_pos[1] - origin[1] > fall_velocity + 1e-9)
+                        and fall_blocks._level_walk_clearance(ordinary_step.feet_position, ordinary_step.feet_position) is True):
+                    if ordinary_fall_carry:
+                        self._remember_idle_contact(fall_blocks, next_pos, pose, full_footprint=True)
+                    else:
+                        self._idle_fall_contact = _IdleFallContact(fall_blocks, dimension, pose, sequence, grounding, next_pos)
         elif (idle_contact is not None and (idle_fall or self._active_done is None and idle_contact.terrain is not None)
               and idle_contact.position is origin
               and self._idle_fall_contact is idle_contact and self._input_position is next_pos):
@@ -3250,13 +3301,33 @@ class Movement:
 
     def _idle_fall_step(self) -> PlayerSimulationState | Literal[False] | None:
         blocks = self._predicted_jump_blocks
-        release = self._tread_fall_release
+        release = self._idle_fall_release
         if not self._idle_fall_allowed(blocks):
-            self._tread_fall_release = None
+            self._idle_fall_release = None
             return None
         if release is not None:
             if (release.position is self._input_position and release.grounding is self._server_grounding
                     and release.pose == self._ordinary_prediction_pose()):
+                if release.forward is None:
+                    # Only coast on the exact dry floor just reached by a
+                    # submitted collision step. Never turn this into authority.
+                    if (not release.grounded or release.revision != blocks._navigation_revision
+                            or self._velocity != release.velocity):
+                        self._idle_fall_release = None
+                        return False
+                    x, eye_y, z = release.position
+                    state = _capture_pose(blocks, (x, eye_y - 1.62, z), (.6, 1.8), self._rotation[1],
+                                          ordinary=True, on_ground=True, velocity=release.velocity)
+                    if not isinstance(state, PlayerSimulationState):
+                        return False
+                    step = _simulate_dry_step(state, PlayerSimulationControls())
+                    if (not isinstance(step, PlayerSimulationState) or not step.on_ground
+                            or step.feet_position[1] != release.floor
+                            or not all(cell[::2] in release.columns for cell in _walking_footprint(
+                                self._foot_cell(release.position)[1], step.feet_position[0], step.feet_position[2]))
+                            or blocks._level_walk_clearance(state.feet_position, step.feet_position) is not True):
+                        return False
+                    return step
                 vx, _, vz = release.velocity
                 dx, dz = release.forward
                 # Only the low-speed carry along the verified tread is modeled on release.
@@ -3272,9 +3343,10 @@ class Movement:
                                     not in release.columns for _, step in coast):
                     return False
                 return coast[0][1]
-            self._tread_fall_release = None
+            self._idle_fall_release = None
         vx, vy, vz = self._velocity
-        if vx or vz or not math.isfinite(vy) or vy >= 0:
+        if (not all(map(math.isfinite, (vx, vy, vz))) or vy >= 0
+                or math.hypot(vx, vz) >= _REST_SPEED / _GROUND_FRICTION):
             return None
         if -vy > _JUMP_GRAVITY * _JUMP_VERTICAL_DRAG / (1 - _JUMP_VERTICAL_DRAG) + _POSE_TOLERANCE:
             return False
@@ -3293,6 +3365,33 @@ class Movement:
 
         lower = math.floor(feet[1] + vy - .5 - _POSE_TOLERANCE)
         upper = math.ceil(feet[1] + 1.8 + .0625)
+        if vx or vz:
+            # Scope this new carry to a real current falling correction and
+            # its immediately provable landing; don't extrapolate unknown
+            # airborne lateral travel or reuse stale reported velocity.
+            grounding = self._server_grounding
+            if (grounding is None or self._input_position is not grounding[2]
+                    or self._velocity != grounding[3]):
+                return None
+            if upper - lower > _CAPTURE_HEIGHT:
+                return False
+            terrain_origin = math.floor(x) - 2, lower, math.floor(z) - 2
+            terrain = _capture_terrain(blocks, feet, (.6, 1.8), ordinary=True, origin=terrain_origin)
+            normalized = _collision_pose(terrain, feet)
+            if normalized is None or math.dist(feet, normalized) > _POSE_TOLERANCE:
+                return False
+            start = _capture_pose(blocks, normalized, (.6, 1.8), self._rotation[1], ordinary=True,
+                                  on_ground=False, velocity=(vx, vy, vz), terrain_origin=terrain_origin)
+            if not isinstance(start, PlayerSimulationState):
+                return False
+            step = _simulate_dry_step(start, PlayerSimulationControls())
+            if not isinstance(step, PlayerSimulationState):
+                return False
+            if not step.on_ground:
+                return None
+            if blocks._level_walk_clearance(step.feet_position, step.feet_position) is not True:
+                return False
+            return step
         # A terminal-speed sweep can span eight layers. Clip it in geometric
         # order using bounded snapshots, then apply gravity once for this tick.
         if upper - lower > _CAPTURE_HEIGHT:
@@ -11766,7 +11865,7 @@ class Movement:
                             committed_contact = True
                         if handoff is fall_position and self._ordinary_prediction_pose() == pose:
                             vx, _, vz = self._velocity
-                            self._tread_fall_release = _TreadFallRelease(
+                            self._idle_fall_release = _IdleFallRelease(
                                 handoff, (vx, fall_speed, vz), pose, fall_report, end, columns, forward,
                             )
                         if dry_runout and grounded:
