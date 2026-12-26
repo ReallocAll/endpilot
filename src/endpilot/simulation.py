@@ -474,7 +474,7 @@ def _ordinary_launch_pose(blocks, source, start) -> PlayerSimulationState | Lite
 
 
 def _ordinary_step_edge(
-    blocks, destination, kind, state: PlayerSimulationState, *, axial_source=None,
+    blocks, destination, kind, state: PlayerSimulationState, *, axial_source=None, contact_ascent=False,
 ) -> _OrdinaryEdge | Literal[False] | None:
     feet = state.feet_position
     x, y, z = destination
@@ -491,7 +491,8 @@ def _ordinary_step_edge(
 
     floor = min(height, state.feet_position[1])
     if kind == "jump" and not 0 <= state.feet_position[1] - height <= 1.0625:
-        return False
+        if not (contact_ascent and math.isclose(height - state.feet_position[1], 1., abs_tol=.001)):
+            return False
     if kind == "drop" and not .5 < state.feet_position[1] - height <= 1.0625:
         return False
     if axial_source is not None:

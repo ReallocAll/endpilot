@@ -4764,6 +4764,33 @@ class Movement:
         return (destination[1] - source[1] in (0, -1)
                 and max(abs(destination[0] - source[0]), abs(destination[2] - source[2])) == 1)
 
+    def _idle_contact_ascent_edge(self, graph, source: Cell, destination: Cell):
+        """Prove one ordinary axis-aligned rise from a committed local dry contact."""
+        blocks = graph.blocks
+        contact = self._idle_contact_at(blocks, source[1])
+        if (contact is None or self._foot_cell(contact.position) != source
+                or destination[1] - source[1] != 1
+                or abs(destination[0] - source[0]) + abs(destination[2] - source[2]) != 1
+                or max(map(abs, self._velocity)) >= _REST_SPEED
+                or graph.uses_tread(source, destination) or graph.is_door(destination)
+                or self._navigation_ascent_boost(blocks) != 0
+                or graph.edge(source, destination, allow_ordinary=False) is not True):
+            return False
+        x, _, z = contact.position
+        if (math.hypot(x - source[0] - .5, z - source[2] - .5) > .12
+                or not all(blocks._dry_full_support((cell[0], cell[1] - 1, cell[2]),
+                                                    ordinary_friction=True) is True
+                           for cell in (source, destination))):
+            return False
+        # The contact is a committed local collision witness, not a fresh server
+        # ground report. Cross ordinary rechecks this proof and each simulated
+        # step before transport submission, and handles uncertain release.
+        launch = _ordinary_launch_pose(
+            blocks, source, partial(self._navigation_ordinary_start, blocks, idle_contact=True))
+        if not isinstance(launch, PlayerSimulationState):
+            return launch
+        return _ordinary_step_edge(blocks, destination, "jump", launch, contact_ascent=True)
+
     def _navigation_entry_motion(self, graph, origin: Point, source: Cell, destination: Cell):
         blocks = graph.blocks
         shore = blocks._overhangs_water((origin[0], origin[1] - 1.62, origin[2]))
@@ -4775,7 +4802,9 @@ class Movement:
         if shore:
             return None if path is None else False
         contact = self._idle_contact_at(blocks, source[1])
-        if contact is None:
+        if contact is not None and destination[1] - source[1] == 1:
+            transition = self._idle_contact_ascent_edge(graph, source, destination)
+        elif contact is None:
             transition = graph.ordinary_edge(source, destination, start=partial(self._navigation_ordinary_start, blocks))
         elif (not graph.allow_gap or not self._adjacent_contact_jump(source, destination)
               or (source[1] != destination[1] and not (graph.allow_short_descent and graph.allow_vertical))
@@ -12848,13 +12877,16 @@ class Movement:
                     silent_settled_frames += 1
                 await asyncio.sleep(0.05)
 
-        async def cross_ordinary(edge, landing, *, axial_source=None, departure=None):
+        async def cross_ordinary(edge, landing, *, axial_source=None, departure=None, contact_ascent=False):
             nonlocal accepted_level, remaining, submitted, release_input, use_ground_velocity
             nonlocal release_ground_step, release_walk_height
             contact = self._idle_contact_at(blocks)
-            if contact is not None and (edge.kind != "jump" or not self._adjacent_contact_jump(
-                    self._foot_cell(contact.position), landing)):
-                return "landing_unconfirmed"
+            if contact is not None:
+                start = self._foot_cell(contact.position)
+                rise = (contact_ascent and landing[1] - start[1] == 1
+                        and abs(landing[0] - start[0]) + abs(landing[2] - start[2]) == 1)
+                if edge.kind != "jump" or not (self._adjacent_contact_jump(start, landing) or rise):
+                    return "landing_unconfirmed"
             generation = self._pose_generation
             from_descent = (edge.kind == "drop" and self._observed_ground is False
                             and self._descent_has_footing(blocks, self._foot_cell(self._input_position)[1]))
@@ -14049,7 +14081,10 @@ class Movement:
                                         if blocks._overhangs_water(feet):
                                             shore_entry = self._navigation_shore_pose(blocks, current[1])
                                     elif isinstance(entry, _OrdinaryEdge):
-                                        result = await cross_ordinary(entry, route[0])
+                                        result = await cross_ordinary(
+                                            entry, route[0], contact_ascent=(
+                                                route[0][1] - current[1] == 1
+                                                and self._idle_contact_at(blocks, current[1]) is not None))
                                         if isinstance(result, NavigationResult):
                                             return result
                                         if result is not None:
@@ -14362,6 +14397,23 @@ class Movement:
                             transition = climb_ladder if route[0][1] > anchor[1] else descend_ladder
                         elif traversal:
                             transition = cross_tread
+                        elif idle_contact is not None and route[0][1] - anchor[1] == 1:
+                            landing = route[0]
+                            edge = self._idle_contact_ascent_edge(graph, anchor, landing)
+                            if not isinstance(edge, _OrdinaryEdge):
+                                return abandon("unknown", "landing_unconfirmed")
+                            if await finish_walk_segment():
+                                continue
+                            result = await cross_ordinary(edge, landing, contact_ascent=True)
+                            if isinstance(result, NavigationResult):
+                                return result
+                            if result is not None:
+                                invalidate(result)
+                            else:
+                                if emit_event is not None:
+                                    emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
+                                active_plan = route = None
+                            continue
                         elif ((_is_gap_jump(anchor, route[0]) or anchor[1] - route[0][1] == 1)
                                 and not graph.uses_tread(anchor, route[0])
                                 and graph.edge(anchor, route[0], allow_ordinary=False) is not True):
