@@ -45,8 +45,8 @@ class Support2259(TestCase):
         self.assertEqual((edit.kind,edit.stance,edit.position,edit.block_name),
                          ("place",START,FLOOR,"minecraft:cobblestone"))
 
-    def test_tower_stays_outside_2259_scope(self):
-        _,b=self.fixture()
+    def test_tower_requires_verified_2259_scope(self):
+        _,b=self.fixture("unverified")
         graph=_StandingGraph(b,START,NavigationRules(max_digs=0,max_placements=1),
                              allow_vertical=True,allow_gap=True)
         with patch("endpilot.navigation._tower_column") as prove:

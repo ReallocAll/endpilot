@@ -2300,9 +2300,8 @@ class _StandingGraph:
         x, y, z = source
         above = x, y + 1, z
         blocks = graph.blocks
-        # Stationary ordinary placement and jumping onto a freshly placed tower
-        # block have different motion/receipt contracts. Keep the latter scoped.
-        if (graph.blocks._protocol != 2225 or not graph.allow_gap or not graph.allow_vertical or graph.ascent_jump_boost != 0
+        if ((blocks._protocol != 2225 and not (blocks._protocol == 2259 and blocks._can_read_block_state()))
+                or not graph.allow_gap or not graph.allow_vertical or graph.ascent_jump_boost != 0
                 or not graph.in_bounds(above) or len(edits.placed) >= place_count or source in edits.dug
                 or _tower_column(blocks, source) is not True
                 or any(_placement_blocked((x, height, z), placement_boxes) for height in range(y, y + 4))):
