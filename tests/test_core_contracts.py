@@ -728,6 +728,72 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(goal.max_distance, expected)
                 self.assertEqual(call.kwargs["preferred_goal"].goals[1], goal)
 
+    async def test_mined_drop_approach_uses_shared_obstacle_route(self):
+        from endpilot.collection import _observe_mined_block
+        from unittest.mock import AsyncMock
+
+        # Synthetic full two-layer dry terrain, not a claim about the real
+        # excavated pocket. The drop is on a supported cell behind a stone
+        # pillar with a side path, or immediately visible in the control.
+        for case in ("clear", "side", "budget", "cutoff"):
+            with self.subTest(case=case):
+                blocked = case in ("side", "budget")
+                budget = 1 if case in ("budget", "cutoff") else 120
+                from time import monotonic
+                cutoff = {"drop_follow_start_deadline": monotonic() + 3} if case == "cutoff" else {}
+                with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+                    bot, wire = await self.stationary_collect_world(protocol=2259)
+                b = self.b
+                cells = [
+                    self.block((x, y, z), 2150698529 if y == 99 else HASHED_AIR_RUNTIME_ID)
+                    for x in range(-5, 3) for y in range(99, 104) for z in range(0, 7)
+                ]
+                aux = [
+                    self.block((x, y, z), HASHED_AIR_RUNTIME_ID, layer=1)
+                    for x in range(-5, 3) for y in range(99, 104) for z in range(0, 7)
+                ]
+                wall = [self.block((-1, y, 3), 2150698529) for y in (100, 101)] if blocked else []
+                await self.applied(bot, wire, *cells, *aux, *wall, self.block((0, 100, 3), 825916963))
+                abilities = sum(1 << int(flag) for flag in
+                    (b.AbilitiesIndex.FLYING, b.AbilitiesIndex.NO_CLIP, b.AbilitiesIndex.WALK_SPEED))
+                await self.applied(bot, wire, b.UpdateAbilitiesPacket(data=b.SerializedAbilitiesData(
+                    target_player=PLAYER, layers=[b.SerializedAbilitiesData.SerializedLayer(
+                        abilities_set=abilities, ability_values=0, walk_speed=.1)])))
+                target = (0, 100, 3)
+                drop = self.drop(position=(.5, 100.125, 3.5))
+                approach = AsyncMock(wraps=bot._movement._approach_drop)
+                route = AsyncMock(wraps=bot._movement._navigate_drop)
+                with patch.object(bot._movement, "_approach_drop", approach), patch.object(bot._movement, "_navigate_drop", route):
+                    pending = self.task(_observe_mined_block(
+                        bot._blocks, bot._entities, target, face=4, timeout=1 if case in ("budget", "cutoff") else 5, follow_ticks=budget,
+                        search_radius=6, **cutoff))
+                    await self.start_break(wire, target)
+                    await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID), drop)
+
+                    directed = []
+                    async def peer(packet):
+                        if isinstance(packet, b.PlayerAuthInputPacket) and (packet.move.x or packet.move.y):
+                            directed.append((packet.pos.x, packet.pos.z))
+                            if case in ("clear", "side") and (packet.pos.x - .5)**2 + (packet.pos.z - 3.5)**2 < .65**2:
+                                wire.emit(b.TakeItemActorPacket(item_id=191, actor_id=PLAYER),
+                                          self.slot(DIRT, 1))
+                    wire.on_send = peer
+                    result = await asyncio.wait_for(pending, 6)
+                    self.assertEqual(approach.await_count, 0 if case == "cutoff" else 1)
+                    self.assertEqual(route.await_count, int(blocked))
+                    if case in ("budget", "cutoff"):
+                        self.assertFalse(result.pickup_confirmed, (result, directed))
+                        self.assertTrue(result.timed_out)
+                        self.assertEqual(bot.inventory_count(DIRT), 0)
+                        self.assertLessEqual(len(directed), budget)
+                        continue
+                    self.assertTrue(result.pickup_confirmed, (result, directed))
+                    self.assertEqual((result.status, result.inventory_delta), ("collected", 1))
+                    self.assertTrue(directed)
+                    self.assertLessEqual(len(directed), 120)
+                    if blocked:
+                        self.assertTrue(any(abs(z - 3.5) > .5 for x,z in directed), directed)
+
     async def test_stationary_collection_uses_touch_mining_reach_not_pickup_range(self):
         for protocol in (2225, 2259):
             with self.subTest(protocol=protocol):

@@ -1854,14 +1854,28 @@ async def _observe_mined_block(
                     if on_pickup_movement is not None:
                         # Following can be interrupted before it reports how many frames moved.
                         on_pickup_movement(True)
-                    moving_frames = await blocks.movement.follow_entity(
-                        entities, current.runtime_id, ticks=remaining_follow_ticks,
-                        stop_distance=0 if observation.storage_attempt is None else _PLAYER_HALF_WIDTH,
-                        _resolve=lambda _: resolve(drop),
-                        _clearance=None if observation.storage_attempt is None else blocks._flight_clearance,
-                        **({"_direction_start": follow_start} if follow_start is not None else {}),
-                        **({"_direction_continue": follow_continue} if follow_continue is not None else {}),
-                    )
+                    if (observation.storage_attempt is None and follow_start is None
+                            and follow_continue is None):
+                        # Standalone item pickup already detours around proved
+                        # obstacles using the fresh, bound item and ordinary
+                        # no-edit navigation. Use the same approach for mined drops.
+                        await blocks.movement._approach_drop(
+                            blocks, entities, current,
+                            lambda selected: resolve(drop) if selected == current.runtime_id else None,
+                            ticks=remaining_follow_ticks, deadline=deadline.when(), search_radius=search_radius,
+                        )
+                        moving_frames = blocks.movement._tick - start_tick
+                    else:
+                        # Storage and phase-specific harvest cutoffs keep their
+                        # existing, separately guarded near/follow contract.
+                        moving_frames = await blocks.movement.follow_entity(
+                            entities, current.runtime_id, ticks=remaining_follow_ticks,
+                            stop_distance=0 if observation.storage_attempt is None else _PLAYER_HALF_WIDTH,
+                            _resolve=lambda _: resolve(drop),
+                            _clearance=None if observation.storage_attempt is None else blocks._flight_clearance,
+                            **({"_direction_start": follow_start} if follow_start is not None else {}),
+                            **({"_direction_continue": follow_continue} if follow_continue is not None else {}),
+                        )
                     remaining_follow_ticks = max(0, remaining_follow_ticks - (blocks.movement._tick - start_tick))
                     pickup_moved |= bool(moving_frames)
                     if on_pickup_movement is not None:
