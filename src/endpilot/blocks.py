@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from functools import cache, partial
 from heapq import nsmallest
 from itertools import product
-from math import atan2, ceil, degrees, dist, floor, hypot, isclose, isqrt, prod
+from math import atan2, ceil, degrees, dist, floor, hypot, isclose, isfinite, isqrt, prod
 from types import MappingProxyType
 from typing import Literal
 from weakref import WeakSet
@@ -68,6 +68,8 @@ _SOURCE_WATER_MINING_TARGETS = frozenset({
 FACE_OFFSETS = {0: (0, -1, 0), 1: (0, 1, 0), 2: (0, 0, -1),
                 3: (0, 0, 1), 4: (-1, 0, 0), 5: (1, 0, 0)}
 _ORDINARY_MINING_REACH = 4.5
+# Candidate geometry estimate from stock 2225/2259 Survival block-use observations.
+_ORDINARY_USE_ON_TARGET_ESTIMATE = 7.2
 
 
 # Client touch selection; server use-on range validation is separate.
@@ -1907,6 +1909,47 @@ class Blocks:
         if getattr(self, "_player_game_type", None) == "SURVIVAL":
             return self._pick_range
         return _ORDINARY_MINING_REACH
+
+    def _ordinary_survival_touch_use_on(self) -> bool:
+        return (getattr(self, "_player_game_type", None) == "SURVIVAL"
+                and getattr(self, "_protocol", None) in (2225, 2259))
+
+    @property
+    def ordinary_use_on_selection_range(self) -> float:
+        """Touch selection range for a verified ordinary block-use candidate."""
+        if self._ordinary_survival_touch_use_on():
+            return _touch_pick_range(GameType.SURVIVAL)
+        return 4.0
+
+    def ordinary_use_on_candidate(
+        self, eye: tuple[float, float, float], clicked_position: tuple[int, int, int],
+        hit_point: tuple[float, float, float], *, max_distance: float,
+    ) -> bool:
+        """Screen a visible hit for ordinary block-use planning.
+
+        Callers must independently prove that the hit belongs to the requested
+        clicked block and face. Both eye and hit point are world coordinates;
+        the clicked position is the integer transaction target, not its center
+        or a placement destination. This does not raycast, submit a transaction
+        or guarantee any server effect.
+
+        For known Survival on 2225/2259, additionally screen eye-to-integer
+        target distance using the observed ~7.2-block use-on boundary. This
+        is a candidate estimate, not an official server rejection rule.
+        Explicit smaller selection budgets remain valid; other modes and
+        protocols use the caller's existing budget without the extra estimate.
+        """
+        if (len(clicked_position) != 3
+                or any(not isinstance(value, int) or isinstance(value, bool) for value in clicked_position)):
+            raise ValueError("expected an integer clicked block position")
+        if (len(eye) != 3 or len(hit_point) != 3
+                or not all(map(isfinite, (*eye, *hit_point, max_distance))) or max_distance < 0):
+            raise ValueError("expected finite eye, hit point and nonnegative selection distance")
+        if self._ordinary_survival_touch_use_on():
+            max_distance = min(max_distance, self.ordinary_use_on_selection_range)
+            if dist(eye, clicked_position) > _ORDINARY_USE_ON_TARGET_ESTIMATE:
+                return False
+        return dist(eye, hit_point) <= max_distance
 
     @property
     def ordinary_placement_selection_range(self) -> float:

@@ -4298,6 +4298,31 @@ class Bot:
         return result
 
     @property
+    def ordinary_use_on_selection_range(self) -> float:
+        """Verified Survival block-use selection range, otherwise a conservative 4.0."""
+        if self._blocks is None:
+            raise RuntimeError("player has not joined")
+        return self._blocks.ordinary_use_on_selection_range
+
+    def ordinary_use_on_candidate(
+        self, eye: tuple[float, float, float], clicked_position: tuple[int, int, int],
+        hit_point: tuple[float, float, float], *, max_distance: float,
+    ) -> bool:
+        """Check ordinary use-on candidate geometry without raycasting or sending.
+
+        Supply an independently verified visible hit point, the real/predicted
+        eye, and the integer block clicked by the transaction (support for
+        placement). Known Survival 2225/2259 uses both the Touch selection
+        limit and an observed ~7.2-block eye-to-integer-target estimate.
+        Other modes/protocols retain the supplied selection budget. This
+        candidate check does not guarantee an open window or server effect.
+        """
+        if self._blocks is None:
+            raise RuntimeError("player has not joined")
+        return self._blocks.ordinary_use_on_candidate(
+            eye, clicked_position, hit_point, max_distance=max_distance)
+
+    @property
     def ordinary_placement_selection_range(self) -> float:
         """Default selection range for an ordinary placement plan in this session.
 
