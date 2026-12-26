@@ -1260,6 +1260,33 @@ class Bot:
         return self._environment.rules()
 
     @property
+    def invisible_armor_enabled(self) -> bool | None:
+        """Last advertised invisibleArmor game rule, not the player's armor state."""
+        if (not _supports_feature(self.protocol.number, "armor_visibility_request")
+                or self._environment is None or self.session_end is not None):
+            return None
+        return next((rule.value for rule in self.world_rules
+                     if rule.name.lower() == "invisiblearmor" and type(rule.value) is bool), None)
+
+    @property
+    def armor_hidden(self) -> bool | None:
+        """Last server-observed armor-hidden flag, not rendered appearance."""
+        if self._player_state is None or self.session_end is not None:
+            return None
+        return self._player_state.armor_hidden
+
+    async def set_armor_hidden(self, hidden: bool) -> None:
+        """Send a visibility preference, not confirmation of server acceptance or appearance."""
+        if type(hidden) is not bool:
+            raise TypeError("hidden must be bool")
+        if not _supports_feature(self.protocol.number, "armor_visibility_request"):
+            raise NotImplementedError("armor visibility requests are supported on protocol 2259")
+        packets = self.packets
+        if not packets.protocol.supports_feature("armor_visibility_request"):
+            raise NotImplementedError("armor visibility requests are supported on protocol 2259")
+        await packets.send(packets.protocol.binding.PlayerToggleArmorVisibilityRequestPacket(hide_armor=hidden))
+
+    @property
     def world_difficulty(self) -> int | None:
         """Return this session's latest advertised difficulty, if known."""
         environment = self._environment

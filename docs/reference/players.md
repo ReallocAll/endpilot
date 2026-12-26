@@ -1060,3 +1060,18 @@ filtered subscriptions and raise `RuntimeError` in pending waits.
 Subscriptions without a runtime filter continue across dimension changes.
 A deadline raises `TimeoutError`. Disconnection removes all subscriptions
 and raises `ConnectionError` in pending waits.
+
+
+## Invisible armor (protocol 2259)
+
+`await bot.set_armor_hidden(True)` sends a request to hide equipped armor;
+`False` requests showing it. The call returns after submission, not after
+acceptance. The server applies its own game rule and transition restrictions.
+`bot.invisible_armor_enabled` reports the advertised game rule (or `None`
+when unknown), not the player's visibility flag. Earlier protocols reject
+this request without sending a packet. No equipment edits, automatic retries,
+rejoin replay, or rendered-appearance inference are performed. `bot.armor_hidden` and remote `EntityState.armor_hidden` report the last
+authoritative hidden-armor flag, or `None` if unobserved. On stock 2259,
+metadata ID 139 carries the third word; bit 4 is Actor Flag 132.
+Other metadata does not change this observation. The official client's
+momentary damage reveal and rendering are separate and not observed by the SDK.

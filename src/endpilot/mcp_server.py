@@ -601,6 +601,14 @@ class MCPPlayer:
         except Exception as error:
             _LOGGER.error("Player session cleanup failed (%s)", type(error).__name__)
 
+    async def set_armor_hidden(self, hidden: bool) -> dict:
+        """Submit an armor visibility preference on protocol 2259; acceptance is not confirmed."""
+        with self._connection_action() as bot:
+            await bot.set_armor_hidden(hidden)
+            return {"submitted": True, "requested_hidden": hidden,
+                    "invisible_armor_enabled": bot.invisible_armor_enabled,
+                    "observed_armor_hidden": bot.armor_hidden}
+
     async def watch_block(self, x: int, y: int, z: int, layer: int = 0, timeout: float = 15) -> dict:
         """Arm a server UpdateBlock watcher before causing a world change."""
         bot = self.connected_bot()
@@ -985,6 +993,7 @@ def create_server(
     server.tool()(player.wait_for_chat)
     register_join(player.reconnect)
     register_join(player.switch_account)
+    server.tool()(player.set_armor_hidden)
     server.tool()(player.watch_block)
     server.tool()(player.read_block)
     server.tool()(player.place_against)

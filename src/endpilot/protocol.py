@@ -13,6 +13,7 @@ DEFAULT_PROTOCOL = 2225
 _FEATURE_PROTOCOLS = {
     "preview_anvil": (2225,),
     "virtual_containers": (2259,),
+    "armor_visibility_request": (2259,),
     "xbox_login": (2225, 2259),
     "ordinary_survival_actions": (2225, 2259),
 }
@@ -138,8 +139,8 @@ class Protocol:
     def supports_feature(self, name: str) -> bool:
         """Report SDK support for a feature on this protocol.
 
-        Supported names are `preview_anvil`, `xbox_login` and
-        `ordinary_survival_actions` (ordinary wire-level action support). An unknown
+        Supported names are `preview_anvil`, `xbox_login`, `virtual_containers`,
+        `armor_visibility_request` and `ordinary_survival_actions` (ordinary wire-level action support). An unknown
         name raises KeyError. The query needs only the selected protocol number.
         """
         return _supports_feature(self.number, name)
