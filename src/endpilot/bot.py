@@ -4322,6 +4322,22 @@ class Bot:
         return self._blocks.ordinary_use_on_candidate(
             eye, clicked_position, hit_point, max_distance=max_distance)
 
+    def ordinary_use_on_hit(
+        self, clicked_position: tuple[int, int, int], point: tuple[float, float, float],
+        *, max_distance: float,
+    ) -> BlockRaycastResult:
+        """Sample a block-use candidate from the current input eye without sending.
+
+        The world point guides the ray; the actual first hit determines the
+        tested distance. A different first-hit block remains a blocker hit,
+        so callers must also match the requested integer block and face.
+        Unknown ray evidence remains unknown. A geometry-rejected target is
+        a selection miss, not proof of a clear ray or a server rejection.
+        """
+        if self._blocks is None:
+            raise RuntimeError("player has not joined")
+        return self._blocks.ordinary_use_on_hit(clicked_position, point, max_distance=max_distance)
+
     @property
     def ordinary_placement_selection_range(self) -> float:
         """Default selection range for an ordinary placement plan in this session.

@@ -1939,9 +1939,7 @@ class Blocks:
         Explicit smaller selection budgets remain valid; other modes and
         protocols use the caller's existing budget without the extra estimate.
         """
-        if (len(clicked_position) != 3
-                or any(not isinstance(value, int) or isinstance(value, bool) for value in clicked_position)):
-            raise ValueError("expected an integer clicked block position")
+        clicked_position = _mining_position(clicked_position, label="clicked block position")
         if (len(eye) != 3 or len(hit_point) != 3
                 or not all(map(isfinite, (*eye, *hit_point, max_distance))) or max_distance < 0):
             raise ValueError("expected finite eye, hit point and nonnegative selection distance")
@@ -1950,6 +1948,33 @@ class Blocks:
             if dist(eye, clicked_position) > _ORDINARY_USE_ON_TARGET_ESTIMATE:
                 return False
         return dist(eye, hit_point) <= max_distance
+
+    def ordinary_use_on_hit(
+        self, clicked_position: tuple[int, int, int], point: tuple[float, float, float],
+        *, max_distance: float,
+    ) -> BlockRaycastResult:
+        """Sample an ordinary block-use candidate from the current input eye.
+
+        The requested point sets the ray direction, not the actual hit point.
+        Preserve unknown and first-hit blockers. A hit on the clicked block
+        that fails the candidate geometry is a selection miss, not evidence
+        that the ray is clear. This read does not submit any input.
+        """
+        clicked_position = _mining_position(clicked_position, label="clicked block position")
+        if not isfinite(max_distance) or max_distance < 0:
+            raise ValueError("expected a finite nonnegative selection distance")
+        if self._ordinary_survival_touch_use_on():
+            max_distance = min(max_distance, self.ordinary_use_on_selection_range)
+        eye, _ = self.movement.raycast_pose
+        ray = self._raycast_public_towards(eye, point, max_distance)
+        if ray.status != "hit" or ray.position != clicked_position:
+            return ray
+        if eye is None or ray.click_pos is None:
+            return BlockRaycastResult("unknown", self.dimension_id)
+        hit_point = tuple(cell + offset for cell, offset in zip(clicked_position, ray.click_pos, strict=True))
+        if not self.ordinary_use_on_candidate(eye, clicked_position, hit_point, max_distance=max_distance):
+            return BlockRaycastResult("miss", self.dimension_id)
+        return ray
 
     @property
     def ordinary_placement_selection_range(self) -> float:
