@@ -426,7 +426,8 @@ class NavigationRules:
     Fully observed dry routes and permitted water crossings use the same costs.
     Swimming supports calibrated orthogonal crossings with supported banks,
     including gradual submerged approaches to a dry rise.
-    An observed route without edits takes priority over an edited route.
+    An observed route without edits takes priority over an edited route,
+    unless prefer_adjacent_edit explicitly selects a verified local dig.
     None edit limits impose no caller cap. A zero limit or an empty digging
     allowlist disables the corresponding action. Protected block positions
     cannot be dug. Default support materials are dirt and cobblestone. Use
@@ -463,6 +464,7 @@ class NavigationRules:
     prefer_feasible_ordinary: bool = False
     step_regions: tuple[NavigationRegion, ...] = ()
     preserve_ordinary_route: bool = False
+    prefer_adjacent_edit: bool = False
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
@@ -472,7 +474,7 @@ class NavigationRules:
         if not isinstance(self.costs, NavigationCosts):
             raise TypeError("expected NavigationCosts")
         for name in ("allow_swimming", "allow_sprinting", "allow_parkour", "allow_open_doors",
-                     "prefer_feasible_ordinary", "preserve_ordinary_route"):
+                     "prefer_feasible_ordinary", "preserve_ordinary_route", "prefer_adjacent_edit"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be a bool")
         for name in ("max_digs", "max_placements"):
@@ -2974,6 +2976,48 @@ class _StandingGraph:
                 follow_partial.append(NavigationPlan(*args, "partial", nodes, cost=cost, expanded=expanded,
                                                      passages=passages))
             return result
+
+        # The caller may prefer one locally proved dig over global route cost.
+        # This shares the original edited graph, not a separate executor.
+        if (self.rules.prefer_adjacent_edit and isinstance(goal.goal, FootGoal)
+                and stance is True and entry_edge is None and not tread_start and not traversal_start
+                and can_edit and dig_enabled and self.rules.max_placements == 0
+                and not (water or self.allow_parkour or can_use_passages or prove_across_windows
+                         or self.rules._ordinary_steps_only or self.rules.allow_sprinting)
+                and not (self.rules.allow_open_doors or self.rules.open_passages or self.rules.pressure_passages)
+                and (limit is None or limit >= 2) and (expired is None or not expired())):
+            adjacent = goal.goal.position
+            dy = adjacent[1] - start[1]
+            if (abs(adjacent[0] - start[0]) + abs(adjacent[2] - start[2]) == 1
+                    and dy in (0, 1, -1) and self.in_bounds(adjacent)
+                    and not (dy == 1 and (start, adjacent) in used_ascents)
+                    and self.blocks._flat_stance(start) is True
+                    and self.blocks._dry_full_support((start[0], start[1] - 1, start[2])) is True
+                    and walk_edge(self, start, adjacent, first=True) is False):
+                expanded += 1
+                edited = self._edit_step(self, start, adjacent, _NO_EDITS, support, start_eye, can_dig,
+                                         place_count, ascent_start, placement_boxes,
+                                         clear_runout=dy == -1 and not self.allow_short_descent)
+                if edited is not None and edited[2]:
+                    updated, actions, _ = edited
+                    graph = self._with_edits(updated, support)
+                    # Restrict this first local shortcut to ordinary full
+                    # blocks and single-block dig actions (no passage edits).
+                    if (actions and len(updated.dug) == len(actions)
+                            and all(action.kind == "dig" for action in actions)
+                            and graph.blocks._flat_stance(adjacent) is True
+                            and graph.blocks._dry_full_support((adjacent[0], adjacent[1] - 1, adjacent[2])) is True):
+                        matches, faces = graph.check_goal(goal, adjacent)
+                        if matches is True:
+                            if expired is not None and expired():
+                                return NavigationPlan(*args, "budget", expanded=expanded)
+                            if should_pause is not None and should_pause():
+                                yield expanded
+                            if expired is not None and expired():
+                                return NavigationPlan(*args, "budget", expanded=expanded)
+                            cost = {0: walk, 1: up, -1: down}[dy] + len(actions) * edit_costs["dig"]
+                            return NavigationPlan(*args, "found", (start, adjacent), faces, cost,
+                                                  expanded + 1, actions)
 
         # Explicit feasible-first opt-in. A cheap column is only a proposal:
         # the existing complete edge and final goal checks must still accept it.

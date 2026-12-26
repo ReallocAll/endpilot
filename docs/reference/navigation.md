@@ -361,6 +361,7 @@ game mode and server permissions.
 | `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
 | `prefer_feasible_ordinary` | `False` | Opt in to a verified ordinary route proposal for eligible dry no-edit `NearXZGoal` searches; otherwise use the complete planner. |
+| `prefer_adjacent_edit` | `False` | Prefer a fully proved adjacent exact `FootGoal` dig before global search, for dry ordinary axis steps without placements or special traversal. This selects a feasible edit, not a globally least-cost route. If unproved, use the regular planner. |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
 | `max_digs`, `max_placements` | `None` | Independent edit limits for the call. `None` means no caller-specified count limit. `0` prohibits that edit. |
