@@ -439,6 +439,9 @@ class NavigationRules:
     gap or connect two level jumps across observed, supported platforms.
     Nonempty step_regions opt into static centerline costs for ordinary,
     adjacent dry steps without terrain edits, passage actions or following.
+    preserve_ordinary_route selects the same step-only execution without
+    requiring regions. It preserves the graph route's ordinary steps, not
+    an exact physical centerline or a guarantee about future observations.
     """
 
     search_radius: int = 8
@@ -459,6 +462,7 @@ class NavigationRules:
     protected_digs: tuple[_PermissionBlock, ...] = ()
     prefer_feasible_ordinary: bool = False
     step_regions: tuple[NavigationRegion, ...] = ()
+    preserve_ordinary_route: bool = False
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
@@ -467,7 +471,8 @@ class NavigationRules:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if not isinstance(self.costs, NavigationCosts):
             raise TypeError("expected NavigationCosts")
-        for name in ("allow_swimming", "allow_sprinting", "allow_parkour", "allow_open_doors", "prefer_feasible_ordinary"):
+        for name in ("allow_swimming", "allow_sprinting", "allow_parkour", "allow_open_doors",
+                     "prefer_feasible_ordinary", "preserve_ordinary_route"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be a bool")
         for name in ("max_digs", "max_placements"):
@@ -478,10 +483,11 @@ class NavigationRules:
         if any(not isinstance(region, NavigationRegion) for region in regions):
             raise TypeError("expected NavigationRegion entries")
         object.__setattr__(self, "step_regions", regions)
-        if regions and (self.max_digs != 0 or self.max_placements != 0
-                        or self.allow_swimming or self.allow_sprinting or self.allow_parkour
-                        or self.allow_open_doors or self.open_passages or self.pressure_passages):
-            raise ValueError("step_regions require ordinary dry navigation without edits or passage actions")
+        if self._ordinary_steps_only and (self.max_digs != 0 or self.max_placements != 0
+                                          or self.allow_swimming or self.allow_sprinting or self.allow_parkour
+                                          or self.allow_open_doors or self.open_passages or self.pressure_passages):
+            option = "preserve_ordinary_route" if self.preserve_ordinary_route else "step_regions"
+            raise ValueError(f"{option} require ordinary dry navigation without edits or passage actions")
         if isinstance(self.dig_blocks, str):
             raise TypeError("dig_blocks must be a sequence of block names")
         if self.dig_blocks is not None:
@@ -505,6 +511,10 @@ class NavigationRules:
     def all_actions(cls, **overrides) -> "NavigationRules":
         """Enable every navigation action, including opening ordinary doors."""
         return cls(**({"allow_open_doors": True, "support_block": None} | overrides))
+
+    @property
+    def _ordinary_steps_only(self) -> bool:
+        return self.preserve_ordinary_route or bool(self.step_regions)
 
     @property
     def support_blocks(self) -> tuple[str, ...] | None:
@@ -1526,23 +1536,23 @@ class _StandingGraph:
         self.rules = rules
         self.allow_vertical = allow_vertical
         self.allow_gap = allow_gap
-        self.allow_parkour = allow_parkour and not rules.step_regions
+        self.allow_parkour = allow_parkour and not rules._ordinary_steps_only
         self._parkour_chains = parkour_chains if self.allow_parkour else None
         self._parkour_sources = {}
         self._parkour_terrain = None
-        self.allow_stone_ledge_drop = allow_stone_ledge_drop and not rules.step_regions
-        self.allow_ladder = allow_ladder and not rules.step_regions
+        self.allow_stone_ledge_drop = allow_stone_ledge_drop and not rules._ordinary_steps_only
+        self.allow_ladder = allow_ladder and not rules._ordinary_steps_only
         dimension = blocks.dimension_bounds if self.allow_ladder else None
         self._ladder_min_y = self._min_y if dimension is None else max(self._min_y, dimension.min_y)
         self._ladder_max_y = self._max_y if dimension is None else min(self._max_y, dimension.max_y_exclusive - 1)
         self.allow_short_descent = allow_short_descent
-        self.allow_door = allow_door and not rules.step_regions
+        self.allow_door = allow_door and not rules._ordinary_steps_only
         self.shared_passages = ()
         self.excluded_pressure_plates = frozenset(plate for plate, door in rules.pressure_passages
                                                    if door in rules.excluded_passages)
-        self.allow_water = allow_water and not rules.step_regions
+        self.allow_water = allow_water and not rules._ordinary_steps_only
         self._water_entry_filter = None
-        self.allow_lower_slab_lane = allow_lower_slab_lane and not rules.step_regions
+        self.allow_lower_slab_lane = allow_lower_slab_lane and not rules._ordinary_steps_only
         self.grass_path_walking = grass_path_walking
         self.carpet_walking = carpet_walking
         self.ascent_jump_boost = ascent_jump_boost
@@ -1761,7 +1771,7 @@ class _StandingGraph:
         visibility_standing: Callable[[], bool] | None = None,
         edge_pose: bool = False,
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
-        if self.rules.step_regions and self._region_step_cost(cell, cell) is None:
+        if self.rules._ordinary_steps_only and self._region_step_cost(cell, cell) is None:
             return False, ()
         # Traversal over partial-height surfaces does not establish a block interaction stance.
         edited_blocks = self.blocks if isinstance(self.blocks, _EditedBlocks) else None
@@ -1959,7 +1969,7 @@ class _StandingGraph:
              ordinary_start=None, allow_parkour: bool = True) -> bool | None:
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
-        if self.rules.step_regions and self._region_step_cost(source, destination) is None:
+        if self.rules._ordinary_steps_only and self._region_step_cost(source, destination) is None:
             return False
         for plate, door in self.rules.pressure_passages:
             if destination == plate and source != plate:
@@ -2625,7 +2635,7 @@ class _StandingGraph:
         args = goal.goal, self.rules, self.blocks.dimension_id, start
         if not self.in_bounds(start):
             return NavigationPlan(*args, "unreachable")
-        if self.rules.step_regions and self._region_step_cost(start, start) is None:
+        if self.rules._ordinary_steps_only and self._region_step_cost(start, start) is None:
             return NavigationPlan(*args, "unreachable")
         tread_start = self.tread_kind(start) is not None
         actual_feet = None if start_eye is None else (start_eye[0], start_eye[1] - 1.62, start_eye[2])
@@ -2672,7 +2682,7 @@ class _StandingGraph:
                          else None)
 
         def walk_edge(graph, source, destination, *, first, bounded=True):
-            if self.rules.step_regions and graph._region_step_cost(source, destination) is None:
+            if self.rules._ordinary_steps_only and graph._region_step_cost(source, destination) is None:
                 return False
             tread_origin = None
             if first and bounded and not graph.in_bounds(destination):
@@ -2726,7 +2736,7 @@ class _StandingGraph:
             if handoffs is not None:
                 handoffs.reverse()
             nodes = tuple(reversed(path))
-            if (not self.rules.step_regions and entry_edge is None and not actions and not handoffs
+            if (not self.rules._ordinary_steps_only and entry_edge is None and not actions and not handoffs
                     and dry_flat_stance is not None and len(nodes) >= 5):
                 nodes = yield from self._straighten_flat_dogleg_steps(nodes, dry_flat_stance, expired,
                                                                      should_pause, expanded)
@@ -2963,7 +2973,7 @@ class _StandingGraph:
 
         # Explicit feasible-first opt-in. A cheap column is only a proposal:
         # the existing complete edge and final goal checks must still accept it.
-        if (not self.rules.step_regions and self.rules.prefer_feasible_ordinary and near_bound is not None
+        if (not self.rules._ordinary_steps_only and self.rules.prefer_feasible_ordinary and near_bound is not None
                 and stance is True and not (can_edit or water or can_use_passages
                      or prove_across_windows or preferred_exits or follow_point)
                 and self.blocks._flat_stance(start, allow_vegetation=True) is True):
@@ -3276,7 +3286,7 @@ class _StandingGraph:
                                 and not is_stair_ascent(cell, neighbor) and not is_stair_ascent(neighbor, cell)):
                             # Compare the ordinary lip / rise and settling time with a proved level chain.
                             cost *= _PARKOUR_VERTICAL_COST[dy]
-                        if self.rules.step_regions:
+                        if self.rules._ordinary_steps_only:
                             extra = graph._region_step_cost(cell, neighbor)
                             if extra is None:
                                 continue

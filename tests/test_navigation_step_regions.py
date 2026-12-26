@@ -50,6 +50,28 @@ class RegionGraph(TestCase):
         self.assertEqual(bound._resolve_dimensions(0).step_regions, (bound.step_regions[0],))
         self.assertEqual(bound._resolve_dimensions(2).step_regions, ())
 
+    def test_preserve_ordinary_route_uses_same_scope_without_region_cost(self):
+        rules = replace(RULES, preserve_ordinary_route=True)
+        self.assertTrue(rules._ordinary_steps_only)
+        self.assertEqual(rules.step_regions, ())
+        self.assertEqual(rules._resolve_dimensions(0), rules)
+        self.assertEqual((self.plan(rules).status, self.plan(rules).cost), ("found", 4))
+        graph = flat.FlatGraph(START, rules)
+        self.assertIsNone(graph._region_step_cost(START, (2, 0, 0)))
+        self.assertIsNone(graph._region_step_cost(START, (0, 1, 0)))
+        self.assertEqual(graph._region_step_cost(START, (1, 0, 0)), 0)
+        for kwargs in ({"max_digs": 1}, {"max_placements": None}, {"allow_sprinting": True},
+                       {"allow_swimming": True}, {"allow_parkour": True}, {"allow_open_doors": True},
+                       {"open_passages": ((0, 0, 0),)}, {"pressure_passages": (((0, 0, 0), (1, 0, 0)),)}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "preserve_ordinary_route"):
+                replace(rules, **kwargs)
+        with self.assertRaises(TypeError):
+            replace(RULES, preserve_ordinary_route=1)
+        region = NavigationRegion(BETWEEN, .1, forbidden=True)
+        with_region = replace(RULES, step_regions=(region,))
+        self.assertEqual(self.plan(with_region).nodes,
+                         self.plan(replace(with_region, preserve_ordinary_route=True)).nodes)
+
     def test_hard_intermediate_segment_and_soft_cost_choose_ordinary_detour(self):
         original = self.plan(RULES)
         self.assertEqual((original.status, original.cost), ("found", 4))
@@ -262,12 +284,12 @@ class ActualRegionModel(IsolatedAsyncioTestCase):
 
 
 class RegionNativeModel(IsolatedAsyncioTestCase):
-    def fixture(self):
+    def fixture(self, *, extended=False):
         owner, blocks = flat.natural_model()
         air = _hashes_for_name("minecraft:air",protocol=2259)[0]
         stone = _hashes_for_name("minecraft:stone",protocol=2259)[0]
-        for x in range(-8,12):
-            for z in range(-8,9):
+        for x in (range(-15,17) if extended else range(-8,12)):
+            for z in (range(-15,17) if extended else range(-8,9)):
                 for y in range(64,71):
                     blocks._updates[x,y,z,0]=stone if y<=65 else air
                     blocks._updates[x,y,z,1]=air
@@ -296,6 +318,72 @@ class RegionNativeModel(IsolatedAsyncioTestCase):
             send.assert_not_called()
         self.assertEqual((result.status,result.frames),("unreachable",0))
 
+    async def test_preserve_route_does_not_take_unannounced_direct_shortcut(self):
+        # Complete ordinary synthetic terrain. The hypothetical exposure point
+        # is only a geometric comparison, not a live entity or safety proof.
+        actor = (6.8, 66., 6.2)
+        hazard = NavigationRegion(actor, 6., forbidden=True)
+        goal = FootGoal((12, 66, 12))
+        for preserve in (False, True):
+            with self.subTest(preserve=preserve):
+                owner, blocks = self.fixture(extended=True)
+                rules = replace(RULES, search_radius=16, vertical_radius=1,
+                                max_expansions=2048, preserve_ordinary_route=preserve)
+                packets, plans = [], []
+                async def send(packet, before_send=None):
+                    if before_send:before_send()
+                    packets.append(packet)
+                with patch.object(owner, "_send_typed_input", side_effect=send):
+                    result = await owner.navigate(blocks, goal, rules, ticks=360, timeout=30.,
+                                                  on_plan=plans.append)
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                self.assertEqual(len(plans), 1)
+                self.assertEqual(plans[0].rules.step_regions, ())
+                self.assertEqual(plans[0].rules.preserve_ordinary_route, preserve)
+                self.assertEqual(plans[0].nodes, tuple((0,66,z) for z in range(13))
+                                 + tuple((x,66,12) for x in range(1,13)))
+                centers = [(x+.5,y,z+.5) for x,y,z in plans[0].nodes]
+                self.assertFalse(any(hazard._intersects(a,b) for a,b in pairwise(centers)))
+                body = [centers[0]] + [(p.pos.x,p.pos.y-1.62,p.pos.z) for p in packets]
+                crosses = any(hazard._intersects(a,b) for a,b in pairwise(body))
+                self.assertEqual(crosses, not preserve)
+                # This fixture distinguishes the default shortcut from an
+                # ordinary L route without asserting a universal motion bound.
+                if preserve:
+                    self.assertTrue(all(min(abs(x-.5), abs(z-12.5)) < .1 for x,_,z in body))
+                else:
+                    self.assertLess(min(math.dist(actor,p) for p in body), 1.)
+
+    async def test_preserve_route_stop_uses_existing_release(self):
+        owner, blocks = self.fixture(extended=True)
+        rules = replace(RULES, search_radius=16, vertical_radius=1,
+                        max_expansions=2048, preserve_ordinary_route=True)
+        sent = asyncio.Event()
+        packets, plans = [], []
+        async def send(packet, before_send=None):
+            if before_send:before_send()
+            packets.append(packet)
+            if len(packets) == 5:
+                sent.set()
+        with patch.object(owner, "_send_typed_input", side_effect=send):
+            task = asyncio.create_task(owner.navigate(blocks,FootGoal((12,66,12)),rules,
+                                                       ticks=360,timeout=30.,on_plan=plans.append))
+            try:
+                await asyncio.wait_for(sent.wait(),5.)
+                await asyncio.wait_for(owner.stop_moving(),5.)
+                result=await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task,return_exceptions=True)
+        self.assertEqual(result.status,"stopped")
+        self.assertTrue(plans)
+        self.assertIsNone(owner._active_done)
+        self.assertIsNone(owner._unconfirmed_ground_release_tick)
+        # The normal release contract is neutral input, not proof of rest.
+        self.assertEqual((packets[-1].move.x,packets[-1].move.y),(0.,0.))
+        self.assertIsNone(result.reason)
+
     async def test_region_async_terrain_invalidation_remains_read_only(self):
         owner,blocks=self.fixture()
         rules=replace(RULES,step_regions=(NavigationRegion((2.,66.,.5),.1,extra_cost=3),))
@@ -315,6 +403,8 @@ class RegionNativeModel(IsolatedAsyncioTestCase):
         owner,blocks=self.fixture()
         rules=replace(RULES,step_regions=(NavigationRegion((2.,66.,.5),.1,extra_cost=3),))
         with patch.object(owner,"_send_typed_input") as send:
-            with self.assertRaisesRegex(ValueError,"step_regions do not support follow"):
-                await owner.navigate(blocks,EntityNearGoal(2,1),rules,ticks=10,timeout=2.,follow=True)
+            for active, message in ((rules,"step_regions"),(replace(RULES,preserve_ordinary_route=True),
+                                                               "preserve_ordinary_route")):
+                with self.assertRaisesRegex(ValueError,message):
+                    await owner.navigate(blocks,EntityNearGoal(2,1),active,ticks=10,timeout=2.,follow=True)
             send.assert_not_called()

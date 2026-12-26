@@ -5920,8 +5920,9 @@ class Movement:
             raise TypeError("follow must be a bool")
         if follow and not isinstance(goal, EntityNearGoal):
             raise TypeError("follow=True requires an EntityNearGoal")
-        if follow and rules.step_regions:
-            raise ValueError("step_regions do not support follow=True")
+        if follow and rules._ordinary_steps_only:
+            option = "preserve_ordinary_route" if rules.preserve_ordinary_route else "step_regions"
+            raise ValueError(f"{option} do not support follow=True")
         if not isinstance(ticks, int) or ticks < 0 or not 0 <= timeout < math.inf:
             raise ValueError("ticks must be a nonnegative integer and timeout finite and nonnegative")
         # Bind before notifying observers or waiting for movement ownership.
@@ -6635,7 +6636,7 @@ class Movement:
             return anchor, *runout
 
         def corner_clearance(anchor, route, *, allow_wide):
-            if (rules.step_regions or not ordinary_land or not use_ground_velocity or not calibrated
+            if (rules._ordinary_steps_only or not ordinary_land or not use_ground_velocity or not calibrated
                     or not cruise_has_footing(anchor[1]) or not self._standard_ground_motion(blocks)
                     or len(route) < 2):
                 return None
@@ -8479,7 +8480,7 @@ class Movement:
             return last if last != first else None
 
         def direct_route(nodes):
-            return (not rules.step_regions and len(nodes) > 1 and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+            return (not rules._ordinary_steps_only and len(nodes) > 1 and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
                                            for a, b in pairwise(nodes)) and all(map(dry_cruise_stance, nodes)))
 
         def direct_exit_open(window, next_window, stance, exit_cell):
@@ -14918,7 +14919,7 @@ class Movement:
                                             route.popleft()
                                         continue
 
-                        if (not rules.step_regions and ordinary_land and use_ground_velocity and not direct_walk_failed
+                        if (not rules._ordinary_steps_only and ordinary_land and use_ground_velocity and not direct_walk_failed
                                 and not terrain_prefix and active_plan is not None and not active_plan.edits
                                 and not active_plan.passages and not passage_pause and not proof_handoffs
                                 and follow_wake is None and near_anchor is None and not current_goal.moving_anchors()
