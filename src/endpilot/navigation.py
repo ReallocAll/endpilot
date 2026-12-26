@@ -1344,6 +1344,11 @@ class _EditedBlocks(Blocks):
     def _navigation_revision(self):
         return self._source._navigation_revision
 
+    def _can_read_block_state(self) -> bool:
+        # A hypothetical view has no transport of its own. Keep the original
+        # session's protocol and verified vanilla palette authority.
+        return self._source._can_read_block_state()
+
     def observed_block(self, position, *, layer=0):
         if layer == 0:
             if position in self._opened:
