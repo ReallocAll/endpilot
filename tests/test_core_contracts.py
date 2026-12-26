@@ -60,8 +60,8 @@ class Wire:
 
 
 class CoreContracts(unittest.IsolatedAsyncioTestCase):
-    def bot(self, name="ContractBot"):
-        bot = Bot(name, protocol=2225)
+    def bot(self, name="ContractBot", *, protocol=2225):
+        bot = Bot(name, protocol=protocol)
         self.addAsyncCleanup(bot.close)
         return bot
 
@@ -382,8 +382,8 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         return b.AddItemActorPacket(id=runtime + 5000, runtime_id=runtime, item=item,
                                     pos=b.Vec3(x=position[0], y=position[1], z=position[2]))
 
-    async def play(self):
-        bot = self.bot()
+    async def play(self, *, protocol=2225):
+        bot = self.bot(protocol=protocol)
         wire = self.peer(bot)
         b = self.b = wire.protocol.binding
         # Park routine scheduled input so any gameplay input examined below
@@ -634,8 +634,8 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
             await bot.mine_block(NEXT, face=4, timeout=.2)
         self.assertEqual(len(wire.sent), writes)
 
-    async def stationary_collect_world(self):
-        bot, wire = await self.play()
+    async def stationary_collect_world(self, *, protocol=2225):
+        bot, wire = await self.play(protocol=protocol)
         b = self.b
         await self.applied(
             bot, wire, *(self.block((x, y, 3), HASHED_AIR_RUNTIME_ID, layer=1)
@@ -676,6 +676,82 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(bot.movement_state.on_ground)
         self.assertIsNone(bot.movement_state.predicted_support_contact)
         self.assertEqual(bot.position_observation.source, "Respawn")
+
+    async def test_collection_approach_keeps_adjacent_pickup_preference(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from endpilot.collection import _BlockCollector
+
+        for mode, pick, expected in (("SURVIVAL", 6.7, 6.7),
+                                      ("CREATIVE", 12., 4.5),
+                                      (None, 6.7, 4.5)):
+            with self.subTest(mode=mode):
+                blocks = SimpleNamespace(_player_game_type=mode, _pick_range=pick)
+                route = SimpleNamespace(status="unreachable", frames=0, stand_position=None, matches=())
+                move = SimpleNamespace(_navigate_goal=AsyncMock(return_value=route))
+                collector = _BlockCollector(blocks, move, None, None)
+                await collector._approach(TARGET, ticks=10, search_radius=1, timeout=2)
+                call = move._navigate_goal.call_args
+                goal = call.args[1]
+                self.assertEqual(goal.max_distance, expected)
+                self.assertEqual(call.kwargs["preferred_goal"].goals[1], goal)
+
+    async def test_stationary_collection_uses_touch_mining_reach_not_pickup_range(self):
+        for protocol in (2225, 2259):
+            with self.subTest(protocol=protocol):
+                await self.assert_stationary_collection_reach(protocol)
+
+    async def assert_stationary_collection_reach(self, protocol):
+        # This synthetic peer supplies no stock StartGame block declarations.
+        # Admit the known vanilla test palette explicitly for 2259; real
+        # server registry verification is covered separately.
+        if protocol == 2259:
+            with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+                bot, wire = await self.stationary_collect_world(protocol=protocol)
+        else:
+            bot, wire = await self.stationary_collect_world(protocol=protocol)
+        b = self.b
+        stand = (-3, 100, 3)
+        await self.applied(bot, wire,
+                           *(self.block((x, y, z), HASHED_AIR_RUNTIME_ID)
+                             for x in range(-6, 1) for y in range(100, 104) for z in range(2, 13)))
+        for z in (9, 10):
+            with self.subTest(distance=z - 3.5):
+                target = (-3, 101, z)
+                await self.applied(bot, wire, self.block(target, 825916963))
+                face = bot.mining_face(target).face
+                self.assertEqual(face, 2, bot.mining_face(target))
+                direct = self.task(bot.mine_block(target, face=None, timeout=1))
+                await wire.writing(lambda p: ("START_DESTROY_BLOCK", target) in block_changes(p))
+                await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID))
+                await asyncio.wait_for(direct, 1)
+                await self.applied(bot, wire, self.block(target, 825916963))
+                collection = self.task(bot.collect_target_at_stance(
+                    MiningTarget(target, face), stand_position=stand, expected_item_id=21, timeout=.4))
+                await wire.writing(lambda p: ("START_DESTROY_BLOCK", target) in block_changes(p))
+                # A block update is independent of a pickup. Keep the drop
+                # distant and explicitly withhold Take and inventory gain.
+                drop = self.drop(position=(-2.5, 101.5, z + .5))
+                drop.item = b.SerializedNetworkItemStackDescriptor(id=21, stack_size=1)
+                await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID), drop)
+                result = await asyncio.wait_for(collection, 1)
+                self.assertTrue(result.block_after.is_air)
+                self.assertFalse(result.pickup_confirmed)
+                self.assertIsNone(result.approach)
+                self.assertFalse(result.mining_release_unconfirmed)
+                self.assertEqual(bot.inventory_count(21), 0)
+
+        for target, blocker in (((-3, 101, 9), (-3, 101, 5)), ((-3, 101, 11), None)):
+            await self.applied(bot, wire, self.block(target, 825916963),
+                               *((self.block(blocker, 2150698529),) if blocker else ()))
+            writes = len(wire.sent)
+            result = await bot.collect_target_at_stance(
+                MiningTarget(target, 2), stand_position=stand, expected_item_id=21, timeout=1)
+            self.assertFalse(result.pickup_confirmed)
+            self.assertEqual(result.status, "unreachable")
+            self.assertFalse(any(block_changes(p) for p in wire.sent[writes:]))
+            await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID),
+                               *((self.block(blocker, HASHED_AIR_RUNTIME_ID),) if blocker else ()))
 
     async def test_stationary_collect_returns_only_an_actor_bound_own_pickup(self):
         for collector in (PLAYER, 12):

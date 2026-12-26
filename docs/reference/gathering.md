@@ -230,6 +230,12 @@ clearance using the same ordinary origin proof as navigation. It does not
 change the reported or predicted grounding flags or admit an airborne or
 unsettled position.
 
+In observed Survival mode, collection
+uses the same 6.7-block Touch face-selection budget as direct mining. This is
+a limit for selecting an unobstructed block face, not a guarantee that the
+server accepts a break anywhere in that range. Normal approach collection may
+still prefer an adjacent stance for the subsequent pickup.
+
 The returned `BlockCollection` can record a break even when the item does not
 reach the player. `collected` requires an identified expected drop, the player's
 own pickup receipt, matching main-inventory gain, and confirmed input release.

@@ -34,6 +34,16 @@ _ToolRefill = Callable[[HarvestToolChest, BlockObservation], Awaitable[HarvestTo
 _KELP = "minecraft:kelp"
 
 
+def _collection_mining_reach(blocks: Blocks) -> float:
+    # Survival collection uses the same Touch face-selection limit as direct
+    # mining. This admits candidates, not a guarantee of a server break or
+    # pickup. Other game modes and unrelated interaction policies stay unchanged.
+    if blocks._player_game_type == "SURVIVAL":
+        return blocks._pick_range
+    return _ORDINARY_MINING_REACH
+
+
+
 @dataclass(frozen=True, slots=True)
 class BlockCollection:
     """Evidence received during one collection attempt.
@@ -350,7 +360,7 @@ class _BlockCollector:
                 initial = check_stance()
                 eye, _ = movement.raycast_pose
                 status, match = _target_face_probe(
-                    position, dimension_id=blocks.dimension_id, max_distance=_ORDINARY_MINING_REACH,
+                    position, dimension_id=blocks.dimension_id, max_distance=_collection_mining_reach(blocks),
                     outline_at=blocks._outline_at, prove_known_screen=True, required_face=face,
                 )(eye)
                 if match is None:
@@ -871,7 +881,7 @@ class _BlockCollector:
         if not (0 <= ticks < math.inf and 0 <= search_radius < math.inf):
             raise ValueError("ticks and search radii must be finite and nonnegative")
         deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
-        visible = BlockInteractionGoal(position, max_distance=_ORDINARY_MINING_REACH)
+        visible = BlockInteractionGoal(position, max_distance=_collection_mining_reach(self.blocks))
         adjacent = AllGoal((BlockFaceGoal(position), visible))
         rules = NavigationRules(search_radius=int(search_radius), allow_swimming=False,
                                 allow_sprinting=False, allow_parkour=False, max_digs=0, max_placements=0)
