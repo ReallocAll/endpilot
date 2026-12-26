@@ -19,6 +19,7 @@ from ._skin_source import _SkinSourceError, _load_skin_source
 from .authentication import DEFAULT_LOCALE, _identity_uuid, _validate_locale
 from .blocks import BlockChange, BlockUpdate
 from .bot import Bot
+from .chat import ManagedChatSigner, ManagedChatVerifier
 from .inventory import HeldItemStack
 from .login import LoginRefused, SessionEnd
 from .navigation import BlockInteractionGoal, BlockInteractionMatch, BlockRef, NavigationResult, NavigationRules
@@ -313,10 +314,15 @@ def _stack_snapshot(stack: HeldItemStack) -> _StackSnapshot:
 
 
 class MCPPlayer:
-    def __init__(self, *, chat_languages: Mapping[str, bytes] | None = None):
+    def __init__(
+        self, *, chat_languages: Mapping[str, bytes] | None = None,
+        managed_chat_signer: ManagedChatSigner | None = None, managed_chat_verifier: ManagedChatVerifier | None = None,
+    ):
         self.bot: Bot | None = None
         self._bot_loop: asyncio.AbstractEventLoop | None = None
         self._chat_languages = dict(chat_languages or {})
+        self._managed_chat_signer = managed_chat_signer
+        self._managed_chat_verifier = managed_chat_verifier
         self._pending: dict[tuple[tuple[int, int, int], int], asyncio.Task[BlockUpdate]] = {}
         self._observed: dict[tuple[tuple[int, int, int], int], BlockUpdate] = {}
         self._reading: set[asyncio.Task] = set()
@@ -350,6 +356,19 @@ class MCPPlayer:
         finally:
             pending.remove(settled)
             settled.set_result(None)
+
+    async def send_chat(self, message: str) -> dict:
+        """Submit public player chat. Success does not confirm server delivery."""
+        with self._connection_action() as bot:
+            await bot.send_chat(message)
+        return {"submitted": True}
+
+    async def wait_for_chat(self, author: str | None = None, timeout: float = 15) -> dict:
+        """Wait for the next public player chat, with managed room and trust metadata when present."""
+        if not 0 < timeout <= 60:
+            raise ValueError("timeout must be greater than 0 and at most 60 seconds")
+        bot = self.connected_bot()
+        return asdict(await bot.wait_for_chat(author=author, timeout=timeout))
 
     def add_connection_cleanup(self, cleanup: Callable[[], Awaitable[None]]) -> None:
         """Register cleanup to run before the current Bot is closed or handed off."""
@@ -491,6 +510,10 @@ class MCPPlayer:
                 bot_options = {}
                 if self._chat_languages:
                     bot_options["chat_languages"] = self._chat_languages
+                if self._managed_chat_signer is not None:
+                    bot_options["managed_chat_signer"] = self._managed_chat_signer
+                if self._managed_chat_verifier is not None:
+                    bot_options["managed_chat_verifier"] = self._managed_chat_verifier
                 if target.protocol != DEFAULT_PROTOCOL:
                     bot_options["protocol"] = target.protocol
                 if skin is not None:
@@ -877,8 +900,12 @@ class MCPPlayer:
             return {"disconnected": True}
 
 
-def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
-                  chat_languages: Mapping[str, bytes] | None = None) -> "MCPServer":
+def create_server(
+    *extensions: Callable[["MCPServer", MCPPlayer], None],
+    chat_languages: Mapping[str, bytes] | None = None,
+    managed_chat_signer: ManagedChatSigner | None = None,
+    managed_chat_verifier: ManagedChatVerifier | None = None,
+) -> "MCPServer":
     """Register extra tools against the same player as the built-in tools."""
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
@@ -888,7 +915,10 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
 
     from ._mcp_scripts import MCPScripts
 
-    player = MCPPlayer(chat_languages=chat_languages)
+    player = MCPPlayer(
+        chat_languages=chat_languages, managed_chat_signer=managed_chat_signer,
+        managed_chat_verifier=managed_chat_verifier,
+    )
     scripts = MCPScripts(player)
     player.add_connection_cleanup(scripts.close)
     navigation_tools = []
@@ -951,6 +981,8 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
 
     register_join(connect)
     server.tool()(player.session_status)
+    server.tool()(player.send_chat)
+    server.tool()(player.wait_for_chat)
     register_join(player.reconnect)
     register_join(player.switch_account)
     server.tool()(player.watch_block)

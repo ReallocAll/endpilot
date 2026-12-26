@@ -93,6 +93,17 @@ single-entry skin-pack directory as `skin_path` and install the `skin` extra.
 path. Use `account_skin_set` for a remembered Xbox account.
 [Custom skins](../tutorials/skins.md#load-a-skin-at-login)
 
+## Send and observe public chat
+
+`send_chat(message=...)` submits a public player chat and does not confirm
+delivery. `wait_for_chat(author=..., timeout=...)` observes the next matching
+public chat; the optional timeout is at most 60 seconds. On 2259 the result
+includes room, decoration and signature status when the server uses managed
+chat. A plain stdio instance has no service signer; managed sends report the
+missing prerequisite instead of falling back to an unsigned or legacy
+message. A Python MCP host with an authorized adapter can supply it to
+`create_server`. See [public and managed chat](../reference/display.md#public-and-managed-chat).
+
 ## Observe chat in a script
 
 With the player connected, pass this Python snippet as the `code` argument to

@@ -1,5 +1,49 @@
 # Chat, display, and forms
 
+## Public and managed chat
+
+Use `await bot.send_chat("hello")` to submit public chat; this does not
+confirm delivery. In 2225 and in unmanaged 2259 sessions, EndPilot sends
+the negotiated version's ordinary `TextPacket`.
+
+`bot.managed_chat_enabled` reports the joined server's `StartGame` setting
+(or `None` before joining). It is not implied by choosing protocol 2259.
+Incoming `ChatPacket` entries appear in the normal chat and display APIs
+as `TextPacketType.CHAT`. The service-redacted text is used when present and
+the undecorated sender display name is separate from the message. The SDK
+display helpers apply the server's prefixes and postfixes; they do not
+simulate the official chat UI. `entry.managed_chat` contains the sender's
+service ID (not an Xbox XUID), room (or `None` for default), message/key IDs,
+decorations, and signature status. Server-supplied room and decorations are
+not proof of sender authenticity.
+
+A signature field alone yields `unverified`, not `verified`; an empty
+signature yields `unsigned`. These are observations from the connected
+server, not authoritative identity claims. A host-integrated
+`managed_chat_verifier` can verify with trusted service keys and reject
+invalid signatures. Only successful verification yields `verified`.
+`bot.packets.subscribe_raw` remains available when an application needs the
+unaltered native packet.
+
+Managed outbound chat requires both Xbox login and a host-supplied
+`managed_chat_signer` bound to the current authorized Mojang Chat Service
+session for that account. Xbox login alone does not authorize signing.
+EndPilot does not supply service credentials, a built-in signing endpoint
+or a built-in signature verifier. Do not convert a managed send to a legacy
+packet or unsigned submission after a signing error. Without an authorized
+adapter, `send_chat` raises `ManagedChatUnavailable` and sends nothing.
+Managed private messages are not currently supported.
+
+The wire contract is documented in Mojang's
+[2259 ChatPacket](https://mojang.github.io/bedrock-protocol-docs/1.26.70/packets/chat-packet/)
+and [StartGame server configuration](https://mojang.github.io/bedrock-protocol-docs/1.26.70/types/server-config/).
+Local tests exercise the native codec and SDK. To verify on 1.26.70/71 BDS,
+check the actual advertised mode and use an official client and EndPilot to
+exchange a harmless test message in both directions. Verify managed send only
+with an officially supported service session and compare the official client's
+display, the EndPilot room/author/redaction metadata, and verification status.
+Test ordinary chat on 2259 with managed chat disabled and regress 2225 separately.
+
 ## Match player chat
 
 On a connected bot, register a regex or an ordered sequence of regexes and await
@@ -30,7 +74,7 @@ returned function to unsubscribe or register again after reconnecting.
 
 `ChatMessage.kind` identifies the entry as `chat`, `whisper`, `join`, `leave`,
 `death`, `server`, or `command`. A public player chat keeps its separate `author` and
-verbatim message body. A received whisper also carries its author and body.
+message body; managed chat uses the visible text and carries metadata separately. A received whisper also carries its author and body.
 An entry whose sender is unavailable has `author=None`. Repeated messages
 are delivered separately. Tips, popups, jukebox notices, titles, subtitles,
 and action bar updates are outside this stream. A death announcement comes
@@ -109,16 +153,19 @@ includes its supported text objects automatically.
 ## Observe server text and send private chat
 
 `await bot.wait_for_text(kind=TextPacketType.WHISPER, author="Player One")`
-waits for the next matching `TextPacket` dispatched after the wait starts.
+waits for the next matching event dispatched after the wait starts. Managed
+chat is projected as kind `CHAT` rather than `WHISPER`.
 Both filters are optional. Import `TextPacketType` from `endpilot` and use
 the packet kind to select player chat, whispers, announcements, system text,
 translations, tips, or text-object variants. `wait_for_chat()` and chat
 patterns continue to match player chat. A wait raises `TimeoutError` at its
 deadline or `ConnectionError` when the packet stream ends first.
 
-A `TextEvent` contains the original `message`, the wire `kind` and `localize`
-flag, and any `author`, `params`, and `filtered_message` fields. It also carries
-the packet's `xuid` and `platform_id`. The `author` filter accepts names without
+For a `TextPacket`, a `TextEvent` contains the original `message`, wire
+`kind` and `localize` flag, and any `author`, `params`, and
+`filtered_message` fields. It also carries the packet's `xuid` and
+`platform_id`. Managed `ChatPacket` entries instead carry the visible message
+and a separate `managed_chat` record. The `author` filter accepts names without
 the trailing Bedrock formatting reset and preserves the raw source in the
 returned event. Text-object variants expose decoded JSON through `text_object`.
 Accessing it can raise `json.JSONDecodeError` for a malformed text object.

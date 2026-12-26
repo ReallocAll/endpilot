@@ -247,6 +247,7 @@ class JoinSession:
         self.player_game_type: str | None = None
         self._enchantment_seed_at_join: int | None = None
         self.reported_server_version: str | None = None
+        self.managed_chat_enabled = False
         self.submitted_client_settings = SubmittedClientSettings()
         self.dimension_id = 0
         self.chunk_radius = None
@@ -798,6 +799,9 @@ class JoinSession:
                 self.player_unique_id = int(game.entity_id)
                 self._enchantment_seed_at_join = getattr(game, "enchantment_seed", None)
                 self.reported_server_version = getattr(game, "server_version", "") or None
+                config = getattr(game, "server_configuration_join_info", None)
+                chat_config = getattr(config, "managed_chat", None)
+                self.managed_chat_enabled = chat_config is not None and chat_config.enabled
                 if self.commands_enabled is None:
                     self.commands_enabled = getattr(game.settings, "commands_enabled", None)
                 mode = getattr(game, "entity_game_type", None)

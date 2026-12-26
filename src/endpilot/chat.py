@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
-from bedrock_protocol import TextPacketType
+from bedrock_protocol import ChatPacket, TextPacketType
 
 from .authentication import _validate_locale
 from .compression import PacketConnection
@@ -55,6 +55,41 @@ def _author_without_reset(author: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class ManagedChatMetadata:
+    """Transport metadata; sender_id is a service ID, not an Xbox XUID."""
+
+    sender_id: str | None
+    room_id: str | None
+    message_id: str | None
+    key_id: str | None
+    signature_status: Literal["unsigned", "unverified", "verified"]
+    name_prefix: str | None = None
+    name_postfix: str | None = None
+    message_prefix: str | None = None
+    message_postfix: str | None = None
+
+
+class ManagedChatUnavailable(RuntimeError):
+    """The current session has no authorized way to submit managed chat."""
+
+
+class ManagedChatSigner(Protocol):
+    """Host-owned adapter for an authorized, active Mojang Chat Service session."""
+
+    async def __call__(self, message: str, /, *, xuid: str) -> ChatPacket.SignedChat:
+        """Return the service envelope unchanged, or fail without sending chat."""
+        ...
+
+
+class ManagedChatVerifier(Protocol):
+    """Verify a signed payload through an authorized service implementation."""
+
+    def __call__(self, signed_chat: ChatPacket.SignedChat, /) -> bool:
+        """Check the service signature with keys from a trusted source."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
 class ChatMessage:
     """A chat entry observed by the current player."""
 
@@ -65,6 +100,7 @@ class ChatMessage:
     params: tuple[str, ...] | None = None
     raw_message: str | None = None
     successful: bool | None = None
+    managed_chat: ManagedChatMetadata | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +115,7 @@ class TextEvent:
     xuid: str = ""
     platform_id: str = ""
     filtered_message: str | None = None
+    managed_chat: ManagedChatMetadata | None = None
 
     @property
     def text_object(self) -> object | None:
@@ -142,6 +179,12 @@ class TextTranslations:
 def _text_content(event: TextEvent, *, include_text_objects: bool = False) -> str | None:
     if event.localize:
         return None
+    if (metadata := event.managed_chat) is not None:
+        body = f"{metadata.message_prefix or ''}{event.message}{metadata.message_postfix or ''}"
+        if event.author is None:
+            return body
+        author = f"{metadata.name_prefix or ''}{event.author}{metadata.name_postfix or ''}"
+        return f"<{author}> {body}"
     if event.kind == TextPacketType.CHAT and event.author is not None:
         return f"<{_author_without_reset(event.author)}> {event.message}"
     if event.kind in _LITERAL_TEXT_KINDS:
@@ -432,8 +475,10 @@ class _IncomingText:
         if event.kind != TextPacketType.CHAT:
             return None
         if self._player_message is None:
-            author = _author_without_reset(event.author) if event.author is not None else None
-            self._player_message = ChatMessage(author, event.message)
+            author = event.author
+            if author is not None and event.managed_chat is None:
+                author = _author_without_reset(author)
+            self._player_message = ChatMessage(author, event.message, managed_chat=event.managed_chat)
         return self._player_message
 
     def chat_message(self, translations: TextTranslations | None) -> ChatMessage | None:
@@ -499,12 +544,15 @@ class IncomingChat:
 
     def __init__(
         self, packets: PacketConnection, *, resource_pack_index: ResourcePackIndex | None = None,
-        translations: TextTranslations | None = None,
+        translations: TextTranslations | None = None, managed_chat_verifier: ManagedChatVerifier | None = None,
     ):
         self.packets = packets
         self._resource_pack_index = resource_pack_index
         self._translations = translations
         self._text = packets.protocol.binding.packets[9]
+        self._managed = packets.protocol.binding.packets.get(ChatPacket.ID)
+        self._packet_ids = ((self._text.ID, self._managed.ID) if self._managed is not None else (self._text.ID,))
+        self._managed_chat_verifier = managed_chat_verifier
         self._pattern_ids = count(1)
         self._patterns: dict[int, _RegisteredPattern[ChatMessage]] = {}
         self._display_patterns: dict[int, _RegisteredPattern[TextEvent]] = {}
@@ -539,7 +587,7 @@ class IncomingChat:
             received = message
             return True
 
-        await self.packets.wait_for_packet(self._text.ID, match=matches, timeout=timeout)
+        await self.packets.wait_for_packet(self._packet_ids, match=matches, timeout=timeout)
         assert received is not None
         return received
 
@@ -569,7 +617,7 @@ class IncomingChat:
             received = event
             return True
 
-        await self.packets.wait_for_packet(self._text.ID, match=matches, timeout=timeout)
+        await self.packets.wait_for_packet(self._packet_ids, match=matches, timeout=timeout)
         assert received is not None
         return received
 
@@ -685,7 +733,7 @@ class IncomingChat:
                     return True
             return False
 
-        packet_ids = self._text.ID if disconnect is None else (self._text.ID, disconnect)
+        packet_ids = self._packet_ids if disconnect is None else (*self._packet_ids, disconnect)
         await self.packets.wait_for_packet(packet_ids, match=matches, timeout=timeout)
         assert received is not None
         return received
@@ -774,13 +822,38 @@ class IncomingChat:
         self._completed.clear()
 
     def project_text(self, raw: RawPacket) -> TextEvent | None:
-        """Project one incoming text packet for this session's observations."""
+        """Project one incoming text or managed chat packet for this session's observations."""
         packet = self.packets.protocol.decode(raw)
+        if self._managed is not None and raw.packet_id == self._managed.ID:
+            return self._project_managed(packet)
         body = packet.body
         author = body.author if isinstance(body, self._text.AuthorAndMessage) else None
         params = tuple(body.params) if isinstance(body, self._text.MessageAndParams) else None
         return TextEvent(kind=body.type, message=body.message, localize=packet.localize, author=author, params=params,
                          xuid=packet.xuid, platform_id=packet.platform_id, filtered_message=packet.filtered_message)
+
+    def _project_managed(self, packet: ChatPacket) -> TextEvent | None:
+        signed = packet.signed_chat
+        signature_status = "unsigned"
+        if signed.signature:
+            if not signed.key_id:
+                return None
+            signature_status = "unverified"
+            if self._managed_chat_verifier is not None:
+                if self._managed_chat_verifier(packet.signed_chat) is not True:
+                    return None
+                signature_status = "verified"
+        decorations = packet.formatting
+        metadata = ManagedChatMetadata(
+            signed.sender_id or None, packet.room_id, signed.message_id or None,
+            signed.key_id or None, signature_status,
+            getattr(decorations, "name_prefix", None), getattr(decorations, "name_postfix", None),
+            getattr(decorations, "message_prefix", None), getattr(decorations, "message_postfix", None),
+        )
+        return TextEvent(
+            TextPacketType.CHAT, signed.redacted_text or signed.scan_text,
+            localize=False, author=signed.author_name or None, managed_chat=metadata,
+        )
 
     def project_command_entry(self, entry: ChatMessage) -> ChatMessage | None:
         """Project a command output row for the chat display stream."""
@@ -861,7 +934,7 @@ class IncomingChat:
         if raw.packet_id == binding.DisconnectPacket.ID:
             self._end_subscriptions()
             return
-        if raw.packet_id != self._text.ID:
+        if raw.packet_id not in self._packet_ids:
             return
         # A repeated wire packet is a new dispatch, even when its body is identical.
         self._last_text = None
@@ -922,13 +995,30 @@ class IncomingChatFactory(Protocol):
 
 
 class _ChatSender:
-    def __init__(self, packets, name: str, *, _xuid: str = ""):
+    def __init__(
+        self, packets, name: str, *, _xuid: str = "", managed_chat_enabled: bool = False,
+        managed_chat_signer: ManagedChatSigner | None = None,
+    ):
         self.packets = packets
         self.name = name
         self._xuid = _xuid
+        self.managed_chat_enabled = managed_chat_enabled
+        self._managed_chat_signer = managed_chat_signer
 
     async def send(self, message: str) -> None:
         """Send a chat packet; this does not confirm BDS relayed it."""
+        if self.managed_chat_enabled:
+            if not self._xuid or self._managed_chat_signer is None:
+                raise ManagedChatUnavailable(
+                    "managed chat requires Xbox login and an authorized Mojang Chat Service signer",
+                )
+            chat = self.packets.protocol.binding.packets[ChatPacket.ID]
+            signed = await self._managed_chat_signer(message, xuid=self._xuid)
+            if (not isinstance(signed, chat.SignedChat) or signed.scan_text != message
+                    or not all((signed.key_id, signed.sender_id, signed.message_id, signed.signature))):
+                raise ManagedChatUnavailable("the managed chat signer did not return a complete envelope for this message")
+            await self.packets.send(chat(signed_chat=signed))
+            return
         text = self.packets.protocol.binding.packets[9]
         packet = text(
             localize=False,
@@ -942,6 +1032,8 @@ class _ChatSender:
     async def send_whisper(
         self, recipient: str, message: str, *, player_uuid: UUID, player_unique_id: int,
     ) -> None:
+        if self.managed_chat_enabled:
+            raise ManagedChatUnavailable("private chat is not supported in a managed chat session")
         if (
             not recipient.strip(" \t") or any(char in recipient for char in _COMMAND_BREAKS)
             or _RECIPIENT_SELECTOR.match(recipient.lstrip(" \t"))

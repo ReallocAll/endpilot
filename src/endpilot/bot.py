@@ -38,7 +38,7 @@ from .books import BookEdit, BookSnapshot, Books
 from .boss_bars import BossBar, BossBarEvent, BossBarEventKind, BossBars, BossBarsFactory, BossBarsHandler
 from .chat import (
     ChatMatch, ChatMessage, ChatPatterns, DisplayMatch, IncomingChat, IncomingChatFactory, TextEvent,
-    TextPacketType, TextTranslations, _ChatSender,
+    ManagedChatSigner, ManagedChatVerifier, TextPacketType, TextTranslations, _ChatSender,
 )
 from .client_clock import ClientClock
 from .collection import (
@@ -174,6 +174,8 @@ class Bot:
                  inventory_enabled: bool = True,
                  load_builtin_handlers: bool = True,
                  chat_languages: Mapping[str, bytes] | None = None,
+                 managed_chat_signer: ManagedChatSigner | None = None,
+                 managed_chat_verifier: ManagedChatVerifier | None = None,
                  scoreboard_factory: ScoreboardFactory | None | _DefaultDisplayHandler = _DEFAULT_DISPLAY_HANDLER,
                  display_handlers: Mapping[str, bool | None | ScoreboardFactory | BossBarsFactory | TitlesFactory]
                  | None = None,
@@ -194,6 +196,8 @@ class Bot:
         actions use the same lock. Set movement_prediction_enabled=False to
         start each session with stationary input and server position updates.
         Supply local Bedrock .lang bytes by locale to render translated chat.
+        Managed chat adapters must use an authorized Mojang Chat Service session.
+        A custom IncomingChat factory owns its verification policy instead.
         Configure scoreboard, boss_bars, titles, world_feedback, chat, fishing, and recipe_catalog with builtin_handlers.
         True selects the built-in handler, False or None disables it, and a callable
         supplies a fresh handler for each connection. Set load_builtin_handlers=False
@@ -252,6 +256,8 @@ class Bot:
         recipe_catalog = options.get("recipe_catalog", load_builtin_handlers)
         self._skin = skin
         self._chat_languages = dict(chat_languages or {})
+        self._managed_chat_signer = managed_chat_signer
+        self._managed_chat_verifier = managed_chat_verifier
         self._offline_identity = OfflineIdentity(
             name, player_uuid=offline_uuid, self_signed_id=offline_self_signed_id,
         )
@@ -979,7 +985,10 @@ class Bot:
                 ordinary_mining=self._ordinary_mining_effect, ordinary_mining_effects=self._ordinary_mining_effects,
             )
         self._signs = Signs(session.packets, self._blocks, self._movement, self._inventory, session.player_id)
-        self._chat_sender = _ChatSender(session.packets, identity.name, _xuid=xuid)
+        self._chat_sender = _ChatSender(
+            session.packets, identity.name, _xuid=xuid, managed_chat_enabled=session.managed_chat_enabled,
+            managed_chat_signer=self._managed_chat_signer,
+        )
         chat_factory = self._chat_factory
         if chat_factory is not None:
             pack_index = session.resource_pack_index
@@ -989,7 +998,10 @@ class Bot:
                 translations = TextTranslations.from_lang(locale=locale, vanilla_lang=base_language or b"",
                                                            resource_pack_index=pack_index)
             if chat_factory is True:
-                self._chat = IncomingChat(session.packets, resource_pack_index=pack_index, translations=translations)
+                self._chat = IncomingChat(
+                    session.packets, resource_pack_index=pack_index, translations=translations,
+                    managed_chat_verifier=self._managed_chat_verifier,
+                )
             else:
                 self._chat = self._create_builtin_handler(
                     session, partial(chat_factory, session.packets, resource_pack_index=pack_index,
@@ -4923,6 +4935,11 @@ class Bot:
             raise RuntimeError("player has not joined")
         return await self._blocks.place_against(against, face=face, slot=slot, click_pos=click_pos)
 
+    @property
+    def managed_chat_enabled(self) -> bool | None:
+        """Server-advertised chat mode, or None when the player is not joined."""
+        return None if self._chat_sender is None else self._chat_sender.managed_chat_enabled
+
     async def send_chat(self, message: str) -> None:
         """Submit a chat packet; server delivery is not implied."""
         if self._chat_sender is None:
@@ -4952,10 +4969,10 @@ class Bot:
         self, *, kind: TextPacketType | None = None, author: str | None = None,
         message: str | Pattern[str] | None = None, timeout: float = 15,
     ) -> TextEvent:
-        """Wait for the next matching server TextPacket dispatched after the wait starts.
+        """Wait for the next matching server TextPacket or managed ChatPacket after the wait starts.
 
-        Match the projected message field, which defaults to the original wire
-        message. Strings compare the entire field and compiled regexes search it.
+        Match the projected message field, which uses visible text for managed
+        chat. Strings compare the entire field and regexes search it.
         """
         return await self._require_chat().wait_for_text(kind=kind, author=author, message=message, timeout=timeout)
 

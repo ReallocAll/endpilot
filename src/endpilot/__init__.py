@@ -17,7 +17,8 @@ from .books import BookSnapshot
 from .boss_bars import BossBar, BossBarEvent, BossBarEventKind
 from .bot import Bot
 from .chat import (
-    ChatMatch, ChatMessage, DisplayMatch, IncomingChat, IncomingChatFactory, TextEvent, TextPacketType, TextTranslations,
+    ChatMatch, ChatMessage, DisplayMatch, IncomingChat, IncomingChatFactory, ManagedChatMetadata, ManagedChatSigner,
+    ManagedChatUnavailable, ManagedChatVerifier, TextEvent, TextPacketType, TextTranslations,
 )
 from .collection import (
     BlockCollection, BlockCollectionBatch, CollectionTargetQueue, CountedBlockCollection, DropCollection, MixedCollectionBatch,
@@ -186,6 +187,10 @@ __all__ = [
     "HeldItemStack",
     "IncomingChat",
     "IncomingChatFactory",
+    "ManagedChatMetadata",
+    "ManagedChatSigner",
+    "ManagedChatUnavailable",
+    "ManagedChatVerifier",
     "InventorySlotChange",
     "ItemCooldownEvent",
     "ItemPickup",
