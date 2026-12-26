@@ -1221,6 +1221,14 @@ class Blocks:
         cell = (x, y, z, layer)
         if self._collect_navigation_reads is not None:
             self._collect_navigation_reads.read(cell)
+        cache = getattr(self, "_navigation_block_cache", None)
+        if cache is not None:
+            revision, cached = cache
+            if revision != self._navigation_revision:
+                cached.clear()
+                self._navigation_block_cache = self._navigation_revision, cached
+            elif cell in cached:
+                return cached[cell]
         runtime_id = self._updates.get(cell)
         if runtime_id is None:
             key = (x >> 4, y >> 4, z >> 4)
@@ -1246,7 +1254,23 @@ class Blocks:
         else:
             state = self._vanilla_state(runtime_id)
             is_air = None if state is None else state.is_air
-        return BlockObservation(position, runtime_id, layer, is_air)
+        result = BlockObservation(position, runtime_id, layer, is_air)
+        if cache is not None:
+            # Only direct update/chunk observations reach here. Announced air,
+            # missing sections and absent layers still traverse their normal
+            # coverage/missing-evidence path each time.
+            cached[cell] = result
+        return result
+
+    @contextmanager
+    def _cache_navigation_blocks(self):
+        """Reuse immutable direct observations during one synchronous search slice."""
+        previous = getattr(self, "_navigation_block_cache", None)
+        self._navigation_block_cache = self._navigation_revision, {}
+        try:
+            yield
+        finally:
+            self._navigation_block_cache = previous
 
     def _terrain_value(self, runtime_id: int) -> bytes:
         state = self._vanilla_state(runtime_id)

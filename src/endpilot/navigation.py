@@ -2439,7 +2439,8 @@ class _StandingGraph:
         return step is not None and step[2] and step[1] == action
 
     def plan(self, start: Cell, goal: _GoalState, **options) -> NavigationPlan:
-        return _finish_navigation_search(self._plan_steps(start, goal, **options))
+        with self.blocks._cache_navigation_blocks() if isinstance(self.blocks, Blocks) else nullcontext():
+            return _finish_navigation_search(self._plan_steps(start, goal, **options))
 
     def _plan_steps(
         self, start: Cell, goal: _GoalState, *, limit: int | None,
