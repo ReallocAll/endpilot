@@ -9323,6 +9323,13 @@ class Movement:
                         or remaining - (self._tick - start_tick) < needed or dig_is_protected()
                         or not validate_edit(owned_request)):
                     return False
+                # The 2259 entity geometry set is deliberately limited. An
+                # unmodelled observed actor near an ordinary support placement
+                # cannot establish that the destination is clear.
+                if (blocks._protocol == 2259 and edit.kind == "place" and tower is None
+                        and _placement_blocked(edit.position, self._navigation_placement_boxes(
+                            blocks, unresolved_near=edit.position))):
+                    return False
                 edit_submitted = True
                 return True
 
