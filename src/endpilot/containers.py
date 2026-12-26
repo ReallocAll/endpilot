@@ -12,6 +12,7 @@ from bedrock_protocol import nbt
 from .data.v2225.stack_limits import STACK_LIMITS
 from .anvil import AnvilPreview, _anvil_catalogue, _custom_name, _estimate_anvil
 from .blocks import (
+    _BlockUseOutOfRange,
     FACE_OFFSETS, HASHED_UNKNOWN_RUNTIME_ID, BlockObservation, Blocks, BlockStateObservation, ColumnCoverageInvalidated,
 )
 from .compression import PacketConnection
@@ -1367,6 +1368,9 @@ class Containers:
             dx, dy, dz = FACE_OFFSETS.get(face, (0, 0, 0))
             click_pos = (0.5 + dx * 0.5, 0.5 + dy * 0.5, 0.5 + dz * 0.5)
         cx, cy, cz = click_pos
+        if (isinstance(blocks, Blocks) and blocks._survival_touch
+                and not blocks.block_use_in_range(position, (px + cx, py + cy, pz + cz), eye=origin)):
+            raise _BlockUseOutOfRange("block interaction is out of reach")
         slot = self.inventory.selected_slot
         transaction = b.ItemUseInventoryTransaction(
             transaction=b.InventoryTransaction(actions=[]),
@@ -1396,7 +1400,7 @@ class Containers:
         px, py, pz = position
         packet = self._block_click_packet(position, blocks, face=face, click_pos=click_pos,
                                           origin=self.movement.input_position)
-        guard_passage = isinstance(blocks, Blocks) and self.packets.protocol.number == 2225
+        guard_passage = isinstance(blocks, Blocks) and (self.packets.protocol.number == 2225 or bool(blocks._passage_clicks))
         if not guard_passage and _before_send is None:
             await self.packets.send(packet)
             return
@@ -1435,8 +1439,9 @@ class Containers:
             if (not valid or blocks.dimension_id != dimension
                     or feet is None or blocks._level_walk_clearance(feet, feet) is not True):
                 raise RuntimeError("workbench input anchor is no longer a supported stationary pose")
-            ray = blocks._raycast_public_towards(eye, point, 4.0)
-            if ((ray.status, ray.dimension_id, ray.position, ray.face) != ("hit", dimension, position, face)
+            ray = blocks._raycast_public_towards(eye, point, blocks.ordinary_block_use_selection_range)
+            if (not blocks._use_position_in_range(eye, position)
+                    or (ray.status, ray.dimension_id, ray.position, ray.face) != ("hit", dimension, position, face)
                     or getattr(blocks.observed_block_state(position), "name", None) != "minecraft:crafting_table"):
                 raise RuntimeError("workbench input anchor lost its target sightline")
 

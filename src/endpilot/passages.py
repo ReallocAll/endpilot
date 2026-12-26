@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 
 from .block_raycast import _block_interaction_probe
-from .blocks import _ORDINARY_MINING_REACH, _WOOD_DOOR_OUTLINE_NAMES, vanilla_block_state_from_properties
+from .blocks import _WOOD_DOOR_OUTLINE_NAMES, vanilla_block_state_from_properties
 
 
 class _PassageClickUnavailable(RuntimeError):
@@ -35,6 +35,7 @@ class _PassageState:
     opened: bool
     toggled_id: int
     reversed_open_id: int | None = None
+    toggled_upper_id: int | None = None
 
     @property
     def travel_axis(self) -> int:
@@ -44,21 +45,25 @@ class _PassageState:
         return 2 if east_west else 0
 
     def matches_toggle(self, other):
-        return (other is not None and other.name == self.name and other.parts[1:] == self.parts[1:]
+        upper = self.parts[1:] if self.toggled_upper_id is None else (self.toggled_upper_id,)
+        return (other is not None and other.name == self.name and other.parts[1:] == upper
                 and other.parts[0] in (self.toggled_id, self.reversed_open_id))
 
     def same_passage(self, other):
         return other is not None and (self == other or self.matches_toggle(other) or other.matches_toggle(self))
 
 
-def _read_passage(blocks, position) -> _PassageState | None:
-    if blocks._protocol != 2225 or blocks._custom_blocks:
+def _read_passage(blocks, position, *, direct=False) -> _PassageState | None:
+    if blocks._custom_blocks or not (blocks._protocol == 2225 or direct and blocks._protocol == 2259):
         return None
     lower = blocks.observed_block_state(position)
     if lower is None or lower.runtime_id is None:
         return None
     properties = lower.properties
     name = lower.name
+    if blocks._protocol == 2259 and name != "minecraft:wooden_door":
+        return None
+    toggled_upper = None
     parts = (lower.runtime_id,)
     extra = blocks.observed_block(position, layer=1)
     if extra is None or extra.is_air is not True:
@@ -71,15 +76,21 @@ def _read_passage(blocks, position) -> _PassageState | None:
         upper = blocks.observed_block_state(upper_position)
         if (upper is None or upper.runtime_id is None or upper.name != name
                 or not upper.properties["upper_block_bit"]
-                or blocks._paired_wood_door_box(position, name, lower.runtime_id, require_dry=True) is None):
+                or blocks._paired_wood_door_box(position, name, lower.runtime_id, require_dry=True, selection=direct) is None):
             return None
         parts += (upper.runtime_id,)
+        if blocks._protocol == 2259:
+            toggled_upper = vanilla_block_state_from_properties(
+                name, {**upper.properties, "open_bit": not upper.properties["open_bit"]},
+                hashed=blocks.hashed_runtime_ids, protocol=blocks._protocol)
+            if toggled_upper is None:
+                return None
     elif not _fence_gate(name):
         return None
     opened = bool(properties["open_bit"])
     facing = properties["minecraft:cardinal_direction"]
     updated = {**properties, "open_bit": not opened}
-    toggled = vanilla_block_state_from_properties(name, updated, hashed=blocks.hashed_runtime_ids)
+    toggled = vanilla_block_state_from_properties(name, updated, hashed=blocks.hashed_runtime_ids, protocol=blocks._protocol)
     if toggled is None:
         return None
     reversed_open = None
@@ -89,15 +100,19 @@ def _read_passage(blocks, position) -> _PassageState | None:
         updated["minecraft:cardinal_direction"] = opposite[facing]
         reversed_open = vanilla_block_state_from_properties(name, updated, hashed=blocks.hashed_runtime_ids)
     return _PassageState(name, parts, facing, opened, toggled.runtime_id,
-                         None if reversed_open is None else reversed_open.runtime_id)
+                         None if reversed_open is None else reversed_open.runtime_id,
+                         None if toggled_upper is None else toggled_upper.runtime_id)
 
 
 def _passage_hit(blocks, position, state: _PassageState, eye, *, include_unknown=False):
     x, y, z = position
     unknown = None
     for dy in reversed(range(len(state.parts))):
-        probe = _block_interaction_probe((x, y + dy, z), dimension_id=blocks.dimension_id,
-                                         max_distance=_ORDINARY_MINING_REACH,
+        cell = (x, y + dy, z)
+        if not blocks._use_position_in_range(eye, cell):
+            continue
+        probe = _block_interaction_probe(cell, dimension_id=blocks.dimension_id,
+                                         max_distance=blocks.ordinary_block_use_selection_range,
                                          outline_at=blocks._public_raycast_outline_at)
         hit = probe(eye)
         if hit.status == "hit":
@@ -163,7 +178,7 @@ class _PassageObservation:
             self._cleanup.close()
 
     def current(self):
-        return _read_passage(self.blocks, self.position) if self.blocks.dimension_id == self.dimension else None
+        return _read_passage(self.blocks, self.position, direct=True) if self.blocks.dimension_id == self.dimension else None
 
     def opening_still_known(self):
         if self._observed_opening is None:

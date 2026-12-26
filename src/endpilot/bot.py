@@ -32,7 +32,7 @@ from .block_raycast import BlockRaycastResult, MiningFaceResult, _UNIT_BOX, _scr
 from .blocks import (
     Blocks, BlockChange, BlockEntityUpdate, BlockMatch, BlockObservation, BlockSearchResult, BlockState, BlockStateObservation,
     BlockUpdate, ColumnCoverage, ColumnCoverageEvent, ColumnCoverageInvalidated, DimensionBounds, MiningEvent,
-    MiningAborted, MiningFaceUnavailable, MiningTarget, _ORDINARY_MINING_REACH, _mining_position, _prepare_block_palette,
+    MiningAborted, MiningFaceUnavailable, MiningTarget, _mining_position, _prepare_block_palette,
 )
 from .books import BookEdit, BookSnapshot, Books
 from .boss_bars import BossBar, BossBarEvent, BossBarEventKind, BossBars, BossBarsFactory, BossBarsHandler
@@ -959,6 +959,7 @@ class Bot:
             session.item_names, session.creative_packets, on_game_mode=observe_game_mode,
         )
         self._blocks._game_mode = lambda: creative.game_mode
+        self._entities._game_mode = self._blocks._game_mode
         session.creative_packets.clear()
         if self._inventory is not None:
             self._enchanting = Enchanting(
@@ -4165,8 +4166,8 @@ class Bot:
 
         Pass the lower half. To open a closed door, first aim at either half
         and use an observed empty main hand. No aiming, movement, or terrain
-        request is performed here. This is an ordinary p2225 action, not an
-        owned navigation operation.
+        request is performed here. Protocol 2259 supports verified dry oak pairs.
+        This action does not own navigation.
 
         "opened" requires a matching server block change after one submitted
         click; "already_open" needs no click. Neither result proves passage
@@ -4187,7 +4188,7 @@ class Bot:
                     or blocks._closed or blocks.dimension_id != dimension
                     or self._inventory is not inventory or self._containers is not containers):
                 return None
-            state = _read_passage(blocks, lower)
+            state = _read_passage(blocks, lower, direct=True)
             return state if state is not None and len(state.parts) == 2 else None
 
         def empty_hand():
@@ -4219,11 +4220,13 @@ class Bot:
                     return "already_open"
                 if current() != before or not empty_hand():
                     return "unconfirmed"
-                hit = self.raycast_block(max_distance=4.)
+                reach = blocks.ordinary_block_use_selection_range
+                hit = self.raycast_block(max_distance=reach)
                 x, y, z = lower
                 if (hit.status != "hit" or hit.dimension_id != dimension
                         or hit.position not in (lower, (x, y + 1, z)) or hit.face not in range(6)
-                        or hit.click_pos is None or hit.distance is None or not 0 < hit.distance <= 4.):
+                        or hit.click_pos is None or hit.distance is None or not 0 < hit.distance <= reach
+                        or not blocks._use_position_in_range(movement.input_position, hit.position)):
                     return "unconfirmed"
                 watch = _PassageObservation(blocks, lower, 2, self._navigation_passage_permission)
                 revision = watch.revision
@@ -4237,7 +4240,7 @@ class Bot:
                         raise asyncio.CancelledError
                     if (current() != before or watch.revision != revision or movement.input_position != eye
                             or inventory.selected_slot != slot or inventory.selection_revision != selection
-                            or not empty_hand() or self.raycast_block(max_distance=4.) != hit):
+                            or not empty_hand() or self.raycast_block(max_distance=reach) != hit):
                         raise _PassageClickUnavailable("wooden door opening changed before submission")
                     watch.submitted = True
 
@@ -4509,14 +4512,25 @@ class Bot:
         )
 
     @property
-    def ordinary_chest_selection_range(self) -> float:
-        """Conservative selection budget for ordinary chest planning.
+    def ordinary_block_use_selection_range(self) -> float:
+        """Face selection range for ordinary block use, before the BlockPos check."""
+        if self._blocks is None:
+            raise RuntimeError("player has not joined")
+        return self._blocks.ordinary_block_use_selection_range
 
-        Observed Survival uses 6.5 on 2225 and 6.0 on 2259, based on actual
-        matching chest-window receipts. Other modes/protocols retain 4.5.
-        This does not limit direct calls or guarantee a server-opened window,
-        and is not a range for other containers or entity interactions.
+    def block_use_in_range(self, position: tuple[int, int, int], point: tuple[float, float, float],
+                           *, eye: tuple[float, float, float] | None = None) -> bool:
+        """Check a clicked block and world-space hit point from the input or planned eye.
+
+        Use the support block for placement. Check visibility and server effects separately.
         """
+        if self._blocks is None:
+            raise RuntimeError("player has not joined")
+        return self._blocks.block_use_in_range(position, point, eye=eye)
+
+    @property
+    def ordinary_chest_selection_range(self) -> float:
+        """Chest face budget. Survival also checks the integer chest position."""
         if self._blocks is None:
             raise RuntimeError("player has not joined")
         return self._blocks.ordinary_chest_selection_range

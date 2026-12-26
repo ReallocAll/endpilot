@@ -891,7 +891,7 @@ class _BlockCollector:
             return None
         if (busy := self.harvest._window_busy()) is not None:
             return HarvestToolAcquisition(busy)
-        goal = BlockInteractionGoal(chest.position, max_distance=self.blocks.ordinary_chest_selection_range)
+        goal = BlockInteractionGoal(chest.position, max_distance=self.blocks.ordinary_chest_selection_range, use_block=True)
         rules = NavigationRules(search_radius=int(search_radius), allow_swimming=False,
                                 allow_sprinting=False, allow_parkour=False, max_digs=0, max_placements=0)
         async with asyncio.timeout(timeout):

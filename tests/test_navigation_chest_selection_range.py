@@ -43,7 +43,7 @@ class ChestSelectionRange(IsolatedAsyncioTestCase):
         return b, observations, stone
 
     async def test_mode_specific_ordinary_chest_range_without_generic_change(self):
-        for number, mode, expected in ((2225, "SURVIVAL", 6.5), (2259, "SURVIVAL", 6.0),
+        for number, mode, expected in ((2225, "SURVIVAL", 6.7), (2259, "SURVIVAL", 6.7),
                                        (2259, "CREATIVE", 4.5), (2259, None, 4.5)):
             with self.subTest(number=number, mode=mode):
                 blocks, _, _ = self.fixture(number, mode)
@@ -53,11 +53,25 @@ class ChestSelectionRange(IsolatedAsyncioTestCase):
         self.assertEqual(blocks.ordinary_chest_selection_range, 4.5)
         bot = Bot(protocol=2259)
         bot._blocks, _, _ = self.fixture()
-        self.assertEqual(bot.ordinary_chest_selection_range, 6.)
+        self.assertEqual(bot.ordinary_chest_selection_range, 6.7)
         self.assertEqual(BlockInteractionGoal(CHEST).max_distance, 5.)
 
+    def test_use_checks_integer_position_without_shortening_mining(self):
+        from endpilot.navigation import _interaction_probe
+        for number in (2225, 2259):
+            blocks, _, _ = self.fixture(number)
+            eye = (.25, -58.38, .5)
+            generic = _interaction_probe(BlockInteractionGoal(CHEST, 6.7), blocks)
+            use = _interaction_probe(BlockInteractionGoal(CHEST, 6.7, use_block=True), blocks)
+            self.assertEqual(generic(eye).status, "hit")
+            self.assertEqual(use(eye).status, "miss")
+            self.assertEqual(use(EYE).status, "hit")
+            self.assertTrue(blocks.block_use_in_range((0, 0, 0), (.5, 0, 0), eye=(7.2, 0, 0)))
+            self.assertFalse(blocks.block_use_in_range((0, 0, 0), (1, 0, 0), eye=(7.205, 0, 0)))
+            self.assertFalse(blocks.block_use_in_range((0, 0, 0), (0, 0, 0), eye=(-6.71, 0, 0)))
+
     async def test_collection_refill_and_actual_chest_face_use_same_budget(self):
-        for number, expected in ((2259, 6.), (2225, 6.5)):
+        for number, expected in ((2259, 6.7), (2225, 6.7)):
             for occluded in (False, True):
                 with self.subTest(number=number, occluded=occluded):
                     blocks, observations, stone = self.fixture(number)
@@ -111,7 +125,7 @@ class ChestSelectionRange(IsolatedAsyncioTestCase):
                             bot, HarvestToolChest(CHEST, range(27)), observations[TARGET],
                             dimension=0, epoch=0, ticks=40, search_radius=8, timeout=2, ordered=False)
                     goal = movement._navigate_goal.call_args.args[1]
-                    self.assertEqual(goal, BlockInteractionGoal(CHEST, expected))
+                    self.assertEqual(goal, BlockInteractionGoal(CHEST, expected, use_block=True))
                     self.assertEqual(ray.call_args.args[1], expected)
                     if occluded:
                         self.assertEqual(result.status, "unobserved")

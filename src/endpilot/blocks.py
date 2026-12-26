@@ -68,11 +68,17 @@ _SOURCE_WATER_MINING_TARGETS = frozenset({
 FACE_OFFSETS = {0: (0, -1, 0), 1: (0, 1, 0), 2: (0, 0, -1),
                 3: (0, 0, 1), 4: (-1, 0, 0), 5: (1, 0, 0)}
 _ORDINARY_MINING_REACH = 4.5
+_SURVIVAL_PICK_RANGE = 6.7
+_BLOCK_USE_TOLERANCE = 0.5
+
+
+class _BlockUseOutOfRange(ValueError):
+    """The requested face or its integer block position is out of reach."""
 
 
 # Client touch selection; server use-on range validation is separate.
 def _touch_pick_range(game_mode: GameType | None) -> float:
-    return 12.0 if game_mode == GameType.CREATIVE else 6.7
+    return 12.0 if game_mode == GameType.CREATIVE else _SURVIVAL_PICK_RANGE
 
 
 _ORDINARY_FLUID_BLOCKS = frozenset({
@@ -1694,7 +1700,7 @@ class Blocks:
         if self._protocol == 2259:
             if state.name not in _WOOD_DOOR_OUTLINE_NAMES:
                 return outline
-            box = self._paired_wood_door_box(position, state.name, block.runtime_id, require_dry=True)
+            box = self._paired_wood_door_box(position, state.name, block.runtime_id, require_dry=True, selection=True)
             return outline if box is None else (box, False)
         if include_plant_outlines and state.name in ("minecraft:bamboo", "minecraft:dandelion", "minecraft:poppy"):
             properties = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
@@ -1733,16 +1739,15 @@ class Blocks:
         return other_position, lower, upper
 
     def _paired_wood_door_box(
-        self, position: tuple[int, int, int], name: str, runtime_id: int, *, require_dry: bool = False,
+        self, position: tuple[int, int, int], name: str, runtime_id: int, *, require_dry: bool = False, selection: bool = False,
     ) -> tuple[float, float, float, float, float, float] | None:
         pair = self._paired_wood_door_properties(position, name, runtime_id)
         if pair is None:
             return None
         other_position, lower, upper = pair
         if self._protocol == 2259:
-            # The ordinary open wooden panel is the only new paired shape.
-            # Closed doors and unavailable auxiliary layers remain unproved.
-            if not lower["open_bit"]:
+            # A verified closed oak selection does not authorize a collision or traversal.
+            if not lower["open_bit"] and not (selection and name == "minecraft:wooden_door"):
                 return None
             require_dry = True
         facing = lower["minecraft:cardinal_direction"]
@@ -1910,26 +1915,30 @@ class Blocks:
 
     @property
     def ordinary_placement_selection_range(self) -> float:
-        # The ordinary Survival Touch block selector has a 6.7-block limit;
-        # normal 2259 placements at 6.501 were independently confirmed in
-        # the world and inventory. This is not a server placement guarantee.
-        # Preserve the old 5.0 planning default for other modes/protocols.
-        if (getattr(self, "_player_game_type", None) == "SURVIVAL"
-                and getattr(self, "_protocol", None) in (2225, 2259)):
-            return _touch_pick_range(GameType.SURVIVAL)
-        return 5.0
+        return _SURVIVAL_PICK_RANGE if self._survival_touch else 5.0
+
+    @property
+    def _survival_touch(self) -> bool:
+        return (getattr(self, "_player_game_type", None) == "SURVIVAL"
+                and self._protocol in (2225, 2259))
+
+    @property
+    def ordinary_block_use_selection_range(self) -> float:
+        return _SURVIVAL_PICK_RANGE if self._survival_touch else 4.0
 
     @property
     def ordinary_chest_selection_range(self) -> float:
-        # Independently observed ordinary Survival chest use succeeded at
-        # approximately 6.596 on 2225 and 6.032 on 2259. Use conservative
-        # per-protocol planning budgets, not a claimed server maximum.
-        if getattr(self, "_player_game_type", None) == "SURVIVAL":
-            if getattr(self, "_protocol", None) == 2225:
-                return 6.5
-            if getattr(self, "_protocol", None) == 2259:
-                return 6.0
-        return 4.5
+        return _SURVIVAL_PICK_RANGE if self._survival_touch else 4.5
+
+    def _use_position_in_range(self, eye, position) -> bool:
+        # ItemUse compares the input eye with integer BlockPos, not the face or center.
+        return not self._survival_touch or (eye is not None and dist(eye, position) <= _SURVIVAL_PICK_RANGE + _BLOCK_USE_TOLERANCE)
+
+    def block_use_in_range(self, position, point, *, eye=None) -> bool:
+        if eye is None:
+            eye, _ = self.movement.raycast_pose
+        return (eye is not None and self._use_position_in_range(eye, position)
+                and dist(eye, point) <= self.ordinary_block_use_selection_range)
 
     def _sample_mining_face(self, position, *, encoded: bool = False, outline_at=None) -> MiningFaceResult:
         position = _mining_position(position)

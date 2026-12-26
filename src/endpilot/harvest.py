@@ -979,6 +979,8 @@ class HarvestTools:
                     raise _InventoryMoveNotSubmitted("busy")
                 if click_pos is not None:
                     point = tuple(cell + offset for cell, offset in zip(chest, click_pos, strict=True))
+                    if not blocks._use_position_in_range(blocks.movement.raycast_pose[0], chest):
+                        raise _InventoryMoveNotSubmitted("unobserved")
                     hit = blocks.raycast_block_towards(point, blocks.ordinary_chest_selection_range)
                     if (hit.position != chest or hit.face != face or hit.click_pos is None
                             or dist(hit.click_pos, click_pos) > 1e-6):
