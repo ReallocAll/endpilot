@@ -648,6 +648,35 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         )
         return bot, wire
 
+    async def test_stationary_collect_accepts_verified_respawn_origin(self):
+        bot, wire = await self.stationary_collect_world()
+        b = self.b
+        await self.applied(bot, wire, b.RespawnPacket(
+            runtime_id=PLAYER, state=b.PlayerRespawnState.READY_TO_SPAWN,
+            pos=b.Vec3(x=-2.5, y=101.62, z=3.5)))
+        self.assertEqual(bot.position_observation.source, "Respawn")
+        self.assertIsNone(bot.movement_state.on_ground)
+        self.assertIsNone(bot.movement_state.predicted_support_contact)
+        abilities = sum(1 << int(flag) for flag in
+                        (b.AbilitiesIndex.FLYING, b.AbilitiesIndex.NO_CLIP, b.AbilitiesIndex.WALK_SPEED))
+        await self.applied(bot, wire, b.UpdateAbilitiesPacket(data=b.SerializedAbilitiesData(
+            target_player=PLAYER, layers=[b.SerializedAbilitiesData.SerializedLayer(
+                abilities_set=abilities, ability_values=0, walk_speed=.1)])))
+        pending = self.task(bot.collect_target_at_stance(
+            MiningTarget(TARGET, 4), stand_position=(-3, 100, 3), expected_item_id=21, timeout=2))
+        await self.start_break(wire, TARGET)
+        drop = self.drop(position=(-1.5, 100.5, 3.5))
+        drop.item = b.SerializedNetworkItemStackDescriptor(id=21, stack_size=1)
+        await self.applied(bot, wire, self.block(TARGET, HASHED_AIR_RUNTIME_ID), drop,
+                           b.TakeItemActorPacket(item_id=191, actor_id=PLAYER), self.slot(21, 1))
+        result = await asyncio.wait_for(pending, 1)
+        self.assertEqual(result.status, "collected")
+        self.assertEqual(result.inventory_delta, 1)
+        self.assertTrue(result.pickup_confirmed)
+        self.assertIsNone(bot.movement_state.on_ground)
+        self.assertIsNone(bot.movement_state.predicted_support_contact)
+        self.assertEqual(bot.position_observation.source, "Respawn")
+
     async def test_stationary_collect_returns_only_an_actor_bound_own_pickup(self):
         for collector in (PLAYER, 12):
             with self.subTest(collector=collector):

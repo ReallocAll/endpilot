@@ -31,6 +31,7 @@ class InitialDescentContact(TestCase):
         owner.position = owner._input_position = pose
         owner._position_observation = PositionObservation(pose, "MovePlayer", 2)
         owner._position_sequence = 2
+        owner._observed_feet_ride_epoch = 0  # accepted ordinary local-player report, no vehicle
         owner._ray_pose_current = True
         owner._observed_ground = ground
         for bx in range(0, 8):
@@ -89,3 +90,54 @@ class InitialDescentContact(TestCase):
                 elif fault == "release":
                     owner._unconfirmed_ground_release_tick = 2
                 self.assertFalse(owner._settled_unreported_descent_origin(blocks, SOURCE))
+
+    def test_fixed_mining_reuses_supported_unreported_origin(self):
+        owner, blocks = self.fixture()
+        for source in ("MovePlayer", "Respawn"):
+            owner._position_observation = PositionObservation(owner.position, source, owner._position_sequence)
+            self.assertIsNotNone(owner._fixed_mining_stance(blocks, survival=True))
+            self.assertIsNone(owner.state.on_ground)
+            self.assertIsNone(owner.state.predicted_support_contact)
+
+    def test_fixed_mining_denies_unproved_or_nonordinary_origin(self):
+        for fault in ("floor", "missing_floor", "aux", "wet", "blocked", "false_ground",
+                      "offcenter", "floating", "moving", "teleport", "external",
+                      "cancel", "changed", "release", "no_anchor", "other_source",
+                      "different_sequence", "different_observed_eye"):
+            with self.subTest(fault=fault):
+                owner, blocks = self.fixture(
+                    x=3.8 if fault == "offcenter" else 3.5,
+                    feet_y=64.1 if fault == "floating" else 64.,
+                    ground=False if fault == "false_ground" else None)
+                if fault == "floor":
+                    blocks._updates[3, 63, 3, 0] = AIR
+                elif fault == "missing_floor":
+                    del blocks._updates[3, 63, 3, 0]
+                elif fault == "aux":
+                    del blocks._updates[*SOURCE, 1]
+                elif fault == "wet":
+                    blocks._updates[*SOURCE, 1] = WATER
+                elif fault == "blocked":
+                    blocks._updates[3, 65, 3, 0] = FLOOR
+                elif fault == "moving":
+                    owner._velocity = (.1, 0., 0.)
+                elif fault == "teleport":
+                    owner._teleport_pending = 2
+                elif fault == "external":
+                    owner._external_motion_position_sequence = 2
+                elif fault == "cancel":
+                    owner._stop_requested = True
+                elif fault == "changed":
+                    owner.position = (3.6, 65.62, 3.5)
+                elif fault == "release":
+                    owner._unconfirmed_ground_release_tick = 2
+                elif fault == "no_anchor":
+                    owner._position_observation = None
+                elif fault == "other_source":
+                    owner._position_observation = PositionObservation(owner.position, "ChangeDimension", 2)
+                elif fault == "different_sequence":
+                    owner._position_observation = PositionObservation(owner.position, "Respawn", 1)
+                elif fault == "different_observed_eye":
+                    owner._position_observation = PositionObservation((3.6, 65.62, 3.5), "Respawn", 2)
+                self.assertIsNone(owner._fixed_mining_stance(blocks, survival=True))
+                self.assertIsNone(owner.state.predicted_support_contact)

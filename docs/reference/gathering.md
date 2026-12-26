@@ -223,7 +223,12 @@ face. Pass the current dry grounded foot cell in Survival and the registered
 network ID of the expected drop. The SDK checks the observed block, pose and
 face again before mining starts. It does not approach the block, follow the
 drop, change targets, or retry. The stance check uses client observations,
-not a fresh server acknowledgement.
+not a fresh server acknowledgement. If a stationary Respawn or MovePlayer
+position has not reported ground, the SDK can still verify that accepted
+position against a known, dry, full supporting block and known player
+clearance using the same ordinary origin proof as navigation. It does not
+change the reported or predicted grounding flags or admit an airborne or
+unsettled position.
 
 The returned `BlockCollection` can record a break even when the item does not
 reach the player. `collected` requires an identified expected drop, the player's

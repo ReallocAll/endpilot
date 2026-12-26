@@ -328,7 +328,7 @@ class _BlockCollector:
                 raise _BeforeStartRejected("mining_input_busy")
             if blocks.observed_block(position) != before:
                 raise _BeforeStartRejected("target_changed")
-            pose = movement._fixed_mining_stance(survival=blocks._player_game_type == "SURVIVAL")
+            pose = movement._fixed_mining_stance(blocks, survival=blocks._player_game_type == "SURVIVAL")
             if pose is None:
                 raise _BeforeStartRejected("stance_unconfirmed")
             _, _, feet = pose
