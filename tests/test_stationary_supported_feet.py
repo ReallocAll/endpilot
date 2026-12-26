@@ -116,6 +116,18 @@ class StationarySupportedFeet(IsolatedAsyncioTestCase):
                 with patch.object(blocks,'_level_walk_clearance',side_effect=change):
                     self.assertIsNone(bot.stationary_supported_feet())
 
+    async def test_owned_mining_recheck_does_not_relax_public_input_lock(self):
+        bot,owner,blocks=self.fixture();self.move_model_to(owner,TABLE_FEET)
+        self.assertIsNone(owner._fixed_mining_stance(blocks,survival=True,input_owned=True))
+        self.assertIsNotNone(bot.stationary_supported_feet())
+        async with owner._action_lock:
+            self.assertIsNone(bot.stationary_supported_feet())
+            self.assertIsNone(owner._fixed_mining_stance(blocks,survival=True))
+            self.assertEqual(owner._fixed_mining_stance(blocks,survival=True,input_owned=True)[2],
+                             owner.state.feet_position)
+            owner._external_motion_position_sequence=owner._position_sequence
+            self.assertIsNone(owner._fixed_mining_stance(blocks,survival=True,input_owned=True))
+
     def test_explicit_airborne_report_requires_original_bound_contact(self):
         owner,blocks=contact.ContactAscent().fixture()
         bot=Bot('Stance',protocol=2259);bot._movement,bot._blocks=owner,blocks

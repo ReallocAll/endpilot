@@ -314,7 +314,7 @@ class _BlockCollector:
         x, y, z = stand
         floor = (x, y - 1, z)
 
-        def check_stance():
+        def check_stance(*, input_owned=False):
             # The private observer/miner may reach the transport before
             # cancellation propagates down from the public collection task.
             if caller.cancelling() > initial_cancellations:
@@ -327,7 +327,8 @@ class _BlockCollector:
                 raise _BeforeStartRejected("mining_input_busy")
             if blocks.observed_block(position) != before:
                 raise _BeforeStartRejected("target_changed")
-            pose = movement._fixed_mining_stance(blocks, survival=blocks._player_game_type == "SURVIVAL")
+            pose = movement._fixed_mining_stance(blocks, survival=blocks._player_game_type == "SURVIVAL",
+                                                  input_owned=input_owned)
             if pose is None:
                 raise _BeforeStartRejected("stance_unconfirmed")
             _, _, feet = pose
@@ -365,7 +366,10 @@ class _BlockCollector:
                 return BlockCollection(position, "tool_timeout", before, timed_out=True)
 
             def require_start():
-                if check_stance() != initial:
+                # Both START preparation and its transport validation run
+                # under send_block_actions' own input lock. The initial
+                # public preflight above must still have an idle lock.
+                if check_stance(input_owned=True) != initial:
                     raise _BeforeStartRejected("stance_changed")
                 if not self.harvest._has_equipped_drop_tool(before, tool, expected_item_id):
                     raise _BeforeStartRejected("tool_unavailable")

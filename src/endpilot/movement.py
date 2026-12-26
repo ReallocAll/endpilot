@@ -2222,7 +2222,7 @@ class Movement:
             return None
         return self._pose_generation, self._prediction_pose_revision, feet
 
-    def _supported_stationary_input(self, blocks, *, survival: bool) -> tuple[int, int, Point] | None:
+    def _supported_stationary_input(self, blocks, *, survival: bool, input_owned=False) -> tuple[int, int, Point] | None:
         """Prove ordinary dry support beneath the current stopped input feet."""
         pose = self._stationary_interaction_pose(survival=survival)
         if pose is None:
@@ -2239,7 +2239,7 @@ class Movement:
             if (self._stop_requested or observation.source not in ("Respawn", "MovePlayer")
                     or self._unreported_ground_pose(blocks) is None):
                 return None
-        eye, read = self._capture_stationary_block_input(blocks, allow_predicted_support=True)
+        eye, read = self._capture_stationary_block_input(blocks, allow_predicted_support=True, input_owned=input_owned)
         current, feet = read()
         if not current or feet != pose[2] or eye is None:
             return None
@@ -2259,7 +2259,7 @@ class Movement:
             return None
         return pose
 
-    def _fixed_mining_stance(self, blocks, *, survival: bool) -> tuple[int, int, Point] | None:
+    def _fixed_mining_stance(self, blocks, *, survival: bool, input_owned=False) -> tuple[int, int, Point] | None:
         """Client pose witness for mining without further movement."""
         pose = self._stationary_interaction_pose(survival=survival)
         if pose is None:
@@ -2268,7 +2268,7 @@ class Movement:
         if state.on_ground is True or state.predicted_support_contact is True:
             # The existing fixed-target caller checks support and clearance.
             return pose
-        return self._supported_stationary_input(blocks, survival=survival)
+        return self._supported_stationary_input(blocks, survival=survival, input_owned=input_owned)
 
     def _stationary_mining_pose(self):
         eye, rotation = self.raycast_pose
@@ -5219,11 +5219,13 @@ class Movement:
         return (self._standard_motion(blocks, owns_sneak=owns_sneak)
                 and not (self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose()))
 
-    def _capture_stationary_block_input(self, blocks, *, allow_predicted_support=False):
+    def _capture_stationary_block_input(self, blocks, *, allow_predicted_support=False, input_owned=False):
         """Capture this owner's eye and a synchronous stationary pose reader.
 
         The requested action still owns terrain, target, and receipt checks.
         A valid return says nothing about the server receiving an input.
+        input_owned is reserved for a synchronous check inside this action's
+        already-held input lock, not a caller waiting for that lock.
         """
         eye = self.input_position
         stamp = (self._dimension_epoch, self._pose_generation,
@@ -5233,7 +5235,7 @@ class Movement:
             state = self.state
             feet = state.feet_position
             if (not self._can_send_input or self._teleport_pending is not None
-                    or self._action_lock.locked() or state.moving
+                    or self._action_lock.locked() != input_owned or state.moving
                     or (state.on_ground is False and not (allow_predicted_support
                                                          and state.predicted_support_contact is True))
                     or not self._standard_ground_motion(blocks)
