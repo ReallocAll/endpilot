@@ -163,6 +163,8 @@ class _ConnectionAttempt:
     pending: _PendingOnlineJoin | None = None
     session: JoinSession | None = None
     close_complete: asyncio.Event | None = None
+    close_result: asyncio.Future[None] | None = None
+    close_task: asyncio.Task[None] | None = None
 
 
 class Bot:
@@ -273,6 +275,7 @@ class Bot:
         self._on_input_sent = on_input_sent
         self._attempt: _ConnectionAttempt | None = None
         self._closing_supplied: _SuppliedTransport | None = None
+        self._closing_native: asyncio.Future[None] | None = None
         self._error_observers: dict[object, Callable[[RecoverableError], None]] = {}
         self._session_end_state: _SessionEndState | None = None
         self._session_end_observers: dict[object, Callable[[SessionEnd], None]] = {}
@@ -480,7 +483,7 @@ class Bot:
             raknet_connection_timeout_ms=raknet_connection_timeout_ms,
             retain_initial_chunks=retain_initial_chunks, load_announced_terrain=load_announced_terrain,
             terrain_storage=terrain_storage,
-            on_resource_packs=on_resource_packs, on_world_start=on_world_start, _track_join=True,
+            on_resource_packs=on_resource_packs, on_world_start=on_world_start,
         )
 
     async def join_transport(
@@ -526,7 +529,7 @@ class Bot:
             credential_provider=credential_provider, timeline=timeline, chunk_radius=chunk_radius, locale=locale,
             load_screen=load_screen, retain_initial_chunks=retain_initial_chunks,
             load_announced_terrain=load_announced_terrain, terrain_storage=terrain_storage,
-            on_resource_packs=on_resource_packs, on_world_start=on_world_start, _track_join=True,
+            on_resource_packs=on_resource_packs, on_world_start=on_world_start,
             _supplied_transport=transport, _owned_dry_navigation=owned_dry,
         )
 
@@ -583,7 +586,7 @@ class Bot:
     async def _join_session(
         self, connect, *endpoint, timeout: float, credential_provider: BedrockCredentialProvider | None,
         chunk_radius: int, locale: str, load_announced_terrain: bool = False,
-        terrain_storage: TerrainStorage | None = None, _track_join: bool = False,
+        terrain_storage: TerrainStorage | None = None,
         on_resource_packs: PackDecisionHandler | None = None,
         on_world_start: Callable[[WorldStart], bool | None] | None = None,
         raknet_connection_timeout_ms: int | None = None,
@@ -606,6 +609,7 @@ class Bot:
         supplied = None if _supplied_transport is None else _SuppliedTransport(self, _supplied_transport)
         attempt = self._attempt = _ConnectionAttempt(clock, supplied)
         self._closing_supplied = None
+        self._closing_native = None
         if supplied is not None:
             kwargs["_supplied"] = supplied
         start_complete = asyncio.Event()
@@ -706,9 +710,6 @@ class Bot:
 
         retired = False
         try:
-            if credential_provider is None and not (_track_join or self._auto_protocol):
-                finish_join(await connect_and_start())
-                return
             pending = attempt.pending = _PendingOnlineJoin()
             kwargs["_online_join"] = pending
 
@@ -6494,7 +6495,11 @@ class Bot:
         return session.packets
 
     async def close(self, *, reason: str | None = None) -> None:
-        """Close the connection, using reason as the message if local close ends the session."""
+        """Close the connection, using reason if local close ends the session.
+
+        Concurrent closes of the same connection share its cleanup.
+        Cancelling a close waiter does not abandon connection teardown.
+        """
         attempt = self._attempt
         supplied = self._closing_supplied if attempt is None else attempt.supplied
         callback = _current_supplied_callback(self)
@@ -6515,24 +6520,43 @@ class Bot:
             await _await_join_cleanup(supplied.completion, propagate_cancellation=True)
             return
         if attempt is None:
+            if self._closing_native is not None:
+                await _await_join_cleanup(self._closing_native, propagate_cancellation=True)
             return
+        shared = attempt.close_result
+        if shared is None:
+            shared = self._begin_native_close(attempt, reason)
+        await _await_join_cleanup(shared, propagate_cancellation=True)
+
+    def _begin_native_close(self, attempt: _ConnectionAttempt, reason: str | None) -> asyncio.Future[None]:
+        shared = attempt.close_result = asyncio.get_running_loop().create_future()
+        self._closing_native = shared
         complete = None
         if attempt.pending is not None:
             complete = attempt.close_complete = asyncio.Event()
-        try:
-            await self._detach_session(attempt, reason)
-        finally:
+
+        def finished():
             if complete is not None:
                 complete.set()
+            if self._closing_native is shared:
+                self._closing_native = None
 
-    def _begin_supplied_close(self, attempt: _ConnectionAttempt, reason: str | None,
-                              initiator: _SuppliedCallback | None = None) -> None:
-        supplied = attempt.supplied
-        assert supplied is not None
-        if supplied.completion is not None:
-            return
-        shared = supplied.completion = asyncio.get_running_loop().create_future()
+        # Publish the completion before synchronous detachment: an eager end
+        # observer can start a duplicate close while this attempt is still current.
+        try:
+            drain = self._detach_session(attempt, reason)
+        except BaseException as error:
+            shared.set_exception(error)
+            shared.exception()
+            finished()
+            if self._attempt is attempt:
+                attempt.close_result = None
+        else:
+            attempt.close_task = self._start_close_drain(drain, shared, finished)
+        return shared
 
+    @staticmethod
+    def _start_close_drain(drain, shared, finished):
         async def finish_close() -> None:
             try:
                 await drain
@@ -6542,11 +6566,24 @@ class Bot:
             else:
                 shared.set_result(None)
             finally:
-                if self._closing_supplied is supplied:
-                    self._closing_supplied = None
+                finished()
+
+        return asyncio.create_task(finish_close())
+
+    def _begin_supplied_close(self, attempt: _ConnectionAttempt, reason: str | None,
+                              initiator: _SuppliedCallback | None = None) -> None:
+        supplied = attempt.supplied
+        assert supplied is not None
+        if supplied.completion is not None:
+            return
+        shared = supplied.completion = asyncio.get_running_loop().create_future()
+
+        def finished():
+            if self._closing_supplied is supplied:
+                self._closing_supplied = None
 
         drain = self._detach_session(attempt, reason, initiator=initiator)
-        supplied.drain_task = asyncio.create_task(finish_close())
+        supplied.drain_task = self._start_close_drain(drain, shared, finished)
 
     def _detach_session(self, attempt: _ConnectionAttempt, reason: str | None, *,
                         initiator: _SuppliedCallback | None = None):

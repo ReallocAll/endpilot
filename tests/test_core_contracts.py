@@ -428,10 +428,132 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((old.closes, replacement.closes), (1, 1))
         self.assertEqual([end.message for end in ends], ["old", "replacement"])
 
+    async def test_duplicate_native_close_and_cancellation_keep_one_drain(self):
+        for cancelled in (False, True):
+            with self.subTest(cancelled=cancelled):
+                bot = self.bot()
+                old, replacement = (self.peer(bot, player=n) for n in (6, PLAYER))
+                entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+                ends = []
+                bot.subscribe_session_end(ends.append)
+
+                async def physical_close():
+                    old.closes += 1
+                    entered.set()
+                    await release.wait()
+                    finished.set()
+
+                old.close = physical_close
+                with patch("endpilot.transport.raknet.connect", return_value=old):
+                    await bot.join_raknet("127.0.0.1", timeout=1)
+                first = self.task(bot.close(reason="old"))
+                try:
+                    await asyncio.wait_for(entered.wait(), 1)
+                    duplicate = self.task(bot.close(reason="duplicate"))
+                    await self.remains_pending(duplicate)
+                    if cancelled:
+                        first.cancel()
+                        await self.remains_pending(first)
+                    self.assertFalse(finished.is_set())
+                    # A new attempt must not await or finish the old drain.
+                    with patch("endpilot.transport.raknet.connect", return_value=replacement):
+                        await bot.join_raknet("127.0.0.1", timeout=1)
+                    self.assertIs(bot.packets.transport, replacement)
+                    self.assertIsNone(bot.session_end)
+                    await asyncio.wait_for(bot.close(reason="replacement"), 1)
+                    self.assertEqual(replacement.closes, 1)
+                    self.assertFalse(duplicate.done())
+                    self.assertFalse(first.done())
+                finally:
+                    release.set()
+                results = await asyncio.wait_for(asyncio.gather(first, duplicate, return_exceptions=True), 1)
+                if cancelled:
+                    self.assertIsInstance(results[0], asyncio.CancelledError)
+                else:
+                    self.assertIsNone(results[0])
+                self.assertIsNone(results[1])
+                self.assertTrue(finished.is_set())
+                self.assertEqual(old.closes, 1)
+                self.assertEqual([end.message for end in ends], ["old", "replacement"])
+                self.assertEqual(bot.session_end.message, "replacement")
+
+    async def test_explicit_native_partial_join_close_does_not_admit_late_dial(self):
+        for kind in ("raknet", "nethernet"):
+            with self.subTest(kind=kind):
+                bot = self.bot(protocol=2225 if kind == "raknet" else 2259)
+                late, replacement = (self.peer(bot, player=n) for n in (6, PLAYER))
+                entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+                async def slow_dial(*args, **kwargs):
+                    entered.set()
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        cancelled.set()
+                        # A dial can finish cleanup with an already opened link.
+                        await release.wait()
+                        return late
+
+                target = f"endpilot.transport.{kind}.connect"
+                def join():
+                    if kind == "raknet":
+                        return bot.join_raknet("127.0.0.1", timeout=1)
+                    return bot.join_nethernet("http://127.0.0.1:19132", timeout=1)
+                with patch(target, side_effect=slow_dial):
+                    joining = self.task(join())
+                    await asyncio.wait_for(entered.wait(), 1)
+                    closing = self.task(bot.close())
+                    try:
+                        await asyncio.wait_for(cancelled.wait(), 1)
+                        self.assertFalse(closing.done())
+                        self.assertEqual(late.sent, [])
+                        with patch(target, return_value=replacement):
+                            await join()
+                        self.assertIs(bot.packets.transport, replacement)
+                    finally:
+                        release.set()
+                    result = await asyncio.wait_for(asyncio.gather(joining, return_exceptions=True), 1)
+                    self.assertIsInstance(result[0], (ConnectionError, asyncio.CancelledError))
+                    await asyncio.wait_for(closing, 1)
+                self.assertEqual((late.closes, late.sent), (1, []))
+                self.assertEqual(replacement.closes, 0)
+                self.assertIs(bot.packets.transport, replacement)
+                await bot.close()
+
+    async def test_explicit_native_join_caller_cancel_retires_late_link(self):
+        bot = self.bot()
+        late = self.peer(bot)
+        entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def slow_dial(*args, **kwargs):
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await release.wait()
+                return late
+
+        with patch("endpilot.transport.raknet.connect", side_effect=slow_dial):
+            joining = self.task(bot.join_raknet("127.0.0.1", timeout=1))
+            await asyncio.wait_for(entered.wait(), 1)
+            joining.cancel()
+            try:
+                await asyncio.wait_for(cancelled.wait(), 1)
+                await self.remains_pending(joining)
+                self.assertEqual(late.sent, [])
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(joining, 1)
+        self.assertEqual((late.closes, late.sent), (1, []))
+        self.assertIsNone(bot.session_end)
+        self.assertIsNone(bot._attempt)
+
     async def test_eager_session_end_observer_does_not_close_native_transport_twice(self):
         bot = self.bot()
         wire = self.peer(bot)
-        # Replace only the dial: the unsupplied path does not deduplicate closes.
+        # Replace only the dial so this exercises the ordinary native ownership path.
         with patch("endpilot.transport.raknet.connect", return_value=wire):
             await bot.join_raknet("127.0.0.1", timeout=1)
         ends, children = [], []
