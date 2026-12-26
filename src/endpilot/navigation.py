@@ -1290,6 +1290,7 @@ class _RouteRank:
     parent: "_RouteRank | None"
     move: int
     openings: int = 0
+    detours: int = 0
 
     def __lt__(self, other: "_RouteRank") -> bool:
         # Dijkstra enqueues equal-cost routes in predecessor settlement
@@ -1327,6 +1328,7 @@ class _WindowHandoff:
     remaining_nodes: int
     prefix_cost: Fraction
     before_edit: bool
+    detour: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2522,7 +2524,7 @@ class _StandingGraph:
         placement_materials: tuple[tuple[str, int], ...] = (),
         placement_boxes: _PlacementOccupancy = (),
         handoffs: list[_WindowHandoff] | None = None, preferred_handoffs: tuple[Cell, ...] = (),
-        require_edit: bool = True, accept_terrain: Callable[[_TerrainFrontier], bool] | None = None,
+        detour: bool = False, require_edit: bool = True, accept_terrain: Callable[[_TerrainFrontier], bool] | None = None,
         follow_partial: list[NavigationPlan] | None = None,
         should_pause: Callable[[], bool] | None = None,
         defer_walk_edge: Callable[["_StandingGraph", Cell, Cell], bool] | None = None,
@@ -2623,7 +2625,7 @@ class _StandingGraph:
                 predecessor = previous[state]
                 if handoffs is not None and predecessor is not None and state[2] != predecessor[2]:
                     handoffs.append(_WindowHandoff(predecessor[0], state[0], len(path), ranks[predecessor].cost,
-                                                  not (predecessor[1].dug or predecessor[1].placed)))
+                                                  not (predecessor[1].dug or predecessor[1].placed), detour))
                 state = predecessor
             if handoffs is not None:
                 handoffs.reverse()
@@ -2790,6 +2792,10 @@ class _StandingGraph:
         preferred_exits = None
         if prove_across_windows:
             assert window_origins is not None
+            # Detour proof is strictly verified, with no hypothetical edits
+            # or passages. It shares the existing proof's total search budget.
+            if detour and (can_edit or can_use_passages or water or require_edit):
+                return NavigationPlan(*args, "unreachable")
             proof_metric = self._window_metric(goal, start=start)
             if ((require_edit and not can_edit) or stance is not True
                     or proof_metric is None or not self.rules.search_radius):
@@ -3135,8 +3141,14 @@ class _StandingGraph:
                 distance = proof_metric(cell) if proof_metric is not None and may_continue else None
                 # Before an edit receipt, ordinary search already had the chance to continue without edits.
                 # A previously proved exit may be used after an edit when the suffix is still viable.
-                can_handoff = (distance is not None and cell not in window_origins
-                               and distance < min(proof_start_distance, proof_metric(origin)))
+                progressing = distance is not None and distance < min(proof_start_distance, proof_metric(origin))
+                # Permit up to four non-progressing centers in a verified
+                # detour proof. Costs still dominate the same (cell, edits,
+                # origin) state; actual movement takes only its proved prefix.
+                detour_step = detour and distance is not None and distance >= proof_metric(origin)
+                can_handoff = (distance is not None and (
+                    (cell not in window_origins and progressing)
+                    or (detour and (not detour_step or rank.detours < 4))))
                 for i, (dx, dz) in enumerate(_ENTRY_STEPS if entering else directions):
                     for j, (neighbor, stride, cost) in enumerate(neighbor_moves(graph, cell, dx, dz, entering)):
                         dy = neighbor[1] - y
@@ -3157,7 +3169,7 @@ class _StandingGraph:
                         move = i * moves_per_direction + j
                         if not (can_edit_step or can_take_exit or can_open) and old_rank is not None and candidate > old_rank.cost:
                             continue
-                        next_rank = _RouteRank(candidate, rank, move, rank.openings)
+                        next_rank = _RouteRank(candidate, rank, move, rank.openings, rank.detours)
                         ranked = old_rank is None or next_rank < old_rank
                         if not (ranked or can_edit_step or can_take_exit or can_open):
                             continue
@@ -3191,6 +3203,8 @@ class _StandingGraph:
                                 if walk_edge(recentered, cell, neighbor, first=is_start) is True:
                                     edge = True
                                     next_state = neighbor, edits, cell
+                                    if detour_step:
+                                        next_rank = replace(next_rank, detours=rank.detours + 1)
                                     old_rank = ranks.get(next_state)
                                     ranked = old_rank is None or next_rank < old_rank
                         if edge is False and can_edit_step:

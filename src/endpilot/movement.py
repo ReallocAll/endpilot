@@ -6032,6 +6032,7 @@ class Movement:
         edit_stamp = proof_eye = replacement_plan = None
         proof_handoffs = resume_handoffs = ()
         confirmed_window_edit = False
+        detour_proof_used = False
         edit_proof_stale = False
         digs = placements = 0
         edit_submitted = False
@@ -6208,7 +6209,16 @@ class Movement:
 
         def partial_advances(current_goal, endpoint):
             distance = graph._window_metric(current_goal, static_progress=True)
-            return distance is not None and distance(endpoint) < distance(graph.origin)
+            if distance is None:
+                return False
+            if distance(endpoint) < distance(graph.origin):
+                return True
+            # A complete verified detour proof may authorize its exact next
+            # window center, not an arbitrary backwards partial route.
+            return bool(active_plan is not None and active_plan.status == "partial"
+                        and active_plan.goal == current_goal.goal and active_plan.endpoint == endpoint
+                        and proof_handoffs and proof_handoffs[0].detour
+                        and proof_handoffs[0].stance == endpoint and handoff_open(proof_handoffs[0]))
 
         def handoff_open(handoff):
             source, destination = handoff.stance, handoff.next_cell
@@ -7027,7 +7037,7 @@ class Movement:
         def search_steps(current, current_goal, start_eye, planning_graph, resources, placement_occupied, *,
                          entry_edge=None, offset_tread=False, origins=None, ignore_permissions=False, resume=(),
                          accept_terrain=None, should_pause=None):
-            nonlocal certified_handoff
+            nonlocal certified_handoff, detour_proof_used
             before = expanded
             used_deferrals = []
             can_dig, place_count, materials = resources.plan_inputs(ignore_permissions=ignore_permissions)
@@ -7038,7 +7048,8 @@ class Movement:
             ordinary_start = ordinary_departure if self._foot_cell(self._input_position) == current else None
             follow_partial = [] if follow_wake is not None and not ignore_permissions else None
 
-            def plan_from_current(*, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True):
+            def plan_from_current(*, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True,
+                                  detour=False):
                 nonlocal expanded
                 skipped_water = False
 
@@ -7071,6 +7082,7 @@ class Movement:
                         placement_materials=materials if allow_edits else (),
                         placement_boxes=placement_occupied if allow_edits and can_place else (),
                         handoffs=out_handoffs, preferred_handoffs=preferred_handoffs, require_edit=require_edit,
+                        detour=detour,
                         accept_terrain=accept_terrain if out_handoffs is None else None,
                         should_pause=should_pause,
                         follow_partial=follow_partial if out_handoffs is None else None,
@@ -7116,13 +7128,26 @@ class Movement:
             plan = None
             if preferred:
                 plan = yield from plan_from_current(handoffs=handoffs, preferred_handoffs=preferred,
-                                                    allow_edits=False, require_edit=False)
+                                                    allow_edits=False, require_edit=False,
+                                                    detour=bool(resume and resume[0].detour))
             if (confirmed_window_edit and can_edit and not ignore_permissions and remaining > 0
                     and (plan is None or plan.status not in ("found", "budget"))):
                 # Another observed exit may reach the goal without another edit.
                 plan = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False)
             if plan is None or plan.status not in ("found", "budget"):
                 plan = yield from plan_from_current()
+            if (plan.status == "range_limited" and local_windows and origins is window_origins
+                    and not ignore_permissions and not detour_proof_used and remaining > 0 and expanded < rules.max_expansions and not expired()
+                    and isinstance(current_goal.goal, FootGoal) and not can_edit
+                    and not (rules.allow_open_doors or rules.open_passages or rules.pressure_passages
+                             or rules.allow_swimming)):
+                # range_limited proves at least one usable clipped edge. Try
+                # one complete verified detour using the remaining allowance.
+                detour_proof_used = True
+                proof = yield from plan_from_current(handoffs=handoffs, allow_edits=False,
+                                                     require_edit=False, detour=True)
+                if proof.status in ("found", "budget"):
+                    plan = proof
             if preferred and can_edit and plan.status not in ("found", "budget"):
                 proof = yield from plan_from_current(handoffs=handoffs, preferred_handoffs=preferred, require_edit=False)
                 if proof.status in ("found", "budget"):
