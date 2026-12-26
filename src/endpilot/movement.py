@@ -7789,6 +7789,33 @@ class Movement:
             aimed_cell = cell
             route = None
 
+        async def retain_transition_window_arrival(landing):
+            """Let the ordinary partial-endpoint arrival own a proved window handoff."""
+            if (window_origins is None or active_plan is None or active_plan.status != "partial"
+                    or active_plan.endpoint != landing or landing in window_origins
+                    or not partial_advances(current_goal, landing)
+                    or self._stop_requested or expired() or self._input_position is None
+                    or self._foot_cell(self._input_position) != landing
+                    or not reached_cell(landing, self._input_position[0], self._input_position[2])
+                    or self._teleport_pending is not None or self._pending_landing is not None
+                    or self._unconfirmed_ground_release_tick is not None or self._jump_floor_y is not None
+                    or self._fall_velocity is not None or self._jump_was_pressed
+                    or self._position_sequence == self._external_motion_position_sequence
+                    or not self._standard_ground_motion(blocks) or not self._ray_pose_current
+                    or horizontal_speed() >= _REST_SPEED or abs(self._velocity[1]) >= _REST_SPEED
+                    or release_input or abs(self._input_position[1] - landing[1] - 1.62) > .001
+                    or not (self._observed_ground is True or self._idle_contact_at(blocks, landing[1]) is not None)):
+                return False
+            x, eye_y, z = self._input_position
+            feet = x, eye_y - 1.62, z
+            if blocks._level_walk_clearance(feet, feet) is not True:
+                return False
+            # Preserve active_plan, including any proof handoffs; the usual
+            # arrival continuation rechecks the stance, advances the window
+            # only under its existing metric, and retains the original bounds.
+            await release_at_arrival(landing)
+            return True
+
         def direct_grounded(level, *, ice=False):
             if ice and (blocks._protocol != 2225 or self._observed_ground is not True
                         or self._position_sequence == self._external_motion_position_sequence
@@ -14093,7 +14120,8 @@ class Movement:
                                             if emit_event is not None:
                                                 emit_event(NavigationEvent("transition_completed", original_goal,
                                                                            plan=active_plan))
-                                            active_plan = route = None
+                                            if not await retain_transition_window_arrival(route[0]):
+                                                active_plan = route = None
                                     else:
                                         invalidate("edge_unavailable")
                                 else:
@@ -14412,7 +14440,8 @@ class Movement:
                             else:
                                 if emit_event is not None:
                                     emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
-                                active_plan = route = None
+                                if not await retain_transition_window_arrival(landing):
+                                    active_plan = route = None
                             continue
                         elif ((_is_gap_jump(anchor, route[0]) or anchor[1] - route[0][1] == 1)
                                 and not graph.uses_tread(anchor, route[0])
@@ -14468,7 +14497,8 @@ class Movement:
                                     path_frames = ()
                                     rolling = False
                                     continue
-                                active_plan = route = None
+                                if not await retain_transition_window_arrival(landing):
+                                    active_plan = route = None
                             continue
                         elif is_stair_ascent(anchor, route[0]):
                             transition = cross_stair
