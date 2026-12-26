@@ -895,6 +895,7 @@ class Entities:
                  own_runtime_id: int | None = None, own_entity_id: int | None = None,
                  own_uuid: UUID | None = None):
         self.packets = packets
+        self._game_mode = lambda: None
         self._own_runtime_id = own_runtime_id
         self._own_entity_id = own_entity_id
         self._own_uuid = own_uuid
@@ -3275,6 +3276,10 @@ class Entities:
                     assert feet is not None
                     target = feet
             hit_pos = b.Vec3(x=target[0], y=target[1] + hit_height, z=target[2])
+        # Measured Survival point budget, independent of the cursor box and pursuit distance.
+        if (not mounting and self._game_mode() == b.GameType.SURVIVAL
+                and math.dist((x, y, z), (hit_pos.x, hit_pos.y, hit_pos.z)) > 6.5):
+            raise ValueError("entity interaction point is out of reach")
         action = b.ItemUseOnActorInventoryTransaction(
             transaction=b.InventoryTransaction(actions=[]),
             runtime_id=runtime_id,

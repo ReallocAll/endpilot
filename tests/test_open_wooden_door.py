@@ -85,7 +85,7 @@ class FixtureBot:
 
     @staticmethod
     def assert_reach(kwargs):
-        assert kwargs == {"max_distance": 4.}
+        assert kwargs == {"max_distance": 6.7}
 
     async def wait_for_position_sync(self, timeout):
         self.waiting_sync.set()

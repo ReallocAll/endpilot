@@ -231,6 +231,7 @@ class BlockInteractionGoal:
 
     position: Cell
     max_distance: float = 5.0
+    use_block: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "position", _cell(self.position))
@@ -1013,13 +1014,20 @@ def _tower_column(blocks, source: Cell, *, placed: bool = False) -> bool | None:
 def _tower_top_probe(blocks, source: Cell):
     x, y, z = source
     support = (x, y - 1, z)
-    return _interaction_face_probe(blocks, support, _ORDINARY_MINING_REACH, blocks._outline_at, face=1)
+    reach = blocks.ordinary_placement_selection_range if blocks._survival_touch else _ORDINARY_MINING_REACH
+    return _interaction_face_probe(blocks, support, reach, blocks._outline_at, face=1, use_block=True)
 
 
-def _interaction_face_probe(blocks, position, max_distance, outline_at, *, face=None, track_terrain=False):
+def _interaction_face_probe(blocks, position, max_distance, outline_at, *, face=None, track_terrain=False, use_block=False):
     def prepare():
-        return _block_interaction_probe(position, dimension_id=blocks.dimension_id, max_distance=max_distance,
-                                        outline_at=outline_at, required_face=face)
+        check_use = use_block and blocks._survival_touch
+        limit = min(max_distance, blocks.ordinary_block_use_selection_range) if check_use else max_distance
+        probe = _block_interaction_probe(position, dimension_id=blocks.dimension_id, max_distance=limit,
+                                         outline_at=outline_at, required_face=face)
+        if not check_use:
+            return probe
+        miss = BlockRaycastResult("miss", blocks.dimension_id)
+        return lambda eye: probe(eye) if blocks._use_position_in_range(eye, position) else miss
 
     if not track_terrain:
         return prepare()
@@ -1071,7 +1079,7 @@ def _block_placement_probe(goal: BlockPlacementGoal, blocks, *, track_terrain=Fa
                 if position == support and supported is None:
                     return _UNIT_BOX, False
                 return blocks._outline_at(position)
-        probe = _interaction_face_probe(blocks, support, max_distance, outline_at, face=face,
+        probe = _interaction_face_probe(blocks, support, max_distance, outline_at, face=face, use_block=True,
                                         track_terrain=track_terrain)
         candidates.append((confirmed, probe, destination_missing | support_missing))
 
@@ -1125,7 +1133,7 @@ def _interaction_probe(goal: BlockInteractionGoal | BlockPlacementGoal, blocks, 
     if isinstance(goal, BlockPlacementGoal):
         return _block_placement_probe(goal, blocks, track_terrain=track_terrain)
     return _interaction_face_probe(blocks, goal.position, goal.max_distance, blocks._outline_at,
-                                   track_terrain=track_terrain)
+                                   track_terrain=track_terrain, use_block=goal.use_block)
 
 
 def _resolve_goal(
@@ -1347,6 +1355,10 @@ class _EditedBlocks(Blocks):
     @property
     def _navigation_revision(self):
         return self._source._navigation_revision
+
+    @property
+    def _survival_touch(self) -> bool:
+        return self._source._survival_touch
 
     @property
     def ordinary_mining_selection_range(self) -> float:

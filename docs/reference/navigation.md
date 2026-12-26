@@ -150,17 +150,19 @@ observation to verify an actual arrival in a test. The ordinary
 | `EntityVisibilityGoal(entity_id, *, aim_offset, max_distance)` | A stance with a clear block ray to a world-axis offset from the observed entity's latest verified feet. |
 | `AnyGoal(goals)`, `AllGoal(goals)` | One stance that satisfies any or all children in a nonempty goal sequence. Matching block faces follow child order. |
 
-For ordinary tool-refill chest plans, the SDK uses
-`bot.ordinary_chest_selection_range` for navigation and the final face
-validation. In observed Survival, this conservative budget is 6.5 on
-protocol 2225 (observed successful chest open at about 6.596), and 6.0 on
-protocol 2259 (observed successful chest open at about 6.032; an ordinary
-submission at about 6.526 received no matching window). Other modes and
-protocols retain 4.5. These are specific ordinary chest planning budgets,
-not exact server reach limits or new direct-open restrictions. Generic
-`BlockInteractionGoal`, workbench, furnace, door and entity interactions
-keep their distinct policies; far workbench and furnace opens have not
-been established by these tests.
+Use `BlockInteractionGoal(position, max_distance=bot.ordinary_block_use_selection_range,
+use_block=True)` for an ordinary use-on stance. In Survival on 2225 and 2259
+the input eye must be within 6.7 blocks of the selected face and within
+7.2 of the integer clicked position. For placement this is the support,
+not the new block. Refill planning and its final check share this rule.
+Use `bot.block_use_in_range(position, point, eye=eye)` to check distances
+for a world-space hit point. Check visibility separately. Generic rays
+and mining goals do not apply the integer-position check.
+
+Ordinary Survival entity attacks and interactions use a separate 6.5
+point budget measured on stock BDS. Cursor geometry and pursuit distances
+are independent. Out-of-range direct clicks and entity actions can raise
+`ValueError` before submission. Always observe the server effect.
 
 For an entity visibility goal, the ray starts 1.52 blocks above standing
 feet and can reach exactly `max_distance`. An unresolved target or block

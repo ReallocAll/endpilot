@@ -8,7 +8,7 @@ from math import ceil, floor, hypot, isclose, isfinite
 from typing import Literal
 
 from .block_raycast import _float32, trace_blocks_towards
-from .blocks import FACE_OFFSETS, BlockChange, BlockStateObservation, Blocks
+from .blocks import FACE_OFFSETS, _BlockUseOutOfRange, BlockChange, BlockStateObservation, Blocks
 from .containers import Containers
 from .creative_inventory import CreativeInventory
 from .entities import Entities, EntitySpawn
@@ -547,7 +547,7 @@ async def observe_placement(
                 await containers.click_block(against, blocks, face=face, click_pos=click_pos, _before_send=before_send)
             else:
                 await _owned_click(before_send)
-        except _PreconditionChanged:
+        except (_PreconditionChanged, _BlockUseOutOfRange):
             return "precondition_failed"
         except _PlacementInputStopped:
             raise
