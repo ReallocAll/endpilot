@@ -228,10 +228,15 @@ position has not reported ground, the SDK can still verify that accepted
 position against a known, dry, full supporting block and known player
 clearance using the same ordinary origin proof as navigation. It does not
 change the reported or predicted grounding flags or admit an airborne or
-unsettled position.
+unsettled position. After a normal reconnect with no grounding report, use
+ordinary navigation to the current supported foot cell first, for example
+`bot.navigate(FootGoal(cell), rules=NavigationRules(prefer_feasible_ordinary=True,
+max_digs=0, max_placements=0))`. Continue only on `reached` at that cell and
+a still-current stationary stance. A valid current-cell route may take zero
+movement frames. Do not start a new action while an earlier input release
+remains unconfirmed.
 
-In observed Survival mode, collection
-uses the same 6.7-block Touch face-selection budget as direct mining. This is
+In observed Survival mode, collection uses the same 6.7-block Touch face-selection budget as direct mining. This is
 a limit for selecting an unobstructed block face, not a guarantee that the
 server accepts a break anywhere in that range. Normal approach collection may
 still prefer an adjacent stance for the subsequent pickup.
@@ -241,6 +246,34 @@ reach the player. `collected` requires an identified expected drop, the player's
 own pickup receipt, matching main-inventory gain, and confirmed input release.
 If `mining_release_unconfirmed` is true, keep the pickup evidence but reconnect
 before attempting to mine again.
+
+### Touch reach validation
+
+On stock BDS 1.26.71.1 (protocol 2259), one Survival actor stayed at the
+same accepted Respawn position throughout four normal dirt breaks. Ordinary
+navigation first returned `reached` at the actual current foot cell with zero
+movement frames. The grounding flags stayed unknown during the mining tests.
+
+| Operation | Eye-to-face sample distance | Observed block outcome |
+| --- | ---: | --- |
+| Fixed collection | 5.505 | Dirt to air; one distant drop, no pickup |
+| Direct mining | 5.497 | Dirt to air |
+| Fixed collection | 6.501 | Dirt to air; one distant drop, no pickup |
+| Direct mining | 6.501 | Dirt to air |
+
+A screened target within the pick envelope and a target beyond it (7.497
+blocks to the face center) both retained their blocks and sent no mining
+START, for either method. A separate `collect_drop` then walked about 4.24
+blocks, observed the selected own pickup and gained one dirt. The actor
+issued no game commands during the experiment. Tested runtime source:
+[`61d7714d`](https://github.com/ReallocAll/endpilot/commit/61d7714d75d3d168a4f523bb30db03a3018e1a7b).
+Client event log SHA-256:
+`e0438a499be9485a8dfa864057172bae3820467ebb1939430e8024079f4cff64`.
+This verifies the sampled distances, not every server or the entire 6.7 range.
+On protocol 2225, [PR #36](https://github.com/ReallocAll/endpilot/pull/36)
+verified direct mining around 5.61 blocks on real BDS. Collection at extended
+reach has synthetic wire-contract coverage on both protocols; the real
+high-level collection experiment above is 2259 only.
 
 ## Collect several blocks
 

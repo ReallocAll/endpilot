@@ -649,11 +649,23 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         return bot, wire
 
     async def test_stationary_collect_accepts_verified_respawn_origin(self):
-        bot, wire = await self.stationary_collect_world()
+        for protocol in (2225, 2259):
+            with self.subTest(protocol=protocol):
+                await self.assert_verified_respawn_origin(protocol)
+
+    async def assert_verified_respawn_origin(self, protocol):
+        from endpilot import FootGoal, NavigationRules
+        if protocol == 2259:
+            # The synthetic peer lacks the stock declaration list.
+            with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+                bot, wire = await self.stationary_collect_world(protocol=protocol)
+        else:
+            bot, wire = await self.stationary_collect_world(protocol=protocol)
         b = self.b
-        await self.applied(bot, wire, b.RespawnPacket(
-            runtime_id=PLAYER, state=b.PlayerRespawnState.READY_TO_SPAWN,
-            pos=b.Vec3(x=-2.5, y=101.62, z=3.5)))
+        position = b.Vec3(x=-2.5, y=101.62, z=3.5)
+        await self.applied(bot, wire,
+            b.RespawnPacket(runtime_id=PLAYER, state=b.PlayerRespawnState.SEARCHING_FOR_SPAWN, pos=position),
+            b.RespawnPacket(runtime_id=PLAYER, state=b.PlayerRespawnState.READY_TO_SPAWN, pos=position))
         self.assertEqual(bot.position_observation.source, "Respawn")
         self.assertIsNone(bot.movement_state.on_ground)
         self.assertIsNone(bot.movement_state.predicted_support_contact)
@@ -662,8 +674,22 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         await self.applied(bot, wire, b.UpdateAbilitiesPacket(data=b.SerializedAbilitiesData(
             target_player=PLAYER, layers=[b.SerializedAbilitiesData.SerializedLayer(
                 abilities_set=abilities, ability_values=0, walk_speed=.1)])))
+        stand = (-3, 100, 3)
+        feet = bot.movement_state.feet_position
+        writes = len(wire.sent)
+        refused = await bot.collect_target_at_stance(
+            MiningTarget(TARGET, 4), stand_position=stand, expected_item_id=21, timeout=2)
+        self.assertEqual(refused.status, "stance_unconfirmed")
+        self.assertFalse(any(block_changes(p) for p in wire.sent[writes:]))
+        route = await bot.navigate(FootGoal(stand), rules=NavigationRules(
+            prefer_feasible_ordinary=True, max_digs=0, max_placements=0), ticks=16, timeout=2)
+        self.assertEqual((route.status, route.frames, route.stand_position), ("reached", 0, stand))
+        self.assertEqual(bot.movement_state.feet_position, feet)
+        self.assertFalse(bot.movement_state.moving)
+        self.assertIsNone(bot.movement_state.on_ground)
+        self.assertIsNone(bot.movement_state.predicted_support_contact)
         pending = self.task(bot.collect_target_at_stance(
-            MiningTarget(TARGET, 4), stand_position=(-3, 100, 3), expected_item_id=21, timeout=2))
+            MiningTarget(TARGET, 4), stand_position=stand, expected_item_id=21, timeout=2))
         await self.start_break(wire, TARGET)
         drop = self.drop(position=(-1.5, 100.5, 3.5))
         drop.item = b.SerializedNetworkItemStackDescriptor(id=21, stack_size=1)
