@@ -1527,6 +1527,11 @@ class Movement:
         return (ride_epoch, self._prediction_pose_revision, self._actor_flag(flags.SNEAKING),
                 self._actor_flag(flags.CRAWLING), self._swimming)
 
+    @staticmethod
+    def _dry_prediction_pose(pose):
+        """Absent and clear swimming metadata are equivalent only for proved dry motion."""
+        return (*pose[:-1], False) if pose is not None and pose[-1] is None else pose
+
     def _ground_speed_pose(self, *, airborne_stop=False):
         if self._server_disconnected or self._swimming or (self._observed_ground is False and not airborne_stop):
             return None
@@ -5448,11 +5453,15 @@ class Movement:
                     or self.packets._reader_end_result()[0]
                     or self._entities is not None and self._entities.vehicle() is not None):
                 return None
+            ordinary_pose = self._ordinary_prediction_pose()
+            standard_ground = self._standard_ground_motion(blocks)
+            if not rules.allow_swimming and standard_ground:
+                ordinary_pose = self._dry_prediction_pose(ordinary_pose)
             return (blocks.dimension_id, self._dimension_epoch, self._changing_dimension,
                     self._pose_generation, self._input_position, self._velocity, self._observed_ground,
-                    self._teleport_pending, self._ordinary_prediction_pose(), self._jump_floor_y,
+                    self._teleport_pending, ordinary_pose, self._jump_floor_y,
                     self._movement_speed, self._navigation_visibility_standing(), self._action_lock.locked(),
-                    self._sprint_key, self._sneaking, self._standard_ground_motion(blocks),
+                    self._sprint_key, self._sneaking, standard_ground,
                     self._navigation_ascent_boost(blocks), self._water_ready() if rules.allow_swimming else None,
                     self._parkour_motion(blocks) if rules.allow_parkour and rules.allow_sprinting else None,
                     self._navigation_ordinary_start(blocks), self._unconfirmed_ground_release_tick,
