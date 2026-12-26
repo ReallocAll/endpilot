@@ -2249,6 +2249,16 @@ class Movement:
                 return None
         return eye, rotation
 
+    def _entity_input_cursor_pose(self) -> tuple[tuple[float, float, float], tuple[float, float]] | None:
+        """Current ordinary input ray, distinct from the observed grounded head."""
+        eye, rotation = self.raycast_pose
+        if (eye is None or not self._can_send_input or self._teleport_pending is not None
+                or self._awaiting_dismount_pose or self._horse_input is not None
+                or self._position_sequence == self._external_motion_position_sequence
+                or self._incompatible_pose() or self._gliding_or_crawling() or self._swimming):
+            return None
+        return eye, rotation
+
     def _entity_cursor_pose(self) -> tuple[tuple[float, float, float], tuple[float, float]] | None:
         """Observed ordinary player head position and current input facing."""
         feet = self.observed_feet_position

@@ -726,6 +726,26 @@ those dimensions. A missing reference, pose, measurement, or box is `None`.
 The entire query returns `None` for an unobserved entity or unsupported
 protocol and sends no packets.
 
+Protocol 2259 additionally supports the verified ordinary adult sheep ground
+reference on a verified vanilla palette. A normal spawn and matching grounded
+rotation/horizontal position updates retain the feet anchor; a box requires
+the reported adult dimensions and scale plus actual grounded feedback.
+Vertical, forced, airborne, uncertain posture or unsupported body changes
+invalidate the anchor rather than guessing one. Other 2259 actor types remain
+unsupported for this geometry/cursor contract; their uncertain geometry can
+prevent a definite cursor result. A dropped item's verified ordinary anchor
+and valid reported nominal dimensions can only bound its uncertain envelope,
+never make it selectable; an unproved transition loses that bound. A stock 1.26.71.1 observation paired 215
+grounded non-forced movement deltas (180 horizontal, 35 rotation-only) with
+independent server feet; the reconstructed positions matched exactly within
+0.2 seconds. This qualifies the ordinary coordinate reference, not an independently measured
+physics box or an official maximum interaction range. A separate stock
+1.26.71.1 near sheep test requested and received the two needed sections,
+confirmed the input-source cursor hit (reported expanded box distance about
+0.58 blocks), and sheared the same actor with observed sheared metadata and a
+new drop of two white wool. This is one ordinary close-range interaction,
+not a maximum range or support claim for other actor types.
+
 `EntityState.reported_velocity` holds the last velocity vector reported for
 the current visible instance. It reads the vector from its spawn packet
 when available and updates it from `SetActorMotion`. Reports received during
@@ -750,11 +770,21 @@ after its callback and picks the nearest remaining match when the scan
 finishes. A dimension change ends the scan. The worker proxy bounds the
 number of observed entities retained by each scan.
 
-`bot.entity_at_cursor(max_distance=3.5)` reads the bot's current view ray from
-the cache. A `"hit"` gives the actor and hit distance, `"miss"` reports that no
+`bot.entity_at_cursor(max_distance=3.5, source="head")` reads the bot's current
+view ray from the cache. The default `"head"` keeps the existing observed
+grounded standing/sneaking head requirement. Explicit `source="input"` instead
+reads the current ordinary client input eye and facing, like the block input
+ray. A missing current input position or unresolved displacement, ride or
+teleport still gives `"unknown"`. Input and head are distinct references
+(ordinary standing 1.62 and 1.52 blocks above the feet respectively), not
+an assertion of identical official client target selection or a new range.
+This query uses only cached terrain, including the ray start and relevant
+neighboring outlines; on request-based terrain streams call `request_sub_chunk`
+and `wait_for_terrain_coverage` for the required sections before tracing.
+An announced but not yet received section is not air and returns `"unknown"`. A `"hit"` gives the actor and hit distance, `"miss"` reports that no
 supported actor was hit, and `"unknown"` means missing or ambiguous pose,
 terrain, or actor geometry could affect the result. Both queries send no packets.
-Adult cows, sheep, pigs, mooshrooms, and iron golems can be selected with
+On protocol 2225, adult cows, sheep, pigs, mooshrooms, and iron golems can be selected with
 observed dimensions, upright posture, and a verified feet position. Pigs,
 mooshrooms, and iron golems require observed default dimensions and scale.
 Spawn and verified three-axis teleports establish their feet position. Ordinary
