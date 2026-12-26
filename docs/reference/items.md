@@ -78,6 +78,45 @@ chest reads the same storage, including across dimensions. A request still
 in flight can hold a personal slot across reopening. Check
 `confirmed_count` and `stop_reason` before issuing the next transfer.
 
+## Use a virtual container
+
+On protocol 2259, a server script can open an in-memory inventory with no
+backing block or entity. EndPilot cannot open one by coordinate or by ID. Use the
+interaction or command the server provides, then await
+`bot.wait_for_virtual_container()`. If a non-closing virtual window is already
+active, this returns it immediately.
+
+```python
+window = await bot.wait_for_virtual_container(timeout=15)
+print(window.title, window.session_id)
+slots = await bot.wait_for_container_slots()
+# Assuming slot 0 has items and main inventory slot 4 can receive them:
+reply = await bot.take_from_container(0, 4, amount=2)
+print(reply.result.name)
+await bot.close_container(expected_window=window)
+```
+
+`open_window.container_type` is `VIRTUAL_CONTAINER` and `position` is `None`.
+`session_id` identifies one opening within this connection; it is distinct from
+`container_id`, the window ID used by inventory updates. A reopened screen
+has a fresh `session_id`, even when it represents the same server-side
+container. Each window starts with 1–54 observed slots from its open packet;
+indices are zero-based. `subscribe_container_slot_changes` reports subsequent
+updates, including server script changes.
+
+Use `take_from_container` and `put_into_container` for direct moves between
+an observed virtual slot and a main inventory slot (0–35). These return the
+matching server verdict. Check the verdict and observe both inventories, just
+as for an ordinary container. Coordinate, chest range and cursor helpers do not
+apply to virtual containers. `close_container` waits for the server
+confirmation; `wait_for_container_close` observes it without asking the server
+to close and returns a typed `VirtualContainerClosePacket` for virtual windows.
+
+These APIs are also available through MCP `run_script`. In worker mode, open
+and closing state use records, and inventory items are snapshots. See the
+[2259 test fixture](../../tests/fixtures/virtual_container/README.md) for a Script API
+example.
+
 ## Move items within a storage window
 
 Call `transfer_container_range()` with two non-overlapping ranges in an

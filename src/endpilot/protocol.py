@@ -12,6 +12,7 @@ DEFAULT_PROTOCOL = 2225
 
 _FEATURE_PROTOCOLS = {
     "preview_anvil": (2225,),
+    "virtual_containers": (2259,),
     "xbox_login": (2225, 2259),
     "ordinary_survival_actions": (2225, 2259),
 }

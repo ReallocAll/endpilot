@@ -32,8 +32,10 @@ from .recipes import _WORKBENCH_GRID_SLOTS
 class ContainerWindow:
     container_id: int
     container_type: str
-    position: tuple[int, int, int] | None  # Absent in UpdateTradePacket and UpdateEquipPacket.
+    position: tuple[int, int, int] | None
     entity_unique_id: int
+    session_id: int | None = None  # Only virtual containers have a separate opening ID.
+    title: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +81,10 @@ class _InventoryOpen:
 
 
 class _WindowChangedBeforeClose(RuntimeError):
+    pass
+
+
+class _VirtualCloseAlreadyRequested(RuntimeError):
     pass
 
 
@@ -368,7 +374,7 @@ class Containers:
         )
 
     def _matches_close(self, window: ContainerWindow, packet) -> bool:
-        if int(packet.container_id) != window.container_id:
+        if window.session_id is not None or int(packet.container_id) != window.container_id:
             return False
         if window.container_type != "HORSE":
             return True
@@ -723,6 +729,8 @@ class Containers:
                 self._set_anvil_slot(logical, item, before)
         elif int(inventory_id) == self.window.container_id:
             index = int(index)
+            if self.window.session_id is not None and not 0 <= index < self._window_slot_count:
+                return
             animal = self._entity_container
             if index not in self._slots and (self._llama_equipment_layout is not None
                     or animal is not None and animal.actor_type in (*_PACK_ANIMALS, _LLAMA)):
@@ -946,6 +954,10 @@ class Containers:
             self._unconfirmed_transfer_slots.add(index)
 
     def _observe_transfer_slot(self, index: int, item: object) -> None:
+        if self.window is not None and self.window.session_id is not None:
+            if self.inventory is not None:
+                self.inventory._observe_transfer_slot((self.window, index), item)
+            return
         if self._ordinary_chest_replaced():
             return
         entity = self._entity_container
@@ -994,8 +1006,80 @@ class Containers:
             if self.inventory is not None:
                 self.inventory._observe_transfer_slot(endpoint, item)
 
+    def _on_virtual_open(self, packet) -> None:
+        b = self.packets.protocol.binding
+        session_id, window_id = int(packet.session_id), int(packet.container_id)
+        slots = packet.slots
+        causes = b.VirtualContainerCloseCause
+        current = self.window
+        if not session_id or (current is not None and session_id == current.session_id):
+            return
+        if not 1 <= len(slots) <= 54 or len(packet.title.encode("utf-8")) > 256 or window_id in {
+            int(b.ContainerID.INVENTORY), int(b.ContainerID.ARMOR), int(b.ContainerID.OFFHAND),
+            int(b.ContainerID.PLAYER_ONLY_UI), int(b.ContainerID.SELECTION_SLOTS),
+        }:
+            reject = causes.INVALID_CONTENTS
+        elif self.inventory is None:
+            reject = causes.CLIENT_NOT_READY
+        elif current is not None:
+            reject = causes.USER_BUSY
+        else:
+            window = ContainerWindow(window_id, "VIRTUAL_CONTAINER", None, -1, session_id, packet.title)
+            self._set_window(window)
+            self._window_slot_count = len(slots)
+            self._slots = dict(enumerate(slots))
+            self._slots_updated.set()
+            return  # A successful open does not send an acknowledgement.
+        asyncio.create_task(self._send_virtual_closed(session_id, reject))
+
+    async def _send_virtual_closed(self, session_id, cause, *, before_send=None) -> None:
+        b = self.packets.protocol.binding
+        await self.packets.send(b.VirtualContainerClosePacket(
+            session_id=session_id, kind=b.VirtualContainerCloseKind.CLOSED, cause=cause,
+        ), _before_send=before_send)
+
+    def _on_virtual_close(self, packet) -> None:
+        window = self.window
+        if window is None or window.session_id is None or window.session_id != int(packet.session_id):
+            return
+        b = self.packets.protocol.binding
+        if packet.kind == b.VirtualContainerCloseKind.CONFIRMED and self._window_close_requested:
+            self._set_window(None)
+        elif packet.kind == b.VirtualContainerCloseKind.REQUEST and not self._window_close_requested:
+            # Do not queue new inventory requests while the server drains the old ones.
+            self._window_close_requested = True
+            asyncio.create_task(self._send_virtual_closed(window.session_id, b.VirtualContainerCloseCause.SERVER_REQUESTED))
+
+    async def wait_for_virtual_open(self, *, timeout: float = 15) -> ContainerWindow:
+        """Return a current or forthcoming virtual window opened by the server."""
+        if not _supports_feature(self.packets.protocol.number, "virtual_containers"):
+            raise RuntimeError("virtual containers require protocol 2259")
+        if self.window is not None and self.window.session_id is not None and not self._window_close_requested:
+            return self.window
+        b = self.packets.protocol.binding
+        window = None
+
+        def matches(raw):
+            nonlocal window
+            packet = self.packets.protocol.decode(raw)
+            if (self.window is not None and self.window.session_id == int(packet.session_id)
+                    and not self._window_close_requested):
+                window = self.window
+                return True
+            return False
+
+        await self.packets.wait_for_packet(b.VirtualContainerOpenPacket.ID, timeout=timeout, match=matches)
+        return window
+
     def _on_packet(self, raw) -> None:
         b = self.packets.protocol.binding
+        if _supports_feature(self.packets.protocol.number, "virtual_containers"):
+            if raw.packet_id == b.VirtualContainerOpenPacket.ID:
+                self._on_virtual_open(self.packets.protocol.decode(raw))
+                return
+            if raw.packet_id == b.VirtualContainerClosePacket.ID:
+                self._on_virtual_close(self.packets.protocol.decode(raw))
+                return
         if raw.packet_id == b.DisconnectPacket.ID:
             self._on_reader_end(None)
         elif raw.packet_id == b.ChangeDimensionPacket.ID:
@@ -1115,6 +1199,9 @@ class Containers:
                 self._notify_slot_changes(window, before)
             elif window is not None and int(packet.inventory_id) == window.container_id:
                 count = len(packet.slots)
+                if window.session_id is not None and count != self._window_slot_count:
+                    # Virtual capacity is declared by the open packet and cannot change.
+                    return
                 if self._llama_equipment_layout is not None and count != self._llama_equipment_layout.slot_count():
                     self._llama_equipment_layout = None
                 # The native equipment announcement has size zero with or without a chest.
@@ -1169,7 +1256,7 @@ class Containers:
             self._notify_slot_changes(window, before)
         elif raw.packet_id == b.InventoryTransactionPacket.ID:
             window = self.window
-            if window is not None and window.container_type == "HORSE":
+            if window is not None and (window.container_type == "HORSE" or window.session_id is not None):
                 return
             packet = self.packets.protocol.decode(raw)
             before = {} if self._slot_observers else None
@@ -1254,7 +1341,7 @@ class Containers:
     async def wait_for_slots(
         self, *, timeout: float = 15, _expected_window: ContainerWindow | None = None,
     ) -> dict[int, object]:
-        """Wait for an initial InventoryContent for this window, not a client prediction."""
+        """Wait for authoritative contents of this window, not a client prediction."""
         window = self.window if _expected_window is None else _expected_window
         if window is None:
             raise RuntimeError("no container window is open")
@@ -1824,7 +1911,7 @@ class Containers:
         """Await the active window's server close packet, without requesting a close.
 
         Register the waiter before the server action. Returns a typed
-        ContainerClosePacket, including its server_initiated_close flag.
+        ContainerClosePacket or the matching virtual Confirmed packet.
         """
         window = self.window if _expected_window is None else _expected_window
         if window is None:
@@ -1836,12 +1923,20 @@ class Containers:
         b = self.packets.protocol.binding
         packet_ids = (b.ContainerClosePacket.ID, b.ContainerOpenPacket.ID, b.UpdateEquipPacket.ID,
                       b.UpdateTradePacket.ID, b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID)
+        virtual = _supports_feature(self.packets.protocol.number, "virtual_containers")
+        if virtual:
+            packet_ids += (b.VirtualContainerOpenPacket.ID, b.VirtualContainerClosePacket.ID)
 
         def matches(raw):
             if raw.packet_id == b.DisconnectPacket.ID or self._unsubscribe is None:
                 raise ConnectionError("container session ended before its close was observed")
             if raw.packet_id == b.ContainerClosePacket.ID:
                 return self._matches_close(window, self.packets.protocol.decode(raw))
+            if virtual and raw.packet_id == b.VirtualContainerClosePacket.ID:
+                packet = self.packets.protocol.decode(raw)
+                return (window.session_id == int(packet.session_id)
+                        and packet.kind == b.VirtualContainerCloseKind.CONFIRMED
+                        and self.window is not window)
             # The window observer has applied each announcement before this waiter.
             if self.window is not window:
                 raise _WindowChangedBeforeClose("container window changed before its close was observed")
@@ -1880,15 +1975,30 @@ class Containers:
                 raise ConnectionError("container session ended before its close was requested")
             if self.window is not window:
                 return None
-            container_type = (
-                int(window.container_type) if window.container_type.lstrip("-").isdigit()
-                else b.ContainerType[window.container_type]
-            )
-            await self.packets.send(b.ContainerClosePacket(
-                container_id=window.container_id,
-                container_type=container_type,
-                server_initiated_close=False,
-            ), _before_send=before_send)
+            if window.session_id is not None:
+                if not self._window_close_requested:
+                    def start_virtual_close():
+                        if self._window_close_requested:
+                            raise _VirtualCloseAlreadyRequested
+                        before_send()
+
+                    try:
+                        await self._send_virtual_closed(
+                            window.session_id, b.VirtualContainerCloseCause.USER_CLOSED,
+                            before_send=start_virtual_close,
+                        )
+                    except _VirtualCloseAlreadyRequested:
+                        pass
+            else:
+                container_type = (
+                    int(window.container_type) if window.container_type.lstrip("-").isdigit()
+                    else b.ContainerType[window.container_type]
+                )
+                await self.packets.send(b.ContainerClosePacket(
+                    container_id=window.container_id,
+                    container_type=container_type,
+                    server_initiated_close=False,
+                ), _before_send=before_send)
             await pending
             return window
         except _WindowChangedBeforeClose:
@@ -2476,6 +2586,90 @@ class Containers:
             _on_unconfirmed=mark_uncertain, _on_failed_submission=mark_uncertain,
         )
 
+    async def _transfer_virtual(self, window, chest_slot, player_slot, amount, *, into_container, timeout):
+        if (type(chest_slot) is not int or not 0 <= chest_slot < self._window_slot_count
+                or type(player_slot) is not int or not 0 <= player_slot < _MAIN_INVENTORY_SIZE
+                or type(amount) is not int or not 1 <= amount <= 255):
+            raise ValueError("virtual transfers require valid container and main inventory slots and an amount in 1..255")
+        inventory = self.inventory
+        b = self.packets.protocol.binding
+        player_endpoint, chest_endpoint = (None, player_slot), (window, chest_slot)
+        endpoints = frozenset((player_endpoint, chest_endpoint))
+        player = inventory.slots.get(player_slot)
+        chest = self._slots.get(chest_slot)
+        source, destination = (player, chest) if into_container else (chest, player)
+
+        def require_current(*, own=None):
+            if self.window is not window or self._window_close_requested:
+                raise RuntimeError("the virtual container closed or is closing")
+            if (not _valid_transfer_stack(chest) or not _valid_transfer_stack(player)
+                    or chest_slot in self._unconfirmed_transfer_slots
+                    or inventory._main_transfer_slot_is_unconfirmed(player_slot)
+                    or inventory._has_submitted_request(endpoints, except_request=own)
+                    or not _same_slot(self._slots.get(chest_slot), chest)
+                    or not _same_slot(inventory.slots.get(player_slot), player)):
+                raise RuntimeError("virtual transfer slots need current server observations and no overlapping request")
+
+        require_current()
+        if not source.id:
+            raise ValueError("the virtual transfer source slot is empty")
+        cereal = b.ItemStackRequestCereal
+
+        def address(name, index, item):
+            return cereal.SlotInfoData(
+                full_container_name=b.FullContainerName(name=b.ContainerEnumName[name], dynamic_id=None),
+                slot=index, net_id_variant=int(item.net_id_variant or 0),
+            )
+
+        player_name, chest_name = _PLAYER_CONTAINERS[0], "VIRTUAL_CONTAINER"
+        virtual_address, player_address = address(chest_name, chest_slot, chest), address(player_name, player_slot, player)
+        if into_container:
+            action = cereal.PlaceActionData(amount=amount, source=player_address, destination=virtual_address)
+        else:
+            action = cereal.TakeActionData(amount=amount, source=virtual_address, destination=player_address)
+        request_id = inventory._allocate_request_id()
+        request = b.ItemStackRequestPacketData.RequestData(
+            client_request_id=b.ItemStackRequestId(raw_id=request_id),
+            actions=[action], strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
+        )
+        observed = set()
+        conflicted = False
+
+        def mark_uncertain():
+            nonlocal conflicted
+            conflicted = True
+            if self.window is window and chest_endpoint not in observed:
+                self._unconfirmed_transfer_slots.add(chest_slot)
+            if player_endpoint not in observed:
+                inventory._unconfirmed_transfer_slots.add(player_slot)
+
+        def observe(endpoint, item):
+            if _valid_transfer_stack(item):
+                observed.add(endpoint)
+
+        def apply(response):
+            if response.result.name != "SUCCESS":
+                return
+            chest_receipt = _exchange_receipt(response, (chest_name,), chest_slot)
+            player_receipt = _exchange_receipt(response, _PLAYER_CONTAINERS, player_slot)
+            receipts = (player_receipt, chest_receipt) if into_container else (chest_receipt, player_receipt)
+            if _confirmed_move_amount(source, destination, *receipts, amount) is None or conflicted:
+                mark_uncertain()
+                return
+            before = {} if self.window is window and self._slot_observers else None
+            if self.window is window and chest_endpoint not in observed:
+                self._write_window_correction(chest_slot, _response_item(b, chest, source, chest_receipt), before)
+            if player_endpoint not in observed:
+                inventory._set_slot(player_slot, _response_item(b, player, source, player_receipt))
+            self._notify_slot_changes(window, before)
+
+        return await inventory._request_item_stack(
+            request, apply, timeout=timeout, _endpoints=endpoints,
+            _at_write=lambda: require_current(own=inventory._pending_requests[request_id]),
+            _on_unconfirmed=mark_uncertain, _on_slot_observed=observe,
+            _exclusive_exchange=True, _on_failed_submission=mark_uncertain,
+        )
+
     async def _transfer(
         self, source_slot: int, destination_slot: int, amount: int,
         *, into_container: bool, timeout: float, _queued: bool = False,
@@ -2489,6 +2683,12 @@ class Containers:
         _require_stack_identity: bool = False,
     ):
         window = self.window
+        if window is not None and window.session_id is not None:
+            if _queued or block_container is not None or _expected_slots is not None:
+                raise RuntimeError("use direct take/put for virtual container transfers")
+            chest_slot, player_slot = (destination_slot, source_slot) if into_container else (source_slot, destination_slot)
+            return await self._transfer_virtual(window, chest_slot, player_slot, amount,
+                                                into_container=into_container, timeout=timeout)
         equipment = window is not None and window.container_type == "HORSE"
         entity_container = self._entity_container
         kind = entity_container.actor_type if equipment and entity_container is not None else None
