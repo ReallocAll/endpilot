@@ -29,6 +29,7 @@ _FLOAT32 = Struct("<f")
 _BAMBOO_OUTLINE_MAX = {"thin": 0.625, "thick": 0.6875}
 _BAMBOO_LEAVES = frozenset({"no_leaves", "small_leaves", "large_leaves"})
 _FLOWER_OUTLINE = (0.15, 0., 0.15, 0.7, 0.6, 0.7)
+_GRASS_OUTLINE = (0.1, 0., 0.1, 0.9, 0.8, 0.9)
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,8 +73,10 @@ def _float32(value: float) -> float:
 _PLANT_OFFSET_STEP = _float32(0.5 / 15)
 
 
-def _offset_plant_outline(position: Position, base: tuple[float, ...]) -> OutlineObservation:
-    """Translate a Bedrock 2225 selection box using native world float32 precision."""
+def _offset_plant_outline(
+    position: Position, base: tuple[float, ...], *, vertical: bool = False,
+) -> OutlineObservation:
+    """Translate a measured Bedrock selection box using native world float32 precision."""
     x, y, z = position
     hashed = (3129871 * x) ^ (116129781 * z)
     seed = ((hashed * (42317861 * hashed + 11)) & _U64_MASK) >> 16
@@ -82,18 +85,24 @@ def _offset_plant_outline(position: Position, base: tuple[float, ...]) -> Outlin
     a, b = _mix_position_seed(seed), _mix_position_seed((seed + _SEED_STEP) & _U64_MASK)
     if not (a or b):
         a, b = _SEED_STEP, _SEED_SALT
-    # The first random output supplies X. Skip the second for the horizontal Z offset.
-    x_step = ((a + _rotate_u64((a + b) & _U64_MASK, 17)) & _U64_MASK) >> 60
-    for _ in range(2):
+    # The first three random outputs supply X, Y and Z. Flowers and
+    # the older bamboo calibration have no vertical offset. Stock 2259
+    # short grass and fern additionally use 16 steps from -0.2 to zero.
+    steps = []
+    for _ in range(3):
+        steps.append(((a + _rotate_u64((a + b) & _U64_MASK, 17)) & _U64_MASK) >> 60)
         t = a ^ b
         a, b = (t ^ _rotate_u64(a, 49) ^ (t << 21)) & _U64_MASK, _rotate_u64(t, 28)
-    z_step = ((a + _rotate_u64((a + b) & _U64_MASK, 17)) & _U64_MASK) >> 60
+    x_step, y_step, z_step = steps
 
     def offset_world(cell: int, step: int) -> float:
         offset = _float32(-0.25 + _float32(step * _PLANT_OFFSET_STEP))
         return _float32(_float32(cell) + offset)
 
-    translated = (offset_world(x, x_step), _float32(y), offset_world(z, z_step))
+    y_offset = (_float32(_float32(-0.2) + _float32(y_step * _float32(0.2 / 15)))
+                if vertical else 0.)
+    translated = (offset_world(x, x_step), _float32(_float32(y) + y_offset),
+                  offset_world(z, z_step))
     # Round the translated world endpoints before returning a block-local box.
     low = tuple(_float32(origin + _float32(bound)) - cell
                 for origin, bound, cell in zip(translated, base[:3], position, strict=True))
@@ -106,9 +115,19 @@ def _offset_plant_outline(position: Position, base: tuple[float, ...]) -> Outlin
 
 
 def _plant_raycast_outline(
-    position: Position, name: str, properties: Mapping[str, int | str], *, empty_extra_layer: bool,
+    position: Position, name: str, properties: Mapping[str, int | str], *,
+    empty_extra_layer: bool, protocol: int = 2225,
 ) -> OutlineObservation:
     """Resolve a verified block permutation for the public selection ray."""
+    if protocol == 2259:
+        if empty_extra_layer and not properties:
+            if name in ("minecraft:short_grass", "minecraft:fern"):
+                return _offset_plant_outline(position, _GRASS_OUTLINE, vertical=True)
+            if name == "minecraft:dandelion":
+                return _offset_plant_outline(position, _FLOWER_OUTLINE)
+        return None, True
+    if protocol != 2225:
+        return None, True
     if name == "minecraft:bamboo" and properties.keys() == {"bamboo_stalk_thickness", "bamboo_leaf_size", "age_bit"}:
         thickness = properties["bamboo_stalk_thickness"]
         leaves = properties["bamboo_leaf_size"]

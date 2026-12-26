@@ -18,7 +18,7 @@ from bedrock_protocol import DecodeError, GameType, nbt
 from .block_catalog import _blocks_2225, _check_protocol, vanilla_blocks
 from .block_data import (
     BlockCollisionBoxes, VanillaBlockState, _catalog, _lookup_state_ids, _state_lookup, _vanilla_state_light,
-    _registry_2259, _hashes_for_name,
+    _registry_2259, _hashes_for_name, _known_offset_plant_2259,
     _vanilla_block_identity_2193, _vanilla_state_properties, _vanilla_state_survival_break_observed, vanilla_block_state,
 )
 from .block_raycast import (
@@ -1649,6 +1649,12 @@ class Blocks:
         if observation.is_air:
             return (), False
         state = self._vanilla_state(observation.runtime_id)
+        if (self._protocol == 2259 and state is not None and state.outline is None
+                and state.dry_collision_boxes == ()
+                and _known_offset_plant_2259(observation.runtime_id)):
+            extra = self.observed_block(position, layer=1)
+            return _plant_raycast_outline(position, state.name, {}, protocol=2259,
+                                          empty_extra_layer=extra is not None and extra.is_air is True)
         return (None, True) if state is None else (state.outline, state.unresolved_overhang)
 
     def _public_raycast_outline_at(

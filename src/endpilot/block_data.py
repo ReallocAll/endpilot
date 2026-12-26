@@ -188,14 +188,41 @@ def _registry_2259():
 
 
 @cache
-def _collision_shapes_2259() -> tuple:
+def _shape_tables_2259() -> tuple[tuple, tuple]:
     root = files("endpilot").joinpath("data", "v2259")
     manifest = json.loads(root.joinpath("manifest.json").read_bytes())
     raw = root.joinpath("shapes.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != manifest["sha256"]["shapes.json"]:
         raise ValueError("2259 registry digest mismatch: shapes.json")
-    return tuple(tuple(tuple(box) for box in shape)
-                 for shape in json.loads(raw)["collision"])
+    data = json.loads(raw)
+    return (tuple(tuple(tuple(box) for box in shape) for shape in data["collision"]),
+            tuple(tuple(shape) for shape in data["outline"]))
+
+
+def _collision_shapes_2259() -> tuple:
+    return _shape_tables_2259()[0]
+
+
+# r26_u7 exports the outline at the origin; these three state-free
+# plants also have current, position-dependent Script API ray evidence.
+# The UI/base box and actual position translation must not be conflated.
+_OFFSET_PLANT_ORIGIN_2259 = {
+    "minecraft:short_grass": (-.083333336, -.040000007, -.016666658, .71666664, .76, .7833333),
+    "minecraft:fern": (-.083333336, -.040000007, -.016666658, .71666664, .76, .7833333),
+    "minecraft:dandelion": (-.03333333, 0, .033333346, .51666665, .6, .5833333),
+}
+
+
+@cache
+def _known_offset_plant_2259(runtime_id: int) -> bool:
+    entry = _registry_2259()[1].get(runtime_id)
+    if entry is None:
+        return False
+    name, properties, row = entry
+    sample = _OFFSET_PLANT_ORIGIN_2259.get(name)
+    return (sample is not None and not properties and row[1] >= 0
+            and _collision_shapes_2259()[row[3]] == ()
+            and _shape_tables_2259()[1][row[4]] == sample)
 
 
 # Exact r26_u7 state-free, non-liquid-containing plants already accepted
