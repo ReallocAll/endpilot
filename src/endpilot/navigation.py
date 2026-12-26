@@ -975,13 +975,21 @@ class _GoalState:
                 return True, (BlockInteractionMatch(hit.position, hit.face, hit.click_pos),)
             return (None if hit.status == "unknown" else False), ()
 
-        values = tuple(child.check(cell, eye=eye, visibility_standing=visibility_standing,
-                                   edited_blocks=edited_blocks, interaction_stance=interaction_stance,
-                                   edge_pose=edge_pose, feet=feet, traversal_only=traversal_only)
-                       for child in self.children)
+        values = []
+        children = self.children
         if isinstance(goal, AllGoal):
-            if any(value is False for value, _ in values):
+            # An exact-foot mismatch makes every other requirement irrelevant.
+            # Check it before ray probes, without changing unknown or matches
+            # when the foot requirement actually holds.
+            children = tuple(sorted(children, key=lambda child: not isinstance(child.goal, FootGoal)))
+        for child in children:
+            value = child.check(cell, eye=eye, visibility_standing=visibility_standing,
+                                edited_blocks=edited_blocks, interaction_stance=interaction_stance,
+                                edge_pose=edge_pose, feet=feet, traversal_only=traversal_only)
+            if isinstance(goal, AllGoal) and value[0] is False:
                 return False, ()
+            values.append(value)
+        if isinstance(goal, AllGoal):
             fulfilled = all(value is True for value, _ in values)
         else:
             fulfilled = any(value is True for value, _ in values)
@@ -2765,6 +2773,20 @@ class _StandingGraph:
                 # The interaction conditions do not remove the exact feet requirement.
                 # Keep window/admission decisions based on goal_xz as before.
                 heuristic_xz = (feet[0][0], feet[0][2])
+        # A disjunction of ordinary exact-foot interactions has the minimum
+        # of the existing admissible single-foot bounds. No new assumptions
+        # about reachable stances, edits, or target visibility are introduced.
+        composite_feet = ()
+        if (heuristic_xz is None and isinstance(destination, AnyGoal)
+                and self.rules.max_digs == self.rules.max_placements == 0
+                and not self.allow_parkour):
+            feet = tuple(tuple(child.position for child in alternative.goals
+                               if isinstance(child, FootGoal))
+                         for alternative in destination.goals if isinstance(alternative, AllGoal)
+                         and all(isinstance(child, (FootGoal, BlockFaceGoal, BlockInteractionGoal))
+                                 for child in alternative.goals))
+            if len(feet) == len(destination.goals) and all(len(f) == 1 for f in feet):
+                composite_feet = tuple(dict.fromkeys((f[0][0], f[0][2]) for f in feet))
         required_foot = goal.required_foot() if window_origins is not None else None
         prove_across_windows = handoffs is not None
         follow_point = (goal.point if follow_partial is not None and isinstance(goal.goal, EntityNearGoal)
@@ -3034,7 +3056,7 @@ class _StandingGraph:
                 moves = [*moves, (0, _PARKOUR_STRIDE, _PARKOUR_STRIDE * walk)]
             search_goal = terrain_goal if optimistic and terrain_goal is not None else goal
             # Bound horizontal travel with the cheapest cost per block in this search.
-            cost_per_block = min(cost / stride for _, stride, cost in moves) if heuristic_xz is not None else 0
+            cost_per_block = min(cost / stride for _, stride, cost in moves) if heuristic_xz is not None or composite_feet else 0
             if search_graph.allow_parkour:
                 if self.allow_short_descent or entry_edge is not None:
                     cost_per_block = min(cost_per_block, (down + walk) / 2)
@@ -3074,6 +3096,8 @@ class _StandingGraph:
                 if face_cells:
                     return column_unit * min(max(abs(cell[0] - x), abs(cell[2] - z))
                                              for x, _, z in face_cells)
+                if composite_feet:
+                    return cost_per_block * min(abs(cell[0] - x) + abs(cell[2] - z) for x, z in composite_feet)
                 if heuristic_xz is None:
                     return 0
                 return cost_per_block * (abs(cell[0] - heuristic_xz[0]) + abs(cell[2] - heuristic_xz[1]))
