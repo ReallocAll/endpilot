@@ -74,7 +74,7 @@ class SupportSubmission2259(IsolatedAsyncioTestCase):
         admitted=[]
         def snapshot(*_):
             return _NavigationEditResources(snapshot=resource,placement_materials=(("minecraft:cobblestone",resource),))
-        async def apply(edit,valid,validate,mark,refresh,advance,deadline):
+        async def apply(edit,valid,validate,mark,refresh,advance,deadline,record_mining_release):
             nonlocal resource
             self.assertEqual(edit.position,FLOOR)
             self.assertTrue(valid())

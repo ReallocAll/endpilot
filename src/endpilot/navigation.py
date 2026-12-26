@@ -28,7 +28,7 @@ from .block_raycast import (
     trace_mining_face,
 )
 from .blocks import (
-    FACE_OFFSETS, BlockObservation, Blocks, BlockState, BlockStateObservation, _RoofedWaterShore, _WadingShore,
+    FACE_OFFSETS, BlockObservation, BlockUpdate, Blocks, BlockState, BlockStateObservation, _RoofedWaterShore, _WadingShore,
     _ORDINARY_MINING_REACH,
 )
 from .entity_cursor import Box
@@ -744,7 +744,9 @@ class NavigationResult:
 
     A rejected terrain edit carries the known denial in reason. The
     experimental dry executor may provide a model eye position after a
-    full input submission, without an observed arrival.
+    full input submission, without an observed arrival. An unconfirmed
+    mining release can retain the matching historical break receipt from
+    this action. That receipt does not establish release or arrival.
     """
 
     status: Literal["reached", "unknown", "unreachable", "range_limited", "budget", "stopped", "rejected"]
@@ -759,6 +761,8 @@ class NavigationResult:
         default=None, kw_only=True, compare=False, repr=False)
     plan_failure: NavigationPlanFailure | None = field(
         default=None, kw_only=True, compare=False, repr=False)
+    mining_release_unconfirmed: bool = field(default=False, kw_only=True, compare=False)
+    break_receipt: BlockUpdate | None = field(default=None, kw_only=True, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

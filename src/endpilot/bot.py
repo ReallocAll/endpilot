@@ -2435,7 +2435,7 @@ class Bot:
         return confirmed_item
 
     async def _apply_navigation_edit(self, edit: NavigationEdit, valid_stance, validate_edit, mark_submitted,
-                                     refresh_edit, advance, deadline):
+                                     refresh_edit, advance, deadline, record_mining_release):
         blocks, movement, inventory, creative = self._blocks, self._movement, self._inventory, self._creative
         if (blocks is None or movement is None or inventory is None or creative is None
                 or not valid_stance() or not self._navigation_edits_supported()):
@@ -2607,11 +2607,20 @@ class Bot:
                             return False
                     return True
 
-                await blocks.mine_block(
-                    edit.position, face=None, timeout=time_left(), before_start=check_start, _accept_update=accept_air,
-                    _send_actions=send_actions, _advance=advance_mining, _outline_at=dig_outline,
-                    _paired_break=paired_break,
-                )
+                try:
+                    await blocks.mine_block(
+                        edit.position, face=None, timeout=time_left(), before_start=check_start, _accept_update=accept_air,
+                        _send_actions=send_actions, _advance=advance_mining, _outline_at=dig_outline,
+                        _paired_break=paired_break,
+                    )
+                except (Exception, asyncio.CancelledError) as error:
+                    if getattr(error, "mining_release_unconfirmed", False) is True:
+                        receipt = getattr(error, "break_receipt", None)
+                        if (not isinstance(receipt, BlockUpdate) or receipt.position != edit.position
+                                or receipt.layer != 0):
+                            receipt = None
+                        record_mining_release(receipt)
+                    raise
                 air = all(blocks._stance_air(blocks.observed_block(part.position, layer=layer)) is True
                           for part in dig_parts for layer in (0, 1))
                 return "confirmed" if air and (not paired_break or target_still_safe()) else "unknown"

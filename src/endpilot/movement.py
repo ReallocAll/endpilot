@@ -15,7 +15,7 @@ from typing import Literal, NoReturn, TYPE_CHECKING
 from ._route_watch import _FlatRouteWatch
 from .block_data import _ordinary_dry_vegetation_2259
 from .block_raycast import _UNIT_BOX, _float32
-from .blocks import _ORDINARY_MINING_REACH, _RoofedWaterShore, _UNSTABLE_WATER_FOOTING, _WadingShore
+from .blocks import BlockUpdate, _ORDINARY_MINING_REACH, _RoofedWaterShore, _UNSTABLE_WATER_FOOTING, _WadingShore
 from .client_clock import ClientClock, TICK_PERIOD_NS, _next_input_slot, _skip_expired_input_slots
 from .compression import PacketConnection
 from .entities import (
@@ -92,11 +92,37 @@ class _OpenedPassage:
     restoring: bool = False
 
 
+@dataclass(slots=True)
+class _NavigationMiningEvidence:
+    release_unconfirmed: bool = False
+    break_receipt: BlockUpdate | None = None
+
+    def observed(self, receipt: BlockUpdate | None):
+        self.release_unconfirmed = True
+        self.break_receipt = receipt
+
+    def outcome(self, result: NavigationResult) -> NavigationResult:
+        if not self.release_unconfirmed:
+            return result
+        reason = result.reason
+        if reason is None and result.status == "unknown":
+            reason = "mining_release_unconfirmed"
+        return replace(result, reason=reason, mining_release_unconfirmed=True,
+                       break_receipt=self.break_receipt)
+
+    def attach(self, error: BaseException) -> None:
+        if self.release_unconfirmed:
+            error.mining_release_unconfirmed = True
+            if self.break_receipt is not None:
+                error.break_receipt = self.break_receipt
+
+
 _NO_EDIT_RESOURCES = _NavigationEditResources()
 _EditResources = Callable[[NavigationRules, object | None], _NavigationEditResources]
 _ValidateEdit = Callable[[object | None], bool]
 _ApplyEdit = Callable[
-    [NavigationEdit, Callable[[], bool], _ValidateEdit, _ValidateEdit, Callable[[], Awaitable[int]], float],
+    [NavigationEdit, Callable[[], bool], _ValidateEdit, _ValidateEdit, Callable[[], Awaitable[int]], float,
+     Callable[[BlockUpdate | None], None]],
     Awaitable[Literal["confirmed", "unknown", "unreachable"] | tuple[Literal["rejected"], str]],
 ]
 
@@ -6260,15 +6286,24 @@ class Movement:
                     if self._stop_requested:
                         return NavigationResult("stopped", 0)
                 self._pending_landing = None
-                return await self._navigate_from(
-                    blocks, goal, rules, ticks, start, dimension, epoch, deadline, legacy,
-                    instances=instances, preferred_goal=preferred_goal, on_plan=on_plan, emit_event=emit_event,
-                    near_anchor=near_anchor, near_clearance=near_clearance, follow_wake=wake,
-                    graph=graph, local_windows=local_windows, speed_start_current=speed_start_current,
-                    edit_resources=edit_resources, apply_edit=apply_edit,
-                    click_passage=click_passage, passage_permission=passage_permission,
-                    plan_rules=rules if plan_rules is None else plan_rules,
-                )
+                mining_evidence = _NavigationMiningEvidence()
+                try:
+                    result = await self._navigate_from(
+                        blocks, goal, rules, ticks, start, dimension, epoch, deadline, legacy,
+                        instances=instances, preferred_goal=preferred_goal, on_plan=on_plan, emit_event=emit_event,
+                        near_anchor=near_anchor, near_clearance=near_clearance, follow_wake=wake,
+                        graph=graph, local_windows=local_windows, speed_start_current=speed_start_current,
+                        edit_resources=edit_resources, apply_edit=apply_edit,
+                        click_passage=click_passage, passage_permission=passage_permission,
+                        plan_rules=rules if plan_rules is None else plan_rules,
+                        record_mining_release=mining_evidence.observed,
+                    )
+                except (Exception, asyncio.CancelledError) as error:
+                    mining_evidence.attach(error)
+                    raise
+                # The edit task and its release have drained, even if the
+                # terminal result was selected by interruption first.
+                return mining_evidence.outcome(result)
             finally:
                 self._navigation_ground_speed = None
                 self._navigation_wake = None
@@ -6287,7 +6322,7 @@ class Movement:
                              near_anchor=None, near_clearance=None, follow_wake: asyncio.Event | None = None,
                              graph, speed_start_current, local_windows=False, edit_resources=None, apply_edit=None,
                              click_passage=None,
-                             passage_permission=None, plan_rules):
+                             passage_permission=None, plan_rules, record_mining_release):
         calibrated = graph.allow_gap
         inherited_sprint = self._observed_sprint_speed_at is not None
         grass_path_walking = graph.grass_path_walking
@@ -9820,7 +9855,8 @@ class Movement:
             if not await refresh_edit():
                 return interrupted() or "unknown"
             task = self._navigation_edit = asyncio.create_task(
-                apply_edit(edit, valid_stance, validate_edit, mark_submitted, refresh_edit, advance, deadline),
+                apply_edit(edit, valid_stance, validate_edit, mark_submitted, refresh_edit, advance, deadline,
+                           record_mining_release),
             )
             try:
                 await asyncio.wait((task,))

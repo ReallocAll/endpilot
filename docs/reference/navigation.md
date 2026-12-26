@@ -418,6 +418,15 @@ with `unknown`. A known denial on an otherwise viable route can return
 operation can report a reason such as `inventory_move:ERROR` or
 `inventory_swap:ERROR`.
 
+If the mining release entered submission but remains unconfirmed, the
+navigation result has `mining_release_unconfirmed=True` and, if that
+attempt already accepted its matching update, a historical
+`break_receipt` (`BlockUpdate`). An otherwise unexplained `unknown` has
+reason `mining_release_unconfirmed`; stop and other interruption results
+retain their own status and reason. Cancellation or another propagated
+exception can carry the same evidence. This is not arrival, permission to
+retry the edit, or proof of released input. Reconnect before mining again.
+
 ### Walk through an authorized door or fence gate
 
 Choose an observed empty hotbar slot to let navigation open a permitted

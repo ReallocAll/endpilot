@@ -842,6 +842,91 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
             await bot.mine_block(NEXT, face=4, timeout=.2)
         self.assertEqual(len(wire.sent), writes)
 
+    async def test_navigation_mining_keeps_exact_break_when_release_is_uncertain(self):
+        from endpilot import FootGoal, NavigationRules
+        from endpilot.block_data import _hashes_for_name
+        from endpilot.blocks import BlockUpdate
+
+        # The real ordinary graph must choose a conditional dig before it
+        # can walk to the blocked goal. Only the local STOP return is failed.
+        for mode in ("failed","stopped","cancelled","timeout","stopped_without_receipt","confirmed"):
+            with self.subTest(mode=mode):
+                bot, wire = await self.play()
+                air = HASHED_AIR_RUNTIME_ID
+                dirt = _hashes_for_name("minecraft:dirt",protocol=2225)[0]
+                stone = _hashes_for_name("minecraft:stone",protocol=2225)[0]
+                await self.applied(
+                    bot, wire,
+                    *(self.block((x,y,z),stone if y==99 else air)
+                      for x in range(-5,1) for y in range(99,104) for z in range(1,6)),
+                    *(self.block((x,y,z),air,layer=1)
+                      for x in range(-5,1) for y in range(99,104) for z in range(1,6)),
+                    self.block(TARGET,dirt),
+                )
+                rules = NavigationRules(search_radius=4,vertical_radius=1,max_expansions=256,
+                    max_digs=1,max_placements=0,allow_swimming=False,allow_sprinting=False,
+                    allow_parkour=False,dig_blocks=("minecraft:dirt",))
+                goal = FootGoal(TARGET)
+                plan = bot.plan_navigation(goal,rules=rules)
+                self.assertEqual(plan.status,"found")
+                self.assertEqual([(e.kind,e.position) for e in plan.edits],[("dig",TARGET)])
+                stop_entered = asyncio.Event()
+                release = asyncio.Event()
+                events = []
+                async def stop_write(packet):
+                    if any(name=="STOP_DESTROY_BLOCK" for name,_ in block_changes(packet)):
+                        stop_entered.set()
+                        if mode=="confirmed":
+                            return
+                        if mode in ("failed","stopped_without_receipt"):
+                            raise OSError("fixture STOP return failed")
+                        await release.wait()
+                wire.on_send = stop_write
+                nav = self.task(bot.navigate(goal,rules=rules,ticks=80,
+                                             timeout=2 if mode=="timeout" else 8,on_event=events.append))
+                try:
+                    await self.start_break(wire,TARGET)
+                    await self.applied(bot,wire,self.block(NEXT,air),self.block(TARGET,air,layer=1))
+                    await self.remains_pending(nav)
+                    self.assertFalse(stop_entered.is_set())
+                    if mode!="stopped_without_receipt":
+                        await self.applied(bot,wire,self.block(TARGET,air))
+                        await asyncio.wait_for(stop_entered.wait(),1)
+                    if mode in ("stopped","stopped_without_receipt"):
+                        await asyncio.wait_for(bot.stop_moving(),2)
+                    if mode=="cancelled":
+                        nav.cancel()
+                        with self.assertRaises(asyncio.CancelledError) as interrupted:
+                            await asyncio.wait_for(nav,2)
+                        evidence=interrupted.exception
+                    else:
+                        evidence=await asyncio.wait_for(nav,4)
+                        self.assertIs(events[-1].result,evidence)
+                        status="reached" if mode=="confirmed" else (
+                            "unknown" if mode in ("failed","timeout") else "stopped")
+                        self.assertEqual(evidence.status,status)
+                finally:
+                    release.set()
+                if mode=="confirmed":
+                    self.assertFalse(evidence.mining_release_unconfirmed)
+                    self.assertIsNone(evidence.break_receipt)
+                    self.assertFalse(bot._blocks._mining_release_unconfirmed)
+                else:
+                    self.assertTrue(evidence.mining_release_unconfirmed)
+                    self.assertTrue(bot._blocks._mining_release_unconfirmed)
+                    expected=None if mode=="stopped_without_receipt" else BlockUpdate(TARGET,air,0)
+                    self.assertEqual(evidence.break_receipt,expected)
+                    self.assertEqual(bot.observed_block(TARGET).is_air,expected is not None)
+                    if mode in ("failed","timeout"):
+                        self.assertEqual(evidence.reason,"mining_release_unconfirmed")
+                        self.assertEqual(evidence.frames,0)
+                    writes=len(wire.sent)
+                    with self.assertRaisesRegex(MiningAborted,"release is unconfirmed"):
+                        await bot.mine_block(NEXT,face=4,timeout=.2)
+                    self.assertEqual(len(wire.sent),writes)
+                self.assertEqual(sum(name=="START_DESTROY_BLOCK"
+                                     for p in wire.sent for name,_ in block_changes(p)),1)
+
     async def stationary_collect_world(self, *, protocol=2225):
         bot, wire = await self.play(protocol=protocol)
         b = self.b
