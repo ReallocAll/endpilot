@@ -1,0 +1,17 @@
+setworldspawn 0 -60 0
+gamerule spawnradius 0
+tickingarea add circle 0 -60 0 2 ep40
+fill -8 -60 -8 8 -57 8 air
+fill -8 -61 -8 8 -61 8 grass_block
+setblock 2 -60 0 oak_log
+setblock 0 -60 2 oak_log
+setblock -2 -60 0 oak_log
+setblock 4 -60 0 stone
+setblock 4 -60 2 stone
+setblock 4 -60 -2 stone
+setblock -4 -60 0 stone
+setblock -4 -60 2 stone
+setblock -4 -60 -2 stone
+setblock 0 -60 -4 stone
+setblock 2 -60 -4 stone
+tickingarea remove ep40
