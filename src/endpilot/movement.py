@@ -13541,6 +13541,11 @@ class Movement:
             sent = indeterminate = completed = False
             neutral_sent = uncertain_jump = False
             axial_landing = None
+            launch_sequence = self._position_sequence
+            jump_submitted = False
+            corrected_release = None
+            recovery_position = None
+            recovery_clipped = recovery_neutral = False
             floor = min(self._input_position[1] - 1.62, edge.frames[-1][1].feet_position[1])
             # Keep the takeoff and landing floors in bounds when refreshing at the apex.
             terrain_origin = edge.frames[0][1]._terrain.origin
@@ -13564,6 +13569,14 @@ class Movement:
                     if (self._ordinary_prediction_pose() != axial_pose
                             or self._position_sequence == self._external_motion_position_sequence):
                         return False
+                if corrected_release is not None:
+                    report, observation, pose, reads = corrected_release
+                    return (self._server_grounding is report and self.position_observation is observation
+                            and self._observed_ground is False and self._position_sequence == observation.sequence
+                            and self._position_sequence != self._external_motion_position_sequence
+                            and self._unconfirmed_ground_release_tick is None
+                            and self._dry_prediction_pose(self._ordinary_prediction_pose()) == pose
+                            and blocks._navigation_terrain_current(reads))
                 if supported_drop:
                     return self._unreported_ground_pose(blocks) == drop_pose
                 if from_descent:
@@ -13572,7 +13585,8 @@ class Movement:
 
             def current_pose():
                 if (not pose_current() or not prediction_pose_current() or indeterminate
-                        or supported_drop and predicted is not None and self._input_position is not submitted_position):
+                        or supported_drop and predicted is not None and self._input_position is not submitted_position
+                        or corrected_release is not None and self._input_position is not recovery_position):
                     return None
                 if predicted is None:
                     start = (departure() if departure is not None else
@@ -13586,7 +13600,8 @@ class Movement:
                     return None
                 x, eye_y, z = self._input_position
                 vx, vy, vz = self._velocity
-                with blocks._track_navigation_terrain(landing_terrain) if from_descent else nullcontext():
+                reads = corrected_release[3] if corrected_release is not None else landing_terrain
+                with blocks._track_navigation_terrain(reads) if reads is not None else nullcontext():
                     return _capture_pose(blocks, (x, eye_y - 1.62, z), (.6, 1.8), self._rotation[1],
                                          ordinary=True, on_ground=grounded, terrain_origin=terrain_origin,
                                          velocity=(vx, 0.0 if grounded else vy, vz))
@@ -13652,6 +13667,7 @@ class Movement:
                 nonlocal remaining, submitted, release_input, predicted, correction, observed_sequence
                 nonlocal sent, indeterminate, neutral_sent, uncertain_jump, use_ground_velocity, submitted_position
                 nonlocal release_ground_step, release_walk_height, clipped_to_floor, axial_landing
+                nonlocal jump_submitted, recovery_position, recovery_clipped, recovery_neutral
                 if control.yaw is not None:
                     self._set_facing(0., control.yaw)
                 tick = self._tick
@@ -13660,11 +13676,16 @@ class Movement:
                 send = self._send_input if releasing else send_input
                 transport_tick = None
                 revision = blocks._navigation_revision
+                origin, motion = self._input_position, self._velocity
 
                 def mark_ordinary_submission(tick):
                     nonlocal transport_tick, revision
                     if (not pose_current() or not prediction_pose_current() or observed_since_prediction()
                             or not self._standard_ground_motion(blocks)
+                            or corrected_release is not None and (
+                                not releasing or control.jump or control.forward or control.strafe
+                                or self._input_position is not origin or self._velocity != motion
+                                or origin is not recovery_position)
                             or supported_drop and (
                                 (self._stop_requested or expired()) and not releasing
                                 or (departure() is None if predicted is None
@@ -13714,6 +13735,21 @@ class Movement:
                     return False
                 predicted = state
                 submitted_position = self._input_position
+                if control.jump:
+                    jump_submitted = True
+                if corrected_release is not None:
+                    if (transport_tick is None or observed_since_prediction()
+                            or self._input_position != (state.feet_position[0], state.feet_position[1] + 1.62,
+                                                        state.feet_position[2])
+                            or self._velocity != state.velocity):
+                        indeterminate = True
+                        return False
+                    recovery_position = self._input_position
+                    if recovery_clipped:
+                        recovery_neutral = True
+                    elif (not before.on_ground and state.on_ground
+                          and state.feet_position[1] < before.feet_position[1]):
+                        recovery_clipped = True
                 if ((from_descent or axial_source is not None)
                         and transport_tick is not None and not observed_since_prediction()
                         and not before.on_ground and state.on_ground and state.feet_position[1] < before.feet_position[1]):
@@ -13722,8 +13758,51 @@ class Movement:
                         axial_landing = tick, self._server_grounding
                 return True
 
+            def remember_corrected_contact(current):
+                if (corrected_release is None or not recovery_clipped or not recovery_neutral
+                        or not isinstance(current, PlayerSimulationState) or not current.on_ground
+                        or current.velocity != (0., 0., 0.) or self._velocity != current.velocity
+                        or self._input_position is not recovery_position or interrupted() is not None
+                        or not prediction_pose_current()):
+                    return
+                x, y, z = current.feet_position
+                cells = _walking_footprint(self._foot_cell(recovery_position)[1], x, z)
+                reads = corrected_release[3]
+                with blocks._track_navigation_terrain(reads):
+                    # A corrected hop can coast onto a narrow edge rather than
+                    # its target. Only keep this local contact when a real dry
+                    # supporting column has a proved ordinary centering path.
+                    if (blocks._level_walk_clearance(current.feet_position, current.feet_position) is not True
+                            or not any(_dry_cruise_stance(blocks, cell)
+                                       and isinstance(self._navigation_entry_path(blocks, recovery_position, cell), tuple)
+                                       for cell in cells)):
+                        return
+                if prediction_pose_current():
+                    self._remember_idle_contact(blocks, recovery_position, self._ordinary_prediction_pose(),
+                                                full_footprint=False)
+
             async def settle():
-                nonlocal remaining
+                nonlocal remaining, witnessed, corrected_release, recovery_position
+                report = self._server_grounding
+                observation = self.position_observation
+                pose = self._dry_prediction_pose(self._ordinary_prediction_pose())
+                if (result == "position_changed" and edge.kind == "jump" and jump_submitted and not witnessed
+                        and ordinary_land and not legacy and follow_wake is None and near_anchor is None
+                        and active_plan is not None and not (active_plan.edits or active_plan.passages
+                                                             or proof_handoffs or terrain_prefix
+                                                             or opened_passages or pressure_passages)
+                        and self._observed_ground is False and observation is not None
+                        and observation.source == "CorrectPlayerMovePrediction"
+                        and observation.sequence == self._position_sequence > launch_sequence
+                        and self._position_sequence != self._external_motion_position_sequence
+                        and report is not None and not report[1] and report[2] is self.position is self._input_position
+                        and report[3] == self._velocity and pose is not None
+                        and self._unconfirmed_ground_release_tick is None and interrupted() is None):
+                    # The prior hop failed, but this is a new real own pose
+                    # and velocity. Track its neutral release independently.
+                    corrected_release = report, observation, pose, blocks._new_navigation_terrain_reads()
+                    recovery_position = self._input_position
+                    witnessed = True
                 while remaining > 1 and pose_current() and self._standard_ground_motion(blocks):
                     current = current_pose()
                     if not isinstance(current, PlayerSimulationState):
@@ -13732,8 +13811,8 @@ class Movement:
                     if not isinstance(coast, tuple):
                         break
                     if not coast:
-                        if not neutral_sent:
-                            if supported_drop:
+                        if not neutral_sent or corrected_release is not None and recovery_clipped and not recovery_neutral:
+                            if supported_drop or corrected_release is not None:
                                 if not await submit(PlayerSimulationControls(), current, releasing=True, before=current):
                                     break
                             else:
@@ -13741,6 +13820,7 @@ class Movement:
                                 remaining -= 1
                                 if not prediction_pose_current():
                                     break
+                        remember_corrected_contact(current_pose())
                         return True
                     controls, frame = coast[0]
                     if not await submit(controls, frame, releasing=True, before=current):
