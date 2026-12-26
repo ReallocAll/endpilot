@@ -2146,10 +2146,7 @@ class Movement:
         if self._input_position is not None:
             x, y, z = self._input_position
             feet = (x, y - 1.62, z)
-        moving = (self._active_done is not None or self._move_target is not None
-                  or self._unconfirmed_ground_release_tick is not None
-                  or any(self._manual_vector or ())
-                  or any(abs(value) >= _REST_SPEED for value in self._velocity))
+        moving = not self._stationary_motion()
         flags = self.packets.protocol.binding.ActorFlags
         contact = self._idle_fall_contact
         predicted_support_contact = (True if contact is not None and self._idle_contact_proven(contact)
@@ -2203,11 +2200,22 @@ class Movement:
         eye = self._input_position if self._ray_pose_current and self._boat_input is None else None
         return eye, self._rotation
 
-    def _stationary_interaction_pose(self, *, survival: bool) -> tuple[int, int, Point] | None:
+    def _stationary_motion(self, *, navigation_owned=False) -> bool:
+        # Public/interaction callers count active navigation as moving, even
+        # between its frames. Only its own synchronous launch may examine rest.
+        owner = (self._active_done is not None and self._action_lock.locked()
+                 if navigation_owned else self._active_done is None)
+        return (owner and self._move_target is None
+                and self._unconfirmed_ground_release_tick is None
+                and not any(self._manual_vector or ())
+                and not any(abs(value) >= _REST_SPEED for value in self._velocity))
+
+    def _stationary_interaction_pose(self, *, survival: bool, navigation_owned=False) -> tuple[int, int, Point] | None:
         """Common local input guard, without granting a support or action receipt."""
         state = self.state
         feet = state.feet_position
-        if (feet is None or not all(map(math.isfinite, feet)) or state.moving
+        if (feet is None or not all(map(math.isfinite, feet))
+                or not self._stationary_motion(navigation_owned=navigation_owned)
                 or self._ordinary_prediction_pose() is None or not survival
                 or self._input_source is not None or self._incompatible_pose()
                 or self._gliding_or_crawling() or self._swimming or state.sneaking
@@ -2222,9 +2230,9 @@ class Movement:
             return None
         return self._pose_generation, self._prediction_pose_revision, feet
 
-    def _supported_stationary_input(self, blocks, *, survival: bool, input_owned=False) -> tuple[int, int, Point] | None:
+    def _supported_stationary_input(self, blocks, *, survival: bool, input_owned=False, navigation_owned=False) -> tuple[int, int, Point] | None:
         """Prove ordinary dry support beneath the current stopped input feet."""
-        pose = self._stationary_interaction_pose(survival=survival)
+        pose = self._stationary_interaction_pose(survival=survival, navigation_owned=navigation_owned)
         if pose is None:
             return None
         state = self.state
@@ -2239,7 +2247,8 @@ class Movement:
             if (self._stop_requested or observation.source not in ("Respawn", "MovePlayer")
                     or self._unreported_ground_pose(blocks) is None):
                 return None
-        eye, read = self._capture_stationary_block_input(blocks, allow_predicted_support=True, input_owned=input_owned)
+        eye, read = self._capture_stationary_block_input(blocks, allow_predicted_support=True, input_owned=input_owned,
+                                                       navigation_owned=navigation_owned)
         current, feet = read()
         if not current or feet != pose[2] or eye is None:
             return None
@@ -2254,7 +2263,7 @@ class Movement:
                 or blocks._navigation_revision != revision
                 or self.position_observation != observation
                 or self.state.on_ground is not state.on_ground
-                or self._stationary_interaction_pose(survival=survival) != pose
+                or self._stationary_interaction_pose(survival=survival, navigation_owned=navigation_owned) != pose
                 or read() != (True, feet)):
             return None
         return pose
@@ -4809,6 +4818,22 @@ class Movement:
             return self._observed_ground
         return (x, y - 1.62, z), (self._velocity[0], self._velocity[2])
 
+    def _navigation_supported_drop_start(self, blocks, source, destination):
+        """A local stationary dry launch witness, only inside owned navigation."""
+        if (self._active_done is None or not self._action_lock.locked()
+                or self._stop_requested or self._observed_ground is not None
+                or source[1] - destination[1] != 1
+                or max(abs(source[0] - destination[0]), abs(source[2] - destination[2])) != 1
+                or self._input_position is None or self._foot_cell(self._input_position) != source
+                or max(map(abs, self._velocity)) >= _REST_SPEED
+                or self._velocity[1] != 0.):
+            return None
+        witness = self._supported_stationary_input(
+            blocks, survival=blocks._player_game_type == "SURVIVAL", input_owned=True, navigation_owned=True)
+        if witness is None or not self._at_standing_height(source[1], tolerance=.001):
+            return None
+        return witness[2], (self._velocity[0], self._velocity[2])
+
     @staticmethod
     def _adjacent_contact_jump(source: Cell, destination: Cell) -> bool:
         return (destination[1] - source[1] in (0, -1)
@@ -5219,7 +5244,8 @@ class Movement:
         return (self._standard_motion(blocks, owns_sneak=owns_sneak)
                 and not (self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose()))
 
-    def _capture_stationary_block_input(self, blocks, *, allow_predicted_support=False, input_owned=False):
+    def _capture_stationary_block_input(self, blocks, *, allow_predicted_support=False, input_owned=False,
+                                        navigation_owned=False):
         """Capture this owner's eye and a synchronous stationary pose reader.
 
         The requested action still owns terrain, target, and receipt checks.
@@ -5235,7 +5261,8 @@ class Movement:
             state = self.state
             feet = state.feet_position
             if (not self._can_send_input or self._teleport_pending is not None
-                    or self._action_lock.locked() != input_owned or state.moving
+                    or self._action_lock.locked() != input_owned
+                    or not self._stationary_motion(navigation_owned=navigation_owned)
                     or (state.on_ground is False and not (allow_predicted_support
                                                          and state.predicted_support_contact is True))
                     or not self._standard_ground_motion(blocks)
@@ -6933,6 +6960,15 @@ class Movement:
                 source, destination, ordinary_start=ordinary_departure if live_departure else None,
                 allow_parkour=route_allows_parkour(),
             )
+            if (ordinary is None and live_departure and ordinary_land
+                    and graph.edge(source, destination, allow_ordinary=False) is False):
+                # Revalidate the live dry launch instead of using the old spawn
+                # report or the fictional centered start used for future edges.
+                launch = self._navigation_supported_drop_start(blocks, source, destination)
+                if launch is not None:
+                    edge = graph.ordinary_edge(source, destination, start=launch)
+                    if isinstance(edge, _OrdinaryEdge) and edge.kind == "drop":
+                        return True
             if ordinary is not True and parkour_chain(source, destination) is not None:
                 return True
             return ordinary
@@ -13167,7 +13203,8 @@ class Movement:
                     silent_settled_frames += 1
                 await asyncio.sleep(0.05)
 
-        async def cross_ordinary(edge, landing, *, axial_source=None, departure=None, contact_ascent=False):
+        async def cross_ordinary(edge, landing, *, axial_source=None, departure=None, contact_ascent=False,
+                                 supported_drop=False):
             nonlocal accepted_level, remaining, submitted, release_input, use_ground_velocity
             nonlocal release_ground_step, release_walk_height
             contact = self._idle_contact_at(blocks)
@@ -13186,7 +13223,10 @@ class Movement:
             axial_pose = self._ordinary_prediction_pose() if axial_source is not None else None
             aligning = axial_source is not None and edge.kind == "walk"
             ascent_pose = self._ordinary_prediction_pose() if contact_ascent else None
-            witnessed = contact is not None or from_descent or axial_source is not None or contact_ascent
+            drop_pose = self._unreported_ground_pose(blocks) if supported_drop else None
+            if supported_drop and (edge.kind != "drop" or departure is None or drop_pose is None):
+                return "edge_unavailable"
+            witnessed = contact is not None or from_descent or axial_source is not None or contact_ascent or supported_drop
             clipped_to_floor = False
             predicted = None
             submitted_position = None
@@ -13218,12 +13258,15 @@ class Movement:
                     if (self._ordinary_prediction_pose() != axial_pose
                             or self._position_sequence == self._external_motion_position_sequence):
                         return False
+                if supported_drop:
+                    return self._unreported_ground_pose(blocks) == drop_pose
                 if from_descent:
                     return self._ordinary_prediction_pose() == landing_pose
                 return contact is None or self._ordinary_prediction_pose() == contact.pose
 
             def current_pose():
-                if not pose_current() or not prediction_pose_current() or indeterminate:
+                if (not pose_current() or not prediction_pose_current() or indeterminate
+                        or supported_drop and predicted is not None and self._input_position is not submitted_position):
                     return None
                 if predicted is None:
                     start = (departure() if departure is not None else
@@ -13316,6 +13359,10 @@ class Movement:
                     nonlocal transport_tick, revision
                     if (not pose_current() or not prediction_pose_current() or observed_since_prediction()
                             or not self._standard_ground_motion(blocks)
+                            or supported_drop and (
+                                (self._stop_requested or expired()) and not releasing
+                                or (departure() is None if predicted is None
+                                    else self._input_position is not submitted_position))
                             or axial_source is not None and (control.forward or control.strafe)
                             and (self._stop_requested or expired())
                             or launch_frames and (self._stop_requested or expired()
@@ -13380,10 +13427,14 @@ class Movement:
                         break
                     if not coast:
                         if not neutral_sent:
-                            await self._send_input(False, ordinary_step=current)
-                            remaining -= 1
-                            if not prediction_pose_current():
-                                break
+                            if supported_drop:
+                                if not await submit(PlayerSimulationControls(), current, releasing=True, before=current):
+                                    break
+                            else:
+                                await self._send_input(False, ordinary_step=current)
+                                remaining -= 1
+                                if not prediction_pose_current():
+                                    break
                         return True
                     controls, frame = coast[0]
                     if not await submit(controls, frame, releasing=True, before=current):
@@ -14732,12 +14783,38 @@ class Movement:
                         elif ((_is_gap_jump(anchor, route[0]) or anchor[1] - route[0][1] == 1)
                                 and not graph.uses_tread(anchor, route[0])
                                 and graph.edge(anchor, route[0], allow_ordinary=False) is not True):
-                            edge = graph.ordinary_edge(anchor, route[0], start=ordinary_departure)
+                            landing = route[0]
+                            edge = graph.ordinary_edge(anchor, landing, start=ordinary_departure)
+                            drop_departure = None
+                            if (edge is None and ordinary_land
+                                    and graph.edge(anchor, landing, allow_ordinary=False) is False
+                                    and self._navigation_supported_drop_start(blocks, anchor, landing) is not None):
+                                if await finish_walk_segment():
+                                    continue
+                                if release_input:
+                                    if not await release(budgeted=True):
+                                        return outcome("budget")
+                                    release_input = False
+                                    continue
+                                drop_start = self._navigation_supported_drop_start(blocks, anchor, landing)
+                                if drop_start is not None:
+                                    support_stamp = (self._unreported_ground_pose(blocks), self._dimension_epoch,
+                                                     self._input_origin_revision, blocks._navigation_revision)
+                                    def drop_departure():
+                                        if (release_input or support_stamp != (
+                                                self._unreported_ground_pose(blocks), self._dimension_epoch,
+                                                self._input_origin_revision, blocks._navigation_revision)):
+                                            return None
+                                        current_start = self._navigation_supported_drop_start(blocks, anchor, landing)
+                                        return drop_start if current_start == drop_start else None
+                                    edge = graph.ordinary_edge(anchor, landing, start=drop_departure)
+                                    if isinstance(edge, _OrdinaryEdge) and edge.kind != "drop":
+                                        edge = None
                             if not isinstance(edge, _OrdinaryEdge):
                                 invalidate("edge_unavailable")
                                 continue
-                            landing = route[0]
-                            result = await cross_ordinary(edge, landing)
+                            result = await cross_ordinary(edge, landing, departure=drop_departure,
+                                                          supported_drop=drop_departure is not None)
                             if isinstance(result, NavigationResult):
                                 return result
                             if result is not None:
