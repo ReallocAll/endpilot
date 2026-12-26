@@ -349,6 +349,12 @@ def _snapshot(name, value, registry):
     elif name in _ITEM_VERDICTS:
         return _record({"result": _record({"name": value.result.name}),
                         "client_request_id": _record({"raw_id": int(value.client_request_id.raw_id)})})
+    elif name == "wait_for_container_close":
+        if hasattr(value, "session_id"):
+            return _record({"session_id": int(value.session_id), "kind": _project(value.kind),
+                            "cause": _project(value.cause)})
+        return _record({"container_id": int(value.container_id), "container_type": _project(value.container_type),
+                        "server_initiated_close": value.server_initiated_close})
     elif name == "execute_command_output":
         origin, output = value.origin_data, value.output
         return _record({

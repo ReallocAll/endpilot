@@ -3661,6 +3661,17 @@ class Bot:
         """
         return await self._require_enchanting().select(option, timeout=timeout)
 
+    async def wait_for_virtual_container(self, *, timeout: float = 15) -> ContainerWindow:
+        """Return the server-opened virtual container, or wait for its arrival.
+
+        The server's script opens the window; there is no client open request.
+        The window includes its initial slots, accessible through container_slots.
+        """
+        self._require_inventory_enabled()
+        if self._containers is None:
+            raise RuntimeError("player has not joined")
+        return await self._containers.wait_for_virtual_open(timeout=timeout)
+
     async def wait_for_container_slots(self, *, timeout: float = 15) -> dict[int, object]:
         """Wait for server-reported slots of the currently open container."""
         self._require_inventory_enabled()

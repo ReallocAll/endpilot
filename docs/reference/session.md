@@ -81,8 +81,8 @@ declaration digest before enabling those vanilla terrain identities; it does not
 assume every server with the same protocol exposes identical terrain. Known
 ordinary movement and item transactions use the native versioned codec; the
 experimental dry-navigation and specialized 2225-only operations retain their
-existing limits. New virtual containers, signed-chat behavior and other new
-gameplay features are not implicitly supported by protocol selection.
+existing limits. Protocol 2259 also supports [script-owned virtual containers](items.md#use-a-virtual-container).
+Other gameplay features are not implicitly supported by protocol selection.
 
 Before the first successful automatic join, `bot.protocol.number` is 2225.
 The joined protocol is available in initial spawn callbacks and stays available
