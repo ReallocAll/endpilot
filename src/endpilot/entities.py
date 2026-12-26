@@ -565,10 +565,10 @@ _STANDING_CURSOR_SIZES = {
 _VILLAGER_CURSOR_SIZE = unpack("<ff", pack("<ff", *vanilla_entity_dimensions()[_VILLAGER]))
 _ARMOR_STAND_SIZE = unpack("<ff", pack("<ff", 0.5, 1.975))
 _CURSOR_BODY_TYPES = frozenset(_STANDING_CURSOR_SIZES)
-# Stock 2259 evidence currently qualifies one ordinary ground-body type:
-# AddActor feet and non-forced grounded horizontal deltas retain the same
-# world reference. Do not infer other types or vertical/forced transitions.
-_CURSOR_2259_GROUND_TYPES = frozenset({_SHEEP})
+# Stock 2259 ordinary ground-body types with calibrated adult spawn size.
+# The same-level, grounded non-forced delta contract is kept strict; do not
+# infer other types or vertical/forced transitions.
+_CURSOR_2259_GROUND_TYPES = frozenset({_SHEEP, "minecraft:zombie"})
 _STRICT_CURSOR_FEET_TYPES = _CURSOR_BODY_TYPES - {_COW}
 _GROUND_CURSOR_TYPES = _STRICT_CURSOR_FEET_TYPES - {_SHEEP}
 _BLOCK_RIDER_CURSOR_TYPES = _GROUND_CURSOR_TYPES | {_COW, _SHEEP}
