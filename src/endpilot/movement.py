@@ -10244,7 +10244,12 @@ class Movement:
                                 or (not at_center(source, observed[0], observed[2]) and not walked_flat_to(source, observed))
                                 or max(abs(self._velocity[0]), abs(self._velocity[2])) >= _REST_SPEED
                                 or y != observed[1]
-                                or (self._ground_correction_tick is None and abs(y - wire_eye) > wire_step)):
+                                or (self._ground_correction_tick is None and abs(y - wire_eye) > wire_step
+                                    # A 2259 Respawn eye coordinate can differ from the plane's
+                                    # rounded wire height by several ULPs. Accept only the existing
+                                    # independently proved, stationary dry origin; do not infer ground.
+                                    and not (blocks._protocol == 2259
+                                             and self._settled_unreported_descent_origin(blocks, source)))):
                             return abandon("unknown", "edge_unavailable")
                         if self._teleport_pending is not None or self._jump_was_pressed:
                             await send_input(False)
