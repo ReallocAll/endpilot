@@ -209,6 +209,92 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(new_connection._input_owner)
         self.assertEqual(second.closes, 1)
 
+    async def test_owned_personal_window_two_crafts_closes_then_opens_workbench(self):
+        from endpilot.block_data import _lookup_state_ids
+        bot = self.bot(protocol=2259)
+        wire = self.peer(bot)
+        b = wire.protocol.binding
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.connect(bot, wire)
+        self.b=b
+        table=(-2,100,3)
+        table_hash=_lookup_state_ids("minecraft:crafting_table",{},protocol=2259)[1]
+        await self.applied(bot,wire,
+            b.MovePlayerPacket(player_id=PLAYER,pos=b.Vec3(x=-2.5,y=101.62,z=3.5),
+                               rot=b.Vec2(x=0,y=0),on_ground=True,reset_position=0),
+            self.block(table,table_hash),
+            b.ItemRegistryPacket(items=[b.ItemData(id=1,name="minecraft:oak_log"),
+                                        b.ItemData(id=2,name="minecraft:oak_planks"),
+                                        b.ItemData(id=3,name="minecraft:crafting_table")]),
+            b.CraftingDataPacket(shapeless_recipes=[
+                b.ShapelessRecipePayload(recipe_id="minecraft:oak_planks",net_id=19,tag="crafting_table",
+                    ingredients=[b.SerializedRecipeIngredient(descriptor={"name":"minecraft:oak_log"},stack_size=1)],
+                    results=[b.SerializedNetworkItemInstanceDescriptor(id=2,stack_size=4)]),
+                b.ShapelessRecipePayload(recipe_id="minecraft:crafting_table",net_id=20,tag="crafting_table",
+                    ingredients=[b.SerializedRecipeIngredient(descriptor={"name":"minecraft:oak_planks"},stack_size=4)],
+                    results=[b.SerializedNetworkItemInstanceDescriptor(id=3,stack_size=1)])
+            ]),
+            b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY,slot=2,
+                item=b.SerializedNetworkItemStackDescriptor(id=1,stack_size=1,net_id_variant=53)),
+            self.slot(index=3),self.slot(index=4))
+        opened=self.task(bot.open_inventory_screen(timeout=2))
+        await wire.writing(lambda p:isinstance(p,b.InteractPacket) and p.action==b.InteractPacket.Action.OPEN_INVENTORY)
+        await self.applied(bot,wire,b.ContainerOpenPacket(container_id=2,type=b.ContainerType.INVENTORY,entity_unique_id=-1))
+        window=await opened
+        self.assertIs(window,bot.open_window)
+        for recipe,source,destination,amount,net in ((19,2,3,4,54),(20,3,4,1,55)):
+            craft=self.task(bot.craft_recipe_auto(recipe,destination,timeout=2))
+            packet=await wire.writing(lambda p:isinstance(p,b.ItemStackRequestPacket))
+            request,=packet.requests
+            await self.applied(bot,wire,self.craft_receipt(wire,request,
+                ("INVENTORY_CONTAINER",source,source,0,None,None),
+                ("INVENTORY_CONTAINER",destination,destination,amount,net,None)))
+            self.assertEqual((await craft).result.name,"SUCCESS")
+            self.assertIs(bot.open_window,window)
+        self.assertEqual(bot.inventory_count(3),1)
+        close=self.task(bot.close_container(expected_window=window,timeout=2))
+        outgoing=await wire.writing(lambda p:isinstance(p,b.ContainerClosePacket))
+        self.assertEqual(outgoing.container_id,2)
+        self.assertFalse(outgoing.server_initiated_close)
+        await self.applied(bot,wire,b.ContainerClosePacket(container_id=3,
+            container_type=b.ContainerType.INVENTORY,server_initiated_close=True))
+        await self.remains_pending(close)
+        await self.applied(bot,wire,b.ContainerClosePacket(container_id=2,
+            container_type=b.ContainerType.INVENTORY,server_initiated_close=True))
+        self.assertIs(await close,window)
+        self.assertIsNone(bot.open_window)
+        workbench=self.task(bot.open_container(table,face=4,expected_type="WORKBENCH",timeout=2))
+        await wire.writing(lambda p:isinstance(p,b.InventoryTransactionPacket))
+        await self.applied(bot,wire,b.ContainerOpenPacket(container_id=3,type=b.ContainerType.WORKBENCH,
+            pos=b.BlockPos(x=table[0],y=table[1],z=table[2]),entity_unique_id=-1))
+        self.assertIs(await workbench,bot.open_window)
+
+    async def test_inventory_open_does_not_claim_replacement_or_foreign_window(self):
+        bot=self.bot(protocol=2259)
+        wire=self.peer(bot)
+        b=wire.protocol.binding
+        await self.connect(bot,wire)
+        opened=self.task(bot.open_inventory_screen(timeout=2))
+        await wire.writing(lambda p:isinstance(p,b.InteractPacket))
+        await self.applied(bot,wire,b.ContainerOpenPacket(container_id=3,type=b.ContainerType.WORKBENCH,entity_unique_id=-1))
+        with self.assertRaisesRegex(RuntimeError,"did not open"):
+            await opened
+        self.assertEqual(bot.open_window.container_type,"WORKBENCH")
+        self.assertFalse(any(isinstance(p,b.ContainerClosePacket) and not p.server_initiated_close for p in wire.sent))
+        await self.applied(bot,wire,b.ContainerClosePacket(container_id=3,
+            container_type=b.ContainerType.WORKBENCH,server_initiated_close=True))
+        opened=self.task(bot.open_inventory_screen(timeout=2))
+        await wire.writing(lambda p:isinstance(p,b.InteractPacket))
+        packet=b.ContainerOpenPacket(container_id=2,type=b.ContainerType.INVENTORY,entity_unique_id=-1)
+        await self.applied(bot,wire,packet)
+        owned=await opened
+        self.assertIs(owned,bot.open_window)
+        await self.applied(bot,wire,packet)
+        self.assertEqual(owned,bot.open_window)
+        self.assertIsNot(owned,bot.open_window)
+        self.assertIsNone(await bot.close_container(expected_window=owned))
+        self.assertFalse(any(isinstance(p,b.ContainerClosePacket) and not p.server_initiated_close for p in wire.sent))
+
     async def test_workbench_craft_applies_exact_output_receipt(self):
         for before, times, count in ((0, 1, 4), (6, 2, 14)):
             with self.subTest(before=before, times=times):

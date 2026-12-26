@@ -1878,9 +1878,13 @@ class Containers:
             raw = await reply
             if raw.packet_id == b.DisconnectPacket.ID:
                 raise ConnectionError("server disconnected while opening player inventory")
-            opened = self._decode_open(raw)
+            # Keep the installed instance: callers pass it back for an
+            # identity-scoped close. Decoding again would produce an equal
+            # but unowned window and silently leave the server UI open.
+            if observed is None or self.window is not observed or self._window_close_requested:
+                raise RuntimeError("the player inventory window did not open or changed during open")
             confirmed = observed
-            return opened if caller_owned or confirmed is None else confirmed
+            return confirmed
         except asyncio.CancelledError as cancellation:
             if _on_observed is not None and submitted:
                 try:
