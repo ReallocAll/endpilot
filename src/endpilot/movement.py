@@ -4764,11 +4764,18 @@ class Movement:
         return (destination[1] - source[1] in (0, -1)
                 and max(abs(destination[0] - source[0]), abs(destination[2] - source[2])) == 1)
 
-    def _idle_contact_ascent_edge(self, graph, source: Cell, destination: Cell):
-        """Prove one ordinary axis-aligned rise from a committed local dry contact."""
+    def _proved_axis_ascent_edge(self, graph, source: Cell, destination: Cell):
+        """Prove one ordinary axis-aligned rise from supported dry settled feet."""
         blocks = graph.blocks
         contact = self._idle_contact_at(blocks, source[1])
-        if (contact is None or self._foot_cell(contact.position) != source
+        position = self._input_position
+        if (position is None or self._foot_cell(position) != source
+                or (contact is None and (self._observed_ground is not True
+                                         or self._unconfirmed_ground_release_tick is not None
+                                         or self._position_sequence == self._external_motion_position_sequence
+                                         or self._ordinary_prediction_pose() is None
+                                         or not self._ray_pose_current))
+                or not self._standard_ground_motion(blocks)
                 or destination[1] - source[1] != 1
                 or abs(destination[0] - source[0]) + abs(destination[2] - source[2]) != 1
                 or max(map(abs, self._velocity)) >= _REST_SPEED
@@ -4776,7 +4783,7 @@ class Movement:
                 or self._navigation_ascent_boost(blocks) != 0
                 or graph.edge(source, destination, allow_ordinary=False) is not True):
             return False
-        x, _, z = contact.position
+        x, _, z = position
         if (math.hypot(x - source[0] - .5, z - source[2] - .5) > .12
                 or not all(blocks._dry_full_support((cell[0], cell[1] - 1, cell[2]),
                                                     ordinary_friction=True) is True
@@ -4786,7 +4793,7 @@ class Movement:
         # ground report. Cross ordinary rechecks this proof and each simulated
         # step before transport submission, and handles uncertain release.
         launch = _ordinary_launch_pose(
-            blocks, source, partial(self._navigation_ordinary_start, blocks, idle_contact=True))
+            blocks, source, partial(self._navigation_ordinary_start, blocks, idle_contact=contact is not None))
         if not isinstance(launch, PlayerSimulationState):
             return launch
         return _ordinary_step_edge(blocks, destination, "jump", launch, contact_ascent=True)
@@ -4803,7 +4810,7 @@ class Movement:
             return None if path is None else False
         contact = self._idle_contact_at(blocks, source[1])
         if contact is not None and destination[1] - source[1] == 1:
-            transition = self._idle_contact_ascent_edge(graph, source, destination)
+            transition = self._proved_axis_ascent_edge(graph, source, destination)
         elif contact is None:
             transition = graph.ordinary_edge(source, destination, start=partial(self._navigation_ordinary_start, blocks))
         elif (not graph.allow_gap or not self._adjacent_contact_jump(source, destination)
@@ -13022,7 +13029,8 @@ class Movement:
             landing_terrain = blocks._new_navigation_terrain_reads() if from_descent else None
             axial_pose = self._ordinary_prediction_pose() if axial_source is not None else None
             aligning = axial_source is not None and edge.kind == "walk"
-            witnessed = contact is not None or from_descent or axial_source is not None
+            ascent_pose = self._ordinary_prediction_pose() if contact_ascent else None
+            witnessed = contact is not None or from_descent or axial_source is not None or contact_ascent
             clipped_to_floor = False
             predicted = None
             submitted_position = None
@@ -13047,6 +13055,9 @@ class Movement:
 
             def prediction_pose_current():
                 # The launch contact is no longer underfoot in the air. Its pose still owns the prediction.
+                if contact_ascent and (self._ordinary_prediction_pose() != ascent_pose
+                        or self._position_sequence == self._external_motion_position_sequence):
+                    return False
                 if axial_source is not None:
                     if (self._ordinary_prediction_pose() != axial_pose
                             or self._position_sequence == self._external_motion_position_sequence):
@@ -13106,9 +13117,15 @@ class Movement:
                     self._fall_velocity = None
 
             def proves_contact_hop(start, frames):
-                if (not self._idle_contact_current(contact)
-                        or self._input_position is not (contact.position if predicted is None else submitted_position)
-                        or not isinstance(start, PlayerSimulationState) or not start.on_ground):
+                if not isinstance(start, PlayerSimulationState) or not start.on_ground:
+                    return False
+                if contact is not None:
+                    if (not self._idle_contact_current(contact)
+                            or self._input_position is not (contact.position if predicted is None else submitted_position)):
+                        return False
+                elif (not contact_ascent or not prediction_pose_current()
+                        or self._observed_ground is not True
+                        or (predicted is not None and self._input_position is not submitted_position)):
                     return False
                 for controls, expected in frames:
                     start = _simulate_dry_step(start, controls)
@@ -13146,7 +13163,8 @@ class Movement:
                             or axial_source is not None and (control.forward or control.strafe)
                             and (self._stop_requested or expired())
                             or launch_frames and (self._stop_requested or expired()
-                                                  or not self._idle_contact_current(contact))):
+                                                  or contact is not None and not self._idle_contact_current(contact)
+                                                  or contact is None and self._observed_ground is not True)):
                         raise _StraightWalkUnsafe
                     if revision != blocks._navigation_revision:
                         if (not approach_current(control) or not recheck_ordinary_frame(before, control, state)
@@ -13245,7 +13263,7 @@ class Movement:
                             or not isinstance(coast_from(step), tuple)):
                         break
                     launch_frames = ()
-                    if contact is not None and (predicted is None or controls.jump):
+                    if (contact is not None or contact_ascent) and (predicted is None or controls.jump):
                         launch_frames = edge.frames[index:]
                         if not proves_contact_hop(current, launch_frames):
                             break
@@ -13254,7 +13272,7 @@ class Movement:
                     await asyncio.sleep(.05)
                 else:
                     current = current_pose()
-                    if (matches(predicted, current) and (contact is None or (current.on_ground
+                    if (matches(predicted, current) and (contact is None and not contact_ascent or (current.on_ground
                             and max(map(abs, current.velocity)) < _REST_SPEED
                             and blocks._level_walk_clearance(current.feet_position, current.feet_position) is True))):
                         accepted_level = axial_source[1] if aligning else landing[1]
@@ -14527,7 +14545,7 @@ class Movement:
                             transition = cross_tread
                         elif idle_contact is not None and route[0][1] - anchor[1] == 1:
                             landing = route[0]
-                            edge = self._idle_contact_ascent_edge(graph, anchor, landing)
+                            edge = self._proved_axis_ascent_edge(graph, anchor, landing)
                             if not isinstance(edge, _OrdinaryEdge):
                                 return abandon("unknown", "landing_unconfirmed")
                             if await finish_walk_segment():
@@ -14627,6 +14645,22 @@ class Movement:
                         elif _is_lower_slab_lane(anchor, route[0]):
                             transition = cross_lower_slab_lane
                         elif route[0][1] > anchor[1]:
+                            landing = route[0]
+                            edge = self._proved_axis_ascent_edge(graph, anchor, landing)
+                            if isinstance(edge, _OrdinaryEdge):
+                                if await finish_walk_segment():
+                                    continue
+                                result = await cross_ordinary(edge, landing, contact_ascent=True)
+                                if isinstance(result, NavigationResult):
+                                    return result
+                                if result is not None:
+                                    invalidate(result)
+                                else:
+                                    if emit_event is not None:
+                                        emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
+                                    if not await retain_transition_window_arrival(landing):
+                                        active_plan = route = None
+                                continue
                             transition = ascend
                         elif route[0][1] < anchor[1]:
                             transition = descend
