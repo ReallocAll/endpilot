@@ -8017,18 +8017,20 @@ class Movement:
             aimed_cell = cell
             route = None
 
-        def ordinary_transition_arrival_proven(landing):
+        def ordinary_transition_arrival_proven(landing, *, settling=False):
             """Use the same settled dry contact for suffix and window arrivals."""
             if (self._stop_requested or expired() or self._input_position is None
                     or self._foot_cell(self._input_position) != landing
-                    or not reached_cell(landing, self._input_position[0], self._input_position[2])
+                    or not (at_center if settling else reached_cell)(
+                        landing, self._input_position[0], self._input_position[2])
                     or self._teleport_pending is not None or self._pending_landing is not None
                     or self._unconfirmed_ground_release_tick is not None or self._jump_floor_y is not None
                     or self._jump_was_pressed
                     or self._position_sequence == self._external_motion_position_sequence
                     or not self._standard_ground_motion(blocks) or not self._ray_pose_current
-                    or horizontal_speed() >= _REST_SPEED or abs(self._velocity[1]) >= _REST_SPEED
-                    or release_input or abs(self._input_position[1] - landing[1] - 1.62) > .001
+                    or (not settling and (horizontal_speed() >= _REST_SPEED or release_input))
+                    or abs(self._velocity[1]) >= _REST_SPEED
+                    or abs(self._input_position[1] - landing[1] - 1.62) > .001
                     # An idle-fall witness may retain the last airborne correction's
                     # velocity despite a committed dry contact. Require the same current
                     # contact proof whenever that velocity is still present.
@@ -8069,25 +8071,77 @@ class Movement:
             rolling = False
 
         async def retain_ordinary_transition_arrival(source, landing, *, completion_stamp=None):
+            nonlocal release_input
             if completion_stamp is None:
                 completion_stamp = transition_completion_stamp()
                 if emit_event is not None:
                     emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
             if await retain_transition_window_arrival(landing):
                 return True
+            block_face = isinstance(goal, BlockFaceGoal)
             if (abs(source[1] - landing[1]) != 1
-                    or not isinstance(goal, (FootGoal, NearXZGoal)) or preferred_goal is not None
+                    or not isinstance(goal, (FootGoal, NearXZGoal, BlockFaceGoal)) or preferred_goal is not None
                     or active_plan is None or active_plan.status not in ("partial", "found")
                     or route is None or len(route) < 2 or route[0] != landing
                     or active_plan.nodes[-len(route):] != tuple(route)
-                    or rules.max_digs != 0 or rules.max_placements != 0
+                    or (not block_face and (rules.max_digs != 0 or rules.max_placements != 0))
                     or active_plan.edits or active_plan.passages or terrain_prefix
                     or planned_edit or planned_passage or edit_submitted or proof_handoffs
                     or passage_pause or passage_hold or opened_passages or pressure_passages or unrestored_passage
                     or near_anchor is not None or follow_wake is not None
                     or parkour_ground_cells or ladder_deck is not None or water_footing is not None
-                    or completion_stamp != transition_completion_stamp()
-                    or not ordinary_transition_arrival_proven(landing)):
+                    or completion_stamp != transition_completion_stamp()):
+                return False
+            if block_face:
+                # Permission to edit does not make this observed route an
+                # edit proof. Only retain a wholly ordinary, still-matching
+                # suffix, and preserve the existing settled arrival contract.
+                plan, suffix = active_plan, tuple(route)
+                target = blocks.observed_block(goal.position)
+                if target is None or target.is_air is not False or plan.goal != goal:
+                    return False
+                def resource_stamp():
+                    if not edits_enabled:
+                        return None
+                    value = edit_resources(search_rules(), None)
+                    dig, count, materials = value.plan_inputs()
+                    return value.snapshot, dig is not None, count, materials, value.mine_denied, value.build_denied
+
+                resources = resource_stamp()
+
+                def unchanged():
+                    # Neutral coasting may legitimately move the input origin.
+                    # A new correction, incompatible pose or terrain revision
+                    # invalidates this particular transition witness.
+                    stamp = transition_completion_stamp()
+                    return (not self._stop_requested and not expired() and can_release_input()
+                            and self._unconfirmed_ground_release_tick is None
+                            and stamp[1:4] == completion_stamp[1:4] and stamp[5] == completion_stamp[5]
+                            and active_plan is plan and route is not None and tuple(route) == suffix
+                            and blocks.observed_block(goal.position) == target
+                            and resource_stamp() == resources)
+
+                def goal_still_matches():
+                    latest = resolve_search_goal(goal)
+                    if latest.block_exists is not True:
+                        return False
+                    if plan.status == "partial":
+                        return partial_advances(latest, plan.endpoint)
+                    return graph.check_goal(latest, plan.endpoint)[0] is True
+
+                if not unchanged() or not goal_still_matches():
+                    return False
+                if not ordinary_transition_arrival_proven(landing):
+                    # Do only the same neutral release an ordinary arrival
+                    # would already need before a replan. Never force a pose.
+                    if (remaining <= 0 or not (release_input or horizontal_speed() >= _REST_SPEED)
+                            or not ordinary_transition_arrival_proven(landing, settling=True)
+                            or not await release(budgeted=True, guard=unchanged)):
+                        return False
+                    release_input = False
+                if not unchanged() or not goal_still_matches():
+                    return False
+            if not ordinary_transition_arrival_proven(landing):
                 return False
             # An idle contact can enter an axial descent through the existing
             # fresh-plan entry-motion proof. Do not exchange that for the
