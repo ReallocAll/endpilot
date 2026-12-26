@@ -1384,6 +1384,36 @@ class _EditedBlocks(Blocks):
         return self._source.observed_block_state(position, layer=layer)
 
 
+class _OrdinaryPlanEdgeMemo:
+    """Definite non-entry geometry within one read-only plan and terrain collector."""
+
+    def __init__(self, graph):
+        self.graph = graph
+        self._reads = None
+        self._revision = None
+        self._edges = {}
+
+    def edge(self, source, destination):
+        blocks = self.graph.blocks
+        reads = blocks._collect_navigation_reads
+        revision = blocks._navigation_revision
+        if reads is not self._reads or revision != self._revision:
+            self._edges.clear()
+            self._reads, self._revision = reads, revision
+        # The first computation must record actual dependencies in the same
+        # collector. Missing sections have their own per-probe observations;
+        # keep those probes (and every uncertain result) on the ordinary path.
+        if reads is None or reads.changed or blocks._missing_sections is not None:
+            return self.graph.edge(source, destination)
+        key = source, destination
+        if key in self._edges:
+            return self._edges[key]
+        result = self.graph.edge(source, destination)
+        if result is not None and len(self._edges) < 32768:
+            self._edges[key] = result
+        return result
+
+
 class _StandingGraph:
     def __init__(self, blocks, start: Cell, rules: NavigationRules, *, allow_vertical: bool,
                  allow_gap: bool = False, allow_stone_ledge_drop: bool = False, allow_ladder: bool = False,
@@ -2512,6 +2542,16 @@ class _StandingGraph:
             capture_start_frontier()
             return NavigationPlan(*args, "unknown")
 
+        ordinary_memo = (_OrdinaryPlanEdgeMemo(self)
+                         if (type(self.blocks) is Blocks and isinstance(goal.goal, (FootGoal, NearXZGoal))
+                             and self.rules.max_digs == self.rules.max_placements == 0
+                             and not (self.rules.allow_open_doors or self.rules.open_passages
+                                      or self.rules.pressure_passages or self.rules.allow_swimming or self.rules.allow_parkour
+                                      or self.allow_water or self.allow_parkour)
+                             and can_dig is None and not place_count and not placement_materials
+                             and handoffs is None and not preferred_handoffs and follow_partial is None)
+                         else None)
+
         def walk_edge(graph, source, destination, *, first, bounded=True):
             tread_origin = None
             if first and bounded and not graph.in_bounds(destination):
@@ -2539,8 +2579,11 @@ class _StandingGraph:
                         tread_origin = actual_feet[0], height, actual_feet[2]
                 if tread_origin is None and entry_edge is not None:
                     return entry_edge(destination)
-            result = graph.edge(source, destination, bounded=bounded, ascent_start=ascent_start if first else None,
-                                tread_origin=tread_origin, ordinary_start=ordinary_start if first else None)
+            if ordinary_memo is not None and graph is self and not first and bounded:
+                result = ordinary_memo.edge(source, destination)
+            else:
+                result = graph.edge(source, destination, bounded=bounded, ascent_start=ascent_start if first else None,
+                                    tread_origin=tread_origin, ordinary_start=ordinary_start if first else None)
             if result is True and defer_walk_edge is not None and defer_walk_edge(graph, source, destination):
                 return None
             return result
