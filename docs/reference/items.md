@@ -107,7 +107,9 @@ updates, including server script changes.
 Use `take_from_container` and `put_into_container` for direct moves between
 an observed virtual slot and a main inventory slot (0–35). These return the
 matching server verdict. Check the verdict and observe both inventories, just
-as for an ordinary container. Coordinate, chest range and cursor helpers do not
+as for an ordinary container. Conflicting slot observations and receipts leave
+the affected slots unconfirmed until fresh server slot observations arrive,
+even if the verdict was `SUCCESS`. Coordinate, chest range and cursor helpers do not
 apply to virtual containers. `close_container` waits for the server
 confirmation; `wait_for_container_close` observes it without asking the server
 to close and returns a typed `VirtualContainerClosePacket` for virtual windows.

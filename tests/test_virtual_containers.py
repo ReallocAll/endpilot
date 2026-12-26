@@ -201,3 +201,122 @@ class VirtualContainers(IsolatedAsyncioTestCase):
         self.wire.receive(b.ContainerClosePacket(container_id=2, container_type=b.ContainerType.CONTAINER))
         self.assertIs(await pending, window)
         self.assertIsNone(self.bot.open_window)
+
+    async def test_matching_server_echoes_preserve_both_transfer_directions(self):
+        self.setup_screen()
+        self.open()
+        for into in (False,True):
+            with self.subTest(into=into):
+                if into:
+                    virtual,player=(2,4,91),(1,3,19)
+                    original_v,original_p=self.empty,self.stack(280,7,19)
+                    expected_v,expected_p=self.stack(280,4,91),self.stack(280,3,19)
+                    req=asyncio.create_task(self.bot.put_into_container(1,2,4,timeout=1))
+                else:
+                    virtual,player=(0,3,11),(3,2,77)
+                    original_v,original_p=self.stack(260,5,11),self.empty
+                    expected_v,expected_p=self.stack(260,3,11),self.stack(260,2,77)
+                    req=asyncio.create_task(self.bot.take_from_container(0,3,2,timeout=1))
+                packet=await self.sent()
+                for v,p in ((original_v,original_p),(expected_v,expected_p)):
+                    self.wire.receive(self.b.InventorySlotPacket(inventory_id=2,slot=virtual[0],item=v))
+                    self.wire.receive(self.b.InventorySlotPacket(inventory_id=0,slot=player[0],item=p))
+                self.respond(packet,virtual=virtual,player=player)
+                self.assertEqual((await req).result.name,"SUCCESS")
+                self.assertEqual(self.bot.container_slots[virtual[0]].stack_size,virtual[1])
+                self.assertEqual(self.bot.inventory_slots[player[0]].stack_size,player[1])
+                self.assertNotIn(virtual[0],self.containers._unconfirmed_transfer_slots)
+                self.assertNotIn(player[0],self.inventory._unconfirmed_transfer_slots)
+
+    async def test_conflicting_echoes_hold_slots_until_fresh_observations(self):
+        for into in (False,True):
+            for changed_then_original in (False,True):
+                with self.subTest(into=into,changed_then_original=changed_then_original):
+                    self.setup_screen()
+                    self.open()
+                    if into:
+                        virtual,player=(2,4,91),(1,3,19)
+                        old_v,old_p=self.empty,self.stack(280,7,19)
+                        new_v,new_p=self.stack(280,4,91),self.stack(280,3,19)
+                        def transfer():
+                            return self.bot.put_into_container(1,2,1,timeout=1)
+                        op=self.bot.put_into_container(1,2,4,timeout=1)
+                    else:
+                        virtual,player=(0,3,11),(3,2,77)
+                        old_v,old_p=self.stack(260,5,11),self.empty
+                        new_v,new_p=self.stack(260,3,11),self.stack(260,2,77)
+                        def transfer():
+                            return self.bot.take_from_container(0,3,1,timeout=1)
+                        op=self.bot.take_from_container(0,3,2,timeout=1)
+                    pending=asyncio.create_task(op)
+                    packet=await self.sent()
+                    def observe(v,p):
+                        self.wire.receive(self.b.InventorySlotPacket(inventory_id=2,slot=virtual[0],item=v))
+                        self.wire.receive(self.b.InventorySlotPacket(inventory_id=0,slot=player[0],item=p))
+                    if changed_then_original:
+                        observe(new_v,new_p)
+                    observe(old_v,old_p)
+                    self.respond(packet,virtual=virtual,player=player)
+                    # Raw server verdict remains unchanged; it does not replace
+                    # contradictory descriptors with an invented latest state.
+                    self.assertEqual((await pending).result.name,"SUCCESS")
+                    self.assertEqual(self.bot.container_slots[virtual[0]].stack_size,old_v.stack_size)
+                    self.assertEqual(self.bot.inventory_slots[player[0]].stack_size,old_p.stack_size)
+                    self.assertIn(virtual[0],self.containers._unconfirmed_transfer_slots)
+                    self.assertIn(player[0],self.inventory._unconfirmed_transfer_slots)
+                    with self.assertRaisesRegex(RuntimeError,"fresh|observations"):
+                        await transfer()
+                    self.assertTrue(self.wire.sent.empty())
+                    observe(new_v,new_p)
+                    retry=asyncio.create_task(transfer())
+                    second=await self.sent()
+                    self.assertNotEqual(second.requests[0].client_request_id.raw_id,
+                                        packet.requests[0].client_request_id.raw_id)
+                    self.respond(second,virtual=None,player=None,success=False)
+                    self.assertEqual((await retry).result.name,"ERROR")
+
+    async def test_cancelled_caller_keeps_submitted_owner_until_late_receipt(self):
+        self.setup_screen()
+        self.open()
+        pending=asyncio.create_task(self.bot.take_from_container(0,3,2,timeout=1))
+        packet=await self.sent()
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        with self.assertRaisesRegex(RuntimeError,"overlapping request"):
+            await self.bot.take_from_container(0,3,1)
+        self.assertTrue(self.wire.sent.empty())
+        self.respond(packet,virtual=(0,3,11),player=(3,2,77))
+        self.assertEqual((self.bot.container_slots[0].stack_size,self.bot.inventory_slots[3].stack_size),(3,2))
+        self.assertFalse(self.inventory._pending_requests)
+        self.assertNotIn(0,self.containers._unconfirmed_transfer_slots)
+        self.assertNotIn(3,self.inventory._unconfirmed_transfer_slots)
+
+    async def test_late_receipt_does_not_replace_new_virtual_session(self):
+        self.setup_screen()
+        self.open()
+        pending=asyncio.create_task(self.bot.take_from_container(0,3,2,timeout=1))
+        packet=await self.sent()
+        closing=asyncio.create_task(self.bot.close_container(timeout=1))
+        await self.sent()
+        self.close(780,"CONFIRMED","UNKNOWN")
+        await closing
+        self.open(781,[self.stack(391,9,105),self.empty,self.empty])
+        self.respond(packet,virtual=(0,3,11),player=(3,2,77))
+        self.assertEqual((await pending).result.name,"SUCCESS")
+        self.assertEqual(self.bot.open_window.session_id,781)
+        self.assertEqual((self.bot.container_slots[0].id,self.bot.container_slots[0].stack_size),(391,9))
+        self.assertEqual(self.bot.inventory_slots[3].stack_size,2)
+
+    async def test_one_conflicting_endpoint_does_not_project_other_endpoint(self):
+        self.setup_screen()
+        self.open()
+        pending=asyncio.create_task(self.bot.take_from_container(0,3,2,timeout=1))
+        packet=await self.sent()
+        self.wire.receive(self.b.InventorySlotPacket(inventory_id=2,slot=0,item=self.stack(280,6,55)))
+        self.respond(packet,virtual=(0,3,11),player=(3,2,77))
+        self.assertEqual((await pending).result.name,"SUCCESS")
+        self.assertEqual((self.bot.container_slots[0].id,self.bot.container_slots[0].stack_size),(280,6))
+        self.assertEqual(self.bot.inventory_slots[3].stack_size,0)
+        self.assertIn(0,self.containers._unconfirmed_transfer_slots)
+        self.assertIn(3,self.inventory._unconfirmed_transfer_slots)

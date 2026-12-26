@@ -2642,19 +2642,30 @@ class Containers:
             actions=[action], strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
         )
         observed = set()
+        changes = {}
+        originals = {chest_endpoint: chest, player_endpoint: player}
         conflicted = False
 
-        def mark_uncertain():
+        def mark_uncertain(*, verdict=False):
             nonlocal conflicted
             conflicted = True
-            if self.window is window and chest_endpoint not in observed:
+            if self.window is window and (verdict or chest_endpoint not in observed):
                 self._unconfirmed_transfer_slots.add(chest_slot)
-            if player_endpoint not in observed:
+            if verdict or player_endpoint not in observed:
                 inventory._unconfirmed_transfer_slots.add(player_slot)
 
         def observe(endpoint, item):
-            if _valid_transfer_stack(item):
-                observed.add(endpoint)
+            nonlocal conflicted
+            if not _valid_transfer_stack(item):
+                conflicted = True
+                return
+            observed.add(endpoint)
+            # A repeated original descriptor is not proof of the move. Two
+            # distinct changes (including A -> B -> A) cannot be one echo.
+            if endpoint in changes and not _same_slot(changes[endpoint], item):
+                conflicted = True
+            if not _same_slot(originals[endpoint], item):
+                changes[endpoint] = item
 
         def apply(response):
             if response.result.name != "SUCCESS":
@@ -2663,13 +2674,23 @@ class Containers:
             player_receipt = _exchange_receipt(response, _PLAYER_CONTAINERS, player_slot)
             receipts = (player_receipt, chest_receipt) if into_container else (chest_receipt, player_receipt)
             if _confirmed_move_amount(source, destination, *receipts, amount) is None or conflicted:
-                mark_uncertain()
+                mark_uncertain(verdict=True)
+                return
+            chest_after = _response_item(b, chest, source, chest_receipt)
+            player_after = _response_item(b, player, source, player_receipt)
+            # Keep observed stacks, but do not release conflicting endpoints
+            # as settled merely because the matching server verdict is SUCCESS.
+            if ((self.window is window and chest_endpoint in observed
+                    and not _same_slot(self._slots.get(chest_slot), chest_after))
+                    or (player_endpoint in observed
+                        and not _same_slot(inventory.slots.get(player_slot), player_after))):
+                mark_uncertain(verdict=True)
                 return
             before = {} if self.window is window and self._slot_observers else None
             if self.window is window and chest_endpoint not in observed:
-                self._write_window_correction(chest_slot, _response_item(b, chest, source, chest_receipt), before)
+                self._write_window_correction(chest_slot, chest_after, before)
             if player_endpoint not in observed:
-                inventory._set_slot(player_slot, _response_item(b, player, source, player_receipt))
+                inventory._set_slot(player_slot, player_after)
             self._notify_slot_changes(window, before)
 
         return await inventory._request_item_stack(
