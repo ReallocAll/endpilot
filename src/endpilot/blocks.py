@@ -1934,11 +1934,12 @@ class Blocks:
         # ItemUse compares the input eye with integer BlockPos, not the face or center.
         return not self._survival_touch or (eye is not None and dist(eye, position) <= _SURVIVAL_PICK_RANGE + _BLOCK_USE_TOLERANCE)
 
-    def block_use_in_range(self, position, point, *, eye=None) -> bool:
+    def block_use_in_range(self, position, point, *, eye=None, placement=False) -> bool:
         if eye is None:
             eye, _ = self.movement.raycast_pose
+        limit = self.ordinary_placement_selection_range if placement else self.ordinary_block_use_selection_range
         return (eye is not None and self._use_position_in_range(eye, position)
-                and dist(eye, point) <= self.ordinary_block_use_selection_range)
+                and dist(eye, point) <= limit)
 
     def _sample_mining_face(self, position, *, encoded: bool = False, outline_at=None) -> MiningFaceResult:
         position = _mining_position(position)

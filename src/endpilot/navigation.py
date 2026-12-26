@@ -29,6 +29,7 @@ from .block_raycast import (
 )
 from .blocks import (
     FACE_OFFSETS, BlockObservation, Blocks, BlockState, BlockStateObservation, _RoofedWaterShore, _WadingShore,
+    _ORDINARY_MINING_REACH,
 )
 from .entity_cursor import Box
 from .passages import _direct_passage_target, _fence_gate, _passage_hit, _read_passage
@@ -1013,8 +1014,8 @@ def _tower_column(blocks, source: Cell, *, placed: bool = False) -> bool | None:
 def _tower_top_probe(blocks, source: Cell):
     x, y, z = source
     support = (x, y - 1, z)
-    return _interaction_face_probe(blocks, support, blocks.ordinary_placement_selection_range,
-                                   blocks._outline_at, face=1, use_block=True)
+    reach = blocks.ordinary_placement_selection_range if blocks._survival_touch else _ORDINARY_MINING_REACH
+    return _interaction_face_probe(blocks, support, reach, blocks._outline_at, face=1, use_block=True)
 
 
 def _interaction_face_probe(blocks, position, max_distance, outline_at, *, face=None, track_terrain=False, use_block=False):

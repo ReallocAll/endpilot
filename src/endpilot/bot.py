@@ -4519,14 +4519,14 @@ class Bot:
         return self._blocks.ordinary_block_use_selection_range
 
     def block_use_in_range(self, position: tuple[int, int, int], point: tuple[float, float, float],
-                           *, eye: tuple[float, float, float] | None = None) -> bool:
+                           *, eye: tuple[float, float, float] | None = None, placement: bool = False) -> bool:
         """Check a clicked block and world-space hit point from the input or planned eye.
 
-        Use the support block for placement. Check visibility and server effects separately.
+        Pass the support block and placement=True for placement. Check visibility and server effects separately.
         """
         if self._blocks is None:
             raise RuntimeError("player has not joined")
-        return self._blocks.block_use_in_range(position, point, eye=eye)
+        return self._blocks.block_use_in_range(position, point, eye=eye, placement=placement)
 
     @property
     def ordinary_chest_selection_range(self) -> float:

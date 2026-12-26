@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 
 from .block_raycast import _block_interaction_probe
-from .blocks import _WOOD_DOOR_OUTLINE_NAMES, vanilla_block_state_from_properties
+from .blocks import _ORDINARY_MINING_REACH, _WOOD_DOOR_OUTLINE_NAMES, vanilla_block_state_from_properties
 
 
 class _PassageClickUnavailable(RuntimeError):
@@ -107,12 +107,13 @@ def _read_passage(blocks, position, *, direct=False) -> _PassageState | None:
 def _passage_hit(blocks, position, state: _PassageState, eye, *, include_unknown=False):
     x, y, z = position
     unknown = None
+    reach = blocks.ordinary_block_use_selection_range if blocks._survival_touch else _ORDINARY_MINING_REACH
     for dy in reversed(range(len(state.parts))):
         cell = (x, y + dy, z)
         if not blocks._use_position_in_range(eye, cell):
             continue
         probe = _block_interaction_probe(cell, dimension_id=blocks.dimension_id,
-                                         max_distance=blocks.ordinary_block_use_selection_range,
+                                         max_distance=reach,
                                          outline_at=blocks._public_raycast_outline_at)
         hit = probe(eye)
         if hit.status == "hit":

@@ -56,6 +56,15 @@ class ChestSelectionRange(IsolatedAsyncioTestCase):
         self.assertEqual(bot.ordinary_chest_selection_range, 6.7)
         self.assertEqual(BlockInteractionGoal(CHEST).max_distance, 5.)
 
+    def test_non_survival_placement_keeps_existing_selection_range(self):
+        for number, mode in ((2259, "CREATIVE"), (2225, None), (2193, "SURVIVAL")):
+            with self.subTest(number=number, mode=mode):
+                blocks, _, _ = self.fixture(2259, mode)
+                blocks._protocol = number
+                eye = (4.75, 0, 0)
+                self.assertFalse(blocks.block_use_in_range((0, 0, 0), (0, 0, 0), eye=eye))
+                self.assertTrue(blocks.block_use_in_range((0, 0, 0), (0, 0, 0), eye=eye, placement=True))
+
     def test_use_checks_integer_position_without_shortening_mining(self):
         from endpilot.navigation import _interaction_probe
         for number in (2225, 2259):
