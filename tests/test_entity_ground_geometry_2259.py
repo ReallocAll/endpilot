@@ -319,3 +319,101 @@ class Geometry2259(TestCase):
         self.assertEqual(actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5).status,"hit")
         actors._on_packet(wire.protocol.encode(b.RemoveActorPacket(entity_id=-4294967295)))
         self.assertIsNone(actors.observed_entity_geometry(2,blocks))
+
+    def add_unknown_living(self,wire,actors,*,position,actor_type="minecraft:creeper",
+                           size=(.6000000238418579,1.7999999523162842),scale=1.,
+                           words=(844424934850560,-9223372036821221376),rid=3,entity_id=8):
+        b=wire.protocol.binding
+        data=[b.DataItemEntry(id=k,payload=b.DataItemFloatPayload(value=v))
+              for k,v in ((38,scale),(53,size[0]),(54,size[1]))]
+        data.extend(b.DataItemEntry(id=k,payload=b.DataItemInt64Payload(value=v))
+                    for k,v in zip((0,92),words) if v is not None)
+        attributes=[b.SyncedAttribute(name="minecraft:health",min_value=0.,current_value=20.,max_value=20.),
+                    b.SyncedAttribute(name="minecraft:movement",min_value=0.,current_value=.2,max_value=1.)]
+        actors._on_packet(wire.protocol.encode(b.AddActorPacket(runtime_id=rid,entity_id=entity_id,
+            actor_type=actor_type,pos=b.Vec3(x=position[0],y=position[1],z=position[2]),
+            velocity=b.Vec3(),attributes=attributes,data=b.SynchedActorData.CopyableDataList(data=data))))
+
+    def test_unknown_living_local_envelope_never_selects_and_only_blocks_actual_ray(self):
+        wire,actors,blocks=self.zombie()
+        self.delta(wire,actors)
+        self.add_unknown_living(wire,actors,position=(10.,-60.,.5))
+        self.assertIsNone(actors.observed_entity_geometry(3,blocks))
+        hit=actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5)
+        self.assertEqual((hit.status,hit.entity.runtime_id),("hit",2))
+        b=wire.protocol.binding
+        actors._on_packet(wire.protocol.encode(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+            runtime_id=3,new_position_x=8.,new_position_y=-60.2,is_on_ground=False))))
+        self.assertEqual(actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5).status,"hit")
+        # Near unknown actor is never promoted to a target, even with the
+        # complete raw fields: the shared ray must report uncertainty.
+        self.add_unknown_living(wire,actors,position=(.5,-60.,1.1))
+        self.assertEqual(actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5).status,"unknown")
+        actors._on_packet(wire.protocol.encode(b.RemoveActorPacket(entity_id=-4294967295)))
+        self.assertEqual(actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5).status,"unknown")
+
+    def test_local_unknown_baby_uses_estimate_only_and_force_invalidates(self):
+        wire,actors,blocks=self.zombie()
+        self.delta(wire,actors)
+        self.add_unknown_living(wire,actors,position=(4.,-60.,-.5),actor_type="minecraft:zombie",
+            size=(.9800000190734863,1.9600000381469727),scale=.5,
+            words=(844424934852608,4611686018460942336))
+        g=actors.observed_entity_geometry(3,blocks)
+        self.assertIsNotNone(g)
+        self.assertIsNone(g.bounding_box)
+        self.assertIsNone(g.feet_position)
+        self.assertEqual(actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5).status,"hit")
+        b=wire.protocol.binding
+        actors._on_packet(wire.protocol.encode(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+            runtime_id=3,force_move=True,new_position_x=4.1,new_position_z=-.5,is_on_ground=True))))
+        actors._on_packet(wire.protocol.encode(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+            runtime_id=3,new_position_x=4.2,new_position_z=-.5,is_on_ground=True))))
+        self.assertEqual(actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5).status,"unknown")
+
+    def test_local_unknown_invalid_metadata_pose_and_moving_age_remain_unbounded(self):
+        for kwargs in (dict(scale=0.),dict(scale=16.),dict(words=(None,33554432)),
+                       dict(actor_type="custom:unknown")):
+            with self.subTest(kwargs=kwargs):
+                wire,actors,blocks=self.zombie()
+                self.delta(wire,actors)
+                self.add_unknown_living(wire,actors,position=(10.,-60.,.5),**kwargs)
+                self.assertEqual(actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5).status,"unknown")
+        from unittest.mock import patch
+        wire,actors,blocks=self.zombie()
+        self.delta(wire,actors)
+        with patch("endpilot.entities.monotonic",return_value=1.):
+            self.add_unknown_living(wire,actors,position=(10.,-60.,.5))
+            b=wire.protocol.binding
+            actors._on_packet(wire.protocol.encode(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+                runtime_id=3,new_position_x=9.9,is_on_ground=True))))
+        with patch("endpilot.entities.monotonic",return_value=1.1):
+            self.assertEqual(actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5).status,"hit")
+        with patch("endpilot.entities.monotonic",return_value=4.):
+            self.assertEqual(actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5).status,"unknown")
+
+    def test_local_unknown_identity_absolute_and_pose_invalidation(self):
+        for transition in ("new_identity","absolute","riding","motion","removed"):
+            with self.subTest(transition=transition):
+                wire,actors,blocks=self.zombie()
+                self.delta(wire,actors)
+                self.add_unknown_living(wire,actors,position=(10.,-60.,.5))
+                self.assertEqual(actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5).status,"hit")
+                b=wire.protocol.binding
+                if transition=="new_identity":
+                    event=b.AddActorPacket(runtime_id=3,entity_id=9,actor_type="minecraft:creeper",
+                        pos=b.Vec3(x=10.,y=-60.,z=.5))
+                elif transition=="absolute":
+                    event=b.MoveActorAbsolutePacket(move_data=b.MoveActorAbsoluteData(runtime_id=3,
+                        pos=b.Vec3(x=10.,y=-60.,z=.5)))
+                elif transition=="riding":
+                    bit=int(b.ActorFlags.RIDING);words=(844424934850560,-9223372036821221376)
+                    event=b.SetActorDataPacket(id=3,packed_items=b.SynchedActorData.CopyableDataList(data=[
+                        b.DataItemEntry(id=0 if bit<64 else 92,payload=b.DataItemInt64Payload(
+                            value=words[bit//64] | (1<<(bit%64))))]))
+                elif transition=="motion":
+                    event=b.SetActorMotionPacket(runtime_id=3,motion=b.Vec3(x=.1))
+                else:
+                    event=b.RemoveActorPacket(entity_id=8)
+                actors._on_packet(wire.protocol.encode(event))
+                expected="hit" if transition=="removed" else "unknown"
+                self.assertEqual(actors.entity_at_cursor(self.ZOMBIE_POSE,blocks,6.5).status,expected)

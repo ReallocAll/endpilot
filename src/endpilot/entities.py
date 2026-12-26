@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from struct import pack, unpack
+from time import monotonic
 from types import MappingProxyType
 from typing import Literal, NamedTuple
 from uuid import UUID
@@ -603,6 +604,9 @@ class _ActorInstance:
     llama_inventory: _LlamaInventory | None = None
     metadata: Mapping[int, EntityMetadataValue] = field(default_factory=lambda: _EMPTY_METADATA)
     climate_variant: int | None = None
+    # Separate raw observation anchors are never a verified feet reference.
+    envelope_at: float | None = None
+    envelope_moving: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1897,6 +1901,65 @@ class Entities:
         return (number == 2225 or number == 2259 and state.actor_type in _CURSOR_2259_GROUND_TYPES
                 and blocks._protocol == number and blocks._can_read_block_state())
 
+    def _local_uncertainty_box(self, state: EntityState, blocks) -> Box:
+        """Conservative local estimate for an observed ordinary vanilla living actor.
+
+        The raw anchor is not a proved feet position; this box is never
+        selectable. Use the larger reported/default size without assuming
+        that the reported scale has already been applied, and preserve a
+        full dimension on both sides of the raw reference plus a margin.
+        """
+        instance = self._metadata_instance(state.runtime_id)
+        if (self.packets.protocol.number != 2259 or blocks._protocol != 2259
+                or not blocks._can_read_block_state() or instance is None
+                or instance.envelope_at is None or instance.death_observed
+                or instance.riding_block or not state.entity_id
+                or self._runtime_by_id.get(state.entity_id) != state.runtime_id
+                or state.entity_id in self._rides or not all(map(math.isfinite, state.position))):
+            return _UNBOUNDED_BOX
+        size = vanilla_entity_dimensions().get(state.actor_type)
+        if size is None or not any(a.name == "minecraft:health" and math.isfinite(a.current_value)
+                                   and a.current_value > 0 for a in state.attributes):
+            return _UNBOUNDED_BOX
+        binding = self.packets.protocol.binding
+        metadata = instance.metadata
+        if int(binding.ActorDataIDs.COLLISION_BOX) in metadata:
+            return _UNBOUNDED_BOX
+        dimensions = tuple(_reported_dimension(metadata, k) for k in (53, 54, 38))
+        width, height, scale = dimensions
+        if (None in dimensions or not (.05 <= width <= 16 and .05 <= height <= 16
+                                      and .125 <= scale <= 4)):
+            return _UNBOUNDED_BOX
+        words = tuple(report.value if report is not None and report.type_id == 7 else None
+                      for report in (metadata.get(0), metadata.get(92)))
+        body = _CursorBody(size=(width, height), scale=scale, flags=words)
+        if not _cursor_pose(body, binding, standing=True, allow_baby=True):
+            return _UNBOUNDED_BOX
+        velocity = state.reported_velocity
+        if velocity is None or not all(map(math.isfinite, velocity)) or max(map(abs, velocity)) > .5:
+            return _UNBOUNDED_BOX
+        # The live delta cache retains idle actors' last position until a
+        # position/pose update. Moving estimates require a recent anchor.
+        age = max(0., monotonic() - instance.envelope_at)
+        moving = instance.envelope_moving or not _idle_ground_cursor_velocity(velocity)
+        if moving and age > 2.:
+            return _UNBOUNDED_BOX
+        x, y, z = state.position
+        radius = max(width, size.width) * max(1., scale)
+        vertical = max(height, size.height) * max(1., scale)
+        speed = next((a.current_value for a in state.attributes if a.name == "minecraft:movement"),None)
+        if moving and (speed is None or not math.isfinite(speed) or not 0 <= speed <= 1.):
+            return _UNBOUNDED_BOX
+        # Ordinary movement speed plus the observed velocity provides a
+        # conservative interpolation allowance for recent moving anchors.
+        # It is an estimate, not an asserted server-side collision sweep.
+        horizontal_motion = max(abs(velocity[0]), abs(velocity[2]), speed or 0.) * 20 * age if moving else 0.
+        vertical_motion = max(abs(velocity[1]), .5) * 20 * age if moving else 0.
+        extent = (radius + 1. + horizontal_motion, vertical + 1. + vertical_motion,
+                  radius + 1. + horizontal_motion)
+        return expanded_box((tuple(p-e for p,e in zip((x,y,z),extent)),
+                             tuple(p+e for p,e in zip((x,y,z),extent))))
+
     def entity_at_cursor(self, pose, blocks, max_distance: float) -> EntityCursorResult:
         self._sync_reader_end()
         number = getattr(self.packets.protocol, "number", None)
@@ -1920,7 +1983,7 @@ class Entities:
                         _, _, envelope = self._cursor_geometry(state, body, binding, blocks)
                         unresolved.append(envelope if envelope is not None else _UNBOUNDED_BOX)
                     else:
-                        unresolved.append(_UNBOUNDED_BOX)
+                        unresolved.append(self._local_uncertainty_box(state, blocks))
                     continue
                 body = self._cursor_bodies.get(state.runtime_id)
                 _, box, envelope = self._cursor_geometry(state, body, binding, blocks)
@@ -1928,7 +1991,8 @@ class Entities:
                     candidates.append((state, box))
                 else:
                     assert envelope is not None
-                    unresolved.append(envelope)
+                    unresolved.append(self._local_uncertainty_box(state, blocks)
+                                      if envelope is _UNBOUNDED_BOX else envelope)
         status, entity, distance = trace_entities(
             pose, candidates, unresolved, max_distance=max_distance,
             trace_blocks=lambda reach: blocks._raycast_public_view(pose, reach, include_plant_outlines=False),
@@ -2235,6 +2299,7 @@ class Entities:
                     instance.feet_known = False
                     instance.cow_view_feet_known = False
                     instance.pig_spawn_feet_known = False
+                    instance.envelope_at = None
                 state = self._by_runtime.get(runtime_id)
                 if state is not None and state.actor_type in ("minecraft:item", _VILLAGER):
                     self._cursor_bodies.pop(runtime_id, None)
@@ -2362,6 +2427,7 @@ class Entities:
                 instance = self._actor_instances[runtime_id]
                 instance.metadata = _EMPTY_METADATA
                 instance.climate_variant = None
+                instance.envelope_at = None
         if lifecycle_events is not None and new_instance:
             outgoing = self._by_runtime.get(runtime_id)
             if outgoing is not None:
@@ -2594,6 +2660,12 @@ class Entities:
             metadata_observers = ()
             if metadata_instance is not None:
                 metadata_instance.metadata = _merge_entity_metadata(metadata_instance.metadata, metadata)
+                if metadata_instance.envelope_at is not None:
+                    words = tuple(report.value if report is not None and report.type_id == 7 else None
+                                  for report in (metadata_instance.metadata.get(0), metadata_instance.metadata.get(92)))
+                    if not _cursor_pose(_CursorBody(flags=words,
+                            riding_block=metadata_instance.riding_block), b, standing=True, allow_baby=True):
+                        metadata_instance.envelope_at = None
                 if not startup:
                     metadata_observers = tuple(self._metadata_observers)
             shield_observers = ()
@@ -2824,6 +2896,10 @@ class Entities:
                 self._actor_instances[runtime_id].llama_inventory = _llama_inventory(metadata, b)
             riding_block = getattr(actor, "passenger_of_block_data", None) is not None
             self._actor_instances[runtime_id].riding_block = riding_block
+            if (self.packets.protocol.number == 2259 and not riding_block and not actor.links
+                    and state.entity_id not in self._rides and state.actor_type in vanilla_entity_dimensions()
+                    and all(map(math.isfinite, state.position))):
+                self._actor_instances[runtime_id].envelope_at = monotonic()
             if actor.actor_type in _ACTOR_SPAWN_FEET_TYPES and riding_block:
                 self._actor_instances[runtime_id].feet_known = False
             if ((actor.actor_type in _CURSOR_BODY_TYPES and self.packets.protocol.number == 2225)
@@ -3036,6 +3112,9 @@ class Entities:
             updates_boat = not startup and state.boat_rotation is not None
             if updates_report or updates_boat:
                 velocity = float(motion.motion.x), float(motion.motion.y), float(motion.motion.z)
+                envelope_instance = self._actor_instances.get(runtime_id)
+                if envelope_instance is not None and not _idle_ground_cursor_velocity(velocity):
+                    envelope_instance.envelope_at = None
                 if runtime_id in self._cursor_bodies and not _idle_ground_cursor_velocity(velocity):
                     if (state.actor_type in (_CHICKEN, _ARMOR_STAND) or state.actor_type in _HOSTILE_CURSOR_TYPES
                             or (self.packets.protocol.number == 2259 and state.actor_type in _CURSOR_2259_GROUND_TYPES)):
@@ -3062,6 +3141,19 @@ class Entities:
             instance = (self._actor_instances.get(runtime_id)
                         if item or spawn_only or state.actor_type in _ACTOR_SPAWN_FEET_TYPES else None)
             pending_horizontal_force = False
+            envelope_instance = self._actor_instances.get(runtime_id)
+            if envelope_instance is not None and envelope_instance.envelope_at is not None:
+                if packet_id == b.MoveActorAbsolutePacket.ID or (
+                        move.force_move or move.force_completion or move.force_move_local_entity):
+                    envelope_instance.envelope_at = None
+                else:
+                    axes = move.new_position_x, move.new_position_y, move.new_position_z
+                    pos = tuple(float(v) if v is not None else old for v, old in zip(axes, state.position))
+                    if (not all(map(math.isfinite, pos)) or math.dist(pos, state.position) > 4.):
+                        envelope_instance.envelope_at = None
+                    else:
+                        envelope_instance.envelope_at = monotonic()
+                        envelope_instance.envelope_moving = (pos != state.position or not move.is_on_ground)
             if packet_id == b.MoveActorAbsolutePacket.ID:
                 position = (float(move.pos.x), float(move.pos.y), float(move.pos.z))
                 if instance is not None:

@@ -5762,8 +5762,12 @@ class Bot:
         assertion that the two references or official client selection agree.
         Eligibility uses the nominal box and the integer part of the finite,
         nonnegative range. The returned distance is to the expanded box.
-        Equal entity distances use ascending runtime ID. Unresolved geometry
-        or coincident block entries yield unknown. This query sends no packets.
+        Equal entity distances use ascending runtime ID. For ordinary 2259
+        vanilla living actors without a verified selection box, a current
+        raw pose and reported dimensions may bound uncertainty locally using
+        a conservative estimate, never a selectable hitbox. Unresolved
+        overlapping geometry, unbounded uncertainty, or coincident block
+        entries yield unknown. This query sends no packets.
         """
         entities, movement, blocks = self._entities, self._movement, self._blocks
         if entities is None or movement is None or blocks is None:
