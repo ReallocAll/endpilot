@@ -7111,6 +7111,25 @@ class Movement:
             return graph.allow_parkour and (active_plan is None or not active_plan.edits)
 
         ordinary_departure = partial(self._navigation_ordinary_start, blocks)
+
+        def supported_drop_departure(source, landing):
+            """Bind the same released local stance for any ordinary one-step drop."""
+            start = self._navigation_supported_drop_start(blocks, source, landing)
+            if release_input or start is None:
+                return None
+            stamp = (self._unreported_ground_pose(blocks), self._dimension_epoch,
+                     self._input_origin_revision, blocks._navigation_revision)
+
+            def current():
+                if (release_input or stamp != (
+                        self._unreported_ground_pose(blocks), self._dimension_epoch,
+                        self._input_origin_revision, blocks._navigation_revision)):
+                    return None
+                actual = self._navigation_supported_drop_start(blocks, source, landing)
+                return start if actual == start else None
+
+            return current
+
         unresolved_descent_edges = deque(maxlen=2)
         recovery_handoff_used = False
         certified_handoff = None
@@ -9949,6 +9968,28 @@ class Movement:
                     return feet, (self._velocity[0], self._velocity[2])
 
                 launch = _ordinary_launch_pose(blocks, source, descent_departure)
+                if (launch is None and active_plan is not None and active_plan.status == "found"
+                        and not (active_plan.edits or active_plan.passages or proof_handoffs or terrain_prefix)
+                        and self._navigation_supported_drop_start(blocks, source, landing) is not None):
+                    # Ordinary axis runout uses the same current supported
+                    # input witness as the other ordinary single-step drops.
+                    # It does not depend on the kind of the final task goal.
+                    if release_input:
+                        if not await release(budgeted=True):
+                            return outcome("budget")
+                        release_input = False
+                    if (result := interrupted()) is not None:
+                        return result
+                    departure = supported_drop_departure(source, landing)
+                    launch = (_ordinary_launch_pose(blocks, source, departure)
+                              if departure is not None else None)
+                    if not isinstance(launch, PlayerSimulationState):
+                        return abandon("unknown", "edge_unavailable")
+                    edge = _ordinary_step_edge(blocks, landing, "drop", launch, axial_source=source)
+                    if not isinstance(edge, _OrdinaryEdge):
+                        return abandon("unknown", "edge_unavailable")
+                    return await cross_ordinary(edge, landing, axial_source=source, departure=departure,
+                                                supported_drop=True)
                 if not isinstance(launch, PlayerSimulationState):
                     return abandon("unknown", "edge_unavailable")
                 edge = _ordinary_step_edge(blocks, landing, "drop", launch, axial_source=source)
@@ -15182,17 +15223,8 @@ class Movement:
                                         return outcome("budget")
                                     release_input = False
                                     continue
-                                drop_start = self._navigation_supported_drop_start(blocks, anchor, landing)
-                                if drop_start is not None:
-                                    support_stamp = (self._unreported_ground_pose(blocks), self._dimension_epoch,
-                                                     self._input_origin_revision, blocks._navigation_revision)
-                                    def drop_departure():
-                                        if (release_input or support_stamp != (
-                                                self._unreported_ground_pose(blocks), self._dimension_epoch,
-                                                self._input_origin_revision, blocks._navigation_revision)):
-                                            return None
-                                        current_start = self._navigation_supported_drop_start(blocks, anchor, landing)
-                                        return drop_start if current_start == drop_start else None
+                                drop_departure = supported_drop_departure(anchor, landing)
+                                if drop_departure is not None:
                                     edge = graph.ordinary_edge(anchor, landing, start=drop_departure)
                                     if isinstance(edge, _OrdinaryEdge) and edge.kind != "drop":
                                         edge = None
