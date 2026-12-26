@@ -12,6 +12,7 @@ from struct import pack, unpack
 from time import perf_counter_ns
 from typing import Literal, NoReturn, TYPE_CHECKING
 
+from ._route_watch import _FlatRouteWatch
 from .block_data import _ordinary_dry_vegetation_2259
 from .block_raycast import _UNIT_BOX, _float32
 from .blocks import _ORDINARY_MINING_REACH, _RoofedWaterShore, _UNSTABLE_WATER_FOOTING, _WadingShore
@@ -6407,19 +6408,14 @@ class Movement:
             await asyncio.sleep(delay_ns / 1e9)
             return True
 
-        flat_columns = set()
-        flat_sections = {}
-        changed_columns = set()
+        flat_watch = _FlatRouteWatch(dimension)
 
         def notice_block_change(change):
-            x, y, z = change.after.position
-            column = (x, z)
-            if route is not None and accepted_level - 1 <= y <= accepted_level + 1 and column in flat_columns:
-                changed_columns.add(column)
+            flat_watch.block_changed(change.after.position, active=route is not None,
+                                     accepted_level=accepted_level)
 
         def notice_section_replacement(observed_dimension, section):
-            if observed_dimension == dimension and route is not None:
-                changed_columns.update(flat_sections.get(section, ()))
+            flat_watch.section_replaced(observed_dimension, section, active=route is not None)
 
         @asynccontextmanager
         async def watch_flat_route():
@@ -6428,34 +6424,6 @@ class Movement:
                     watches.callback(blocks.subscribe_block_changes(notice_block_change, dimension_id=dimension))
                     watches.callback(blocks._subscribe_section_replacements(notice_section_replacement))
                 yield
-
-        def update_flat_watch(nodes):
-            changed_columns.clear()
-            flat_columns.clear()
-            flat_sections.clear()
-            # Other transitions can depend on more than their node columns;
-            # they retain their existing per-action checks.
-            if all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
-                   for a, b in pairwise(nodes)):
-                for x, y, z in nodes:
-                    column = (x, z)
-                    flat_columns.add(column)
-                    # Support or head clearance can be in a neighboring Y section.
-                    for sy in range((y - 1) >> 4, ((y + 1) >> 4) + 1):
-                        flat_sections.setdefault((x >> 4, sy, z >> 4), set()).add(column)
-
-        def blocked_flat_suffix():
-            if not changed_columns:
-                return False
-            source = anchor
-            for destination in route:
-                if ((source[0], source[2]) in changed_columns
-                        or (destination[0], destination[2]) in changed_columns):
-                    if walk_leg(source, destination) is not True:
-                        return True
-                source = destination
-            changed_columns.clear()
-            return False
 
         def outcome(status, cell=None, matches=(), *, reason=None):
             restoration = unrestored_passage
@@ -8424,7 +8392,7 @@ class Movement:
             # and let the normal route loop validate each subsequent edge.
             if walk_leg(landing, route[1], live_departure=True) is not True:
                 return False
-            update_flat_watch(route)
+            flat_watch.update(route)
             anchor_transition_suffix(landing)
             return True
 
@@ -8744,7 +8712,7 @@ class Movement:
                         rolling = True
                         last_cruise_corridor = (anchor, route[0])
                         corner_corridor = recenter_corridor = None
-                        update_flat_watch(active_plan.nodes)
+                        flat_watch.update(active_plan.nodes)
                     handoff = next_window = None
                     verified_revision = None
                     if emit_event is not None:
@@ -14485,7 +14453,7 @@ class Movement:
                                 stopped = invalidate_walk_leg(anchor, next_cell, edge, live_departure=current == anchor)
                                 if stopped is not None:
                                     return stopped
-                            elif blocked_flat_suffix():
+                            elif flat_watch.blocked_suffix(anchor, route, walk_leg):
                                 invalidate("edge_unavailable", preserve_cruise=True)
                             elif active_plan is not None and active_plan.status == "partial":
                                 if follow_approach is not None and current_goal.point != follow_approach[1]:
@@ -14834,7 +14802,7 @@ class Movement:
                                             elif rooted_side:
                                                 gap_side_corridor = (tail, current, *side)
                             if ordinary_land:
-                                update_flat_watch(prefix)
+                                flat_watch.update(prefix)
                             notify_plan = on_plan is not None and adopted
                             if notify_plan:
                                 report_adopted_plan(plan)
@@ -15251,7 +15219,7 @@ class Movement:
                                     landing_stamp = gap_prediction_stamp()
                                     if landing_stamp is not None:
                                         # Observe changes to the new flat suffix even during the completion callback.
-                                        update_flat_watch(route)
+                                        flat_watch.update(route)
                                 if emit_event is not None:
                                     emit_event(NavigationEvent("transition_completed", original_goal,
                                                                plan=active_plan))
