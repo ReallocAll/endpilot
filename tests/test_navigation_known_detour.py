@@ -58,6 +58,10 @@ class KnownDetour(IsolatedAsyncioTestCase):
 
     async def trial(self,mode="known",rules=RULES,goal=GOAL):
         owner,blocks,stone=self.fixture(missing=mode=="unknown",closed_loop=mode=="closed")
+        if mode=="unknown":
+            # Keep this negative case unannounced. Announced missing sections
+            # have a separate typed observation/replan acceptance test.
+            blocks._coverage.pop((-1,0),None)
         frames=[];events=[]
         async def send(packet,before_send=None):
             if before_send:before_send()

@@ -6050,6 +6050,7 @@ class Movement:
         pending_error = None
         window_origins = {start} if local_windows else None
         side_observation_used = False
+        clipped_observation_requests = set()
         moving_anchors = ()
         planned_edit = None
         planned_passage = None
@@ -14043,7 +14044,13 @@ class Movement:
                                 nonlocal terrain, waiting_terrain
                                 requestable, approach = terrain_coverage(frontier, start_confirmed=stance is True)
                                 if frontier.observation_only:
-                                    if side_observation_used or not requestable:
+                                    if not requestable:
+                                        return False
+                                    if frontier.clipped_observation:
+                                        if (len(clipped_observation_requests) >= 4
+                                                or clipped_observation_requests.intersection(frontier.sections)):
+                                            return False
+                                    elif side_observation_used:
                                         return False
                                 if requestable:
                                     terrain = frontier
@@ -14179,7 +14186,13 @@ class Movement:
                                         return not expired()
 
                                     if frontier.observation_only:
-                                        side_observation_used = True
+                                        # At most one attempt per section per
+                                        # navigation action, even across terrain
+                                        # revisions. A refusal cannot spin.
+                                        if frontier.clipped_observation:
+                                            clipped_observation_requests.update(frontier.sections)
+                                        else:
+                                            side_observation_used = True
                                     if await self._observe_navigation_terrain(
                                             blocks, frontier.sections, current_frontier,
                                             await_announcement=wait_for_announcement,

@@ -1338,6 +1338,7 @@ class _TerrainFrontier:
     sections: frozenset[tuple[int, int, int]]
     exit_to: Cell | None = None
     observation_only: bool = False
+    clipped_observation: bool = False
 
 
 class _EditedBlocks(Blocks):
@@ -2638,7 +2639,7 @@ class _StandingGraph:
                     tuple(action for action in ordered if isinstance(action, NavigationPassage)))
 
         def capture_frontier(state, previous, ranks, *, using_states, exit_to=None, goal_missing=(),
-                             observation_only=False):
+                             observation_only=False, clipped_observation=False):
             if stance is None:
                 return capture_start_frontier()
             path = []
@@ -2677,13 +2678,16 @@ class _StandingGraph:
                     if edge is not None or not missing:
                         return False
                     if observation_only:
+                        if clipped_observation and (index != len(nodes) - 1
+                                                    or graph.walk_stance(source) is not True):
+                            return False
                         # A real missing section, not an executable or waiting prefix.
                         section = next((key for key in sorted(missing)
                                         if not self.blocks._section_observed(key)
                                         and self.blocks._requestable_column(tuple(a << 4 for a in key)) is not None), None)
                         return bool(section is not None and accept_terrain(
                             _TerrainFrontier((start,), Fraction(0), frozenset({section}),
-                                             observation_only=True)))
+                                             observation_only=True, clipped_observation=clipped_observation)))
                     return bool(accept_terrain(
                         _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(missing), exit_to)))
                 if not edits.opened:
@@ -3316,6 +3320,13 @@ class _StandingGraph:
             # observed geometry without adding the edge to the route.
             best = best_state = None
             unknown_exits = []
+            side_clipped = []
+            side_observation = (not optimistic and not allow_edits and stance is True
+                                and accept_terrain is not None and self.rules.prefer_feasible_ordinary
+                                and isinstance(goal.goal, FootGoal) and not self._in_horizontal_bounds(goal.goal.position)
+                                and not (self.rules.allow_open_doors or self.rules.open_passages
+                                         or self.rules.pressure_passages or self.rules.allow_swimming
+                                         or self.rules.max_digs or self.rules.max_placements))
             for state, rank in ranks.items():
                 if should_pause is not None and should_pause():
                     yield expanded
@@ -3344,9 +3355,17 @@ class _StandingGraph:
                         if optimistic or exit_edge is None:
                             if self.rules.search_radius > 0:
                                 unresolved_exit |= not optimistic or distance_to_goal(neighbor) < progress_limit
-                                if (accept_terrain is not None and not allow_edits
-                                        and distance_to_goal(neighbor) < progress_limit):
-                                    unknown_exits.append((distance_to_goal(neighbor), rank.cost, cell, neighbor, state))
+                                if accept_terrain is not None and not allow_edits:
+                                    candidate = (distance_to_goal(neighbor), rank.cost, cell, neighbor, state)
+                                    if candidate[0] < progress_limit:
+                                        unknown_exits.append(candidate)
+                                    elif (side_observation and abs(dy) <= 1
+                                          and abs(neighbor[0] - cell[0]) + abs(neighbor[2] - cell[2]) == 1
+                                          and graph.walk_stance(cell) is True):
+                                        # The clipped edge is outside the bounded
+                                        # unknown_steps collection, but its source
+                                        # is a verified stance in this window.
+                                        side_clipped.append(candidate)
                         else:
                             clipped = True
                             # Mid-window replans must also pass the origin-only execution recheck.
@@ -3378,12 +3397,7 @@ class _StandingGraph:
                         break
                 # A usable detour can begin sideways or uphill. Only examine
                 # first unknown edges from the verified graph, without movement.
-                if (not accepted and not optimistic and not allow_edits and stance is True
-                        and accept_terrain is not None and self.rules.prefer_feasible_ordinary
-                        and isinstance(goal.goal, FootGoal) and not self._in_horizontal_bounds(goal.goal.position)
-                        and not (self.rules.allow_open_doors or self.rules.open_passages
-                                 or self.rules.pressure_passages or self.rules.allow_swimming
-                                 or self.rules.max_digs or self.rules.max_placements)):
+                if not accepted and side_observation:
                     sides = ((distance_to_goal(neighbor), ranks[state].cost, cell, neighbor, state)
                              for (state, neighbor), cell in unknown_steps.items()
                              if distance_to_goal(neighbor) >= progress_limit)
@@ -3392,6 +3406,16 @@ class _StandingGraph:
                             return NavigationPlan(*args, "budget", expanded=expanded)
                         if (yield from capture_frontier(state, previous, ranks, using_states=using_states,
                                                         exit_to=neighbor, observation_only=True)):
+                            return (yield from finish_without_route("unknown"))
+                    # Preserve existing in-window observation priority. A
+                    # sideways clipped edge can only request actual terrain;
+                    # never adopt its unknown direction as a route.
+                    for _, _, _, neighbor, state in sorted(side_clipped, key=lambda item: item[:4])[:32]:
+                        if expired is not None and expired():
+                            return NavigationPlan(*args, "budget", expanded=expanded)
+                        if (yield from capture_frontier(state, previous, ranks, using_states=using_states,
+                                                        exit_to=neighbor, observation_only=True,
+                                                        clipped_observation=True)):
                             return (yield from finish_without_route("unknown"))
             if not optimistic:
                 confirmed = ({cell for cell, edits, _ in ranks if not edits.opened} if using_states else ranks.keys())
