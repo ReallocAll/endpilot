@@ -243,8 +243,15 @@ result = await bot.navigate(NearXZGoal((10, 10), 1), rules=rules,
 
 The preference is available for an eligible observed ordinary stance and
 search without terrain edits, swimming or authorized passage operations.
-It does not enable experimental dry navigation. Other goal types and
-searches outside the proposal's applicability use the complete planner.
+It does not enable experimental dry navigation. For a fixed far `FootGoal`
+outside the current horizontal window, the same explicit preference may use
+an already verified dry ordinary prefix toward an unannounced neighboring
+column before searching speculative unknown geometry. All requestable
+frontiers from the confirmed pass are still tried first. The prefix must
+strictly improve the original goal metric and end at a new stance; the
+controller retains the original goal and waits for actual terrain receipts.
+This is a partial plan, not a goal completion. Other goal types and searches
+outside these conditions retain the complete planner.
 The default remains `False`: the exact planner and ordinary default rules
 are unchanged by this opt-in. The preference may choose a valid route with
 higher cost than the exact planner; it is not a shortest-path guarantee.
@@ -331,7 +338,7 @@ game mode and server permissions.
 | `search_radius` | `8` | Horizontal radius in blocks along each axis for one search window. |
 | `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
-| `prefer_feasible_ordinary` | `False` | Opt in to a verified ordinary route proposal for eligible dry no-edit `NearXZGoal` searches; otherwise use the complete planner. |
+| `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals for eligible dry no-edit `NearXZGoal` searches and confirmed ordinary waiting prefixes for far `FootGoal` windows; otherwise use the complete planner. |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
 | `max_digs`, `max_placements` | `None` | Independent edit limits for the call. `None` means no caller-specified count limit. `0` prohibits that edit. |

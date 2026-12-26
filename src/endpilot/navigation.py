@@ -1737,6 +1737,28 @@ class _StandingGraph:
             return lambda cell: min(metric(cell) - baseline for metric, baseline in alternatives)
         return goal.progress_distance if goal.progress_distance(self.origin) is not None else None
 
+    def _prefer_waiting_frontier(self, goal: _GoalState, start: Cell,
+                                 origins: set[Cell] | frozenset[Cell] | None,
+                                 frontier: _TerrainFrontier) -> bool:
+        """Only an opt-in far ordinary fixed goal may favor a proved dry prefix."""
+        rules = self.rules
+        if (not rules.prefer_feasible_ordinary or not isinstance(goal.goal, FootGoal)
+                or origins is None or rules.max_digs != 0 or rules.max_placements != 0
+                or rules.allow_swimming or rules.allow_open_doors or rules.open_passages or rules.pressure_passages
+                or self._in_horizontal_bounds(goal.goal.position) or len(frontier.nodes) < 2
+                or frontier.nodes[0] != start or frontier.nodes[-1] in origins):
+            return False
+        endpoint = frontier.nodes[-1]
+        metric = self._window_metric(goal)
+        if metric is None or metric(endpoint) >= min(metric(start), metric(self.origin)):
+            return False
+        # capture_frontier has already checked every edge on the confirmed
+        # prefix. Prefer only ordinary dry unit steps, never a hypothetical
+        # exit or an uncertain body pose.
+        return (all(self.blocks._flat_stance(cell, allow_vegetation=True) is True for cell in frontier.nodes)
+                and all(abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1 and abs(a[1] - b[1]) <= 1
+                        for a, b in pairwise(frontier.nodes)))
+
     def _follow_window_intersects(self, point: Point, radius: float) -> bool:
         def nearest_column(coordinate, center):
             cells = self.rules.search_radius
@@ -2503,6 +2525,7 @@ class _StandingGraph:
         placement_boxes: _PlacementOccupancy = (),
         handoffs: list[_WindowHandoff] | None = None, preferred_handoffs: tuple[Cell, ...] = (),
         require_edit: bool = True, accept_terrain: Callable[[_TerrainFrontier], bool] | None = None,
+        prefer_waiting_terrain: Callable[[_TerrainFrontier], bool] | None = None,
         follow_partial: list[NavigationPlan] | None = None,
         should_pause: Callable[[], bool] | None = None,
         defer_walk_edge: Callable[["_StandingGraph", Cell, Cell], bool] | None = None,
@@ -2615,7 +2638,17 @@ class _StandingGraph:
             return (nodes, tuple(action for action in ordered if isinstance(action, NavigationEdit)),
                     tuple(action for action in ordered if isinstance(action, NavigationPassage)))
 
-        def capture_frontier(state, previous, ranks, *, using_states, exit_to=None, goal_missing=()):
+        confirmed_waiting = False
+
+        def capture_frontier(state, previous, ranks, *, using_states, exit_to=None, goal_missing=(),
+                             verified_pass=False):
+            def offer(frontier):
+                nonlocal confirmed_waiting
+                if accept_terrain(frontier):
+                    return True
+                if verified_pass and not confirmed_waiting and prefer_waiting_terrain is not None:
+                    confirmed_waiting = prefer_waiting_terrain(frontier)
+                return False
             if stance is None:
                 return capture_start_frontier()
             path = []
@@ -2651,11 +2684,11 @@ class _StandingGraph:
                     else:
                         edge = walk_edge(graph, source, destination, first=first, bounded=index < len(nodes) - 1)
                 if edge is not True:
-                    return bool(edge is None and missing and accept_terrain(
+                    return bool(edge is None and missing and offer(
                         _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(missing), exit_to)))
                 if not edits.opened:
                     approach = min(index + 1, len(nodes) - 1)
-            return bool(goal_missing and accept_terrain(
+            return bool(goal_missing and offer(
                 _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(goal_missing))))
 
         def read_face_targets(state, cell):
@@ -3313,12 +3346,18 @@ class _StandingGraph:
                         unknown_exits.append((distance, ranks[state].cost, cell, neighbor, state))
                 for _, _, _, neighbor, state in sorted(unknown_exits, key=lambda item: item[:4]):
                     if (yield from capture_frontier(state, previous, ranks, using_states=using_states,
-                                                    exit_to=neighbor)):
+                                                    exit_to=neighbor, verified_pass=not optimistic and not allow_edits)):
                         if not goal_in_window:
                             return (yield from finish_without_route("unknown"))
                         break
             if not optimistic:
                 confirmed = ({cell for cell, edits, _ in ranks if not edits.opened} if using_states else ranks.keys())
+                # The complete confirmed pass already tried its ranked requestable
+                # exits. For this opt-in, a proven approach to an unannounced
+                # column is useful before speculating through unknown terrain.
+                # Return the ordinary unknown frontier contract, not a goal hit.
+                if confirmed_waiting and partial is None and not goal_in_window:
+                    return (yield from finish_without_route("unknown"))
         if partial is not None:
             nodes, cost, passages = partial
             return NavigationPlan(*args, "partial", nodes, cost=cost, expanded=expanded, passages=passages)

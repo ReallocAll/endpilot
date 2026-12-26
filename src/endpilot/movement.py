@@ -7016,7 +7016,7 @@ class Movement:
 
         def search_steps(current, current_goal, start_eye, planning_graph, resources, placement_occupied, *,
                          entry_edge=None, offset_tread=False, origins=None, ignore_permissions=False, resume=(),
-                         accept_terrain=None, should_pause=None):
+                         accept_terrain=None, prefer_waiting_terrain=None, should_pause=None):
             nonlocal certified_handoff
             before = expanded
             used_deferrals = []
@@ -7062,6 +7062,7 @@ class Movement:
                         placement_boxes=placement_occupied if allow_edits and can_place else (),
                         handoffs=out_handoffs, preferred_handoffs=preferred_handoffs, require_edit=require_edit,
                         accept_terrain=accept_terrain if out_handoffs is None else None,
+                        prefer_waiting_terrain=prefer_waiting_terrain if out_handoffs is None else None,
                         should_pause=should_pause,
                         follow_partial=follow_partial if out_handoffs is None else None,
                         defer_walk_edge=probe_deferral if defer and unresolved_descent_edges else None,
@@ -13977,6 +13978,15 @@ class Movement:
                                     waiting_terrain = frontier
                                 return False
 
+                            def prefer_waiting_terrain(frontier: _TerrainFrontier):
+                                nonlocal waiting_terrain
+                                announced, approach = terrain_coverage(frontier, start_confirmed=stance is True)
+                                if (not announced and approach and
+                                        graph._prefer_waiting_frontier(current_goal, current, window_origins, frontier)):
+                                    waiting_terrain = frontier
+                                    return True
+                                return False
+
                             can_observe_terrain = local_windows and (blocks._sub_chunks or any(
                                 state.requestable_sections for state in blocks._coverage.values()
                             ))
@@ -13988,6 +13998,11 @@ class Movement:
                                     current, current_goal, start_eye, bounds, resources, entry_edge=entry_edge,
                                     offset_tread=edge_pose and offset_tread, resume=resume_handoffs,
                                     accept_terrain=accept_terrain if can_observe_terrain else None,
+                                    prefer_waiting_terrain=(prefer_waiting_terrain if can_observe_terrain
+                                                            and bounds.prefer_feasible_ordinary
+                                                            and isinstance(current_goal.goal, FootGoal)
+                                                            and not graph._in_horizontal_bounds(current_goal.goal.position)
+                                                            else None),
                                 )
                                 if searched is None:
                                     replacement_plan = None
