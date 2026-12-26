@@ -4898,9 +4898,12 @@ class Movement:
                 # With unreported grounding, MovePlayer can only be an acknowledged teleport.
                 and (observation is None or observation.source in ("Respawn", "MovePlayer")))
 
-    def _settled_unreported_descent_origin(self, blocks, source: Cell) -> bool:
+    def _settled_unreported_descent_origin(self, blocks, source: Cell, *, readonly=False) -> bool:
         """Prove an accepted stationary origin without inventing a ground report."""
-        if (self._stop_requested or self._unreported_ground_pose(blocks) is None
+        # Respawn and completed stopped actions can leave the execution latch
+        # set while idle. A read-only plan neither owns nor resumes that action.
+        idle_read = readonly and self._active_done is None and not self._action_lock.locked()
+        if ((self._stop_requested and not idle_read) or self._unreported_ground_pose(blocks) is None
                 or not self._settled_unreported_ground_origin()):
             return False
         x, y, z = self._input_position
@@ -4910,7 +4913,7 @@ class Movement:
                 and self._at_standing_height(source[1], tolerance=.001)
                 and blocks._level_walk_clearance(feet, feet) is True)
 
-    def _settled_ordinary_drop_start(self, blocks, source: Cell):
+    def _settled_ordinary_drop_start(self, blocks, source: Cell, *, readonly=False):
         # A stationary accepted 2259 origin may have no server ground bit.
         # Reuse the bounded descent witness only for a simulated cardinal drop.
         floor = (source[0], source[1] - 1, source[2])
@@ -4919,7 +4922,7 @@ class Movement:
                 or observation.position != self._input_position
                 or blocks._protocol != 2259 or not self._standard_ground_motion(blocks)
                 or self._ordinary_prediction_pose() is None
-                or not self._settled_unreported_descent_origin(blocks, source)
+                or not self._settled_unreported_descent_origin(blocks, source, readonly=readonly)
                 or blocks._dry_full_support(floor, ordinary_friction=True) is not True
                 or blocks.observed_block_collision_boxes(floor) != (_UNIT_BOX,)):
             return None
@@ -5413,7 +5416,7 @@ class Movement:
             limit=rules.max_expansions, start_eye=self._input_position if actual_feet else None,
             entry_edge=entry_edge, offset_tread=offset_tread,
             ordinary_start=partial(self._navigation_ordinary_start, blocks),
-            ordinary_drop_start=partial(self._settled_ordinary_drop_start, blocks, start),
+            ordinary_drop_start=partial(self._settled_ordinary_drop_start, blocks, start, readonly=True),
             ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost),
             start_visibility_standing=self._navigation_visibility_standing,
             dry_flat_stance=partial(_dry_cruise_stance, blocks) if graph.allow_gap else None,
@@ -5465,15 +5468,23 @@ class Movement:
                     or self.packets._reader_end_result()[0]
                     or self._entities is not None and self._entities.vehicle() is not None):
                 return None
+            ordinary_pose = self._ordinary_prediction_pose()
+            standard_ground = self._standard_ground_motion(blocks)
+            if (ordinary_pose is not None and ordinary_pose[-1] is None
+                    and not rules.allow_swimming and standard_ground):
+                # Land-only ordinary planning already treats absent and clear
+                # swim metadata alike. A real swim or water plan is different.
+                ordinary_pose = (*ordinary_pose[:-1], False)
             return (blocks.dimension_id, self._dimension_epoch, self._changing_dimension,
                     self._pose_generation, self._input_position, self._velocity, self._observed_ground,
-                    self._teleport_pending, self._ordinary_prediction_pose(), self._jump_floor_y,
+                    self._teleport_pending, ordinary_pose, self._jump_floor_y,
                     self._movement_speed, self._navigation_visibility_standing(), self._action_lock.locked(),
-                    self._sprint_key, self._sneaking, self._standard_ground_motion(blocks),
+                    self._sprint_key, self._sneaking, standard_ground,
                     self._navigation_ascent_boost(blocks), self._water_ready() if rules.allow_swimming else None,
                     self._parkour_motion(blocks) if rules.allow_parkour and rules.allow_sprinting else None,
                     self._navigation_ordinary_start(blocks), self._unconfirmed_ground_release_tick,
-                    self._external_motion_position_sequence, self._awaiting_dismount_pose)
+                    self._external_motion_position_sequence, self._awaiting_dismount_pose,
+                    self._active_done, self._stop_requested)
 
         def resource_stamp(value):
             dig, count, materials = value.plan_inputs()
