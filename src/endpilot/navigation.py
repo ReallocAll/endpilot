@@ -1344,6 +1344,10 @@ class _EditedBlocks(Blocks):
     def _navigation_revision(self):
         return self._source._navigation_revision
 
+    @property
+    def ordinary_mining_selection_range(self) -> float:
+        return self._source.ordinary_mining_selection_range
+
     def _can_read_block_state(self) -> bool:
         # A hypothetical view has no transport of its own. Keep the original
         # session's protocol and verified vanilla palette authority.
@@ -2370,7 +2374,7 @@ class _StandingGraph:
                     continue
                 outline_at = blocks._navigation_door_outline_at if len(affected) > 1 else blocks._outline_at
                 hit = trace_mining_face(eye, edit.position, dimension_id=blocks.dimension_id,
-                                        max_distance=_ORDINARY_MINING_REACH, outline_at=outline_at)
+                                        max_distance=blocks.ordinary_mining_selection_range, outline_at=outline_at)
                 if all(safety) and hit.status == "hit":
                     break
                 if hit.status in ("hit", "unknown"):

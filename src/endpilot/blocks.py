@@ -1899,6 +1899,15 @@ class Blocks:
     def _pick_range(self) -> float:
         return _touch_pick_range(self._game_mode() if self._game_mode is not None else None)
 
+    @property
+    def ordinary_mining_selection_range(self) -> float:
+        # Planning and ordinary collection use the verified Survival Touch
+        # selection range. Creative and unknown-mode selection retain the
+        # existing conservative planning limit; selection is not a break receipt.
+        if getattr(self, "_player_game_type", None) == "SURVIVAL":
+            return self._pick_range
+        return _ORDINARY_MINING_REACH
+
     def _sample_mining_face(self, position, *, encoded: bool = False, outline_at=None) -> MiningFaceResult:
         position = _mining_position(position)
         if self._closed or self.packets._reader_end_result()[0]:

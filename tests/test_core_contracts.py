@@ -707,12 +707,18 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
         from endpilot.collection import _BlockCollector
+        from endpilot.blocks import Blocks
+        from bedrock_protocol import GameType
 
         for mode, pick, expected in (("SURVIVAL", 6.7, 6.7),
                                       ("CREATIVE", 12., 4.5),
                                       (None, 6.7, 4.5)):
             with self.subTest(mode=mode):
-                blocks = SimpleNamespace(_player_game_type=mode, _pick_range=pick)
+                blocks = object.__new__(Blocks)
+                blocks._player_game_type = mode
+                blocks._game_mode = lambda: getattr(GameType, mode) if mode else None
+                self.assertEqual(blocks._pick_range, pick)
+                self.assertEqual(blocks.ordinary_mining_selection_range, expected)
                 route = SimpleNamespace(status="unreachable", frames=0, stand_position=None, matches=())
                 move = SimpleNamespace(_navigate_goal=AsyncMock(return_value=route))
                 collector = _BlockCollector(blocks, move, None, None)

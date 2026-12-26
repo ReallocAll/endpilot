@@ -21,6 +21,8 @@ class EditedBlocks2259(unittest.TestCase):
         b.hashed_runtime_ids = True
         b._verified_vanilla_palette_protocol = protocol if verified else None
         b._closed = False
+        b._player_game_type = None
+        b._game_mode = None
         b.dimension_id = 0
         b._navigation_revision = 0
         b._updates = {}
@@ -70,6 +72,22 @@ class EditedBlocks2259(unittest.TestCase):
                 self.assertEqual(virtual._vanilla_state(stone).name, "minecraft:stone")
                 self.assertTrue(virtual.observed_block(TARGET).is_air)
                 self.assertFalse(b.observed_block(TARGET).is_air)
+
+    def test_edit_selection_uses_live_range_without_transport(self):
+        from unittest.mock import patch
+        from endpilot.block_raycast import trace_mining_face
+        from endpilot.blocks import GameType
+        for mode, reach in (("SURVIVAL", 6.7), ("CREATIVE", 4.5), (None, 4.5)):
+            with self.subTest(mode=mode):
+                b, _, _ = self.fixture()
+                b._player_game_type = mode
+                b._game_mode = lambda: getattr(GameType, mode) if mode else None
+                virtual = _EditedBlocks(b, _EditState(), None)
+                self.assertEqual(virtual.ordinary_mining_selection_range, reach)
+                with patch("endpilot.navigation.trace_mining_face", wraps=trace_mining_face) as trace:
+                    self.assertEqual(self.plan(b).status, "found")
+                    self.assertTrue(trace.called)
+                    self.assertTrue(all(c.kwargs["max_distance"] == reach for c in trace.call_args_list))
 
     def test_2259_unverified_palette_not_gained_by_virtual_edit(self):
         b, stone, _ = self.fixture(verified=False)

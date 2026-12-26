@@ -4532,6 +4532,19 @@ class Bot:
             raise RuntimeError("player has not joined")
         return self._blocks.mining_target
 
+    @property
+    def ordinary_mining_selection_range(self) -> float:
+        """Selection limit for ordinary collection and digging plans.
+
+        Reported Survival uses the direct Touch mining selection range.
+        Creative and unknown modes retain the conservative ordinary planning
+        limit, rather than extrapolating direct selection to unverified plans.
+        A selection does not guarantee a server break or pickup.
+        """
+        if self._blocks is None:
+            raise RuntimeError("player has not joined")
+        return self._blocks.ordinary_mining_selection_range
+
     def mining_face(self, position: tuple[int, int, int]) -> MiningFaceResult:
         """Sample visible mining faces within reach of the current input eye.
 
