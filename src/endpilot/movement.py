@@ -5124,13 +5124,28 @@ class Movement:
         return (destination[1] - source[1] in (0, -1)
                 and max(abs(destination[0] - source[0]), abs(destination[2] - source[2])) == 1)
 
-    def _proved_axis_ascent_edge(self, graph, source: Cell, destination: Cell):
+    def _navigation_supported_ascent_start(self, blocks, source, destination):
+        """Current owned support, not a newly reported server ground bit."""
+        if (self._observed_ground is not None or self._input_position is None
+                or self._foot_cell(self._input_position) != source
+                or destination[1] - source[1] != 1
+                or abs(destination[0] - source[0]) + abs(destination[2] - source[2]) != 1
+                or self._velocity != (0., 0., 0.)):
+            return None
+        witness = self._supported_stationary_input(
+            blocks, survival=blocks._player_game_type == "SURVIVAL",
+            input_owned=True, navigation_owned=True)
+        if witness is None:
+            return None
+        return witness[2], (0., 0.)
+
+    def _proved_axis_ascent_edge(self, graph, source: Cell, destination: Cell, *, supported_ascent=False):
         """Prove one ordinary axis-aligned rise from supported dry settled feet."""
         blocks = graph.blocks
         contact = self._idle_contact_at(blocks, source[1])
         position = self._input_position
         if (position is None or self._foot_cell(position) != source
-                or (contact is None and (self._observed_ground is not True
+                or (contact is None and not supported_ascent and (self._observed_ground is not True
                                          or self._unconfirmed_ground_release_tick is not None
                                          or self._position_sequence == self._external_motion_position_sequence
                                          or self._ordinary_prediction_pose() is None
@@ -5152,11 +5167,14 @@ class Movement:
         # The contact is a committed local collision witness, not a fresh server
         # ground report. Cross ordinary rechecks this proof and each simulated
         # step before transport submission, and handles uncertain release.
-        launch = _ordinary_launch_pose(
-            blocks, source, partial(self._navigation_ordinary_start, blocks, idle_contact=contact is not None))
+        departure = (partial(self._navigation_supported_ascent_start, blocks, source, destination)
+                     if supported_ascent else
+                     partial(self._navigation_ordinary_start, blocks, idle_contact=contact is not None))
+        launch = _ordinary_launch_pose(blocks, source, departure)
         if not isinstance(launch, PlayerSimulationState):
             return launch
-        return _ordinary_step_edge(blocks, destination, "jump", launch, contact_ascent=True)
+        return _ordinary_step_edge(blocks, destination, "jump", launch, contact_ascent=True,
+                                   stationary_launch=supported_ascent)
 
     def _navigation_entry_motion(self, graph, origin: Point, source: Cell, destination: Cell):
         blocks = graph.blocks
@@ -13572,7 +13590,7 @@ class Movement:
                 await asyncio.sleep(0.05)
 
         async def cross_ordinary(edge, landing, *, axial_source=None, departure=None, contact_ascent=False,
-                                 supported_drop=False):
+                                 supported_drop=False, supported_ascent=False):
             nonlocal accepted_level, remaining, submitted, release_input, use_ground_velocity
             nonlocal release_ground_step, release_walk_height
             contact = self._idle_contact_at(blocks)
@@ -13705,6 +13723,11 @@ class Movement:
                     if (not self._idle_contact_current(contact)
                             or self._input_position is not (contact.position if predicted is None else submitted_position)):
                         return False
+                elif supported_ascent:
+                    # Launch immediately from a fresh witness; never authorize a
+                    # later jump from an unreported moving pose.
+                    if predicted is not None or departure is None or departure() is None:
+                        return False
                 elif (not contact_ascent or not prediction_pose_current()
                         or self._observed_ground is not True
                         or (predicted is not None and self._input_position is not submitted_position)):
@@ -13744,6 +13767,7 @@ class Movement:
                     nonlocal transport_tick, revision
                     if (not pose_current() or not prediction_pose_current() or observed_since_prediction()
                             or not self._standard_ground_motion(blocks)
+                            or supported_ascent and (self._input_position is not origin or self._velocity != motion)
                             or corrected_release is not None and (
                                 not releasing or control.jump or control.forward or control.strafe
                                 or self._input_position is not origin or self._velocity != motion
@@ -13756,7 +13780,9 @@ class Movement:
                             and (self._stop_requested or expired())
                             or launch_frames and (self._stop_requested or expired()
                                                   or contact is not None and not self._idle_contact_current(contact)
-                                                  or contact is None and self._observed_ground is not True)):
+                                                  or contact is None and not supported_ascent
+                                                  and self._observed_ground is not True
+                                                  or supported_ascent and (not control.jump or departure() is None))):
                         raise _StraightWalkUnsafe
                     if revision != blocks._navigation_revision:
                         if (not approach_current(control) or not recheck_ordinary_frame(before, control, state)
@@ -15326,13 +15352,30 @@ class Movement:
                         elif route[0][1] > anchor[1]:
                             landing = route[0]
                             edge = self._proved_axis_ascent_edge(graph, anchor, landing)
+                            supported_ascent = False
+                            departure = None
+                            if (not isinstance(edge, _OrdinaryEdge) and ordinary_land and not legacy
+                                    and active_plan is not None and not (active_plan.edits or active_plan.passages
+                                        or proof_handoffs or terrain_prefix or opened_passages or pressure_passages)
+                                    and self._navigation_supported_ascent_start(blocks, anchor, landing) is not None):
+                                edge = self._proved_axis_ascent_edge(graph, anchor, landing, supported_ascent=True)
+                                supported_ascent = isinstance(edge, _OrdinaryEdge)
+                                if supported_ascent:
+                                    departure = partial(self._navigation_supported_ascent_start, blocks, anchor, landing)
                             if isinstance(edge, _OrdinaryEdge):
                                 if await finish_walk_segment():
                                     continue
-                                result = await cross_ordinary(edge, landing, contact_ascent=True)
+                                result = await cross_ordinary(edge, landing, contact_ascent=True,
+                                                              supported_ascent=supported_ascent, departure=departure)
                                 if isinstance(result, NavigationResult):
                                     return result
                                 if result is not None:
+                                    if supported_ascent:
+                                        # A lost launch witness or contradicted prediction cannot
+                                        # authorize another jump via the older ascent sender.
+                                        if (stop := interrupted()) is not None:
+                                            return stop
+                                        return abandon("unknown", result)
                                     invalidate(result)
                                 else:
                                     if not await retain_ordinary_transition_arrival(anchor, landing):
