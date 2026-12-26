@@ -5341,8 +5341,9 @@ class Movement:
             parkour_chains=_parkour_candidate_search(blocks),
         )
 
-    def plan_navigation(self, blocks, goal: NavigationGoal, rules: NavigationRules, *,
-                        edit_resources: _EditResources | None = None) -> NavigationPlan:
+    def _prepare_navigation_plan(self, blocks, goal: NavigationGoal, rules: NavigationRules, *,
+                                 edit_resources: _EditResources | None = None,
+                                 instances=None, expired=None, freeze_placements=False):
         _require_goal(goal)
         if not isinstance(rules, NavigationRules):
             raise TypeError("expected NavigationRules")
@@ -5364,22 +5365,121 @@ class Movement:
         resources = (edit_resources(rules, None) if edit_resources is not None
                      and (rules.max_digs != 0 or rules.max_placements != 0) else _NO_EDIT_RESOURCES)
         can_dig, place_count, materials = resources.plan_inputs()
-        current_goal = self._navigation_goal(blocks, goal, visibility_budget=_VisibilityScanBudget(rules.max_expansions))
+        current_goal = self._navigation_goal(blocks, goal, instances,
+                                             visibility_budget=_VisibilityScanBudget(rules.max_expansions, expired))
         contact_entry = self._navigation_contact_entry(graph, start, current_goal, edge_pose)
         entry_edge = (partial(self._navigation_entry_edge, graph, self._input_position, start, offset_tread=offset_tread)
                       if contact_entry else None)
         actual_feet = (contact_entry or graph.tread_kind(start) is not None or self._navigation_traversal_pose(graph, start))
-        plan = graph.plan(start, current_goal, limit=rules.max_expansions,
-                           start_eye=self._input_position if actual_feet else None,
-                           entry_edge=entry_edge, offset_tread=offset_tread,
-                           ordinary_start=partial(self._navigation_ordinary_start, blocks),
-                           ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost),
-                           start_visibility_standing=self._navigation_visibility_standing,
-                           dry_flat_stance=partial(_dry_cruise_stance, blocks) if graph.allow_gap else None,
-                           window_origins=frozenset({start}), can_dig=can_dig, place_count=place_count,
-                           placement_materials=materials,
-                           placement_boxes=self._navigation_placement_boxes(blocks) if place_count or materials else ())
-        return plan if rules is public_rules else replace(plan, rules=public_rules)
+        boxes = self._navigation_placement_boxes(blocks) if place_count or materials else ()
+        if freeze_placements:
+            boxes = tuple(boxes)
+        options = dict(
+            limit=rules.max_expansions, start_eye=self._input_position if actual_feet else None,
+            entry_edge=entry_edge, offset_tread=offset_tread,
+            ordinary_start=partial(self._navigation_ordinary_start, blocks),
+            ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost),
+            start_visibility_standing=self._navigation_visibility_standing,
+            dry_flat_stance=partial(_dry_cruise_stance, blocks) if graph.allow_gap else None,
+            window_origins=frozenset({start}), can_dig=can_dig, place_count=place_count,
+            placement_materials=materials, placement_boxes=boxes,
+        )
+        return graph, start, current_goal, public_rules, resources, options
+
+    def plan_navigation(self, blocks, goal: NavigationGoal, rules: NavigationRules, *,
+                        edit_resources: _EditResources | None = None) -> NavigationPlan:
+        prepared = self._prepare_navigation_plan(blocks, goal, rules, edit_resources=edit_resources)
+        if isinstance(prepared, NavigationPlan):
+            return prepared
+        graph, start, current_goal, public_rules, _, options = prepared
+        plan = graph.plan(start, current_goal, **options)
+        return plan if graph.rules is public_rules else replace(plan, rules=public_rules)
+
+    async def plan_navigation_async(self, blocks, goal: NavigationGoal, rules: NavigationRules, *,
+                                    edit_resources: _EditResources | None = None,
+                                    timeout: float | None = None) -> NavigationPlan:
+        """Read-only cooperative search; discard a plan when its evidence changes."""
+        _require_goal(goal)
+        if timeout is not None and not 0 <= timeout < math.inf:
+            raise ValueError("timeout must be finite and nonnegative")
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+
+        def expired():
+            return deadline is not None and loop.time() >= deadline
+
+        reads = blocks._new_navigation_terrain_reads()
+        instances = self._navigation_instances(goal)
+        with blocks._track_navigation_terrain(reads):
+            prepared = self._prepare_navigation_plan(
+                blocks, goal, rules, edit_resources=edit_resources, instances=instances,
+                expired=expired, freeze_placements=True)
+        if isinstance(prepared, NavigationPlan):
+            return prepared
+        graph, start, current_goal, public_rules, resources, options = prepared
+        dimension = blocks.dimension_id
+        expanded = 0
+
+        def incomplete(status):
+            return NavigationPlan(goal, public_rules, dimension, start, status, expanded=expanded)
+
+        def pose_stamp():
+            if (self._closing or self._server_disconnected or self._changing_dimension
+                    or not self._can_send_input or not self._ray_pose_current
+                    or self.packets._reader_end_result()[0]
+                    or self._entities is not None and self._entities.vehicle() is not None):
+                return None
+            return (blocks.dimension_id, self._dimension_epoch, self._changing_dimension,
+                    self._pose_generation, self._input_position, self._velocity, self._observed_ground,
+                    self._teleport_pending, self._ordinary_prediction_pose(), self._jump_floor_y,
+                    self._movement_speed, self._navigation_visibility_standing(), self._action_lock.locked(),
+                    self._sprint_key, self._sneaking, self._standard_ground_motion(blocks),
+                    self._navigation_ascent_boost(blocks), self._water_ready() if rules.allow_swimming else None,
+                    self._parkour_motion(blocks) if rules.allow_parkour and rules.allow_sprinting else None,
+                    self._navigation_ordinary_start(blocks), self._unconfirmed_ground_release_tick,
+                    self._external_motion_position_sequence, self._awaiting_dismount_pose)
+
+        def resource_stamp(value):
+            dig, count, materials = value.plan_inputs()
+            return value.snapshot, dig is not None, count, materials
+
+        with blocks._track_navigation_terrain(reads):
+            pose = pose_stamp()
+        if pose is None:
+            return incomplete("unknown")
+        points = current_goal.moving_points()
+        resource_state = resource_stamp(resources)
+        check_resources = edit_resources is not None and (graph.rules.max_digs != 0 or graph.rules.max_placements != 0)
+        check_boxes = bool(options["place_count"] or options["placement_materials"])
+        slice_end = perf_counter_ns() + _NAVIGATION_SEARCH_SLICE_NS
+        steps = graph._plan_steps(start, current_goal, **options, expired=expired,
+                                  should_pause=lambda: perf_counter_ns() >= slice_end)
+        with closing(steps):
+            while True:
+                if expired():
+                    return incomplete("budget")
+                try:
+                    with blocks._track_navigation_terrain(reads), blocks._cache_navigation_blocks():
+                        expanded = next(steps)
+                except StopIteration as done:
+                    plan = done.value
+                    if expired():
+                        expanded = plan.expanded
+                        return incomplete("budget")
+                    return plan if graph.rules is public_rules else replace(plan, rules=public_rules)
+                await asyncio.sleep(0)
+                if expired():
+                    return incomplete("budget")
+                with blocks._track_navigation_terrain(reads):
+                    if not blocks._navigation_terrain_current(reads) or pose_stamp() != pose:
+                        return incomplete("unknown")
+                    if points and self._navigation_goal(blocks, goal, instances).moving_points() != points:
+                        return incomplete("unknown")
+                    if check_resources and resource_stamp(edit_resources(graph.rules, None)) != resource_state:
+                        return incomplete("unknown")
+                    if check_boxes and tuple(self._navigation_placement_boxes(blocks)) != options["placement_boxes"]:
+                        return incomplete("unknown")
+                slice_end = perf_counter_ns() + _NAVIGATION_SEARCH_SLICE_NS
 
     def _navigation_placement_boxes(self, blocks: "Blocks", *, unresolved_near: Cell | None = None,
                                     players: bool | None = None, passage_sweep: Box | None = None) -> Iterator[Box]:

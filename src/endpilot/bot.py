@@ -2104,6 +2104,19 @@ class Bot:
             raise RuntimeError("player has not joined")
         return self._movement.plan_navigation(self._blocks, goal, rules, edit_resources=self._navigation_edit_resources)
 
+    async def plan_navigation_async(self, goal: NavigationGoal, *, rules: NavigationRules = NavigationRules(),
+                                    timeout: float | None = None) -> NavigationPlan:
+        """Plan one observed search window while allowing the connection to process packets.
+
+        No input or terrain requests are sent. A changed pose, goal, terrain or
+        planning resource invalidates the read-only search (status unknown).
+        A finite timeout returns budget when exhausted. Cancellation propagates.
+        """
+        if self._movement is None or self._blocks is None:
+            raise RuntimeError("player has not joined")
+        return await self._movement.plan_navigation_async(
+            self._blocks, goal, rules, edit_resources=self._navigation_edit_resources, timeout=timeout)
+
     async def navigate(self, goal: NavigationGoal, *, rules: NavigationRules = NavigationRules(),
                        ticks: int = 160, timeout: float = 15, follow: bool = False,
                        on_plan: Callable[[NavigationPlan], None] | None = None,

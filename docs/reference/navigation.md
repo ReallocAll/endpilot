@@ -8,6 +8,7 @@ the server observations for a subsequent click.
 
 ```text
 Bot.plan_navigation(goal, *, rules=NavigationRules()) -> NavigationPlan
+Bot.plan_navigation_async(goal, *, rules=NavigationRules(), timeout=None) -> NavigationPlan
 Bot.navigate(
     goal, *, rules=NavigationRules(), ticks=160, timeout=15,
     follow=False, on_plan=None, on_event=None,
@@ -18,6 +19,17 @@ Use these methods with a joined bot. A preview searches one window from the curr
 feet block. It reads the cache and sends zero packets. To fill missing
 observations yourself, use
 [`request_sub_chunk()` and a coverage wait](world.md#wait-for-terrain-coverage).
+
+Use `await bot.plan_navigation_async(...)` for a potentially expensive preview
+inside an asyncio application. It runs the same search in cooperative slices
+(target 12.5 ms, checked between search steps), so the connection can process
+packets. If a terrain observation used by the
+search, the player's pose, a dynamic goal, or required planning resources
+change during a slice boundary, the preview returns `unknown` with no route.
+The caller may take a fresh snapshot and plan again. An optional finite
+timeout returns `budget` when exhausted. Cancellation propagates, and neither
+preview requests terrain, submits movement, or applies conditional edits. The synchronous
+`plan_navigation()` method is unchanged.
 
 Execution starts from the actual stance, checks movement against current
 terrain and rechecks the goal at arrival. It can request missing announced
