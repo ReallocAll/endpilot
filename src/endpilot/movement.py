@@ -2203,8 +2203,8 @@ class Movement:
         eye = self._input_position if self._ray_pose_current and self._boat_input is None else None
         return eye, self._rotation
 
-    def _fixed_mining_stance(self, blocks, *, survival: bool) -> tuple[int, int, tuple[float, float, float]] | None:
-        """Client pose witness for mining without further movement."""
+    def _stationary_interaction_pose(self, *, survival: bool) -> tuple[int, int, Point] | None:
+        """Common local input guard, without granting a support or action receipt."""
         state = self.state
         feet = state.feet_position
         if (feet is None or not all(map(math.isfinite, feet)) or state.moving
@@ -2220,22 +2220,55 @@ class Movement:
                 or self._fall_velocity is not None or any(self._sprint_jump_extra)
                 or self._position_sequence == self._external_motion_position_sequence):
             return None
-        if state.on_ground is not True and state.predicted_support_contact is not True:
-            # The same accepted, stationary, supported origin that permits a
-            # normal navigation descent can support a fixed mining action.
-            # Do not invent a grounded report or promote a predicted landing.
-            observation = self.position_observation
-            source = self._foot_cell(self._input_position)
-            if (state.on_ground is not None or observation is None
-                    or observation.position != self._input_position
-                    or observation.sequence != self._position_sequence
-                    or observation.source not in ("Respawn", "MovePlayer")
-                    or not self._standard_ground_motion(blocks)
-                    or not self._settled_unreported_descent_origin(blocks, source)
-                    or blocks._dry_full_support((source[0], source[1] - 1, source[2]),
-                                                ordinary_friction=True) is not True):
-                return None
         return self._pose_generation, self._prediction_pose_revision, feet
+
+    def _supported_stationary_input(self, blocks, *, survival: bool) -> tuple[int, int, Point] | None:
+        """Prove ordinary dry support beneath the current stopped input feet."""
+        pose = self._stationary_interaction_pose(survival=survival)
+        if pose is None:
+            return None
+        state = self.state
+        observation = self.position_observation
+        if (observation is None or observation.position != self.position
+                or observation.sequence != self._position_sequence):
+            return None
+        if state.on_ground is None:
+            # An accepted position can anchor later ordinary input steps. The
+            # current geometry is checked below; an old report cannot be
+            # substituted for the input feet or promoted to server ground.
+            if (self._stop_requested or observation.source not in ("Respawn", "MovePlayer")
+                    or self._unreported_ground_pose(blocks) is None):
+                return None
+        eye, read = self._capture_stationary_block_input(blocks, allow_predicted_support=True)
+        current, feet = read()
+        if not current or feet != pose[2] or eye is None:
+            return None
+        x, y, z = self._foot_cell(eye)
+        floor = (x, y - 1, z)
+        revision = blocks._navigation_revision
+        if (max(abs(feet[0] - x - .5), abs(feet[2] - z - .5)) > .12
+                or abs(feet[1] - y) > .025
+                or blocks._dry_full_support(floor, ordinary_friction=True) is not True
+                or blocks.observed_block_collision_boxes(floor) != (_UNIT_BOX,)
+                or blocks._level_walk_clearance(feet, feet) is not True
+                or blocks._navigation_revision != revision
+                or self.position_observation != observation
+                or self.state.on_ground is not state.on_ground
+                or self._stationary_interaction_pose(survival=survival) != pose
+                or read() != (True, feet)):
+            return None
+        return pose
+
+    def _fixed_mining_stance(self, blocks, *, survival: bool) -> tuple[int, int, Point] | None:
+        """Client pose witness for mining without further movement."""
+        pose = self._stationary_interaction_pose(survival=survival)
+        if pose is None:
+            return None
+        state = self.state
+        if state.on_ground is True or state.predicted_support_contact is True:
+            # The existing fixed-target caller checks support and clearance.
+            return pose
+        return self._supported_stationary_input(blocks, survival=survival)
 
     def _stationary_mining_pose(self):
         eye, rotation = self.raycast_pose
@@ -5186,7 +5219,7 @@ class Movement:
         return (self._standard_motion(blocks, owns_sneak=owns_sneak)
                 and not (self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose()))
 
-    def _capture_stationary_block_input(self, blocks):
+    def _capture_stationary_block_input(self, blocks, *, allow_predicted_support=False):
         """Capture this owner's eye and a synchronous stationary pose reader.
 
         The requested action still owns terrain, target, and receipt checks.
@@ -5200,7 +5233,9 @@ class Movement:
             state = self.state
             feet = state.feet_position
             if (not self._can_send_input or self._teleport_pending is not None
-                    or self._action_lock.locked() or state.moving or state.on_ground is False
+                    or self._action_lock.locked() or state.moving
+                    or (state.on_ground is False and not (allow_predicted_support
+                                                         and state.predicted_support_contact is True))
                     or not self._standard_ground_motion(blocks)
                     or stamp != (self._dimension_epoch, self._pose_generation,
                                  self._prediction_pose_revision, self._input_origin_revision)

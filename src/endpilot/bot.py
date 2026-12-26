@@ -1667,6 +1667,19 @@ class Bot:
             raise PermissionError("owned navigation requires a current observed pose")
         return self._movement.state
 
+    def stationary_supported_feet(self) -> tuple[float, float, float] | None:
+        """Return current ordinary stopped input feet with proved dry full support.
+
+        This read-only, live geometry witness is not a server ground report or
+        a placement/mining receipt. Unknown terrain, incompatible motion or
+        pose, or an unconfirmed release yields None; recheck before an action.
+        """
+        movement, blocks = self._movement, self._blocks
+        if movement is None or blocks is None:
+            raise RuntimeError("player has not joined")
+        witness = movement._supported_stationary_input(blocks, survival=blocks._player_game_type == "SURVIVAL")
+        return None if witness is None else witness[2]
+
     @property
     def movement_prediction_enabled(self) -> bool:
         """Read this session's setting, or the setting for the next join."""
