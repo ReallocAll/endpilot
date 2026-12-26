@@ -6207,7 +6207,7 @@ class Movement:
             return True
 
         def partial_advances(current_goal, endpoint):
-            distance = graph._window_metric(current_goal)
+            distance = graph._window_metric(current_goal, static_progress=True)
             return distance is not None and distance(endpoint) < distance(graph.origin)
 
         def handoff_open(handoff):

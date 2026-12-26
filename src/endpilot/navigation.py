@@ -1723,13 +1723,20 @@ class _StandingGraph:
             return False
         return available, backstop, shallow_entry
 
-    def _window_metric(self, goal: _GoalState, *, start: Cell | None = None) -> Callable[[Cell], int | Fraction] | None:
+    def _window_metric(self, goal: _GoalState, *, start: Cell | None = None,
+                       static_progress: bool = False) -> Callable[[Cell], int | Fraction] | None:
         low, high = (self._min_y, self._max_y) if self.allow_vertical else (self.origin[1], self.origin[1])
         if not goal.permits_height(low, high, fractional_feet=self._fractional_feet):
             return None
         foot = goal.required_foot()
         if foot is not None and self.walk_stance(foot) is False:
-            return None
+            # Revalidating an already adopted partial's geometric progress
+            # must not depend on transient live walking calibration at a
+            # *remote* target. Only an exactly known dry path is an exception;
+            # this does not make it an executable stance or change planning.
+            if not (static_progress and self.grass_path_walking is not None
+                    and self.blocks._dry_grass_path_stance(foot) is True):
+                return None
         if isinstance(goal.goal, EntityVisibilityGoal) and goal.point is not None:
             cell = tuple(map(math.floor, goal.point))
             outline, _ = self.blocks._outline_at(cell)
@@ -1738,7 +1745,7 @@ class _StandingGraph:
                 return None
         if goal.children:
             metrics = tuple(metric for child in goal.children
-                            if (metric := self._window_metric(child, start=start)) is not None)
+                            if (metric := self._window_metric(child, start=start, static_progress=static_progress)) is not None)
             if not metrics:
                 return None
             if isinstance(goal.goal, AllGoal):
