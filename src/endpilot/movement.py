@@ -12,6 +12,7 @@ from struct import pack, unpack
 from time import perf_counter_ns
 from typing import Literal, NoReturn, TYPE_CHECKING
 
+from .block_data import _ordinary_dry_vegetation_2259
 from .block_raycast import _UNIT_BOX, _float32
 from .blocks import _ORDINARY_MINING_REACH, _RoofedWaterShore, _UNSTABLE_WATER_FOOTING, _WadingShore
 from .client_clock import ClientClock, TICK_PERIOD_NS, _next_input_slot, _skip_expired_input_slots
@@ -790,6 +791,7 @@ def _dry_cruise_stance(blocks, cell):
     cover = None if feet is None else blocks._vanilla_state(feet.runtime_id)
     return (_dry_cruise_floor(blocks, (x, y - 1, z))
             and blocks._flat_stance(cell, allow_vegetation=(
+                _ordinary_dry_vegetation_2259(cover) if blocks._protocol == 2259 else
                 cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))) is True)
 
 

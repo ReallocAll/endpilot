@@ -239,6 +239,16 @@ _ORDINARY_STATE_FREE_DRY_VEGETATION = frozenset(
         "torchflower", "warped_fungus", "warped_roots",
     )
 )
+
+
+def _ordinary_dry_vegetation_2259(state: VanillaBlockState | None) -> bool:
+    """Reuse only the validated dry-empty ordinary plant classes."""
+    return (state is not None
+            and (state.name in _ORDINARY_STATE_FREE_DRY_VEGETATION or state.name == "minecraft:leaf_litter")
+            and state.collision_boxes == state.dry_collision_boxes == ()
+            and not state.unsafe_support and state.friction == 0.6)
+
+
 _UNIT_COLLISION = ((0, 0, 0, 1, 1, 1),)
 
 
