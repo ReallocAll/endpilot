@@ -4939,6 +4939,38 @@ class Movement:
         self._pending_landing = None
         self._sprint_jump_extra = (0.0, 0.0)
 
+    async def _settle_unexpected_walk_correction(self, blocks, *, frames, current, landing, on_frame):
+        """Release a plain walk while the server reports an unexpected airborne pose.
+
+        No movement or jump is predicted here. Require a fresh server grounding
+        receipt at or after the release, with the ordinary release proof and
+        observed terrain clearance, before letting the caller replan.
+        """
+        if frames <= 0 or not current():
+            return None
+        release_tick = self._tick
+        self._unconfirmed_ground_release_tick = release_tick
+        self._unpredicted_release_tick = release_tick
+        for _ in range(frames):
+            if not current():
+                break
+            # Keep the latest accepted pose; this is not a guessed landing.
+            on_frame()
+            await self._send_input(False, hold_position=True)
+            await asyncio.sleep(.05)
+            if not current():
+                break
+            grounding = self._server_grounding
+            if (grounding is not None and grounding[0] >= release_tick and grounding[1]
+                    and grounding[2] is self.position is self._input_position
+                    and self._observed_ground is True and self._unconfirmed_ground_release_tick is None
+                    and all(map(math.isfinite, (*grounding[2], *grounding[3])))):
+                feet = self.observed_feet_position
+                if feet is not None and blocks._level_walk_clearance(feet, feet) is True:
+                    return landing(self._foot_cell(self._input_position))
+                return None
+        return None
+
     async def _acquire_recovery_stance(self, blocks, mining_epoch: int) -> bool:
         """Acquire the action lock at a standing pose after a routed pickup."""
         after_tick = None
@@ -5806,6 +5838,7 @@ class Movement:
         dry_paced_step = None
         route_observation_sequence = self._position_sequence
         recovered_walk_cells = set()
+        airborne_walk_recovery = False
         sprint_start = sprint_corridor = None
         used_ascents = set()
         ascent_grounding = None
@@ -5956,7 +5989,8 @@ class Movement:
                 reason = reason or restoration
                 if status not in ("stopped", "rejected"):
                     status = "unknown"
-            if reason is None and stair_release_unconfirmed:
+            if reason is None and (stair_release_unconfirmed or (airborne_walk_recovery
+                    and self._unconfirmed_ground_release_tick is not None)):
                 reason = "input_release_unconfirmed"
             return NavigationResult(status, submitted, expanded, cell, matches, reason)
 
@@ -13338,6 +13372,76 @@ class Movement:
                                 return abandon("unknown", "edge_unavailable")
                             continue
                         in_bounds = graph.in_bounds(current)
+                        if (not standing and route and not airborne_walk_recovery and ordinary_land
+                                and not legacy and near_anchor is None and follow_wake is None
+                                and release_input and submitted > 0 and remaining > 0
+                                and active_plan is not None and not (active_plan.edits or active_plan.passages)
+                                and not (opened_passages or pressure_passages or sprint_start is not None
+                                         or ladder_deck is not None or water_footing is not None
+                                         or parkour_ground_cells or release_walk_height is not None
+                                         or edge_entry is not None or self._jump_floor_y is not None
+                                         or self._jump_was_pressed)
+                                and anchor[1] == route[0][1] == accepted_level
+                                and _block_column(x, z) in {_block_column(anchor[0], anchor[2]),
+                                                           _block_column(route[0][0], route[0][2])}
+                                and self._observed_ground is False and self._teleport_pending is None
+                                and self._position_sequence != self._external_motion_position_sequence
+                                and self._standard_ground_motion(blocks)
+                                and _fresh_walk_correction(self.position_observation, self._input_position,
+                                                           route_observation_sequence, (), current,
+                                                           remaining=remaining, expired=expired(),
+                                                           stopped=self._stop_requested)):
+                            correction = self._server_grounding
+                            pose = self._ordinary_prediction_pose()
+                            if (pose is not None and correction is not None and not correction[1]
+                                    and correction[2] is self._input_position
+                                    and all(map(math.isfinite, (*correction[2], *correction[3])))
+                                    and correction[3][1] > 0 and .05 < y - (accepted_level + 1.62) <= 1.25):
+                                # The current supported plane is no longer a standing pose.
+                                # Retain the server's correction and only resume on real contact.
+                                airborne_walk_recovery = True
+                                recovery_generation = self._pose_generation
+                                columns = {(anchor[0], anchor[2]), (route[0][0], route[0][2])}
+
+                                def recovery_current():
+                                    return (not expired() and not self._stop_requested and not self._closing
+                                            and not self._server_disconnected and can_release_input()
+                                            and self._teleport_pending is None
+                                            and self._pose_generation == recovery_generation
+                                            and self._ordinary_prediction_pose() == pose
+                                            and self._position_sequence != self._external_motion_position_sequence
+                                            and self._standard_ground_motion(blocks))
+
+                                def recovery_landing(cell):
+                                    if ((cell[0], cell[2]) in columns and abs(cell[1] - accepted_level) <= 1
+                                            and graph.in_bounds(cell)
+                                            and self._navigation_start_status(graph, cell) is None
+                                            and blocks._flat_stance(cell, allow_vegetation=True) is True):
+                                        return cell
+                                    return None
+
+                                def recovery_frame():
+                                    nonlocal remaining, release_input
+                                    remaining -= 1
+                                    release_input = False
+
+                                await finish_walk_segment()
+                                landed = await self._settle_unexpected_walk_correction(
+                                    blocks, frames=min(20, remaining), current=recovery_current,
+                                    landing=recovery_landing, on_frame=recovery_frame,
+                                )
+                                if landed is None:
+                                    if (result := interrupted()) is not None:
+                                        return result
+                                    return abandon("unknown", "position_changed")
+                                accepted_level = landed[1]
+                                release_ground_step = release_walk_height = None
+                                release_direct_coast = False
+                                rolling = False
+                                aimed_cell = None
+                                ground_contact_pose = ground_contact_position = None
+                                invalidate("position_changed")
+                                continue
                         if not standing or not in_bounds:
                             uncertain = ladder_deck is not None or (follow_wake is not None and not in_bounds)
                             return abandon("unknown" if uncertain else "unreachable", "position_changed")
