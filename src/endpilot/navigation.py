@@ -373,6 +373,46 @@ class NavigationCosts:
             object.__setattr__(self, name, value)
 
 
+@dataclass(frozen=True, slots=True)
+class NavigationRegion:
+    """Static spherical estimate of an ordinary path's centerline exposure.
+
+    A hard region excludes intersecting route edges. A soft region adds its
+    nonnegative cost once for each intersecting edge. Not a collision shape
+    or a guarantee of physical clearance from a moving entity.
+    """
+
+    center: Point
+    radius: float
+    extra_cost: float = 0.
+    forbidden: bool = False
+    dimension: int | str | None = None
+
+    def __post_init__(self):
+        values = tuple(self.center)
+        if len(values) != 3 or any(type(v) not in (int, float) or not math.isfinite(v) for v in values):
+            raise ValueError("region center must contain three finite coordinates")
+        object.__setattr__(self, "center", tuple(map(float, values)))
+        for name in ("radius", "extra_cost"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"region {name} must be finite and nonnegative")
+            object.__setattr__(self, name, float(value))
+        if type(self.forbidden) is not bool:
+            raise TypeError("expected region forbidden to be a bool")
+        if self.dimension is not None:
+            object.__setattr__(self, "dimension", _navigation_dimension_id(self.dimension))
+
+    def _intersects(self, source: Point, destination: Point) -> bool:
+        delta = tuple(v - u for u, v in zip(source, destination, strict=True))
+        length2 = sum(v * v for v in delta)
+        t = (0. if length2 == 0. else max(0., min(1.,
+             sum((p - u) * v for p, u, v in zip(self.center, source, delta, strict=True)) / length2)))
+        nearest = tuple(u + t * v for u, v in zip(source, delta, strict=True))
+        return math.dist(self.center, nearest) <= self.radius
+
+
+
 _DEFAULT_SUPPORT_BLOCKS = ("minecraft:dirt", "minecraft:cobblestone")
 
 
@@ -397,6 +437,8 @@ class NavigationRules:
     Sprinting is an execution option for verified straight dry ground in Survival.
     Parkour also requires sprint permission. It can cross a calibrated straight
     gap or connect two level jumps across observed, supported platforms.
+    Nonempty step_regions opt into static centerline costs for ordinary,
+    adjacent dry steps without terrain edits, passage actions or following.
     """
 
     search_radius: int = 8
@@ -416,6 +458,7 @@ class NavigationRules:
     excluded_passages: tuple[_PermissionBlock, ...] = ()
     protected_digs: tuple[_PermissionBlock, ...] = ()
     prefer_feasible_ordinary: bool = False
+    step_regions: tuple[NavigationRegion, ...] = ()
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
@@ -431,6 +474,14 @@ class NavigationRules:
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 0):
                 raise ValueError(f"{name} must be None or a nonnegative integer")
+        regions = tuple(self.step_regions)
+        if any(not isinstance(region, NavigationRegion) for region in regions):
+            raise TypeError("expected NavigationRegion entries")
+        object.__setattr__(self, "step_regions", regions)
+        if regions and (self.max_digs != 0 or self.max_placements != 0
+                        or self.allow_swimming or self.allow_sprinting or self.allow_parkour
+                        or self.allow_open_doors or self.open_passages or self.pressure_passages):
+            raise ValueError("step_regions require ordinary dry navigation without edits or passage actions")
         if isinstance(self.dig_blocks, str):
             raise TypeError("dig_blocks must be a sequence of block names")
         if self.dig_blocks is not None:
@@ -464,7 +515,8 @@ class NavigationRules:
     def _bind_dimensions(self, start_dimension: int) -> "NavigationRules":
         """Make legacy coordinates persistent while keeping every dimension's rules."""
         dimension = _navigation_dimension_id(start_dimension)
-        if not (self.open_passages or self.excluded_passages or self.protected_digs or self.pressure_passages):
+        if not (self.open_passages or self.excluded_passages or self.protected_digs or self.pressure_passages
+                or self.step_regions):
             return self
 
         def reference(location):
@@ -474,12 +526,15 @@ class NavigationRules:
                        excluded_passages=tuple(map(reference, self.excluded_passages)),
                        protected_digs=tuple(map(reference, self.protected_digs)),
                        pressure_passages=tuple((reference(plate), reference(door))
-                                               for plate, door in self.pressure_passages))
+                                               for plate, door in self.pressure_passages),
+                       step_regions=tuple(replace(region, dimension=dimension) if region.dimension is None else region
+                                          for region in self.step_regions))
 
     def _resolve_dimensions(self, current_dimension: int) -> "NavigationRules":
         """Project persistent rules to the coordinates used by one planning dimension."""
         dimension = _navigation_dimension_id(current_dimension)
-        if not (self.open_passages or self.excluded_passages or self.protected_digs or self.pressure_passages):
+        if not (self.open_passages or self.excluded_passages or self.protected_digs or self.pressure_passages
+                or self.step_regions):
             return self
         bound = self._bind_dimensions(dimension)
 
@@ -491,7 +546,22 @@ class NavigationRules:
                        excluded_passages=local_cells(bound.excluded_passages),
                        protected_digs=local_cells(bound.protected_digs),
                        pressure_passages=tuple((plate.pos, door.pos) for plate, door in bound.pressure_passages
-                                               if door.dimension == dimension))
+                                               if door.dimension == dimension),
+                       step_regions=tuple(region for region in bound.step_regions if region.dimension == dimension))
+
+
+    def _region_cost(self, source: Point, destination: Point) -> Fraction | None:
+        cost = Fraction(0)
+        for region in self.step_regions:
+            if region._intersects(source, destination):
+                if region.forbidden:
+                    return None
+                cost += Fraction(region.extra_cost)
+        return cost
+
+    def _region_entry(self, feet: Point, cell: Cell) -> bool:
+        center = (cell[0] + .5, cell[1], cell[2] + .5)
+        return self._region_cost(feet, center) is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1456,23 +1526,23 @@ class _StandingGraph:
         self.rules = rules
         self.allow_vertical = allow_vertical
         self.allow_gap = allow_gap
-        self.allow_parkour = allow_parkour
-        self._parkour_chains = parkour_chains if allow_parkour else None
+        self.allow_parkour = allow_parkour and not rules.step_regions
+        self._parkour_chains = parkour_chains if self.allow_parkour else None
         self._parkour_sources = {}
         self._parkour_terrain = None
-        self.allow_stone_ledge_drop = allow_stone_ledge_drop
-        self.allow_ladder = allow_ladder
-        dimension = blocks.dimension_bounds if allow_ladder else None
+        self.allow_stone_ledge_drop = allow_stone_ledge_drop and not rules.step_regions
+        self.allow_ladder = allow_ladder and not rules.step_regions
+        dimension = blocks.dimension_bounds if self.allow_ladder else None
         self._ladder_min_y = self._min_y if dimension is None else max(self._min_y, dimension.min_y)
         self._ladder_max_y = self._max_y if dimension is None else min(self._max_y, dimension.max_y_exclusive - 1)
         self.allow_short_descent = allow_short_descent
-        self.allow_door = allow_door
+        self.allow_door = allow_door and not rules.step_regions
         self.shared_passages = ()
         self.excluded_pressure_plates = frozenset(plate for plate, door in rules.pressure_passages
                                                    if door in rules.excluded_passages)
-        self.allow_water = allow_water
+        self.allow_water = allow_water and not rules.step_regions
         self._water_entry_filter = None
-        self.allow_lower_slab_lane = allow_lower_slab_lane
+        self.allow_lower_slab_lane = allow_lower_slab_lane and not rules.step_regions
         self.grass_path_walking = grass_path_walking
         self.carpet_walking = carpet_walking
         self.ascent_jump_boost = ascent_jump_boost
@@ -1677,11 +1747,22 @@ class _StandingGraph:
             return None
         return cell[0] + .5, height, cell[2] + .5
 
+    def _region_step_cost(self, source: Cell, destination: Cell) -> Fraction | None:
+        # Scope: ordinary adjacent dry steps. Long/vertical compound motion
+        # cannot silently bypass the region estimate.
+        if (max(abs(a - b) for a, b in zip(source, destination, strict=True)) > 1
+                or (source != destination and source[::2] == destination[::2])):
+            return None
+        return self.rules._region_cost((source[0] + .5, source[1], source[2] + .5),
+                                       (destination[0] + .5, destination[1], destination[2] + .5))
+
     def check_goal(
         self, goal: _GoalState, cell: Cell, *, eye: Point | None = None,
         visibility_standing: Callable[[], bool] | None = None,
         edge_pose: bool = False,
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
+        if self.rules.step_regions and self._region_step_cost(cell, cell) is None:
+            return False, ()
         # Traversal over partial-height surfaces does not establish a block interaction stance.
         edited_blocks = self.blocks if isinstance(self.blocks, _EditedBlocks) else None
         feet = self._goal_feet(cell, eye, edge_pose=edge_pose) if goal.has_near_goal() else None
@@ -1877,6 +1958,8 @@ class _StandingGraph:
              tread_origin: Point | None = None, allow_ordinary: bool = True,
              ordinary_start=None, allow_parkour: bool = True) -> bool | None:
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
+            return False
+        if self.rules.step_regions and self._region_step_cost(source, destination) is None:
             return False
         for plate, door in self.rules.pressure_passages:
             if destination == plate and source != plate:
@@ -2542,6 +2625,8 @@ class _StandingGraph:
         args = goal.goal, self.rules, self.blocks.dimension_id, start
         if not self.in_bounds(start):
             return NavigationPlan(*args, "unreachable")
+        if self.rules.step_regions and self._region_step_cost(start, start) is None:
+            return NavigationPlan(*args, "unreachable")
         tread_start = self.tread_kind(start) is not None
         actual_feet = None if start_eye is None else (start_eye[0], start_eye[1] - 1.62, start_eye[2])
         traversal_start = actual_feet is not None and self.traversal_pose(start, actual_feet)
@@ -2587,6 +2672,8 @@ class _StandingGraph:
                          else None)
 
         def walk_edge(graph, source, destination, *, first, bounded=True):
+            if self.rules.step_regions and graph._region_step_cost(source, destination) is None:
+                return False
             tread_origin = None
             if first and bounded and not graph.in_bounds(destination):
                 return False
@@ -2639,7 +2726,8 @@ class _StandingGraph:
             if handoffs is not None:
                 handoffs.reverse()
             nodes = tuple(reversed(path))
-            if entry_edge is None and not actions and not handoffs and dry_flat_stance is not None and len(nodes) >= 5:
+            if (not self.rules.step_regions and entry_edge is None and not actions and not handoffs
+                    and dry_flat_stance is not None and len(nodes) >= 5):
                 nodes = yield from self._straighten_flat_dogleg_steps(nodes, dry_flat_stance, expired,
                                                                      should_pause, expanded)
             ordered = tuple(reversed(actions))
@@ -2875,7 +2963,7 @@ class _StandingGraph:
 
         # Explicit feasible-first opt-in. A cheap column is only a proposal:
         # the existing complete edge and final goal checks must still accept it.
-        if (self.rules.prefer_feasible_ordinary and near_bound is not None
+        if (not self.rules.step_regions and self.rules.prefer_feasible_ordinary and near_bound is not None
                 and stance is True and not (can_edit or water or can_use_passages
                      or prove_across_windows or preferred_exits or follow_point)
                 and self.blocks._flat_stance(start, allow_vegetation=True) is True):
@@ -3188,6 +3276,11 @@ class _StandingGraph:
                                 and not is_stair_ascent(cell, neighbor) and not is_stair_ascent(neighbor, cell)):
                             # Compare the ordinary lip / rise and settling time with a proved level chain.
                             cost *= _PARKOUR_VERTICAL_COST[dy]
+                        if self.rules.step_regions:
+                            extra = graph._region_step_cost(cell, neighbor)
+                            if extra is None:
+                                continue
+                            cost += extra
                         candidate = rank.cost + cost
                         can_edit_step = (not entering and not (dx and dz) and allow_edits and can_edit and stride == 1
                                          and (dy in (0, 1) or (dy == -1 and dig_enabled)))

@@ -48,6 +48,33 @@ matched stance and face on predicted arrival. Its status is `reached`,
 [chest example](../../examples/approach_chest.py) and
 [container tutorial](../tutorials/containers.md).
 
+## Optional region costs for ordinary routes
+
+The Python SDK can include static spatial preferences and exclusions in the existing standing-position search, analogous to Mineflayer Pathfinder's [movement exclusion costs](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/master/lib/movements.js). This is not a second planner or a combat policy.
+
+```python
+from endpilot import BlockInteractionGoal, NavigationRegion, NavigationRules
+
+# Example known region, supplied by the application.
+known_point = (10.0, 65.0, 20.0)
+rules = NavigationRules(
+    max_digs=0, max_placements=0, allow_open_doors=False,
+    allow_swimming=False, allow_sprinting=False, allow_parkour=False,
+    step_regions=(
+        NavigationRegion(known_point, radius=6.0, forbidden=True),
+        NavigationRegion(known_point, radius=8.0, extra_cost=4.0),
+    ),
+)
+plan = await bot.plan_navigation_async(BlockInteractionGoal((15, 65, 23)), rules=rules)
+# Supply the same rules to navigate if the route suits your task.
+```
+
+Regions use a finite world-space center and nonnegative radius. A hard region rejects a route edge whose segment between foot-cell centers touches the sphere, including its endpoints. A soft region adds its nonnegative cost once per intersecting edge; overlapping soft costs add. Collision/terrain proof and goal visibility remain independent checks. `dimension=None` binds a region to the starting dimension; a named or numbered dimension may be specified explicitly.
+
+This first version is restricted to ordinary dry, adjacent route steps without edits, passage actions, swimming, sprinting, parkour, or continuous following. Conflicting rules or following are rejected. It does not select compound multi-cell gap/drop/slab/ladder or open-door traversal routes. A start already inside a hard region is rejected rather than automatically allowing an escape; an application may decide its own separate retreat policy. Empty `step_regions` keeps the ordinary planner unchanged. For region costs, the complete ordinary search is used instead of the optional feasible-first shortcut. The feature is currently exposed in the Python SDK, not the MCP navigation options.
+
+Regions describe **planned centerline exposure**, not a physical collision volume, a player's swept body, or the future location/attack range of an actor. Use them as path preferences/exclusions, with application-chosen safety margins. Policies are immutable snapshots; they do not follow entities. When an observed hazard moves or changes, the application can normally stop the current action with `await bot.stop_moving()`, wait for the action and release outcome, and plan again using a new snapshot and the remaining task budget. A partial route is not goal arrival, and no route is proof of safety.
+
 ## Experimental dry navigation (opt-in)
 
 An experimental input owner is available only on an explicitly supplied

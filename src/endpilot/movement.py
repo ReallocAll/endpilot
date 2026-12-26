@@ -4909,6 +4909,12 @@ class Movement:
         if (self._unconfirmed_ground_release_tick is not None
                 or (graph.allow_water and self._position_sequence == self._external_motion_position_sequence)):
             return "unknown"
+        if graph.rules.step_regions:
+            if self._input_position is None:
+                return "unknown"
+            x, eye_y, z = self._input_position
+            if not graph.rules._region_entry((x, eye_y - 1.62, z), cell):
+                return "unreachable"
         blocks = graph.blocks
         if graph.grass_path_walking is not None and self._navigation_grounded_move(blocks):
             return None
@@ -5697,6 +5703,10 @@ class Movement:
             return NavigationPlan(goal, public_rules, dimension, None, "unknown")
         start = self._foot_cell(self._input_position)
         self._require_ground_input()
+        if rules.step_regions:
+            x, y, z = self._input_position
+            if not rules._region_entry((x, y - 1.62, z), start):
+                return NavigationPlan(goal, public_rules, dimension, start, "unreachable")
         graph = self._navigation_graph(blocks, start, rules)
         start_status = self._navigation_start_status(graph, start)
         if start_status is not None:
@@ -5910,6 +5920,8 @@ class Movement:
             raise TypeError("follow must be a bool")
         if follow and not isinstance(goal, EntityNearGoal):
             raise TypeError("follow=True requires an EntityNearGoal")
+        if follow and rules.step_regions:
+            raise ValueError("step_regions do not support follow=True")
         if not isinstance(ticks, int) or ticks < 0 or not 0 <= timeout < math.inf:
             raise ValueError("ticks must be a nonnegative integer and timeout finite and nonnegative")
         # Bind before notifying observers or waiting for movement ownership.
@@ -6192,6 +6204,10 @@ class Movement:
                     if not self._confirm_ground_release_from_grounding():
                         return NavigationResult("unknown", 0, reason="input_release_unconfirmed")
                     start = self._foot_cell(self._input_position)
+                    if rules.step_regions:
+                        x, y, z = self._input_position
+                        if not rules._region_entry((x, y - 1.62, z), start):
+                            return NavigationResult("unreachable", 0, reason="region_start_forbidden")
                     inherited_speed = not legacy and near_anchor is None and self._observed_sprint_speed_at is not None
                     with blocks._track_missing_sections() if local_windows and ticks else nullcontext(()) as missing:
                         if not legacy and near_anchor is None and self._navigation_grounded_move(blocks):
@@ -6619,7 +6635,7 @@ class Movement:
             return anchor, *runout
 
         def corner_clearance(anchor, route, *, allow_wide):
-            if (not ordinary_land or not use_ground_velocity or not calibrated
+            if (rules.step_regions or not ordinary_land or not use_ground_velocity or not calibrated
                     or not cruise_has_footing(anchor[1]) or not self._standard_ground_motion(blocks)
                     or len(route) < 2):
                 return None
@@ -8463,7 +8479,7 @@ class Movement:
             return last if last != first else None
 
         def direct_route(nodes):
-            return (len(nodes) > 1 and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+            return (not rules.step_regions and len(nodes) > 1 and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
                                            for a, b in pairwise(nodes)) and all(map(dry_cruise_stance, nodes)))
 
         def direct_exit_open(window, next_window, stance, exit_cell):
@@ -14902,7 +14918,7 @@ class Movement:
                                             route.popleft()
                                         continue
 
-                        if (ordinary_land and use_ground_velocity and not direct_walk_failed
+                        if (not rules.step_regions and ordinary_land and use_ground_velocity and not direct_walk_failed
                                 and not terrain_prefix and active_plan is not None and not active_plan.edits
                                 and not active_plan.passages and not passage_pause and not proof_handoffs
                                 and follow_wake is None and near_anchor is None and not current_goal.moving_anchors()
