@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal
 
 from .block_data import MiningRule, VanillaBlockState, _vanilla_state_survival_break_observed
 from .block_catalog import vanilla_blocks
-from .blocks import BlockObservation, Blocks, _ORDINARY_MINING_REACH
+from .blocks import BlockObservation, Blocks
 from .containers import Containers, ContainerWindow, _same_slot
 from .inventory import (
     HeldItemStack, Inventory, _DAMAGE_ARMOR_SLOTS, _InventoryMoveNotSubmitted, _MAIN_INVENTORY_SIZE,
@@ -979,7 +979,7 @@ class HarvestTools:
                     raise _InventoryMoveNotSubmitted("busy")
                 if click_pos is not None:
                     point = tuple(cell + offset for cell, offset in zip(chest, click_pos, strict=True))
-                    hit = blocks.raycast_block_towards(point, _ORDINARY_MINING_REACH)
+                    hit = blocks.raycast_block_towards(point, blocks.ordinary_chest_selection_range)
                     if (hit.position != chest or hit.face != face or hit.click_pos is None
                             or dist(hit.click_pos, click_pos) > 1e-6):
                         raise _InventoryMoveNotSubmitted("unobserved")

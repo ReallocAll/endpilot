@@ -4508,6 +4508,19 @@ class Bot:
             _expected_type=expected_type, _anchor_input=anchor_input,
         )
 
+    @property
+    def ordinary_chest_selection_range(self) -> float:
+        """Conservative selection budget for ordinary chest planning.
+
+        Observed Survival uses 6.5 on 2225 and 6.0 on 2259, based on actual
+        matching chest-window receipts. Other modes/protocols retain 4.5.
+        This does not limit direct calls or guarantee a server-opened window,
+        and is not a range for other containers or entity interactions.
+        """
+        if self._blocks is None:
+            raise RuntimeError("player has not joined")
+        return self._blocks.ordinary_chest_selection_range
+
     async def open_entity_container(self, runtime_id: int, *, timeout: float = 15) -> ContainerWindow:
         """Open an observed chest minecart, hopper minecart, chest watercraft,
         horse, donkey, mule, or adult tamed llama.

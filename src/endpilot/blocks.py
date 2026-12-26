@@ -1919,6 +1919,18 @@ class Blocks:
             return _touch_pick_range(GameType.SURVIVAL)
         return 5.0
 
+    @property
+    def ordinary_chest_selection_range(self) -> float:
+        # Independently observed ordinary Survival chest use succeeded at
+        # approximately 6.596 on 2225 and 6.032 on 2259. Use conservative
+        # per-protocol planning budgets, not a claimed server maximum.
+        if getattr(self, "_player_game_type", None) == "SURVIVAL":
+            if getattr(self, "_protocol", None) == 2225:
+                return 6.5
+            if getattr(self, "_protocol", None) == 2259:
+                return 6.0
+        return 4.5
+
     def _sample_mining_face(self, position, *, encoded: bool = False, outline_at=None) -> MiningFaceResult:
         position = _mining_position(position)
         if self._closed or self.packets._reader_end_result()[0]:
