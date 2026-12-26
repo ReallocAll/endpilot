@@ -7898,12 +7898,9 @@ class Movement:
             aimed_cell = cell
             route = None
 
-        async def retain_transition_window_arrival(landing):
-            """Let the ordinary partial-endpoint arrival own a proved window handoff."""
-            if (window_origins is None or active_plan is None or active_plan.status != "partial"
-                    or active_plan.endpoint != landing or landing in window_origins
-                    or not partial_advances(current_goal, landing)
-                    or self._stop_requested or expired() or self._input_position is None
+        def ordinary_transition_arrival_proven(landing):
+            """Use the same settled dry contact for suffix and window arrivals."""
+            if (self._stop_requested or expired() or self._input_position is None
                     or self._foot_cell(self._input_position) != landing
                     or not reached_cell(landing, self._input_position[0], self._input_position[2])
                     or self._teleport_pending is not None or self._pending_landing is not None
@@ -7921,12 +7918,70 @@ class Movement:
                 return False
             x, eye_y, z = self._input_position
             feet = x, eye_y - 1.62, z
-            if blocks._level_walk_clearance(feet, feet) is not True:
+            return blocks._level_walk_clearance(feet, feet) is True
+
+        async def retain_transition_window_arrival(landing):
+            """Let the ordinary partial-endpoint arrival own a proved window handoff."""
+            if (window_origins is None or active_plan is None or active_plan.status != "partial"
+                    or active_plan.endpoint != landing or landing in window_origins
+                    or not partial_advances(current_goal, landing)
+                    or not ordinary_transition_arrival_proven(landing)):
                 return False
             # Preserve active_plan, including any proof handoffs; the usual
             # arrival continuation rechecks the stance, advances the window
             # only under its existing metric, and retains the original bounds.
             await release_at_arrival(landing)
+            return True
+
+        def transition_completion_stamp():
+            return (self._input_position, self._position_sequence, self._pose_generation,
+                    self._prediction_pose_revision, self._input_origin_revision, blocks._navigation_revision)
+
+        def anchor_transition_suffix(landing):
+            nonlocal anchor, aimed_cell, corner_corridor, last_cruise_corridor, recenter_corridor, skipped_corner
+            nonlocal gap_walk_origin, flat_walk_origin, walk_origin, last_ground_release
+            nonlocal ground_contact_pose, ground_contact_position, path_frames, rolling
+            # Keep the landing at the head for the normal arrival and next-edge checks.
+            anchor = landing
+            aimed_cell = corner_corridor = last_cruise_corridor = recenter_corridor = skipped_corner = None
+            gap_walk_origin = flat_walk_origin = walk_origin = last_ground_release = None
+            ground_contact_pose = ground_contact_position = None
+            path_frames = ()
+            rolling = False
+
+        async def retain_ordinary_transition_arrival(source, landing, *, completion_stamp=None):
+            if completion_stamp is None:
+                completion_stamp = transition_completion_stamp()
+                if emit_event is not None:
+                    emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
+            if await retain_transition_window_arrival(landing):
+                return True
+            if (abs(source[1] - landing[1]) != 1
+                    or not isinstance(goal, (FootGoal, NearXZGoal)) or preferred_goal is not None
+                    or active_plan is None or active_plan.status not in ("partial", "found")
+                    or route is None or len(route) < 2 or route[0] != landing
+                    or active_plan.nodes[-len(route):] != tuple(route)
+                    or rules.max_digs != 0 or rules.max_placements != 0
+                    or active_plan.edits or active_plan.passages or terrain_prefix
+                    or planned_edit or planned_passage or edit_submitted or proof_handoffs
+                    or passage_pause or passage_hold or opened_passages or pressure_passages or unrestored_passage
+                    or near_anchor is not None or follow_wake is not None
+                    or parkour_ground_cells or ladder_deck is not None or water_footing is not None
+                    or completion_stamp != transition_completion_stamp()
+                    or not ordinary_transition_arrival_proven(landing)):
+                return False
+            # An idle contact can enter an axial descent through the existing
+            # fresh-plan entry-motion proof. Do not exchange that for the
+            # ordinary in-route descent executor, which needs other footing.
+            if route[1][1] < landing[1] and self._idle_contact_at(blocks, landing[1]) is not None:
+                return False
+            # A committed transition proves only the landing. The remaining
+            # route owns no old movement lease; recheck its next live edge,
+            # and let the normal route loop validate each subsequent edge.
+            if walk_leg(landing, route[1], live_departure=True) is not True:
+                return False
+            update_flat_watch(route)
+            anchor_transition_suffix(landing)
             return True
 
         def direct_grounded(level, *, ice=False):
@@ -14246,10 +14301,7 @@ class Movement:
                                         if result is not None:
                                             invalidate(result)
                                         else:
-                                            if emit_event is not None:
-                                                emit_event(NavigationEvent("transition_completed", original_goal,
-                                                                           plan=active_plan))
-                                            if not await retain_transition_window_arrival(route[0]):
+                                            if not await retain_ordinary_transition_arrival(current, route[0]):
                                                 active_plan = route = None
                                     else:
                                         invalidate("edge_unavailable")
@@ -14567,9 +14619,7 @@ class Movement:
                             if result is not None:
                                 invalidate(result)
                             else:
-                                if emit_event is not None:
-                                    emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
-                                if not await retain_transition_window_arrival(landing):
+                                if not await retain_ordinary_transition_arrival(anchor, landing):
                                     active_plan = route = None
                             continue
                         elif ((_is_gap_jump(anchor, route[0]) or anchor[1] - route[0][1] == 1)
@@ -14586,6 +14636,7 @@ class Movement:
                             if result is not None:
                                 invalidate(result)
                             else:
+                                completion_stamp = transition_completion_stamp()
                                 landing_pose = self._input_position
                                 landing_stamp = None
                                 if (_is_gap_jump(anchor, landing) and len(route) > 1 and isinstance(goal, FootGoal)
@@ -14618,15 +14669,9 @@ class Movement:
                                         if blocks._level_walk_clearance(feet, target) is not True:
                                             invalidate("edge_unavailable")
                                             continue
-                                    # Keep the landing at the head so the ordinary arrival and next-edge checks run.
-                                    anchor = landing
-                                    aimed_cell = corner_corridor = last_cruise_corridor = recenter_corridor = skipped_corner = None
-                                    gap_walk_origin = flat_walk_origin = walk_origin = last_ground_release = None
-                                    ground_contact_pose = ground_contact_position = None
-                                    path_frames = ()
-                                    rolling = False
+                                    anchor_transition_suffix(landing)
                                     continue
-                                if not await retain_transition_window_arrival(landing):
+                                if not await retain_ordinary_transition_arrival(anchor, landing, completion_stamp=completion_stamp):
                                     active_plan = route = None
                             continue
                         elif is_stair_ascent(anchor, route[0]):
@@ -14667,9 +14712,7 @@ class Movement:
                                 if result is not None:
                                     invalidate(result)
                                 else:
-                                    if emit_event is not None:
-                                        emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
-                                    if not await retain_transition_window_arrival(landing):
+                                    if not await retain_ordinary_transition_arrival(anchor, landing):
                                         active_plan = route = None
                                 continue
                             transition = ascend
@@ -14747,10 +14790,16 @@ class Movement:
                                     parkour_ground_cells = (anchor,)
                                     parkour_landing_stamp = parkour_pose_stamp()
                                 if active_plan is not None:
+                                    completion_stamp = transition_completion_stamp()
                                     if emit_event is not None:
                                         emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
                                         # A synchronous observer may cancel before the next input can suspend.
                                         await asyncio.sleep(0)
+                                    if (transition in (ascend, descend) and ascent_grounding is None
+                                            and route[0] != active_plan.endpoint
+                                            and await retain_ordinary_transition_arrival(anchor, route[0],
+                                                                                         completion_stamp=completion_stamp)):
+                                        continue
                                     if transition is cross_tread:
                                         for _ in range(len(treads) - 1):
                                             route.popleft()
