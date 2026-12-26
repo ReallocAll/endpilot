@@ -5726,9 +5726,13 @@ class Bot:
             raise RuntimeError("player has not joined")
         return await self._entities.wait_for_entity_name_tag_change(runtime_id=runtime_id, timeout=timeout)
 
-    def entity_at_cursor(self, *, max_distance: float = 3.5) -> EntityCursorResult:
+    def entity_at_cursor(self, *, max_distance: float = 3.5,
+                         source: Literal["head", "input"] = "head") -> EntityCursorResult:
         """Read the first supported target on the ordinary player's current view ray.
 
+        The default head source requires an observed grounded head pose.
+        Explicit input traces the current ordinary client input eye, not an
+        assertion that the two references or official client selection agree.
         Eligibility uses the nominal box and the integer part of the finite,
         nonnegative range. The returned distance is to the expanded box.
         Equal entity distances use ascending runtime ID. Unresolved geometry
@@ -5737,7 +5741,12 @@ class Bot:
         entities, movement, blocks = self._entities, self._movement, self._blocks
         if entities is None or movement is None or blocks is None:
             raise RuntimeError("player has not joined")
-        pose = movement._entity_cursor_pose()
+        if source == "head":
+            pose = movement._entity_cursor_pose()
+        elif source == "input":
+            pose = movement._entity_input_cursor_pose()
+        else:
+            raise ValueError("source must be 'head' or 'input'")
         if self._player_state is not None and self._player_state.abilities.flying is True:
             pose = None
         return entities.entity_at_cursor(pose, blocks, max_distance)
