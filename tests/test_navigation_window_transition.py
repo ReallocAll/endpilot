@@ -87,3 +87,22 @@ class WindowTransition(IsolatedAsyncioTestCase):
         self.assertNotEqual(result.status,"reached",result)
         self.assertFalse(any(e.kind=="plan" and e.plan.status=="found" and e.plan.nodes
                              and e.plan.nodes[0]==(37,66,161) for e in events))
+
+    async def test_diagnostic_only_reports_first_rejected_guard(self):
+        mutate = lambda owner: setattr(owner, "_unconfirmed_ground_release_tick", owner._tick)
+        with self.assertLogs("endpilot.movement.window_handoff", level="DEBUG") as reports:
+            owner,result,events,packets=await self.trial(mutate=mutate)
+        self.assertNotEqual(result.status,"reached")
+        self.assertEqual(len(reports.output),1)
+        message=reports.records[0].args
+        self.assertEqual(message["endpoint"], (37,66,161))
+        self.assertIs(message["guards_rejected"]["release_unconfirmed"], True)
+        self.assertNotIn("support_contact", message["guards_rejected"])
+        self.assertIsNotNone(message["unconfirmed_release"])
+
+    async def test_diagnostic_does_not_change_successful_contact_route(self):
+        with self.assertNoLogs("endpilot.movement.window_handoff", level="DEBUG"):
+            owner,result,events,packets=await self.trial()
+        self.assertEqual(result.status,"reached")
+        self.assertFalse(owner.state.on_ground)
+        self.assertTrue(owner.state.predicted_support_contact)

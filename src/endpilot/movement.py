@@ -1,6 +1,7 @@
 """Player position observations and a minimal server-authoritative walking input."""
 
 import asyncio
+import logging
 import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
@@ -7898,24 +7899,73 @@ class Movement:
 
         async def retain_transition_window_arrival(landing):
             """Let the ordinary partial-endpoint arrival own a proved window handoff."""
-            if (window_origins is None or active_plan is None or active_plan.status != "partial"
-                    or active_plan.endpoint != landing or landing in window_origins
-                    or not partial_advances(current_goal, landing)
-                    or self._stop_requested or expired() or self._input_position is None
-                    or self._foot_cell(self._input_position) != landing
-                    or not reached_cell(landing, self._input_position[0], self._input_position[2])
-                    or self._teleport_pending is not None or self._pending_landing is not None
-                    or self._unconfirmed_ground_release_tick is not None or self._jump_floor_y is not None
-                    or self._fall_velocity is not None or self._jump_was_pressed
-                    or self._position_sequence == self._external_motion_position_sequence
-                    or not self._standard_ground_motion(blocks) or not self._ray_pose_current
-                    or horizontal_speed() >= _REST_SPEED or abs(self._velocity[1]) >= _REST_SPEED
-                    or release_input or abs(self._input_position[1] - landing[1] - 1.62) > .001
-                    or not (self._observed_ground is True or self._idle_contact_at(blocks, landing[1]) is not None)):
+            diagnostic = logging.getLogger(__name__ + ".window_handoff")
+            debug = (diagnostic.isEnabledFor(logging.DEBUG) and active_plan is not None
+                     and active_plan.status == "partial" and active_plan.endpoint == landing)
+            checks = {}
+            before_contact = self._idle_fall_contact if debug else None
+
+            def failed(name, rejected):
+                if debug:
+                    checks[name] = bool(rejected)
+                return rejected
+
+            def report():
+                if not debug:
+                    return
+                contact = before_contact
+                terrain = contact.terrain if contact is not None else None
+                diagnostic.debug("ordinary partial endpoint handoff refused: %r", {
+                    "guards_rejected": checks, "endpoint": landing,
+                    "origin": graph.origin, "visited": landing in window_origins if window_origins is not None else None,
+                    "position": self._input_position, "velocity": self._velocity,
+                    "ground": self._observed_ground, "position_sequence": self._position_sequence,
+                    "external_motion_sequence": self._external_motion_position_sequence,
+                    "generation": self._pose_generation, "ray_current": self._ray_pose_current,
+                    "release_input": release_input, "unconfirmed_release": self._unconfirmed_ground_release_tick,
+                    "jump_floor": self._jump_floor_y, "fall_velocity": self._fall_velocity,
+                    "pending_landing": self._pending_landing, "teleport": self._teleport_pending,
+                    "terrain_revision": blocks._navigation_revision,
+                    "contact_before": contact is not None, "contact_after": self._idle_fall_contact is not None,
+                    "contact_position": None if contact is None else contact.position,
+                    "contact_sequence": None if contact is None else contact.sequence,
+                    "contact_pose": None if contact is None else contact.pose,
+                    "contact_grounding_matches": contact is not None and contact.grounding is self._server_grounding,
+                    "contact_terrain_current": None if terrain is None else blocks._navigation_terrain_current(terrain),
+                    "contact_terrain_changed": None if terrain is None else terrain.changed,
+                })
+
+            if (failed("window_missing", window_origins is None)
+                    or failed("plan_missing", active_plan is None)
+                    or failed("not_partial", active_plan.status != "partial")
+                    or failed("endpoint_mismatch", active_plan.endpoint != landing)
+                    or failed("visited_window", landing in window_origins)
+                    or failed("no_metric_progress", not partial_advances(current_goal, landing))
+                    or failed("stopped", self._stop_requested)
+                    or failed("expired", expired())
+                    or failed("position_missing", self._input_position is None)
+                    or failed("wrong_foot_cell", self._foot_cell(self._input_position) != landing)
+                    or failed("not_centered_or_moving", not reached_cell(landing, self._input_position[0], self._input_position[2]))
+                    or failed("teleport_pending", self._teleport_pending is not None)
+                    or failed("landing_pending", self._pending_landing is not None)
+                    or failed("release_unconfirmed", self._unconfirmed_ground_release_tick is not None)
+                    or failed("jump_floor", self._jump_floor_y is not None)
+                    or failed("fall_velocity", self._fall_velocity is not None)
+                    or failed("jump_pressed", self._jump_was_pressed)
+                    or failed("external_motion", self._position_sequence == self._external_motion_position_sequence)
+                    or failed("nonstandard_motion", not self._standard_ground_motion(blocks))
+                    or failed("stale_ray", not self._ray_pose_current)
+                    or failed("horizontal_velocity", horizontal_speed() >= _REST_SPEED)
+                    or failed("vertical_velocity", abs(self._velocity[1]) >= _REST_SPEED)
+                    or failed("release_needed", release_input)
+                    or failed("wrong_height", abs(self._input_position[1] - landing[1] - 1.62) > .001)
+                    or failed("support_contact", not (self._observed_ground is True or self._idle_contact_at(blocks, landing[1]) is not None))):
+                report()
                 return False
             x, eye_y, z = self._input_position
             feet = x, eye_y - 1.62, z
-            if blocks._level_walk_clearance(feet, feet) is not True:
+            if failed("clearance", blocks._level_walk_clearance(feet, feet) is not True):
+                report()
                 return False
             # Preserve active_plan, including any proof handoffs; the usual
             # arrival continuation rechecks the stance, advances the window
