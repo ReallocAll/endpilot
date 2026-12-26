@@ -1796,7 +1796,7 @@ class _StandingGraph:
             self._parkour_sources[key] = generated
         return self._parkour_sources[key]
 
-    def ordinary_edge(self, source: Cell, destination: Cell, *, start=None):
+    def ordinary_edge(self, source: Cell, destination: Cell, *, start=None, drop_start=None):
         dx = abs(destination[0] - source[0])
         dz = abs(destination[2] - source[2])
         dy = destination[1] - source[1]
@@ -1831,12 +1831,19 @@ class _StandingGraph:
             return False
         # Unknown terrain beyond the lip matters only if takeoff is possible.
         launch = _ordinary_launch_pose(self.blocks, source, start)
+        settled_drop = False
+        if (launch is None and kind == "drop" and dx + dz == 1 and drop_start is not None
+                and self.blocks._dry_full_support((destination[0], destination[1] - 1, destination[2]),
+                                                  ordinary_friction=True) is True
+                and self.blocks.observed_block_collision_boxes((destination[0], destination[1] - 1, destination[2])) == (_UNIT_BOX,)):
+            launch = _ordinary_launch_pose(self.blocks, source, drop_start)
+            settled_drop = isinstance(launch, PlayerSimulationState)
         if launch is False:
             return False
         if launch is None or stance is None or unknown_gap:
             return None
         edge = _ordinary_step_edge(self.blocks, destination, kind, launch)
-        if isinstance(edge, _OrdinaryEdge) or kind != "drop" or not self.allow_gap:
+        if isinstance(edge, _OrdinaryEdge) or kind != "drop" or not self.allow_gap or settled_drop:
             return edge
         hop = _ordinary_step_edge(self.blocks, destination, "jump", launch)
         return None if edge is None and hop is False else hop
@@ -1844,7 +1851,7 @@ class _StandingGraph:
     def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True,
              bounded: bool = True, ascent_start: tuple[Point, tuple[float, float]] | None = None,
              tread_origin: Point | None = None, allow_ordinary: bool = True,
-             ordinary_start=None, allow_parkour: bool = True) -> bool | None:
+             ordinary_start=None, ordinary_drop_start=None, allow_parkour: bool = True) -> bool | None:
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
         for plate, door in self.rules.pressure_passages:
@@ -1952,13 +1959,14 @@ class _StandingGraph:
         if _ladder_descent_geometry(source, destination) is not None:
             return ladder
         if source[1] - destination[1] == 1 and all(source[a] != destination[a] for a in (0, 2)):
-            ordinary = self.ordinary_edge(source, destination, start=ordinary_start) if allow_ordinary else False
+            ordinary = self.ordinary_edge(source, destination, start=ordinary_start,
+                                          drop_start=ordinary_drop_start) if allow_ordinary else False
             return True if isinstance(ordinary, _OrdinaryEdge) else ordinary
         descent = self._descent_edge(source, destination, bounded, check_descent_source)
         if (descent is True or not allow_ordinary
                 or self.in_bounds(destination) and not self.in_bounds(_runout(source, destination))):
             return descent
-        ordinary = self.ordinary_edge(source, destination, start=ordinary_start)
+        ordinary = self.ordinary_edge(source, destination, start=ordinary_start, drop_start=ordinary_drop_start)
         return True if isinstance(ordinary, _OrdinaryEdge) else None if descent is None else ordinary
 
     def _descent_edge(self, source, destination, bounded, check_descent_source):
@@ -2493,7 +2501,7 @@ class _StandingGraph:
         start_eye: Point | None = None,
         entry_edge: Callable[[Cell], bool | None] | None = None,
         offset_tread: bool = False,
-        ordinary_start=None,
+        ordinary_start=None, ordinary_drop_start=None,
         ascent_start: tuple[Point, tuple[float, float]] | None = None,
         start_visibility_standing: Callable[[], bool] | None = None,
         dry_flat_stance: Callable[[Cell], bool] | None = None,
@@ -2586,7 +2594,8 @@ class _StandingGraph:
                 result = ordinary_memo.edge(source, destination)
             else:
                 result = graph.edge(source, destination, bounded=bounded, ascent_start=ascent_start if first else None,
-                                    tread_origin=tread_origin, ordinary_start=ordinary_start if first else None)
+                                    tread_origin=tread_origin, ordinary_start=ordinary_start if first else None,
+                                    ordinary_drop_start=ordinary_drop_start if first else None)
             if result is True and defer_walk_edge is not None and defer_walk_edge(graph, source, destination):
                 return None
             return result

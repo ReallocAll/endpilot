@@ -4910,6 +4910,22 @@ class Movement:
                 and self._at_standing_height(source[1], tolerance=.001)
                 and blocks._level_walk_clearance(feet, feet) is True)
 
+    def _settled_ordinary_drop_start(self, blocks, source: Cell):
+        # A stationary accepted 2259 origin may have no server ground bit.
+        # Reuse the bounded descent witness only for a simulated cardinal drop.
+        floor = (source[0], source[1] - 1, source[2])
+        observation = self.position_observation
+        if (observation is None or observation.sequence != self._position_sequence
+                or observation.position != self._input_position
+                or blocks._protocol != 2259 or not self._standard_ground_motion(blocks)
+                or self._ordinary_prediction_pose() is None
+                or not self._settled_unreported_descent_origin(blocks, source)
+                or blocks._dry_full_support(floor, ordinary_friction=True) is not True
+                or blocks.observed_block_collision_boxes(floor) != (_UNIT_BOX,)):
+            return None
+        x, y, z = self._input_position
+        return (x, y - 1.62, z), (self._velocity[0], self._velocity[2])
+
     def _navigation_tread_footing(self, graph: _StandingGraph, *, predicted=False, traversal=False):
         if ((self._observed_ground is False or self._fall_velocity is not None)
                 and self._idle_contact_at(graph.blocks) is None):
@@ -5397,6 +5413,7 @@ class Movement:
             limit=rules.max_expansions, start_eye=self._input_position if actual_feet else None,
             entry_edge=entry_edge, offset_tread=offset_tread,
             ordinary_start=partial(self._navigation_ordinary_start, blocks),
+            ordinary_drop_start=partial(self._settled_ordinary_drop_start, blocks, start),
             ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost),
             start_visibility_standing=self._navigation_visibility_standing,
             dry_flat_stance=partial(_dry_cruise_stance, blocks) if graph.allow_gap else None,
@@ -6873,6 +6890,7 @@ class Movement:
                 return graph.edge(source, destination, ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost))
             ordinary = graph.edge(
                 source, destination, ordinary_start=ordinary_departure if live_departure else None,
+                ordinary_drop_start=partial(self._settled_ordinary_drop_start, blocks, source) if live_departure else None,
                 allow_parkour=route_allows_parkour(),
             )
             if ordinary is not True and parkour_chain(source, destination) is not None:
@@ -7054,6 +7072,8 @@ class Movement:
                         current, current_goal, limit=None if legacy else rules.max_expansions - expanded,
                         used_ascents=used_ascents, expired=None if legacy else expired, start_eye=start_eye,
                         entry_edge=entry_edge, offset_tread=offset_tread, ordinary_start=ordinary_start,
+                        ordinary_drop_start=partial(self._settled_ordinary_drop_start, blocks, current)
+                            if ordinary_start is not None else None,
                         ascent_start=ascent_start, start_visibility_standing=visibility_standing,
                         dry_flat_stance=dry_cruise_stance if planning_graph.allow_gap else None,
                         window_origins=origins, can_dig=can_dig if allow_edits else None,
@@ -13094,7 +13114,8 @@ class Movement:
                     silent_settled_frames += 1
                 await asyncio.sleep(0.05)
 
-        async def cross_ordinary(edge, landing, *, axial_source=None, departure=None, contact_ascent=False):
+        async def cross_ordinary(edge, landing, *, axial_source=None, departure=None, contact_ascent=False,
+                                 settled_drop=False):
             nonlocal accepted_level, remaining, submitted, release_input, use_ground_velocity
             nonlocal release_ground_step, release_walk_height
             contact = self._idle_contact_at(blocks)
@@ -13113,7 +13134,8 @@ class Movement:
             axial_pose = self._ordinary_prediction_pose() if axial_source is not None else None
             aligning = axial_source is not None and edge.kind == "walk"
             ascent_pose = self._ordinary_prediction_pose() if contact_ascent else None
-            witnessed = contact is not None or from_descent or axial_source is not None or contact_ascent
+            drop_pose = self._ordinary_prediction_pose() if settled_drop else None
+            witnessed = contact is not None or from_descent or axial_source is not None or contact_ascent or settled_drop
             clipped_to_floor = False
             predicted = None
             submitted_position = None
@@ -13140,6 +13162,9 @@ class Movement:
                 # The launch contact is no longer underfoot in the air. Its pose still owns the prediction.
                 if contact_ascent and (self._ordinary_prediction_pose() != ascent_pose
                         or self._position_sequence == self._external_motion_position_sequence):
+                    return False
+                if settled_drop and (self._ordinary_prediction_pose() != drop_pose
+                                     or self._position_sequence == self._external_motion_position_sequence):
                     return False
                 if axial_source is not None:
                     if (self._ordinary_prediction_pose() != axial_pose
@@ -13243,6 +13268,9 @@ class Movement:
                     nonlocal transport_tick, revision
                     if (not pose_current() or not prediction_pose_current() or observed_since_prediction()
                             or not self._standard_ground_motion(blocks)
+                            or settled_drop and ((predicted is None and departure() is None)
+                                                or (control.forward or control.strafe)
+                                                and (self._stop_requested or expired()))
                             or axial_source is not None and (control.forward or control.strafe)
                             and (self._stop_requested or expired())
                             or launch_frames and (self._stop_requested or expired()
@@ -14642,12 +14670,17 @@ class Movement:
                         elif ((_is_gap_jump(anchor, route[0]) or anchor[1] - route[0][1] == 1)
                                 and not graph.uses_tread(anchor, route[0])
                                 and graph.edge(anchor, route[0], allow_ordinary=False) is not True):
-                            edge = graph.ordinary_edge(anchor, route[0], start=ordinary_departure)
+                            drop_start = partial(self._settled_ordinary_drop_start, blocks, anchor)
+                            settled_drop = ordinary_departure() is None and drop_start() is not None
+                            edge = graph.ordinary_edge(anchor, route[0], start=ordinary_departure,
+                                                       drop_start=drop_start)
                             if not isinstance(edge, _OrdinaryEdge):
                                 invalidate("edge_unavailable")
                                 continue
                             landing = route[0]
-                            result = await cross_ordinary(edge, landing)
+                            settled_drop = settled_drop and edge.kind == "drop"
+                            result = await cross_ordinary(edge, landing, departure=drop_start if settled_drop else None,
+                                                          settled_drop=settled_drop)
                             if isinstance(result, NavigationResult):
                                 return result
                             if result is not None:
