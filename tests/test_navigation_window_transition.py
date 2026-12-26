@@ -6,7 +6,7 @@ from endpilot.navigation import NavigationRules, NearXZGoal
 import test_navigation_contact_ascent as contact_ascent
 
 class WindowTransition(IsolatedAsyncioTestCase):
-    def fixture(self, *, rise=False):
+    def fixture(self, *, rise=False, stale_fall=False):
         owner,blocks=contact_ascent.ContactAscent().fixture()
         blocks._updates.clear()
         air,=_hashes_for_name("minecraft:air",protocol=2259)
@@ -21,14 +21,24 @@ class WindowTransition(IsolatedAsyncioTestCase):
                     height=low_height if x<37 else high_height
                     blocks._updates[x,y,z,0]=grass if y<height else air
                     blocks._updates[x,y,z,1]=air
+        if stale_fall:
+            # This is the actual raw 2259 spawn correction from the combined
+            # natural benchmark. Its tick is normalized to the synthetic clock;
+            # the later stationary start and surrounding terrain are modeled.
+            protocol=owner.packets.protocol;b=protocol.binding
+            owner._on_packet(protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                tick=49,pos=b.Vec3(x=18.5,y=67.85153198242188,z=159.5),
+                pos_delta=b.Vec3(x=0,y=-0.3766304850578308,z=0),on_ground=False)))
+            self.assertEqual(owner._fall_velocity,-0.3766304850578308)
+            owner._velocity=(0.,0.,0.)
         owner._input_position=(34.5,low_height+1.62,159.5)
         owner._remember_idle_contact(blocks,owner._input_position,owner._ordinary_prediction_pose(),
                                      full_footprint=True)
         self.assertIsNotNone(owner._idle_contact_at(blocks))
         return owner,blocks
 
-    async def trial(self, rise=False, mutate=None):
-        owner,blocks=self.fixture(rise=rise)
+    async def trial(self, rise=False, mutate=None, stale_fall=False):
+        owner,blocks=self.fixture(rise=rise,stale_fall=stale_fall)
         events=[];packets=[]
         async def send(packet,before_send=None):
             if before_send:before_send()
@@ -85,5 +95,34 @@ class WindowTransition(IsolatedAsyncioTestCase):
     async def test_user_stop_at_completed_transition_does_not_recenter(self):
         owner,result,events,_=await self.trial(mutate=lambda owner:setattr(owner,"_stop_requested",True))
         self.assertNotEqual(result.status,"reached",result)
+        self.assertFalse(any(e.kind=="plan" and e.plan.status=="found" and e.plan.nodes
+                             and e.plan.nodes[0]==(37,66,161) for e in events))
+
+    async def test_stale_airborne_velocity_current_contact_handoffs(self):
+        seen=[]
+        def capture(owner):
+            seen.append((owner._fall_velocity,owner.state.predicted_support_contact,
+                         owner.state.velocity,owner.state.on_ground))
+        owner,result,events,_=await self.trial(stale_fall=True,mutate=capture)
+        self.assertEqual(seen,[(-0.3766304850578308,True,(0.,0.,0.),False)])
+        self.assertEqual(result.status,"reached",result)
+        self.assertTrue(any(e.kind=="plan" and e.plan.status=="found" and e.plan.nodes[0]==(37,66,161)
+                            for e in events))
+        self.assertFalse(owner.state.on_ground)
+
+    async def test_active_fall_without_current_contact_does_not_handoff(self):
+        def lose_contact(owner):
+            owner._idle_fall_contact=None
+            self.assertEqual(owner._fall_velocity,-0.3766304850578308)
+        owner,result,events,_=await self.trial(stale_fall=True,mutate=lose_contact)
+        self.assertNotEqual(result.status,"reached")
+        self.assertFalse(any(e.kind=="plan" and e.plan.status=="found" and e.plan.nodes
+                             and e.plan.nodes[0]==(37,66,161) for e in events))
+
+    async def test_stale_velocity_contact_invalidated_by_external_pose_does_not_handoff(self):
+        def displaced(owner):
+            owner._external_motion_position_sequence=owner._position_sequence
+        owner,result,events,_=await self.trial(stale_fall=True,mutate=displaced)
+        self.assertNotEqual(result.status,"reached")
         self.assertFalse(any(e.kind=="plan" and e.plan.status=="found" and e.plan.nodes
                              and e.plan.nodes[0]==(37,66,161) for e in events))

@@ -7906,12 +7906,16 @@ class Movement:
                     or not reached_cell(landing, self._input_position[0], self._input_position[2])
                     or self._teleport_pending is not None or self._pending_landing is not None
                     or self._unconfirmed_ground_release_tick is not None or self._jump_floor_y is not None
-                    or self._fall_velocity is not None or self._jump_was_pressed
+                    or self._jump_was_pressed
                     or self._position_sequence == self._external_motion_position_sequence
                     or not self._standard_ground_motion(blocks) or not self._ray_pose_current
                     or horizontal_speed() >= _REST_SPEED or abs(self._velocity[1]) >= _REST_SPEED
                     or release_input or abs(self._input_position[1] - landing[1] - 1.62) > .001
-                    or not (self._observed_ground is True or self._idle_contact_at(blocks, landing[1]) is not None)):
+                    # An idle-fall witness may retain the last airborne correction's
+                    # velocity despite a committed dry contact. Require the same current
+                    # contact proof whenever that velocity is still present.
+                    or ((self._fall_velocity is not None or self._observed_ground is not True)
+                        and self._idle_contact_at(blocks, landing[1]) is None)):
                 return False
             x, eye_y, z = self._input_position
             feet = x, eye_y - 1.62, z
