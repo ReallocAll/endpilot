@@ -2736,6 +2736,10 @@ class _StandingGraph:
         else:
             goal_xz = None
         heuristic_xz = goal_xz
+        # A face goal can match any of the four exact horizontal foot cells.
+        # Their geometry and availability are still checked by the goal and
+        # edges, including after permitted edits. Do not pick a single face.
+        face_cells = tuple(_block_face_cells(destination.position)) if isinstance(destination, BlockFaceGoal) else ()
         near_bound = (destination if isinstance(destination, NearXZGoal)
                       and self.rules.max_digs == self.rules.max_placements == 0
                       and not self.allow_water else None)
@@ -2756,6 +2760,7 @@ class _StandingGraph:
         goal_in_window = prove_across_windows or (
             (required_foot is None or self.in_bounds(required_foot))
             and (goal_xz is None or self._in_horizontal_bounds((goal_xz[0], start[1], goal_xz[1])))
+            and (not face_cells or any(map(self.in_bounds, face_cells)))
         )
         if window_origins is not None and follow_point is not None:
             goal_in_window = self._follow_window_intersects(follow_point, goal.goal.radius)
@@ -3023,9 +3028,13 @@ class _StandingGraph:
                 # Diagonal entries move one Chebyshev unit; ordinary strides and
                 # parkour chains cost at least the cheapest per-block move.
                 near_radius = math.floor(near_bound.radius)
-                near_unit = min(cost / stride for _, stride, cost in moves)
+            if near_bound is not None or face_cells:
+                # Chebyshev displacement is bounded by each stride, including
+                # diagonal entries, side ladder approaches and parkour chains.
+                # Extended water moves cost walk per column. Edits add cost.
+                column_unit = min(cost / stride for _, stride, cost in moves)
                 if search_graph.allow_ladder:
-                    near_unit = min(near_unit, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
+                    column_unit = min(column_unit, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
             moves_per_direction = len(moves) + int(water) + 3 * max(0, self._ladder_max_y - self._ladder_min_y + 1)
 
             def neighbor_moves(graph, cell, dx, dz, entering):
@@ -3044,7 +3053,10 @@ class _StandingGraph:
                 if near_bound is not None:
                     gx, gz = near_bound.position
                     distance = max(abs(cell[0] - gx), abs(cell[2] - gz))
-                    return near_unit * max(0, distance - near_radius)
+                    return column_unit * max(0, distance - near_radius)
+                if face_cells:
+                    return column_unit * min(max(abs(cell[0] - x), abs(cell[2] - z))
+                                             for x, _, z in face_cells)
                 if heuristic_xz is None:
                     return 0
                 return cost_per_block * (abs(cell[0] - heuristic_xz[0]) + abs(cell[2] - heuristic_xz[1]))
