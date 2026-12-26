@@ -3159,7 +3159,11 @@ class Blocks:
         return -1
 
     def _wading_water_crossing(self, source, dx, dz, stride) -> _WadingShore | bool | None:
-        if self._protocol != 2225 or not self.hashed_runtime_ids:
+        # 2259's verified stock palette reports the same source-water
+        # identity. Preserve every depth, dry support, headroom and auxiliary
+        # layer check below; other water traversal families remain separate.
+        if (not self.hashed_runtime_ids or self._protocol not in (2225, 2259)
+                or self._protocol == 2259 and not self._can_read_block_state()):
             return False
         x, y, z = source
 
