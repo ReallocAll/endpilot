@@ -1256,6 +1256,13 @@ class Bot:
         return next((rule.value for rule in self.world_rules
                      if rule.name.lower() == "invisiblearmor" and type(rule.value) is bool), None)
 
+    @property
+    def armor_hidden(self) -> bool | None:
+        """Last server-observed armor-hidden flag, not rendered appearance."""
+        if self._player_state is None or self.session_end is not None:
+            return None
+        return self._player_state.armor_hidden
+
     async def set_armor_hidden(self, hidden: bool) -> None:
         """Send a visibility preference, not confirmation of server acceptance or appearance."""
         if type(hidden) is not bool:

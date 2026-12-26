@@ -154,6 +154,23 @@ def swimming_metadata(packet, binding) -> bool | None:
     return _low_actor_flag(packet, binding, binding.ActorFlags.SWIMMING)
 
 
+# Stock 2259 BDS sends actor flag word 3 as metadata ID 139, which
+# bedrock-protocol 0.5.2 labels RESERVED_139. Flag 132 is its bit 4.
+_ARMOR_HIDDEN_FLAG_2259 = 132
+_ACTOR_FLAGS_THIRD_WORD_2259 = 139
+
+
+def _armor_hidden_metadata(metadata, protocol, previous: bool | None = None) -> bool | None:
+    if getattr(protocol, "number", None) != 2259:
+        return None
+    entries = [entry.payload for entry in metadata if entry.id == _ACTOR_FLAGS_THIRD_WORD_2259]
+    if not entries:
+        return previous
+    if len(entries) != 1 or not isinstance(entries[0], protocol.binding.DataItemInt64Payload):
+        return None
+    return bool(entries[0].value & (1 << (_ARMOR_HIDDEN_FLAG_2259 % 64)))
+
+
 class PlayerState:
     def __init__(self, packets, runtime_id: int, *, unique_id: int | None = None,
                  auto_respawn: bool = False, initial_packets=(), replay_game_mode=None,
@@ -171,6 +188,7 @@ class PlayerState:
         self._observed_flying: bool | None = None
         self._submitted_flying: bool | None = None
         self._on_observed_flight = _on_observed_flight
+        self.armor_hidden: bool | None = None
         self.health: float | None = None
         self.absorption: float | None = None
         self._collision_size: tuple[float | None, float | None] = (None, None)
@@ -431,6 +449,8 @@ class PlayerState:
         elif raw.packet_id == b.SetActorDataPacket.ID:
             packet = self.packets.protocol.decode(raw)
             if packet.id == self.runtime_id:
+                self.armor_hidden = _armor_hidden_metadata(
+                    packet.packed_items.data, self.packets.protocol, self.armor_hidden)
                 air = air_metadata(packet, b)
                 self.air_supply = air.get(b.ActorDataIDs.AIR_SUPPLY, self.air_supply)
                 self.air_supply_max = air.get(b.ActorDataIDs.AIR_SUPPLY_MAX, self.air_supply_max)

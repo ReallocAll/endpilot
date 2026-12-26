@@ -147,5 +147,5 @@ over MCP. [Action-form extension](../../examples/form_extension/README.md)
 
 On protocol 2259, `set_armor_hidden(hidden=true)` submits a visibility
 preference. The response describes submission and the last advertised
-`invisibleArmor` game rule, not acceptance or rendered armor. Earlier
+`invisibleArmor` game rule and last observed flag, not acceptance or rendered armor. Earlier
 protocols reject the tool call without sending a packet.

@@ -1070,6 +1070,8 @@ acceptance. The server applies its own game rule and transition restrictions.
 `bot.invisible_armor_enabled` reports the advertised game rule (or `None`
 when unknown), not the player's visibility flag. Earlier protocols reject
 this request without sending a packet. No equipment edits, automatic retries,
-rejoin replay, or rendered-appearance inference are performed. Authoritative
-visibility metadata and the official client's damage reveal are not yet
-observed by the SDK.
+rejoin replay, or rendered-appearance inference are performed. `bot.armor_hidden` and remote `EntityState.armor_hidden` report the last
+authoritative hidden-armor flag, or `None` if unobserved. On stock 2259,
+metadata ID 139 carries the third word; bit 4 is Actor Flag 132.
+Other metadata does not change this observation. The official client's
+momentary damage reveal and rendering are separate and not observed by the SDK.

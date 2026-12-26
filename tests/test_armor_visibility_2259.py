@@ -13,6 +13,7 @@ class _CaptureBot(Bot):
         self.sent = []
         self._environment = object.__new__(WorldEnvironment)
         self._environment._rules = {}
+        self._player_state = None
         self.ended = None
 
     @property
@@ -65,8 +66,34 @@ class ArmorVisibilityRequests(IsolatedAsyncioTestCase):
         player.bot = _CaptureBot(2259)
         submitted = await player.set_armor_hidden(True)
         self.assertEqual(submitted, {"submitted": True, "requested_hidden": True,
-                                     "invisible_armor_enabled": None})
+                                     "invisible_armor_enabled": None, "observed_armor_hidden": None})
         player.bot = _CaptureBot(2225)
         with self.assertRaises(NotImplementedError):
             await player.set_armor_hidden(True)
         self.assertEqual(player.bot.sent, [])
+
+
+class ArmorVisibilityObservation(IsolatedAsyncioTestCase):
+    async def test_actual_wire_local_remote_and_version_contracts(self):
+        from endpilot.entities import Entities
+        from endpilot.player_state import PlayerState
+        from endpilot.protocol import RawPacket
+        from test_ordinary_protocol_actions import Wire
+        for number in (2259, 2225):
+            protocol = Protocol(number)
+            b = protocol.binding
+            wire = Wire(number)
+            player = PlayerState(wire, 1)
+            entities = Entities(wire, own_runtime_id=9)
+            # Ordinary remote spawn; then replay exact BDS 2259 SetActorData bodies.
+            spawn = b.AddPlayerPacket(runtime_id=1, name="ArmorProbe")
+            entities._on_packet(protocol.encode(spawn))
+            def observed(): return entities.snapshot()[0].armor_hidden
+            self.assertIsNone(player.armor_hidden)
+            self.assertIsNone(observed())
+            for raw_hex, expected in (("01018b01070720000073",True),("01010007078080c08080828003000000",True),("01018b0107070000008701",False)):
+                raw = RawPacket(b.SetActorDataPacket.ID, bytes.fromhex(raw_hex))
+                player._on_packet(raw)
+                entities._on_packet(raw)
+                self.assertIs(player.armor_hidden,expected if number==2259 else None)
+                self.assertIs(observed(),expected if number==2259 else None)

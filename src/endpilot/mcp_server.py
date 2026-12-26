@@ -583,7 +583,8 @@ class MCPPlayer:
         with self._connection_action() as bot:
             await bot.set_armor_hidden(hidden)
             return {"submitted": True, "requested_hidden": hidden,
-                    "invisible_armor_enabled": bot.invisible_armor_enabled}
+                    "invisible_armor_enabled": bot.invisible_armor_enabled,
+                    "observed_armor_hidden": bot.armor_hidden}
 
     async def watch_block(self, x: int, y: int, z: int, layer: int = 0, timeout: float = 15) -> dict:
         """Arm a server UpdateBlock watcher before causing a world change."""

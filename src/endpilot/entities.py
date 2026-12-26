@@ -22,7 +22,7 @@ from .entity_cursor import Box, expanded_box, trace_entities
 from .entity_registry import vanilla_entity_dimensions
 from .expression import animation
 from .inventory import HeldItemStack, _stack_snapshot
-from .player_state import PlayerEffect, _effect_from_packet
+from .player_state import PlayerEffect, _armor_hidden_metadata, _effect_from_packet
 from .protocol import RawPacket, _read_uint, _supports_feature
 from .skin import PlayerSkinSnapshot, _player_skin_snapshot
 
@@ -171,6 +171,7 @@ class EntityState:
     reported_velocity: tuple[float, float, float] | None = None
     using_item: bool | None = None
     item_stack: HeldItemStack | None = None
+    armor_hidden: bool | None = None
 
     @property
     def visible_effect_ids(self) -> tuple[int, ...] | None:
@@ -2519,6 +2520,7 @@ class Entities:
                 name_tag=_actor_name_tag(metadata, b) if identity_matches else None,
                 reported_velocity=_spawn_velocity(player) if identity_matches else None,
                 using_item=_player_using_item(words, b),
+                armor_hidden=_armor_hidden_metadata(metadata, self.packets.protocol) if identity_matches else None,
             ), player_uuid=player_uuid, player_feet=feet,
                 unlisted_entity_id=entity_id if entity_id and not listed_id else None,
                 identity_matches=identity_matches, spawn_metadata=metadata, lifecycle_events=lifecycle_events)
@@ -2567,6 +2569,10 @@ class Entities:
                 shield_block = ShieldBlockEvent(runtime_id, self._animation_entity_id(runtime_id), int(packet.tick))
             state = self._by_runtime.get(runtime_id)
             confirmed_remote_entity = self._is_confirmed_remote_entity(runtime_id)
+            if state is not None and confirmed_remote_entity and state.actor_type == _PLAYER:
+                hidden = _armor_hidden_metadata(metadata, self.packets.protocol, state.armor_hidden)
+                if hidden != state.armor_hidden:
+                    state = self._by_runtime[runtime_id] = replace(state, armor_hidden=hidden)
             name_tag_observers = ()
             if state is not None and confirmed_remote_entity:
                 name_tag = _actor_name_tag(metadata, b)
