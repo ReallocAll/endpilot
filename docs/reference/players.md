@@ -726,6 +726,19 @@ those dimensions. A missing reference, pose, measurement, or box is `None`.
 The entire query returns `None` for an unobserved entity or unsupported
 protocol and sends no packets.
 
+Protocol 2259 additionally supports the verified ordinary adult sheep ground
+reference on a verified vanilla palette. A normal spawn and matching grounded
+rotation/horizontal position updates retain the feet anchor; a box requires
+the reported adult dimensions and scale plus actual grounded feedback.
+Vertical, forced, airborne, uncertain posture or unsupported body changes
+invalidate the anchor rather than guessing one. Other 2259 actor types remain
+unsupported for this geometry/cursor contract; their uncertain geometry can
+prevent a definite cursor result. A stock 1.26.71.1 observation paired 215
+grounded non-forced movement deltas (180 horizontal, 35 rotation-only) with
+independent server feet; the reconstructed positions matched exactly within
+0.2 seconds. This qualifies the ordinary coordinate reference, not a measured
+physics box, verified live entity use, or an official maximum interaction range.
+
 `EntityState.reported_velocity` holds the last velocity vector reported for
 the current visible instance. It reads the vector from its spawn packet
 when available and updates it from `SetActorMotion`. Reports received during
@@ -754,7 +767,7 @@ number of observed entities retained by each scan.
 the cache. A `"hit"` gives the actor and hit distance, `"miss"` reports that no
 supported actor was hit, and `"unknown"` means missing or ambiguous pose,
 terrain, or actor geometry could affect the result. Both queries send no packets.
-Adult cows, sheep, pigs, mooshrooms, and iron golems can be selected with
+On protocol 2225, adult cows, sheep, pigs, mooshrooms, and iron golems can be selected with
 observed dimensions, upright posture, and a verified feet position. Pigs,
 mooshrooms, and iron golems require observed default dimensions and scale.
 Spawn and verified three-axis teleports establish their feet position. Ordinary

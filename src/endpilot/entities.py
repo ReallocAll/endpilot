@@ -565,6 +565,10 @@ _STANDING_CURSOR_SIZES = {
 _VILLAGER_CURSOR_SIZE = unpack("<ff", pack("<ff", *vanilla_entity_dimensions()[_VILLAGER]))
 _ARMOR_STAND_SIZE = unpack("<ff", pack("<ff", 0.5, 1.975))
 _CURSOR_BODY_TYPES = frozenset(_STANDING_CURSOR_SIZES)
+# Stock 2259 evidence currently qualifies one ordinary ground-body type:
+# AddActor feet and non-forced grounded horizontal deltas retain the same
+# world reference. Do not infer other types or vertical/forced transitions.
+_CURSOR_2259_GROUND_TYPES = frozenset({_SHEEP})
 _STRICT_CURSOR_FEET_TYPES = _CURSOR_BODY_TYPES - {_COW}
 _GROUND_CURSOR_TYPES = _STRICT_CURSOR_FEET_TYPES - {_SHEEP}
 _BLOCK_RIDER_CURSOR_TYPES = _GROUND_CURSOR_TYPES | {_COW, _SHEEP}
@@ -1830,11 +1834,11 @@ class Entities:
 
     def observed_entity_geometry(self, runtime_id: int, blocks) -> EntityGeometry | None:
         self._sync_reader_end()
-        if self._closed or self.packets.protocol.number != 2225:
+        if self._closed:
             return None
         instance = self._metadata_instance(runtime_id)
         state = self._by_runtime.get(runtime_id)
-        if instance is None or state is None:
+        if instance is None or state is None or not self._cursor_geometry_protocol(state, blocks):
             return None
         binding = self.packets.protocol.binding
         body = self._cursor_bodies.get(runtime_id)
@@ -1887,15 +1891,26 @@ class Entities:
             return "standing"
         return None
 
+    def _cursor_geometry_protocol(self, state: EntityState, blocks) -> bool:
+        number = self.packets.protocol.number
+        return (number == 2225 or number == 2259 and state.actor_type in _CURSOR_2259_GROUND_TYPES
+                and blocks._protocol == number and blocks._can_read_block_state())
+
     def entity_at_cursor(self, pose, blocks, max_distance: float) -> EntityCursorResult:
         self._sync_reader_end()
-        if self._closed or getattr(self.packets.protocol, "number", None) != 2225:
+        number = getattr(self.packets.protocol, "number", None)
+        if self._closed or number not in (2225, 2259):
+            pose = None
+        if number == 2259 and (blocks._protocol != number or not blocks._can_read_block_state()):
             pose = None
         candidates, unresolved = [], []
         if pose is not None:
             binding = self.packets.protocol.binding
             for state in self._by_runtime.values():
                 if self._is_local_actor(state):
+                    continue
+                if not self._cursor_geometry_protocol(state, blocks):
+                    unresolved.append(_UNBOUNDED_BOX)
                     continue
                 body = self._cursor_bodies.get(state.runtime_id)
                 _, box, envelope = self._cursor_geometry(state, body, binding, blocks)
@@ -1929,7 +1944,15 @@ class Entities:
         if feet is None:
             return None, None, _UNBOUNDED_BOX
         supported = trusted
-        if actor_type in _GROUND_CURSOR_TYPES:
+        if self.packets.protocol.number == 2259:
+            # The verified position reference is not itself a complete body.
+            # Require the calibrated adult dimensions and real grounded feedback.
+            supported = (supported and body is not None and body.on_ground is True
+                         and body.size == _STANDING_CURSOR_SIZES.get(actor_type) and body.scale == 1.0
+                         and not self._actor_instances[state.runtime_id].death_observed)
+            if not supported:
+                return feet if trusted else None, None, _UNBOUNDED_BOX
+        elif actor_type in _GROUND_CURSOR_TYPES:
             assert body is not None
             if body.scale != 1.0 or (actor_type in _HOSTILE_CURSOR_TYPES and body.on_ground is not True):
                 width, height = None, None
@@ -2623,7 +2646,9 @@ class Entities:
                         metadata_instance.feet_known = False
                     if actor_type in _CURSOR_BODY_TYPES:
                         instance = self._actor_instances[runtime_id]
-                        if not _cursor_pose(body, b, standing=True):
+                        if (not _cursor_pose(body, b, standing=True)
+                                or (self.packets.protocol.number == 2259 and actor_type in _CURSOR_2259_GROUND_TYPES
+                                    and (body.size != _STANDING_CURSOR_SIZES[actor_type] or body.scale != 1.0))):
                             if actor_type == _COW:
                                 instance.cow_view_feet_known = False
                             else:
@@ -2791,7 +2816,8 @@ class Entities:
             self._actor_instances[runtime_id].riding_block = riding_block
             if actor.actor_type in _ACTOR_SPAWN_FEET_TYPES and riding_block:
                 self._actor_instances[runtime_id].feet_known = False
-            if actor.actor_type in _CURSOR_BODY_TYPES and getattr(self.packets.protocol, "number", None) == 2225:
+            if ((actor.actor_type in _CURSOR_BODY_TYPES and self.packets.protocol.number == 2225)
+                    or (actor.actor_type in _CURSOR_2259_GROUND_TYPES and self.packets.protocol.number == 2259)):
                 body = self._cursor_bodies[runtime_id] = _cursor_body(
                     metadata, b,
                     _CursorBody(riding_block=riding_block and actor.actor_type in _BLOCK_RIDER_CURSOR_TYPES),
@@ -2803,8 +2829,11 @@ class Entities:
                 if actor.actor_type == _COW:
                     # Cow selection has a broader feet reference than its own view.
                     instance.cow_view_feet_known = instance.feet_known and standing
-                elif not standing or ((actor.actor_type == _CHICKEN or actor.actor_type in _HOSTILE_CURSOR_TYPES)
-                                      and not _idle_ground_cursor_velocity(state.reported_velocity)):
+                elif (not standing or (self.packets.protocol.number == 2259
+                                       and (body.size != _STANDING_CURSOR_SIZES[actor.actor_type] or body.scale != 1.0
+                                            or not _idle_ground_cursor_velocity(state.reported_velocity)))
+                      or ((actor.actor_type == _CHICKEN or actor.actor_type in _HOSTILE_CURSOR_TYPES)
+                                      and not _idle_ground_cursor_velocity(state.reported_velocity))):
                     instance.feet_known = False
                 if actor.actor_type == _PIG:
                     instance.pig_spawn_feet_known = (not riding_block and _cursor_pose(body, b, standing=True, allow_baby=True)
@@ -2998,7 +3027,8 @@ class Entities:
             if updates_report or updates_boat:
                 velocity = float(motion.motion.x), float(motion.motion.y), float(motion.motion.z)
                 if runtime_id in self._cursor_bodies and not _idle_ground_cursor_velocity(velocity):
-                    if state.actor_type in (_CHICKEN, _ARMOR_STAND) or state.actor_type in _HOSTILE_CURSOR_TYPES:
+                    if (state.actor_type in (_CHICKEN, _ARMOR_STAND) or state.actor_type in _HOSTILE_CURSOR_TYPES
+                            or (self.packets.protocol.number == 2259 and state.actor_type in _CURSOR_2259_GROUND_TYPES)):
                         self._actor_instances[runtime_id].feet_known = False
                     elif state.actor_type == _PIG:
                         self._actor_instances[runtime_id].pig_spawn_feet_known = False
@@ -3059,7 +3089,19 @@ class Entities:
                                         and not move.force_move and any(value is not None for value in axes))):
                         instance.feet_known = False
                     if strict_feet and not protocol_2225:
-                        instance.feet_known = instance.feet_known and all(value is None for value in axes)
+                        if self.packets.protocol.number == 2259 and state.actor_type in _CURSOR_2259_GROUND_TYPES:
+                            # A good spawn may continue along a proven level-ground
+                            # coordinate stream. An unproved transition cannot be
+                            # repaired by a later rotation-only report.
+                            instance.feet_known = (instance.feet_known and move.is_on_ground
+                                                   and axes[1] is None and all(map(math.isfinite, position))
+                                                   and (all(value is None for value in axes) or
+                                                        (body is not None and body.on_ground is True
+                                                         and axes[0] is not None and axes[2] is not None))
+                                                   and not (move.force_move or move.force_completion
+                                                            or move.force_move_local_entity))
+                        else:
+                            instance.feet_known = instance.feet_known and all(value is None for value in axes)
                     if (protocol_2225 and state.actor_type in _CURSOR_BODY_TYPES
                             and (move.force_move or move.force_completion or move.force_move_local_entity)):
                         # Both stock hostile actors retained the grounded feet reference across
