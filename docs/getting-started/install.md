@@ -39,7 +39,7 @@ For a server or client, replace `.` with the extras you need, such as
 
 Install both transport extras to enable all candidates when you join a bare
 `host:port`. The server must support the selected Bedrock protocol, which
-defaults to 2225. [Server addresses](../tutorials/login.md#choose-a-server-address) · [Protocol selection](../reference/session.md#select-a-protocol-for-one-server)
+defaults to 2259. [Server addresses](../tutorials/login.md#choose-a-server-address) · [Protocol selection](../reference/session.md#select-a-protocol-for-one-server)
 
 ### NetherNet on Windows
 

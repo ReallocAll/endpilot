@@ -2,7 +2,7 @@
 
 ## Project
 
-EndPilot is a Python SDK for headless Bedrock players. Scripts and MCP tools share the same player actions. The SDK targets protocol 2225 (Minecraft Bedrock 1.26.6x).
+EndPilot is a Python SDK for headless Bedrock players. Scripts and MCP tools share the same player actions. The SDK defaults to protocol 2259 (Minecraft Bedrock 1.26.7x) and also supports protocol 2225.
 
 ## Build and test
 

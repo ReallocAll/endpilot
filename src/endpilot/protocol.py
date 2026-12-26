@@ -8,7 +8,7 @@ import bedrock_protocol
 from bedrock_protocol import v407, v568, v898, v924, v2168
 
 
-DEFAULT_PROTOCOL = 2225
+DEFAULT_PROTOCOL = 2259
 
 _FEATURE_PROTOCOLS = {
     "preview_anvil": (2225,),

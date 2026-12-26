@@ -6,15 +6,23 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, patch
 
+from endpilot import Bot
 from endpilot.authentication import OfflineIdentity
 from endpilot.login import JoinSession, _validate_join, request_network_settings
+from endpilot.mcp_server import MCPPlayer
+import inspect
 from endpilot.protocol import DEFAULT_PROTOCOL, Protocol, read_batch, write_batch
 from endpilot.transport._nethernet_http import _protocol_number
 
 
 class Protocol2259Tests(TestCase):
     def test_versioned_packet_families_and_helpers(self):
-        self.assertEqual(DEFAULT_PROTOCOL, 2225)
+        self.assertEqual(DEFAULT_PROTOCOL, 2259)
+        self.assertEqual(Protocol().number, 2259)
+        self.assertEqual(Bot().protocol.number, 2259)
+        self.assertEqual(Bot(protocol=2225).protocol.number, 2225)
+        self.assertEqual(Bot(protocol=None).protocol.number, 2259)
+        self.assertEqual(inspect.signature(MCPPlayer.connect).parameters["protocol"].default, 2259)
         self.assertFalse(Protocol(2193).supports_feature("xbox_login"))
         for number in (2193, 2225, 2259):
             with self.subTest(number=number):
@@ -81,6 +89,22 @@ class NetworkSettings2259Tests(IsolatedAsyncioTestCase):
             self.assertEqual(await request_network_settings(Connection(),protocol),response)
             self.assertEqual(len(sent),1)
             self.assertEqual(protocol.decode(sent[0]).client_network_version,number)
+
+    async def test_auto_selection_and_fallback(self):
+        for advertised, expected in ((None, 2259), (2225, 2225), (2259, 2259)):
+            selected = []
+            transport = SimpleNamespace()
+            async def dial(_on_protocol):
+                await _on_protocol(advertised)
+                return transport
+            async def joined(link, identity, address, protocol, timeline, clock, **kwargs):
+                selected.append(protocol.number)
+                return SimpleNamespace()
+            with patch.object(JoinSession, "_join_connected", side_effect=joined):
+                await JoinSession._connect_transport(
+                    dial, OfflineIdentity("LocalUser"), "localhost:19132", None, 5, None, None,
+                    _online_join=None, _candidate_transport=None)
+            self.assertEqual(selected, [expected])
 
     async def test_advertised_protocol_not_build_name(self):
         for version in ("1.26.70.1","1.26.71.1"):

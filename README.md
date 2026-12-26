@@ -3,7 +3,7 @@
 EndPilot is a Python SDK for running headless Minecraft Bedrock players. Use
 `Bot` to join servers over NetherNet or RakNet, observe world and player state,
 and perform player actions from an async Python script. The SDK defaults to
-Bedrock protocol 2225. Select protocol 2259 explicitly for a server
+Bedrock protocol 2259. Select protocol 2225 explicitly for a server
 using that protocol; the native codec and gameplay coverage are versioned.
 
 ## Try it offline

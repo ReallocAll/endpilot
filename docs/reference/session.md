@@ -31,7 +31,7 @@ The optional `experimental_dry_navigation=True` selects a single-use
 [experimental input owner](navigation.md#experimental-dry-navigation-opt-in)
 for an explicit offline protocol 2225 session; the default remains ordinary
 navigation. With
-`protocol=None`, this entry point uses protocol 2225 and publishes that
+`protocol=None`, this entry point uses protocol 2259 and publishes that
 session's protocol at successful spawn. A supplied RakNet wrapper must
 forward the underlying transport's synchronous `enable_encryption(key)`.
 Use `join_nethernet` for online NetherNet signaling that needs login
@@ -55,7 +55,7 @@ server.
 
 ## Select a protocol for one server
 
-`Bot()` uses protocol 2225. Pass an integer to select a fixed protocol, or pass
+`Bot()` uses protocol 2259. Pass an integer to select a fixed protocol, or pass
 `None` to select from the target's advertisement on each join.
 
 ```python
@@ -66,12 +66,12 @@ await bot.join_address("raknet://127.0.0.1:19132")
 Automatic selection works with `join_address`, `join_raknet`, and
 `join_nethernet`. RakNet uses part of the candidate's timeout to check for a
 pong. NetherNet reads the optional `protocol` field from its existing signaling
-response. A candidate with no usable announcement uses 2225. If the server
+response. A candidate with no usable announcement uses 2259. If the server
 announces a protocol number missing from the installed codec, the join raises
 `ValueError` with that number. The SDK accepts Xbox login on protocols 2225
 and 2259 using the normal credential provider. For a known protocol when no
 usable server advertisement is returned, select it explicitly, for example
-`Bot("Knight", protocol=2259)`. Protocol selection is based on the numeric wire
+`Bot("Knight", protocol=2225)`. Protocol selection is based on the numeric wire
 protocol, not the reported game build string. Older bindings can support the
 opening exchange; gameplay coverage depends on the selected protocol.
 
@@ -87,7 +87,7 @@ Protocol selection does not by itself enable managed chat; see
 [public and managed chat](display.md#public-and-managed-chat) for negotiation
 and service prerequisites.
 
-Before the first successful automatic join, `bot.protocol.number` is 2225.
+Before the first successful automatic join, `bot.protocol.number` is 2259.
 The joined protocol is available in initial spawn callbacks and stays available
 after close or a failed reconnect. `bot.reported_server_version` holds the
 version string as sent in the active session's `StartGame`, or `None` if

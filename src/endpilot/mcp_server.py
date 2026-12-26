@@ -956,7 +956,7 @@ def create_server(
         Set accept_resource_packs to true to download and verify the server's resource packs.
         Set locale to the Bedrock language code for this connection.
         Set protocol to a Bedrock protocol number supported by the installed codec. The
-        default is 2225. Xbox login supports 2225 and 2259.
+        default is 2259. Xbox login supports 2225 and 2259.
         Set skin_path to a host-local PNG, single-entry .mcpack, or single-entry skin-pack
         directory for offline login. Use account_skin_set for a remembered Xbox account.
         Pass offline_uuid and offline_self_signed_id together to keep an offline player's
