@@ -726,6 +726,16 @@ those dimensions. A missing reference, pose, measurement, or box is `None`.
 The entire query returns `None` for an unobserved entity or unsupported
 protocol and sends no packets.
 
+Protocol 2259 additionally recognizes the reported geometry of an ordinary
+adult zombie with a verified stock block palette. A real stock 1.26.71.1
+spawn confirmed its feet reference and scale 1, width 0.60 and height 1.90
+metadata. Only a grounded, non-forced delta with no position axes confirms
+the original spawn reference for a supported box. Synthetic packet tests
+cover that confirmation and its invalidation; moving 2259 zombie position
+references have not been verified. Any position-axis update, unsupported
+posture, airborne or forced move, or non-idle velocity invalidates the
+reference until a new qualified spawn. Missing geometry stays `None`.
+
 `EntityState.reported_velocity` holds the last velocity vector reported for
 the current visible instance. It reads the vector from its spawn packet
 when available and updates it from `SetActorMotion`. Reports received during
@@ -764,7 +774,12 @@ movement and unverified position references can leave the result unknown.
 Ordinary adult zombies and skeletons require default dimensions, scale 1,
 an upright pose, and reported ground contact. From an already confirmed
 grounded feet position, a forced one-axis horizontal update needs a later
-ordinary grounded delta with no position components before selection resumes.
+ordinary grounded delta with no position components before selection resumes
+on 2225. The 2259 zombie scope above is narrower: a force or position-axis
+update makes the box unknown, without re-establishing it from a later delta.
+Other unqualified actors may obstruct the 2259 cursor; the result stays
+unknown rather than selecting through them. The ordinary local cursor
+pose and block occlusion requirements still apply.
 An upright baby pig uses its observed adult base dimensions at scale 0.5.
 The idle spawn anchors its feet, with a ground report or a fully observed
 support block at the spawn height. Position changes and incompatible poses

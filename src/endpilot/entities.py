@@ -552,6 +552,10 @@ _MOOSHROOM = "minecraft:mooshroom"
 _CHICKEN = "minecraft:chicken"
 _CLIMATE_VARIANT_TYPES = frozenset({_COW, _PIG})
 _HOSTILE_CURSOR_TYPES = frozenset({"minecraft:zombie", "minecraft:skeleton"})
+# 2259 stock BDS confirms this ordinary spawn's feet reference, both
+# posture words and the same binary32 scale/width/height as 2225. The
+# dynamic position-reference transitions have not been verified for 2259.
+_CURSOR_2259_SPAWN_TYPES = frozenset({"minecraft:zombie"})
 _VILLAGER = "minecraft:villager_v2"
 _ARMOR_STAND = "minecraft:armor_stand"
 _FIREWORK = "minecraft:fireworks_rocket"
@@ -1830,11 +1834,11 @@ class Entities:
 
     def observed_entity_geometry(self, runtime_id: int, blocks) -> EntityGeometry | None:
         self._sync_reader_end()
-        if self._closed or self.packets.protocol.number != 2225:
+        if self._closed:
             return None
         instance = self._metadata_instance(runtime_id)
         state = self._by_runtime.get(runtime_id)
-        if instance is None or state is None:
+        if instance is None or state is None or not self._cursor_geometry_protocol(state, blocks):
             return None
         binding = self.packets.protocol.binding
         body = self._cursor_bodies.get(runtime_id)
@@ -1887,15 +1891,30 @@ class Entities:
             return "standing"
         return None
 
+    def _cursor_geometry_protocol(self, state: EntityState, blocks) -> bool:
+        number = self.packets.protocol.number
+        return (number == 2225 or
+                number == 2259 and state.actor_type in _CURSOR_2259_SPAWN_TYPES
+                and blocks._protocol == number and blocks._can_read_block_state())
+
     def entity_at_cursor(self, pose, blocks, max_distance: float) -> EntityCursorResult:
         self._sync_reader_end()
-        if self._closed or getattr(self.packets.protocol, "number", None) != 2225:
+        number = getattr(self.packets.protocol, "number", None)
+        if self._closed or number not in (2225, 2259):
+            pose = None
+        if (number == 2259
+                and (blocks._protocol != 2259 or not blocks._can_read_block_state())):
             pose = None
         candidates, unresolved = [], []
         if pose is not None:
             binding = self.packets.protocol.binding
             for state in self._by_runtime.values():
                 if self._is_local_actor(state):
+                    continue
+                if not self._cursor_geometry_protocol(state, blocks):
+                    # Unqualified 2259 actors can obstruct a ray. Do not
+                    # select through them or guess their box.
+                    unresolved.append(_UNBOUNDED_BOX)
                     continue
                 body = self._cursor_bodies.get(state.runtime_id)
                 _, box, envelope = self._cursor_geometry(state, body, binding, blocks)
@@ -2791,7 +2810,8 @@ class Entities:
             self._actor_instances[runtime_id].riding_block = riding_block
             if actor.actor_type in _ACTOR_SPAWN_FEET_TYPES and riding_block:
                 self._actor_instances[runtime_id].feet_known = False
-            if actor.actor_type in _CURSOR_BODY_TYPES and getattr(self.packets.protocol, "number", None) == 2225:
+            if ((actor.actor_type in _CURSOR_BODY_TYPES and self.packets.protocol.number == 2225)
+                    or (actor.actor_type in _CURSOR_2259_SPAWN_TYPES and self.packets.protocol.number == 2259)):
                 body = self._cursor_bodies[runtime_id] = _cursor_body(
                     metadata, b,
                     _CursorBody(riding_block=riding_block and actor.actor_type in _BLOCK_RIDER_CURSOR_TYPES),
@@ -3060,6 +3080,12 @@ class Entities:
                         instance.feet_known = False
                     if strict_feet and not protocol_2225:
                         instance.feet_known = instance.feet_known and all(value is None for value in axes)
+                        if (self.packets.protocol.number == 2259 and state.actor_type in _CURSOR_2259_SPAWN_TYPES
+                                and (not move.is_on_ground or move.force_move
+                                     or move.force_completion or move.force_move_local_entity)):
+                            # Preserve only an ordinary grounded rotation-only
+                            # update of the verified spawn reference.
+                            instance.feet_known = False
                     if (protocol_2225 and state.actor_type in _CURSOR_BODY_TYPES
                             and (move.force_move or move.force_completion or move.force_move_local_entity)):
                         # Both stock hostile actors retained the grounded feet reference across
