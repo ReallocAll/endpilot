@@ -145,7 +145,7 @@ observation to verify an actual arrival in a test. The ordinary
 | `NearGoal(position, radius)` | An inclusive three-dimensional radius around a world point. The search measures from the candidate feet point. A current settled stance can use the actual feet position, including at a supported edge. |
 | `BlockFaceGoal(position)` | A stance beside a horizontal face of an observed non-air block on the same level. The match contains the target `position` and Bedrock `face`. |
 | `BlockInteractionGoal(position, max_distance=5.0)` | A clear ray to a supported sampled point on the target outline from the standing eye. The match adds a block-local `click_pos` for `use_item_on()`. |
-| `BlockPlacementGoal(destination, max_distance=5.0)` | A clear ray to a supported face adjoining the observed air destination. The match adds `destination` to the support `position`, `face`, and `click_pos`. |
+| `BlockPlacementGoal(destination, max_distance=None)` | A clear ray to a supported face adjoining the observed air destination. The omitted distance uses the session's ordinary placement selection range. The match adds `destination` to the support `position`, `face`, and `click_pos`. |
 | `EntityNearGoal(entity_id, radius, *, expected_actor_type=None, expected_player_uuid=None)` | A stance within a three-dimensional radius of the verified feet of the observed remote player or ordinary villager identified by unique actor ID. The optional keywords verify the actor type or player identity. |
 | `EntityVisibilityGoal(entity_id, *, aim_offset, max_distance)` | A stance with a clear block ray to a world-axis offset from the observed entity's latest verified feet. |
 | `AnyGoal(goals)`, `AllGoal(goals)` | One stance that satisfies any or all children in a nonempty goal sequence. Matching block faces follow child order. |
@@ -187,6 +187,15 @@ of the destination.
 With an already connected `bot` and the block selected in Survival,
 navigate to an aiming stance and use the returned match in the separate
 placement call.
+
+With no explicit distance, `BlockPlacementGoal` uses
+`bot.ordinary_placement_selection_range`: 6.7 in observed Survival on
+protocols 2225 and 2259, and the prior 5.0 in other modes or protocols.
+The 6.7 value is the native Touch block selection limit, not a guarantee
+of server acceptance; ordinary 2259 placement at about 6.501 was confirmed
+by independent world and inventory observations. An explicit distance
+overrides the planning default. Generic block-interaction and entity
+goals retain their independent range policies.
 
 ```python
 from endpilot import BlockPlacementGoal, NavigationRules

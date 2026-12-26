@@ -4297,6 +4297,18 @@ class Bot:
                                               "placement completion observer failed")
         return result
 
+    @property
+    def ordinary_placement_selection_range(self) -> float:
+        """Default selection range for an ordinary placement plan in this session.
+
+        Observed Survival on protocols 2225 and 2259 uses the native Touch
+        block selection limit of 6.7. Other modes/protocols retain 5.0.
+        A valid selection is not a server placement or inventory receipt.
+        """
+        if self._blocks is None:
+            raise RuntimeError("player has not joined")
+        return self._blocks.ordinary_placement_selection_range
+
     def _notify_placement_completion[Result: PlacementResult | EntityPlacementResult](
         self, result: Result, observers: dict[object, tuple[Callable[[Result], None], bool]], error_message: str,
     ) -> None:

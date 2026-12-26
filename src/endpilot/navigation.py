@@ -244,13 +244,14 @@ class BlockPlacementGoal:
     """Stand where a clear ray hits a full cube's face adjoining the air destination."""
 
     destination: Cell
-    max_distance: float = 5.0
+    max_distance: float | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "destination", _cell(self.destination))
-        distance = float(self.max_distance)
-        _validate_distance(distance)
-        object.__setattr__(self, "max_distance", distance)
+        if self.max_distance is not None:
+            distance = float(self.max_distance)
+            _validate_distance(distance)
+            object.__setattr__(self, "max_distance", distance)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1050,6 +1051,8 @@ def _block_placement_probe(goal: BlockPlacementGoal, blocks, *, track_terrain=Fa
         return None
     destination_known = all(block is not None and block.is_air is True for block in layers)
 
+    max_distance = (blocks.ordinary_placement_selection_range if goal.max_distance is None
+                    else goal.max_distance)
     candidates = []
     x, y, z = goal.destination
     for face, (dx, dy, dz) in FACE_OFFSETS.items():
@@ -1068,7 +1071,7 @@ def _block_placement_probe(goal: BlockPlacementGoal, blocks, *, track_terrain=Fa
                 if position == support and supported is None:
                     return _UNIT_BOX, False
                 return blocks._outline_at(position)
-        probe = _interaction_face_probe(blocks, support, goal.max_distance, outline_at, face=face,
+        probe = _interaction_face_probe(blocks, support, max_distance, outline_at, face=face,
                                         track_terrain=track_terrain)
         candidates.append((confirmed, probe, destination_missing | support_missing))
 
@@ -1347,6 +1350,10 @@ class _EditedBlocks(Blocks):
     @property
     def ordinary_mining_selection_range(self) -> float:
         return self._source.ordinary_mining_selection_range
+
+    @property
+    def ordinary_placement_selection_range(self) -> float:
+        return self._source.ordinary_placement_selection_range
 
     def _can_read_block_state(self) -> bool:
         # A hypothetical view has no transport of its own. Keep the original

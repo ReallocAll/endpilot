@@ -1908,6 +1908,17 @@ class Blocks:
             return self._pick_range
         return _ORDINARY_MINING_REACH
 
+    @property
+    def ordinary_placement_selection_range(self) -> float:
+        # The ordinary Survival Touch block selector has a 6.7-block limit;
+        # normal 2259 placements at 6.501 were independently confirmed in
+        # the world and inventory. This is not a server placement guarantee.
+        # Preserve the old 5.0 planning default for other modes/protocols.
+        if (getattr(self, "_player_game_type", None) == "SURVIVAL"
+                and getattr(self, "_protocol", None) in (2225, 2259)):
+            return _touch_pick_range(GameType.SURVIVAL)
+        return 5.0
+
     def _sample_mining_face(self, position, *, encoded: bool = False, outline_at=None) -> MiningFaceResult:
         position = _mining_position(position)
         if self._closed or self.packets._reader_end_result()[0]:
