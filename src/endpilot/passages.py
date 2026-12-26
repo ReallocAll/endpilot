@@ -12,6 +12,22 @@ class _PassageClickUnavailable(RuntimeError):
     pass
 
 
+def _observed_empty_passage_hand(inventory, read_slot, *, selection=None) -> bool:
+    """Prove the selected hand empty without selecting or sending anything.
+
+    The caller supplies the current observed-slot proof (equipment agreement
+    and pending requests). With a default selection, every possible hotbar
+    slot must be known empty. An optional selection stamp binds a later check
+    to the original slot revision.
+    """
+    if (inventory._selection_writes or (selection is not None
+            and (inventory.selected_slot, inventory.selection_revision) != selection)):
+        return False
+    slots = range(9) if inventory.held_item.selection_source == "default" else (inventory.selected_slot,)
+    return all((item := read_slot(inventory, slot)) is not None
+               and item.id == 0 and item.stack_size == 0 for slot in slots)
+
+
 def _fence_gate(name):
     return name.startswith("minecraft:") and (name == "minecraft:fence_gate" or name.endswith("_fence_gate"))
 

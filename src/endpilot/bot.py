@@ -90,7 +90,7 @@ from .navigation import (
     BlockPlacementGoal, NavigationEdit, NavigationEvent, NavigationGoal, NavigationObservation, NavigationPlan, NavigationResult, NavigationRules, NavigationStart, NearXZGoal,
     _DEFAULT_SUPPORT_BLOCKS, _block_placement_probe, _tower_top_probe,
 )
-from .passages import _PassageClickUnavailable, _PassageObservation, _read_passage
+from .passages import _PassageClickUnavailable, _PassageObservation, _observed_empty_passage_hand, _read_passage
 from .placement import (
     BoatPlacementResult, EntityPlacementResult, PlacementResult, observe_entity_placement, observe_placement,
     WaterBucketFillResult, observe_water_bucket_fill,
@@ -2207,20 +2207,16 @@ class Bot:
         inventory, containers, blocks = self._inventory, self._containers, self._blocks
         if inventory is None or containers is None:
             return "unknown"
-        slot, selection = inventory.selected_slot, inventory.selection_revision
+        selection = inventory.selected_slot, inventory.selection_revision
 
         def check():
             if self._navigation_passage_permission() is False:
                 return "rejected"
             if (self._inventory is not inventory or self._containers is not containers or self._blocks is not blocks
-                    or inventory.selected_slot != slot or inventory.selection_revision != selection
-                    or inventory._selection_writes or blocks.mining_target is not None):
+                    or blocks.mining_target is not None
+                    or not _observed_empty_passage_hand(inventory, self._navigation_inventory_slot,
+                                                       selection=selection)):
                 return "unknown"
-            candidates = range(9) if inventory.held_item.selection_source == "default" else (slot,)
-            for index in candidates:
-                stack = self._navigation_inventory_slot(inventory, index)
-                if stack is None or stack.id != 0 or stack.stack_size != 0:
-                    return "unknown"
             return "sent"
 
         def before_send():
@@ -4204,13 +4200,12 @@ class Bot:
             state = _read_passage(blocks, lower, direct=True)
             return state if state is not None and len(state.parts) == 2 else None
 
-        def empty_hand():
-            if (inventory._selection_writes or inventory.held_item.predicted_count is not None
+        def empty_hand(selection=None):
+            if (inventory.held_item.predicted_count is not None
                     or blocks.mining_target is not None or self._navigation_passage_permission() is False):
                 return False
-            slots = range(9) if inventory.held_item.selection_source == "default" else (inventory.selected_slot,)
-            return all((item := self._navigation_inventory_slot(inventory, slot)) is not None
-                       and (item.id, item.stack_size) == (0, 0) for slot in slots)
+            return _observed_empty_passage_hand(inventory, self._navigation_inventory_slot,
+                                                selection=selection)
 
         dimension = blocks.dimension_id
         before = current()
@@ -4244,7 +4239,7 @@ class Bot:
                 watch = _PassageObservation(blocks, lower, 2, self._navigation_passage_permission)
                 revision = watch.revision
                 eye = movement.input_position
-                slot, selection = inventory.selected_slot, inventory.selection_revision
+                selection = inventory.selected_slot, inventory.selection_revision
                 watch.arm(before)
                 owner = asyncio.current_task()
 
@@ -4252,8 +4247,7 @@ class Bot:
                     if owner is not None and owner.cancelling():
                         raise asyncio.CancelledError
                     if (current() != before or watch.revision != revision or movement.input_position != eye
-                            or inventory.selected_slot != slot or inventory.selection_revision != selection
-                            or not empty_hand() or self.raycast_block(max_distance=reach) != hit):
+                            or not empty_hand(selection) or self.raycast_block(max_distance=reach) != hit):
                         raise _PassageClickUnavailable("wooden door opening changed before submission")
                     watch.submitted = True
 

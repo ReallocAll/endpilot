@@ -7,6 +7,7 @@ from endpilot.block_raycast import BlockRaycastResult
 from endpilot.blocks import Blocks, HASHED_AIR_RUNTIME_ID
 from endpilot.containers import Containers
 from endpilot.protocol import Protocol, RawPacket
+from endpilot.passages import _PassageObservation, _read_passage
 
 LOW = (-2, 64, 1)
 UPPER = (-2, 65, 1)
@@ -35,6 +36,7 @@ class Link:
 
 class FixtureBot:
     open_wooden_door = Bot.open_wooden_door
+    _click_navigation_passage = Bot._click_navigation_passage
     _owned_dry_session = None
     session_end = None
     def __init__(self, *, opened=False, visible=True):
@@ -126,6 +128,72 @@ class TestOpenWoodenDoor(unittest.IsolatedAsyncioTestCase):
                 setattr(b, where, lambda: b._set_open(True))
                 self.assertEqual(await b.open_wooden_door(LOW), "already_open")
                 self.assertEqual(b.sent, 0)
+
+    async def test_direct_and_navigation_require_observed_empty_hand(self):
+        for action in ("direct", "navigation"):
+            for mode in ("empty", "default_unknown", "default_nonempty", "selected_unknown",
+                         "pending_selection", "revision_changed", "denied", "authorize_denied"):
+                if action == "direct" and mode == "authorize_denied":
+                    continue
+                with self.subTest(action=action, mode=mode):
+                    b = FixtureBot()
+                    inv = b._inventory
+                    if mode.startswith("default"):
+                        inv.held_item.selection_source = "default"
+                    if mode == "pending_selection":
+                        inv._selection_writes = True
+                    if mode == "denied":
+                        b._navigation_passage_permission = lambda: False
+                    if mode == "revision_changed":
+                        def change_selection():
+                            inv.selection_revision += 1
+                        b.before_link = change_selection
+                    reads = []
+                    def read_slot(inventory, slot):
+                        self.assertIs(inventory, inv)
+                        reads.append(slot)
+                        if mode == "selected_unknown" or mode == "default_unknown" and slot == 8:
+                            return None
+                        if mode == "default_nonempty" and slot == 8:
+                            return SimpleNamespace(id=1, stack_size=1)
+                        return SimpleNamespace(id=0, stack_size=0)
+                    b._navigation_inventory_slot = read_slot
+                    looks = []
+                    async def look_at(point):
+                        looks.append(point)
+                    b._movement.look_at = look_at
+                    if action == "direct":
+                        result = await b.open_wooden_door(LOW)
+                        self.assertEqual(looks, [])
+                        self.assertEqual(result, "opened" if mode == "empty" else "unconfirmed")
+                    else:
+                        watch = _PassageObservation(b._blocks, LOW, 2, b._navigation_passage_permission)
+                        watch.arm(_read_passage(b._blocks, LOW))
+                        authorized = []
+                        def authorize():
+                            authorized.append(True)
+                            if mode == "authorize_denied":
+                                return False
+                            watch.submitted = True
+                            return True
+                        try:
+                            result = await b._click_navigation_passage(HIT, authorize, watch)
+                        finally:
+                            watch.release()
+                        self.assertEqual(result, "sent" if mode == "empty" else (
+                            "rejected" if mode == "denied" else "unknown"))
+                        self.assertEqual(len(looks), int(mode in ("empty","revision_changed","authorize_denied")))
+                        self.assertEqual(bool(authorized), mode in ("empty", "authorize_denied"))
+                    self.assertEqual(b.sent, int(mode == "empty"))
+                    if mode.startswith("default"):
+                        self.assertEqual(reads, list(range(9)))
+                    self.assertFalse(b._blocks._passage_clicks)
+
+    async def test_direct_local_count_prediction_still_refuses_click(self):
+        b = FixtureBot()
+        b._inventory.held_item.predicted_count = 0
+        self.assertEqual(await b.open_wooden_door(LOW), "unconfirmed")
+        self.assertEqual(b.sent, 0)
 
     async def test_unknown_target_or_sight_has_no_click(self):
         for target in (LOW, UPPER, (0, 0, 0)):
