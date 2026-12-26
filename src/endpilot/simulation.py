@@ -413,13 +413,15 @@ def _ordinary_pose_cell(state: PlayerSimulationState) -> tuple[int, int, int]:
     return math.floor(x), round(round(y, 4)), math.floor(z)
 
 
-def _ordinary_coast(state, floor):
+def _ordinary_coast(state, floor, *, advance=None):
     frames = []
+    if advance is None:
+        advance = _simulate_dry_step
     neutral = PlayerSimulationControls()
     for _ in range(28):
         if state.on_ground and max(abs(state.velocity[0]), abs(state.velocity[2])) < _REST_SPEED:
             return tuple(frames)
-        state = _simulate_dry_step(state, neutral)
+        state = advance(state, neutral)
         if state is None or state is False:
             return state
         if state.feet_position[1] < floor - _POSE_TOLERANCE:
@@ -428,8 +430,8 @@ def _ordinary_coast(state, floor):
     return False
 
 
-def _axial_drop_coast(state, source, landing, *, upper_only=False):
-    coast = _ordinary_coast(state, source[1] if upper_only else landing[1])
+def _axial_drop_coast(state, source, landing, *, upper_only=False, advance=None):
+    coast = _ordinary_coast(state, source[1] if upper_only else landing[1], advance=advance)
     if not isinstance(coast, tuple):
         return coast
     # The footprint may straddle the upper lip or the reserved lower runout.
@@ -473,6 +475,27 @@ def _ordinary_launch_pose(blocks, source, start) -> PlayerSimulationState | Lite
     return replace(state, velocity=(velocity[0], 0.0, velocity[1]))
 
 
+def _ordinary_step_memo(launch):
+    # All candidate launch schedules and neutral coasts branch from the
+    # same immutable observation. Reuse exact simulated steps locally: no
+    # cost ranking, collision result, unknown state, or frame cap changes.
+    steps = {}
+
+    def advance(current, control):
+        if current._terrain is not launch._terrain:
+            return _simulate_dry_step(current, control)
+        key = (current.feet_position, current.velocity, current.on_ground, current.yaw,
+               control.strafe, control.forward, control.jump, control.yaw)
+        if key in steps:
+            return steps[key]
+        result = _simulate_dry_step(current, control)
+        if len(steps) < 4096:
+            steps[key] = result
+        return result
+
+    return advance
+
+
 def _ordinary_step_edge(
     blocks, destination, kind, state: PlayerSimulationState, *, axial_source=None, contact_ascent=False,
 ) -> _OrdinaryEdge | Literal[False] | None:
@@ -495,8 +518,10 @@ def _ordinary_step_edge(
             return False
     if kind == "drop" and not .5 < state.feet_position[1] - height <= 1.0625:
         return False
+    advance = _ordinary_step_memo(state)
+
     if axial_source is not None:
-        coast = _axial_drop_coast(state, axial_source, destination)
+        coast = _axial_drop_coast(state, axial_source, destination, advance=advance)
         if not isinstance(coast, tuple):
             return coast
     unknown = False
@@ -514,7 +539,7 @@ def _ordinary_step_edge(
             for frame in range(24):
                 jump = kind == "jump" and frame == approach
                 control = PlayerSimulationControls(forward=strength, jump=jump, yaw=yaw)
-                proposed = _simulate_dry_step(current, control)
+                proposed = advance(current, control)
                 if proposed is None:
                     unknown = True
                     break
@@ -528,8 +553,8 @@ def _ordinary_step_edge(
                     break
                 if jump and proposed.feet_position[1] <= current.feet_position[1]:
                     break
-                coast = (_ordinary_coast(proposed, floor) if axial_source is None
-                         else _axial_drop_coast(proposed, axial_source, destination))
+                coast = (_ordinary_coast(proposed, floor, advance=advance) if axial_source is None
+                         else _axial_drop_coast(proposed, axial_source, destination, advance=advance))
                 if coast is None:
                     unknown = True
                     break
