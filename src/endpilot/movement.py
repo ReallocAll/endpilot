@@ -1527,6 +1527,11 @@ class Movement:
         return (ride_epoch, self._prediction_pose_revision, self._actor_flag(flags.SNEAKING),
                 self._actor_flag(flags.CRAWLING), self._swimming)
 
+    @staticmethod
+    def _dry_prediction_pose(pose):
+        """Absent and clear swimming metadata are equivalent only for proved dry motion."""
+        return (*pose[:-1], False) if pose is not None and pose[-1] is None else pose
+
     def _ground_speed_pose(self, *, airborne_stop=False):
         if self._server_disconnected or self._swimming or (self._observed_ground is False and not airborne_stop):
             return None
@@ -5470,11 +5475,8 @@ class Movement:
                 return None
             ordinary_pose = self._ordinary_prediction_pose()
             standard_ground = self._standard_ground_motion(blocks)
-            if (ordinary_pose is not None and ordinary_pose[-1] is None
-                    and not rules.allow_swimming and standard_ground):
-                # Land-only ordinary planning already treats absent and clear
-                # swim metadata alike. A real swim or water plan is different.
-                ordinary_pose = (*ordinary_pose[:-1], False)
+            if not rules.allow_swimming and standard_ground:
+                ordinary_pose = self._dry_prediction_pose(ordinary_pose)
             return (blocks.dimension_id, self._dimension_epoch, self._changing_dimension,
                     self._pose_generation, self._input_position, self._velocity, self._observed_ground,
                     self._teleport_pending, ordinary_pose, self._jump_floor_y,
@@ -13145,7 +13147,7 @@ class Movement:
             axial_pose = self._ordinary_prediction_pose() if axial_source is not None else None
             aligning = axial_source is not None and edge.kind == "walk"
             ascent_pose = self._ordinary_prediction_pose() if contact_ascent else None
-            drop_pose = self._ordinary_prediction_pose() if settled_drop else None
+            drop_pose = self._dry_prediction_pose(self._ordinary_prediction_pose()) if settled_drop else None
             witnessed = contact is not None or from_descent or axial_source is not None or contact_ascent or settled_drop
             clipped_to_floor = False
             predicted = None
@@ -13174,7 +13176,8 @@ class Movement:
                 if contact_ascent and (self._ordinary_prediction_pose() != ascent_pose
                         or self._position_sequence == self._external_motion_position_sequence):
                     return False
-                if settled_drop and (self._ordinary_prediction_pose() != drop_pose
+                if settled_drop and (not self._standard_ground_motion(blocks)
+                                     or self._dry_prediction_pose(self._ordinary_prediction_pose()) != drop_pose
                                      or self._position_sequence == self._external_motion_position_sequence):
                     return False
                 if axial_source is not None:
