@@ -386,7 +386,7 @@ class Terrain:
                     return False
                 # A dry vine already touching the player permits grounded level departure only.
                 if (state.name == "minecraft:vine" and at_start and not (shore or diagonal)
-                        and extra is True and not self.world._custom_blocks and self.world._protocol in (2225, 2259)
+                        and extra is True and not self.world._custom_blocks and self.world._protocol in (2169, 2225, 2259)
                         and abs(feet_y - round(feet_y)) <= _POSE_TOLERANCE and end[1] == feet_y
                         and y in (round(feet_y), round(feet_y) + 1)
                         and self.world._dry_full_support((x, round(feet_y) - 1, z), ordinary_friction=True) is True):

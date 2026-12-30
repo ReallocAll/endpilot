@@ -519,7 +519,7 @@ This read-only check does not change `on_ground` or `predicted_support_contact`,
 confirm a server position, establish placement or mining success, or grant an
 action. Recheck before interacting and use the action's normal server receipts.
 
-On protocols 2225 and 2259, a player already standing in a dry vine over
+On protocols 2169, 2225 and 2259, a player already standing in a dry vine over
 a full ordinary floor can plan a level walk out along one axis. For example,
 use `await bot.navigate(FootGoal((x, y, z - 1)))` when that neighboring
 foot cell is clear and supported. The starting overlap does not certify

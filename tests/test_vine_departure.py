@@ -19,7 +19,7 @@ class VineDeparture(IsolatedAsyncioTestCase):
         return bot, blocks, vine
 
     async def test_grounded_origin_permits_exit_without_certifying_vine_destinations(self):
-        for protocol in (2225, 2259):
+        for protocol in (2169, 2225, 2259):
             with self.subTest(protocol=protocol):
                 bot, blocks, vine = self.fixture(protocol)
                 self.assertIsNot(bot.observed_dry_stance((0, 66, 0)), True)
