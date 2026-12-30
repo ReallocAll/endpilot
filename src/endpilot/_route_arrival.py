@@ -10,7 +10,7 @@ from ._route_motion import _OrdinaryAscentLanding
 from ._route_input import can_release_input, release as release_route_input
 
 from .navigation import (
-    BlockFaceGoal, BlockInteractionGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, NearXZGoal,
+    AllGoal, BlockFaceGoal, BlockInteractionGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, NearXZGoal,
 )
 from .simulation import _REST_SPEED
 
@@ -81,11 +81,23 @@ def anchor_transition_suffix(owner, landing):
     owner.controls.bind_contact(None)
     owner.controls.path_frames = ()
 
+def _interaction_target(goal):
+    """A static click, optionally constrained to one exact standing cell."""
+    if isinstance(goal, BlockInteractionGoal):
+        return goal
+    if isinstance(goal, AllGoal) and len(goal.goals) == 2:
+        first, second = goal.goals
+        if isinstance(first, FootGoal) and isinstance(second, BlockInteractionGoal):
+            return second
+        if isinstance(second, FootGoal) and isinstance(first, BlockInteractionGoal):
+            return first
+
+
 async def retain_ordinary_transition_arrival(owner, source, landing, *, completion_stamp):
     if await retain_transition_window_arrival(owner,landing):
         return True
     block_face = isinstance(owner.cursor.goal, BlockFaceGoal)
-    interaction = isinstance(owner.cursor.goal, BlockInteractionGoal)
+    interaction = _interaction_target(owner.cursor.goal)
     active = owner.cursor.route
     suffix = active.remaining_suffix(landing) if active is not None else None
     if (
@@ -116,7 +128,8 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
         # edit proof. Only retain a wholly ordinary, still-matching
         # suffix, and preserve the existing settled arrival contract.
         plan = suffix.plan
-        target = owner.world.blocks.observed_block(owner.cursor.goal.position)
+        position = (interaction or owner.cursor.goal).position
+        target = owner.world.blocks.observed_block(position)
         if target is None or target.is_air is not False or plan.goal != owner.cursor.goal:
             return False
 
@@ -140,7 +153,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
                 and owner.motion.unconfirmed_ground_release_tick is None
                 and completion_stamp.same_report_and_terrain(stamp)
                 and suffix.matches(owner.cursor.route)
-                and owner.world.blocks.observed_block(owner.cursor.goal.position) == target
+                and owner.world.blocks.observed_block(position) == target
                 and resource_stamp() == resources
             )
 

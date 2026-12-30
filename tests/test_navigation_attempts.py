@@ -66,8 +66,8 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                 replace(goal, center_faces=invalid)
 
     async def test_rise_reuses_route_only_with_the_original_interaction(self):
-        for remove_target in (False, True):
-            with self.subTest(remove_target=remove_target):
+        for stand, remove_target in ((0, False), (0, True), (1, False), (1, True), (2, False)):
+            with self.subTest(stand=stand, remove_target=remove_target):
                 actor, blocks, bot, rules, _ = self.fixture()
                 stone, = _hashes_for_name("minecraft:stone", protocol=2259)
                 air, = _hashes_for_name("minecraft:air", protocol=2259)
@@ -88,6 +88,9 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                         before_send()
 
                 goal = BlockInteractionGoal(target, 2.5, use_block=True, center_faces=(4,))
+                if stand:
+                    pair = (FootGoal((4, 67, 0)), goal)
+                    goal = AllGoal(pair if stand == 1 else pair[::-1])
                 with patch.object(actor, "_send_typed_input", side_effect=send):
                     result = await bot.navigate(goal, rules=replace(rules, vertical_radius=2), on_event=observe)
                 self.assertTrue(any(e.kind == "transition_completed" for e in events))

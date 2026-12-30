@@ -260,7 +260,8 @@ opened window before crafting. A plan only predicts a usable stance.
 
 After a one-block height change on a dry, edit-free approach, the bot can
 keep the remaining path if the landing is settled, the next edge is still
-valid and a fresh endpoint ray reproduces the original match. Each later
+valid and a fresh endpoint ray reproduces the original match. This also
+applies when a block interaction requires one exact standing cell. Each later
 edge still gets its live checks. A changed click can require another search
 within the same budget.
 
