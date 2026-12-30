@@ -33,3 +33,31 @@ class RunoutProof(TestCase):
         with self.assertRaises(_StraightWalkUnsafe):
             crossing.check_tread_contact_coast((.5, 0., .5), (.7, 0., .5))
         self.assertFalse(owner.leases.pressure_passages)
+
+    def test_short_stone_descent_requires_a_rooted_wall_and_known_dry_floors(self):
+        from endpilot.block_data import _hashes_for_name
+        from native_ground import RegionNativeModel, forget_block, put_block
+
+        _, blocks = RegionNativeModel().fixture(protocol=2225)
+        source, landing, buffer = (0, 67, 0), (1, 66, 0), (2, 66, 0)
+
+        def put(cell, name):
+            runtime, = _hashes_for_name("minecraft:" + name, protocol=2225)
+            put_block(blocks, (*cell, 0), runtime)
+
+        def short():
+            return blocks.terrain.short_descent(source, landing, buffer)
+
+        put((0, 66, 0), "stone")
+        self.assertIs(short(), False)  # Open runout retains ordinary motion.
+        put((2, 67, 0), "stone")
+        self.assertIs(short(), False)
+        put(buffer, "dirt")
+        self.assertIs(short(), True)
+        put((1, 65, 0), "ice")
+        self.assertIs(short(), False)
+        put((1, 65, 0), "air")
+        self.assertIs(short(), False)
+        put((1, 65, 0), "stone")
+        forget_block(blocks, (2, 65, 0, 0))
+        self.assertIsNone(short())

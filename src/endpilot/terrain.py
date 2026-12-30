@@ -560,8 +560,6 @@ class Terrain:
         return _terrain_verdict((standing, overhead))
 
     def short_descent(self, source, landing, buffer, *, path_landing=False) -> bool | None:
-        # Limit the low-speed approach to the ordinary dry grass surface on
-        # which its acceleration and braking have been measured.
         if path_landing:
             lx, ly, lz = landing
             required = [self.dry_grass_path_stance(landing),
@@ -570,31 +568,31 @@ class Terrain:
         else:
             required = [self.descent_landing(landing)]
         required.append(self.flat_stance(source))
-        # The bounded descent stops before this column. Admit dry masonry
+        # The bounded descent stops before this column. Admit a dry wall
         # only when its geometry stays inside the cell, outside that sweep.
         covered_floor = None
-        masonry_below = True
+        wall_below = True
         x, y, z = buffer
         for height in range(y, y + 3):
             cell = (x, height, z)
             block = self.world.observed_block(cell)
             primary = self.world._stance_air(block)
-            masonry = None if primary is None else False
+            wall = None if primary is None else False
             if primary is False:
                 state = self.world._vanilla_state(block.runtime_id)
                 solid = (state.unit_cube and state.outline == _UNIT_BOX
                          and not state.unsafe_support and not state.unresolved_overhang)
-                masonry = solid and state.plain_masonry
+                wall = solid and (state.plain_masonry or state.name == "minecraft:dirt")
                 # A floating obstruction is not a wall rooted at the runout foot.
-                primary = (masonry_below if masonry else
+                primary = (wall_below if wall else
                            (height == y and state.name == "minecraft:leaf_litter"
                             and not state.unsafe_support and not state.unresolved_overhang)
                            or (height == y + 2 and solid and state.name == "minecraft:birch_leaves"))
             required.extend((primary, self.world.air(cell, layer=1)))
             if height == y:
-                covered_floor = masonry
-            if masonry_below is not False and masonry is not True:
-                masonry_below = masonry
+                covered_floor = wall
+            if wall_below is not False and wall is not True:
+                wall_below = wall
         for x, y, z in (source, landing, buffer):
             floor = (x, y - 1, z)
             block = self.world.observed_block(floor)
@@ -605,8 +603,10 @@ class Terrain:
             elif state is not None:
                 floor_ok = state.unit_cube and state.outline == _UNIT_BOX and not state.unsafe_support
                 if floor_ok and state.name != "minecraft:grass_block":
-                    # The masonry wall keeps the player off the covered floor.
-                    floor_ok = (covered_floor if (x, y, z) == buffer
+                    # A rooted wall requires braking before the buffer. Only
+                    # extend the measured grass motion to ordinary dry steps
+                    # here, leaving open-runout braking and paths unchanged.
+                    floor_ok = (covered_floor if state.ordinary_friction
                                 and state.name in ("minecraft:dirt", "minecraft:stone") else False)
             if path_landing and (x, y, z) == landing:
                 floor_ok = self.dry_grass_path_stance(landing)
