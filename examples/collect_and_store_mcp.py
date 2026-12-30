@@ -1,6 +1,6 @@
 """Serve the SDK's named collect-and-store task over MCP stdio.
 
-Install the SDK with its MCP extra, then run from the repository root with
+Install EndPilot, then run from the repository root with
 ``python -m examples.collect_and_store_mcp``. Connect once using the built-in
 ``connect`` tool. The task tools borrow that player for each run.
 """

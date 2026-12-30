@@ -7,8 +7,7 @@ read the remaining count. Keep the bot in survival mode for the transfer.
 
 Use a local offline-mode BDS on protocol 2225 with a NetherNet HTTP signaling
 endpoint and a disposable Overworld with `allow-cheats=true` and
-`difficulty=peaceful`. Install the `nethernet` extra in the Python
-environment where you run the script. [Installation guide](../getting-started/install.md)
+`difficulty=peaceful`. [Install EndPilot](../getting-started/install.md) before running the script.
 
 Run this once in the BDS console to keep the test area loaded.
 
@@ -57,7 +56,7 @@ CHEST = (9, 220, 8)
 
 
 async def run(minecart: bool) -> None:
-    bot = Bot("Knight")
+    bot = Bot("Knight", protocol=2225)
     try:
         await bot.join_nethernet("http://127.0.0.1:19132")
         await asyncio.to_thread(

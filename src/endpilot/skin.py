@@ -121,7 +121,7 @@ def _pillow_image_module():
     except ModuleNotFoundError as error:
         if error.name != "PIL":
             raise
-        raise ImportError("PNG skins require Pillow. Install endpilot[skin].") from error
+        raise ImportError("PNG skins require Pillow. Check the EndPilot installation.") from error
     return Image
 
 

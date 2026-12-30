@@ -1,60 +1,68 @@
 # EndPilot
 
-EndPilot is a Python SDK for running headless Minecraft Bedrock players. Use
-`Bot` to join servers over NetherNet or RakNet, observe world and player state,
-and perform player actions from an async Python script. The SDK defaults to
-Bedrock protocol 2259. Select protocol 2225 explicitly for a server
-using that protocol; the native codec and gameplay coverage are versioned.
+Build headless Minecraft Bedrock players in Python. A bot can join a server,
+observe players and terrain, move, mine, craft and manage inventory.
+Use the same actions from an async Python script or an MCP client.
 
-## Try it offline
+[Documentation](docs/README.md) · [Examples](examples/README.md) · [Contributing](CONTRIBUTING.md)
 
-From the checkout root, use standard CPython 3.12 or later on a supported
-platform. Install the SDK and run the codec example with the same Python
-environment. The example needs no server or transport extra.
+## Quick start
+
+Use standard CPython 3.12+ on x86-64 Windows or Linux (glibc 2.27+).
+On Windows, we recommend CPython 3.15.2 for NetherNet.
+[Set up a virtual environment](docs/getting-started/install.md).
+
+### Install
+
+Until the first PyPI release, install the complete SDK from GitHub.
 
 ```sh
-python -m pip install --only-binary=bedrock-protocol -e .
-python examples/network_settings.py
+python -m pip install https://github.com/ReallocAll/endpilot/archive/refs/heads/main.zip
 ```
 
-Expected output
+### Join a server
 
-```text
-RequestNetworkSettingsPacket 2225 06c101000008b1
+For a private local server running Bedrock 1.26.7x (protocol 2259) with
+`online-mode=false`, run this command. Keep offline servers off public networks.
+
+```sh
+python -m endpilot join 127.0.0.1:19132 --hold 10
 ```
 
-If you installed an EndPilot wheel, run the same example with that Python
-environment from the corresponding source checkout or unpacked source
-distribution. Select the matching tag or commit in the public repository.
-[Public repository](https://github.com/ReallocAll/endpilot) · [Example index](examples/README.md)
+Look for `Joined.` in the terminal and `EndPilot` in the player list.
+After ten seconds the client prints `Disconnected.` and exits.
+If your server requires an account, [sign in with Xbox](docs/tutorials/login.md#sign-in-to-xbox-with-the-cli).
 
-## Install
+### Write your first bot
 
-Set up Python and install the codec and any extras for your transport or client.
-[Installation guide](docs/getting-started/install.md)
+Save this as `first_bot.py` and run `python first_bot.py` against the same server.
+The bot prints its runtime ID after spawning and leaves after ten seconds.
 
-## Run your first bot
+```python
+import asyncio
 
-Join a local server from the CLI or Python, or launch EndPilot as a stdio MCP
-server. [Join a Bedrock server](docs/tutorials/login.md) · [Start MCP](docs/getting-started/mcp.md)
+from endpilot import Bot
 
-## Tutorials
 
-- [Connect to a server and sign in to Xbox](docs/tutorials/login.md)
-- [Use and change a custom skin](docs/tutorials/skins.md)
-- [Navigate to a furnace and read its output slot](docs/tutorials/navigation.md)
-- [Transfer items and verify the chest contents](docs/tutorials/containers.md)
+async def main():
+    bot = Bot("Knight")
+    try:
+        await bot.join_address("127.0.0.1:19132")
+        print(f"Spawned with runtime ID {bot.player_id}")
+        await asyncio.sleep(10)
+    finally:
+        await bot.close()
 
-## Reference
 
-- [Sessions and resource packs](docs/reference/session.md)
-- [Players and entities](docs/reference/players.md)
-- [Chat, display, and forms](docs/reference/display.md)
-- [World and terrain](docs/reference/world.md)
-- [Navigation](docs/reference/navigation.md)
-- [Mining and gathering](docs/reference/gathering.md)
-- [Inventory and items](docs/reference/items.md)
-- [Testing and packet inspection](docs/reference/testing.md)
-- [Bedrock data tables](docs/reference/block-data.md)
+asyncio.run(main())
+```
 
-[Contributing](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
+## Next steps
+
+- [Choose a server address or sign in](docs/tutorials/login.md)
+- [Connect an MCP client](docs/getting-started/mcp.md)
+- [Change a player's skin](docs/tutorials/skins.md)
+- [Navigate to a furnace](docs/tutorials/navigation.md)
+- [Transfer items into a chest](docs/tutorials/containers.md)
+
+[License](LICENSE) · [NetherNet license](LICENSE.nethernet)

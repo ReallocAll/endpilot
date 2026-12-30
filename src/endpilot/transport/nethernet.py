@@ -2,11 +2,14 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from hashlib import sha256
 from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.asymmetric import ec
-from nethernet import ConnectionFailed, InvalidIdentity, PlayerSigner, SessionError
-from nethernet.identity import build_envelope, insert_identity, sign_fingerprints
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from _endpilot_nethernet import ConnectionFailed, InvalidIdentity, PlayerSigner, SessionError
+from _endpilot_nethernet.identity import build_envelope, insert_identity, sign_fingerprints
 
 from .._join_failure import _set_join_stage
 from ._nethernet_http import _check_signaling_endpoint, _protocol_number, connect_http
@@ -65,15 +68,15 @@ async def connect(
             _on_protocol = None
     _set_join_stage("transport_connect")
     if multiplayer_token is None and issuer is None:
-        key = private_key or ec.generate_private_key(ec.SECP384R1())
-        signer = PlayerSigner(key, domain="self")
+        signer = PlayerSigner.self_signed(private_key)
     else:
         if private_key is None or not multiplayer_token or not issuer:
             raise ValueError("online NetherNet requires private_key, multiplayer_token, and issuer")
         signer = _OnlinePlayerSigner(private_key, multiplayer_token, issuer)
 
     def verify_pin(server_identity):
-        if server_identity.key_digest != server_key_sha256:
+        der = server_identity.public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        if sha256(der).hexdigest() != server_key_sha256:
             raise InvalidIdentity("NetherNet server identity does not match server_key_sha256")
 
     try:

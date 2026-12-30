@@ -130,8 +130,7 @@ to close and returns a typed `VirtualContainerClosePacket` for virtual windows.
 
 These APIs are also available through MCP `run_script`. In worker mode, open
 and closing state use records, and inventory items are snapshots. See the
-[2259 test fixture](../../tests/fixtures/virtual_container/README.md) for a Script API
-example.
+[offline container tests](../../tests/test_virtual_containers.py) for examples of window lifetimes.
 
 ## Move items within a storage window
 

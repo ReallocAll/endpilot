@@ -4,8 +4,7 @@ This directory is a separately installable package. It watches the public
 packet stream and uses `Bot.get_pending_form()` and `Bot.answer_form()` for the
 observed request.
 
-Install EndPilot with the `mcp` extra and the extra for your server's
-transport. The commands below use a RakNet listener and the `raknet` extra.
+The commands below use a RakNet listener.
 Use the same Python environment for both packages. [MCP setup](../../docs/getting-started/mcp.md)
 
 From the checkout root, install the extension.

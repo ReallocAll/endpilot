@@ -1,4 +1,4 @@
-"""Optional Xbox credentials from a Microsoft personal-account device flow."""
+"""Xbox credentials from a Microsoft personal-account device flow."""
 
 import asyncio
 from asyncio import sleep
@@ -476,7 +476,7 @@ def _authorization_dependencies():
         import msal
         from . import _exchange, _verify
     except ImportError:
-        raise RuntimeError("Xbox authorization requires the EndPilot xbox extra") from None
+        raise RuntimeError("Xbox dependencies are unavailable. Check the EndPilot installation.") from None
     return msal, httpx, _exchange.exchange, _verify
 
 

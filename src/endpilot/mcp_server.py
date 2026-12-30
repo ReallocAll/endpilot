@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from functools import wraps
@@ -80,7 +80,7 @@ class _ConnectionTarget:
             try:
                 from .xbox._cache import _valid_xuid
             except ImportError:
-                raise AccountError("Install endpilot[xbox] to join with a remembered Xbox account.") from None
+                raise AccountError("Xbox dependencies are unavailable. Check the EndPilot installation.") from None
 
             if not _valid_xuid(self.xuid):
                 raise ValueError("use an Xbox XUID from account_list")
@@ -170,7 +170,7 @@ def _join_diagnostic(error: Exception, details: JoinFailureDetails | None, schem
         if reason_name == "UNSUPPORTED_PROTOCOL":
             return f"The installed Bedrock codec does not support protocol {target.protocol}."
         if reason_name == "MISSING_RAKNET":
-            return "RakNet transport is unavailable. Install endpilot[raknet] to join over RakNet."
+            return "RakNet transport is unavailable. Check the EndPilot installation."
     xbox_supported = _supports_feature(target.protocol, "xbox_login")
     transport = _JOIN_TRANSPORTS.get(_EXPLICIT_TRANSPORTS.get(scheme))
     if transport is None and details is not None:
@@ -842,14 +842,9 @@ class MCPPlayer:
             await asyncio.shield(cleanup)
         except asyncio.CancelledError as cancellation:
             # MCP cancels at every checkpoint until the request leaves its scope.
-            # Python callers can use MCPPlayer without the optional MCP dependencies.
-            try:
-                from anyio import CancelScope
-            except ImportError:
-                scope = nullcontext()
-            else:
-                scope = CancelScope(shield=True)
-            with scope:
+            from anyio import CancelScope
+
+            with CancelScope(shield=True):
                 while not cleanup.done():
                     try:
                         await asyncio.wait((cleanup,))

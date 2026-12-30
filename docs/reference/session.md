@@ -136,7 +136,7 @@ a lost connection. Detection timing depends on RakNet's reliable traffic.
 
 ## Query a RakNet server's status
 
-With the `raknet` extra installed, use `query_server_status(host, port, *, timeout=5)`
+Use `query_server_status(host, port, *, timeout=5)`
 from `endpilot.transport.raknet`. The query sends an unconnected RakNet ping to
 the specified endpoint and requires no `Bot` or login.
 
@@ -160,7 +160,7 @@ selection and the game version reported by a joined session independent.
 
 ## Discover Bedrock servers on the LAN
 
-With the `raknet` extra installed, `discover_lan_servers()` broadcasts one
+`discover_lan_servers()` broadcasts one
 unconnected RakNet Ping to `255.255.255.255:19132` and listens for two seconds.
 The optional `local_ip` selects a local IPv4 bind address, with `0.0.0.0` as
 the default. Pass an IPv4 literal as `broadcast_ip` to select another destination.
@@ -225,8 +225,9 @@ digest through a trusted channel. Pass its 64 hex characters as
 `server_key_sha256` to `Bot.join_address()` or `Bot.join_nethernet()`.
 For a bare address, pinning limits transport selection to NetherNet.
 
-With a pin, a missing, invalid, or mismatched NetherNet server identity fails
-the join. The pin check happens after the signaling offer is sent. On RakNet,
+EndPilot verifies the identity assertion in each NetherNet HTTP answer.
+A pin additionally requires that the verified key match the expected digest.
+Both checks happen after the signaling offer is sent. On RakNet,
 the initial login precedes session encryption. Raw packet captures and login
 diagnostics can contain identity material on either transport.
 

@@ -106,7 +106,7 @@ message transport, with an explicit protocol 2225 bot in an ordinary offline
 test session:
 
 Use a running, authorized offline BDS test server on localhost that supports
-protocol 2225. Install the SDK's RakNet transport extra first.
+protocol 2225.
 
 ```python
 import asyncio
@@ -635,8 +635,7 @@ Use an entity visibility goal when line of sight is required.
 
 ### Local server and SDK
 
-From the repository root, install the RakNet extra in your SDK Python
-environment with `python -m pip install -e ".[raknet]"`. Use a local offline
+From the repository root, use a local offline
 server listening on the RakNet host and port passed to the example. In the
 first command a player named Runner must be visible to the bot. In the
 second, place an ordinary villager within observation range. Press Ctrl+C

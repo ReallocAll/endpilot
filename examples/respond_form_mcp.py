@@ -1,6 +1,6 @@
 """Call the separately installed action-form extension over MCP stdio.
 
-Install examples/form_extension and the SDK's optional MCP dependency.
+Install EndPilot and examples/form_extension.
 Once the watcher is ready, use a server feature that sends the form to your
 player. If that feature responds to chat, pass its message with --message.
 """

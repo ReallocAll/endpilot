@@ -1,10 +1,8 @@
 # Use custom skins and skin packs
 
-Join a local offline-mode BDS on protocol 2225 with a custom PNG skin.
-The example then switches to a second PNG without reconnecting. Install the
-`skin` and `nethernet` extras in the Python environment where you run the
-script. For RakNet, use the `skin` and `raknet` extras instead.
-[Installation guide](../getting-started/install.md)
+Join a local offline-mode BDS on protocol 2259 with a custom PNG skin.
+The example then switches to a second PNG without reconnecting.
+[Install EndPilot](../getting-started/install.md) before you start.
 
 ## Change the skin after joining
 
@@ -67,8 +65,7 @@ to 8 bits per color sample. Choose `wide` for four-pixel arms (the default)
 or `slim` for three-pixel arms. Classic 64×32 Steve textures typically use
 `wide`.
 
-Use the `skin` extra with the extra for the endpoint below. Add `xbox` for
-the Xbox example. Pass `--skin` to use a PNG, `.mcpack` file, or unpacked
+Pass `--skin` to use a PNG, `.mcpack` file, or unpacked
 skin-pack directory for one join.
 `--skin-model` chooses the arm width for a standalone PNG. A pack
 entry supplies its texture and geometry. These options work with both offline
@@ -104,10 +101,10 @@ declared version for one login. In Python, call
 
 ## Save a skin for an Xbox account
 
-With the `xbox` and `skin` extras installed, use `account skin set` to attach
+Use `account skin set` to attach
 a PNG or skin pack to a saved Xbox account
 with a verified XUID. Use `account skin clear` to remove the binding. The
-join command below also needs the `raknet` extra and your server's host and port.
+join command below also needs your server's host and port.
 
 ```sh
 python -m endpilot account skin set knight.png --name Knight --model slim

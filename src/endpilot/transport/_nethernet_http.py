@@ -28,13 +28,14 @@ import inspect
 import ssl
 from collections.abc import Awaitable, Callable
 
-from nethernet import (
+from _endpilot_nethernet import (
     Connection, ConnectionClosed, ConnectionFailed, InvalidIdentity, NetworkID, SessionError, new_connection_id,
 )
-from nethernet.api import _make_http_session
-from nethernet.constants import DEFAULT_NEGOTIATION_TIMEOUT
-from nethernet.identity import strip_identity, verify_server_identity
-from nethernet.signaling.http import SDP_CONTENT_TYPE, _parse_answer, _require_aiohttp
+from _endpilot_nethernet.session_manager import SessionManager
+from _endpilot_nethernet.constants import DEFAULT_NEGOTIATION_TIMEOUT
+from _endpilot_nethernet.identity import verify_server_identity
+from _endpilot_nethernet.signaling.http import SDP_CONTENT_TYPE, _answer_from_body
+from _endpilot_nethernet.signaling.messages import ConnectRequest, parse
 
 from .._join_failure import (
     _cleanup_failed_candidate, _nethernet_transport, _os_error_code, _record_connection_failure, _record_join_failure,
@@ -152,7 +153,6 @@ async def _request(client, method: str, url: str, *, read_protocol: bool = False
 
 
 async def _check_signaling_endpoint(url: str, *, read_protocol: bool = False) -> int | None:
-    _require_aiohttp()
     import aiohttp
 
     try:
@@ -170,7 +170,6 @@ async def _request_answer(
     url: str, local_id: NetworkID, offer: str, *, capability_check: bool,
     on_protocol: Callable[[int | None], Awaitable[None]] | None = None,
 ) -> str:
-    _require_aiohttp()
     import aiohttp
 
     endpoint = f"{url.rstrip('/')}/v1/join"
@@ -193,7 +192,7 @@ async def _request_answer(
                 raise _NetherNetUnavailable(error) from error
             raise _signaling_connection_failed(SessionError.SIGNALING_FAILED_TO_SEND, error) from error
     try:
-        return _parse_answer(body)
+        return _answer_from_body(body)
     except ConnectionFailed as error:
         _record_nethernet_failure(error, _nethernet_transport(url), "signaling_connect")
         raise
@@ -205,34 +204,44 @@ async def connect_http(
 ) -> Connection:
     """Dial one URL. The selector has already probed it when capability_check is false."""
     local = NetworkID.p2p(new_connection_id())
-    conn = _make_http_session(
-        local_id=local, remote_id=NetworkID.unset(), is_dialer=True,
-        on_open=Connection._mark_connected, on_close=Connection._mark_closed,
-        ice_servers=None, relay_only=False, negotiation_timeout=DEFAULT_NEGOTIATION_TIMEOUT,
-    )
-    session = conn._session
-    try:
-        # b51ab0f creates this dialer's reliable channel without a session close handler.
-        @session._pc._reliable.on("close")
-        def _on_reliable_close() -> None:
-            session.close(SessionError.DATA_CHANNEL_CLOSED)
+    # SessionManager runs signaling in a separate task. Preserve the original
+    # HTTP failure (including its retry classification) across that boundary.
+    signaling_error = None
 
-        offer = identity_signer.sign(await session.offer())
-        answer = await _request_answer(
-            url, local, offer, capability_check=capability_check, on_protocol=_on_protocol,
-        )
-        _set_join_stage("transport_connect")
-        if on_server_identity is not None:
-            answer, server_identity = verify_server_identity(answer)
-            result = on_server_identity(server_identity)
-            if inspect.isawaitable(result):
-                await result
-        else:
-            answer = strip_identity(answer)
-        await session.accept_answer(answer)
+    async def exchange(remote, message):
+        nonlocal signaling_error
+        try:
+            request = parse(message)
+            if not isinstance(request, ConnectRequest):
+                return SessionError.SIGNALING_PARSING_FAILURE
+            answer = await _request_answer(
+                url, local, request.sdp, capability_check=capability_check, on_protocol=_on_protocol,
+            )
+            _set_join_stage("transport_connect")
+            _, identity = verify_server_identity(answer)
+            if on_server_identity is not None:
+                result = on_server_identity(identity)
+                if inspect.isawaitable(result):
+                    await result
+            await session.apply_answer(answer)
+        except Exception as error:
+            signaling_error = error
+            return SessionError.SIGNALING_FAILED_TO_SEND
+
+    manager = SessionManager(
+        local_id=local, http_send=exchange, trickle=False,
+        on_session_open=lambda _: conn._mark_connected(),
+        on_session_close=lambda _, error, summary: conn._mark_closed(error),
+        on_packet=lambda _, data: conn._queue.put_nowait(data),
+    )
+    try:
+        session = manager.dial(NetworkID.p2p(new_connection_id()), identity=identity_signer.sign)
+        conn = Connection(session, local, manager)
         try:
             await conn._await_connected(None)
         except ConnectionFailed as error:
+            if signaling_error is not None:
+                raise signaling_error from None
             _record_nethernet_failure(error, _nethernet_transport(url), "transport_connect")
             # The SDP answer has been accepted. Only the local session can
             # report these HTTP-dial negotiation timeouts at this point.
@@ -247,7 +256,7 @@ async def connect_http(
         if isinstance(error, InvalidIdentity):
             _record_join_failure(error, _nethernet_transport(url), "transport_connect", "identity_verification")
         primary = error.error if isinstance(error, _NetherNetUnavailable) else error
-        cleanup_error = await _cleanup_failed_candidate(session.aclose(SessionError.GENERIC_FAILURE), primary,
+        cleanup_error = await _cleanup_failed_candidate(manager.aclose(), primary,
                                                         "NetherNet cleanup after failed dial")
         if cleanup_error is None or primary is error:
             raise

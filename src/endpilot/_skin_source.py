@@ -33,7 +33,7 @@ def _load_skin_source(
             return Skin.from_pack(path, entry=entry, preserve_geometry_version=preserve_geometry_version)
         return Skin.from_png(path, model="wide" if model is None else model)
     except ImportError:
-        raise _SkinSourceError("PNG skins require Pillow. Install endpilot[skin].") from None
+        raise _SkinSourceError("PNG skins require Pillow. Check the EndPilot installation.") from None
     except (OSError, ValueError) as error:
         if pack:
             if isinstance(error, FileNotFoundError):

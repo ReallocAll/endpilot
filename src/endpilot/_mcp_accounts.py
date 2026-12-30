@@ -92,9 +92,9 @@ def _account_errors():
     except TimeoutError:
         raise AccountError("Xbox device authorization expired.") from None
     except ImportError:
-        raise AccountError("Install endpilot[xbox] to manage Xbox accounts.") from None
+        raise AccountError("Xbox dependencies are unavailable. Check the EndPilot installation.") from None
     except Exception:
-        raise AccountError("Xbox account operation failed. Check the Xbox extra and local account cache.") from None
+        raise AccountError("Xbox account operation failed. Check the local account cache and sign in again.") from None
 
 
 @asynccontextmanager

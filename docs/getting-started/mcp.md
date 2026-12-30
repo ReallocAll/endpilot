@@ -1,13 +1,6 @@
 # Start EndPilot over MCP
 
-Use the Python environment where you installed EndPilot with the `mcp` extra.
-Install the extra for your server's transport if you want to connect a player.
-For example, from the checkout root, install MCP and RakNet together.
-[Installation guide](install.md)
-
-```sh
-python -m pip install --only-binary=bedrock-protocol -e ".[mcp,raknet]"
-```
+[Install EndPilot](install.md) in the environment your MCP client will use.
 
 Configure your MCP client to launch this command over stdio. Use the absolute
 path to the environment's Python executable if your client has a separate
@@ -56,7 +49,7 @@ are automatically unsubscribed when the run settles.
 3. Call `disconnect` with no arguments to leave the player session. The
    stdio server stays available for the next connection.
 
-For NetherNet, install the `nethernet` extra and pass a full `https://` or
+For NetherNet, pass a full `https://` or
 `http://` signaling URL. A bare `host:port` or `[IPv6]:port` uses the SDK's
 HTTPS, HTTP, then RakNet selection rules. A port number alone does not
 identify the transport. [Server addresses](../tutorials/login.md#choose-a-server-address)
@@ -82,13 +75,13 @@ and machine codes when available. Refusal messages are omitted for URLs that
 contain user information, a non-root path, a query or a fragment.
 
 `reconnect` opens a fresh connection using the last address and identity.
-With the `xbox` extra, call `account_list` to find a remembered XUID for
+Call `account_list` to find a remembered XUID for
 `connect(url=..., xuid=...)`. Use `switch_account(xuid=...)` to join the last
 server with another remembered account. Both `reconnect` and `switch_account`
 retain the selected protocol and locale. [Xbox account setup](../tutorials/login.md#manage-saved-xbox-accounts)
 
 For offline login, pass a host-local PNG, single-entry `.mcpack`, or
-single-entry skin-pack directory as `skin_path` and install the `skin` extra.
+single-entry skin-pack directory as `skin_path`.
 `reconnect` reads the source again. Switching identities clears the explicit
 path. Use `account_skin_set` for a remembered Xbox account.
 [Custom skins](../tutorials/skins.md#load-a-skin-at-login)

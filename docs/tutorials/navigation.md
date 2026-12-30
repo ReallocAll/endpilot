@@ -12,10 +12,7 @@ Use a disposable local Bedrock Dedicated Server (BDS) on protocol 2225
 (1.26.6x), configured for offline RakNet at `127.0.0.1:19132`.
 Use a Survival Overworld with `allow-cheats=true` and `difficulty=peaceful`.
 
-From the repository root, use the same standard CPython 3.12+ environment for
-installation and running the script. Install the
-[SDK and RakNet extra](../../README.md#install) with
-`python -m pip install -e ".[raknet]"`.
+[Install EndPilot](../getting-started/install.md) in the environment you will use for the script.
 
 Run this command in the BDS console to keep the test area loaded.
 
@@ -72,7 +69,7 @@ TARGET = (9, 221, 8)
 
 
 async def main(skin: Skin | None = None) -> None:
-    bot = Bot("Knight", skin=skin)
+    bot = Bot("Knight", protocol=2225, skin=skin)
     try:
         await bot.join_raknet("127.0.0.1", 19132)
         await asyncio.to_thread(
@@ -130,7 +127,7 @@ if __name__ == "__main__":
     asyncio.run(main(Skin.from_pack(args.skin) if args.skin else None))
 ```
 
-To use your own single-entry skin pack, install `.[raknet,skin]` and pass
+To use your own single-entry skin pack, pass
 `--skin path/to/skin.mcpack`. See [Use custom skins](skins.md) for pack setup.
 
 ## Check the result

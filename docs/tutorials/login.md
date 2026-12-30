@@ -1,11 +1,10 @@
 # Join a Bedrock server
 
-Connect to a local Bedrock Dedicated Server (BDS) from the CLI, then join
-and read the player's runtime ID from Python. Start a server with
-`online-mode=false` that supports protocol 2225. Install the extra for your
-server's transport in the Python environment where you installed EndPilot.
-Use `nethernet` for HTTP signaling or `raknet` for a RakNet endpoint.
-[Installation guide](../getting-started/install.md)
+[Install EndPilot](../getting-started/install.md), then choose a server.
+For a private local test, use a Bedrock Dedicated Server (BDS) on protocol
+2259 (1.26.7x) with `online-mode=false`. Keep it isolated from public networks.
+If the server requires Xbox authentication, [sign in with the CLI](#sign-in-to-xbox-with-the-cli).
+For protocol 2225, [set the protocol in Python](../reference/session.md#select-a-protocol-for-one-server).
 
 ## Join an offline-mode server
 
@@ -16,7 +15,7 @@ from any directory using the Python environment where you installed the SDK.
 python -m endpilot join http://127.0.0.1:19132 --hold 10
 ```
 
-For a local offline RakNet server, install the `raknet` extra and use this URL.
+For a local offline RakNet server, use this URL.
 
 ```sh
 python -m endpilot join raknet://127.0.0.1:19132 --hold 10
@@ -96,10 +95,7 @@ performs Bedrock login on that connection.
 
 ## Sign in to Xbox with the CLI
 
-The SDK accepts Xbox login on protocols 2225 and 2259. Install the `xbox` extra alongside your
-transport. For RakNet, install `.[xbox,raknet]` from the checkout root. For
-NetherNet, use `.[xbox,nethernet]` and follow the Windows pins if applicable.
-[Installation guide](../getting-started/install.md)
+EndPilot accepts Xbox login on protocols 2259 and 2225.
 
 The CLI uses the Microsoft Authentication Library (MSAL) and EndPilot's
 registered Microsoft application (`e7cfcfa2-c0bb-419c-bf4a-fd966b7fe716`).
@@ -226,11 +222,10 @@ Both helpers are in `endpilot.xbox`.
 
 ## Accept server resource packs
 
-The CLI refuses server resource pack offers by default. With the `xbox`
-and `raknet` extras installed, add
+The CLI refuses server resource pack offers by default. Add
 `--accept-resource-packs` to accept supported packs for that join over RakNet
 or NetherNet. The flag also works in a non-interactive Xbox join with silent
-authorization. Use the `nethernet` extra and a signaling URL for NetherNet.
+authorization. For NetherNet, use the signaling URL.
 
 ```sh
 python -m endpilot join raknet://bedrock.example:19132 --xbox --accept-resource-packs

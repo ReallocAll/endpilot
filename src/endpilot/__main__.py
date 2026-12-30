@@ -58,7 +58,7 @@ def _login_refusal_message(error: LoginRefused) -> str:
 
 def _nethernet_failure_message(error: BaseException) -> str | None:
     # A failure from another transport does not require importing NetherNet.
-    nethernet = sys.modules.get("nethernet")
+    nethernet = sys.modules.get("_endpilot_nethernet")
     if nethernet is None:
         return None
     if isinstance(error, nethernet.InvalidIdentity):
@@ -426,7 +426,7 @@ def _exchange_failure_detail(error: Exception) -> str:
 
 
 def _account_add_failure_message(error: Exception) -> str:
-    fallback = "Xbox account command failed. Check the Xbox extra and local account cache."
+    fallback = "Xbox account command failed. Check the local account cache and sign in again."
     try:
         from . import xbox
     except Exception:
@@ -502,11 +502,11 @@ def main(argv: list[str] | None = None) -> int:
         elif not xbox_command:
             message = "Connection failed. Check the server address, settings and transport dependencies."
         elif args.command == "join":
-            message = "Xbox sign-in or connection failed. Check the Xbox extra and server settings." + _exchange_failure_detail(error)
+            message = "Xbox sign-in or connection failed. Check your account and server settings." + _exchange_failure_detail(error)
         elif args.command == "account" and args.account_command == "add":
             message = _account_add_failure_message(error)
         else:
-            message = "Xbox account command failed. Check the Xbox extra and local account cache."
+            message = "Xbox account command failed. Check the local account cache and sign in again."
         _print_status(message, file=sys.stderr)
         return 1
     return 0

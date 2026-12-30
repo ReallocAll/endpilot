@@ -1,9 +1,7 @@
 # EndPilot examples
 
-Run the commands from the repository root with the same Python interpreter
-you used to install EndPilot. If you installed a wheel, use a checkout or
-unpacked source distribution for the same version. See the
-[installation guide](../README.md#install) for Python and platform requirements.
+[Install EndPilot](../docs/getting-started/install.md) and run these commands
+from the repository root with the same Python interpreter.
 
 ## Run without a server
 
@@ -15,7 +13,7 @@ python examples/network_settings.py
 ```
 
 ```text
-RequestNetworkSettingsPacket 2225 06c101000008b1
+RequestNetworkSettingsPacket 2259 06c101000008d3
 ```
 
 [`pointer_walk.py`](pointer_walk.py) demonstrates a short application gesture
@@ -50,18 +48,15 @@ server. Their game actions require a live connection.
 ## Connect to a local Bedrock server
 
 Use a compatible Bedrock Dedicated Server (BDS) with `online-mode=false`.
-The examples that join use an offline identity and default to protocol 2225
-(Bedrock 1.26.6x). Match the endpoint to your server configuration.
+Most scripts use the SDK default, protocol 2259 (Bedrock 1.26.7x).
+Check the script for a protocol override if you use an older server.
 
-| Transport | SDK extra | Endpoint |
-| --- | --- | --- |
-| NetherNet | `nethernet` | `http://127.0.0.1:19132` for a local HTTP signaling listener |
-| RakNet | `raknet` | `raknet://127.0.0.1:19132` for a local RakNet UDP listener |
+| Transport | Endpoint |
+| --- | --- |
+| NetherNet | `http://127.0.0.1:19132` for a local HTTP signaling listener |
+| RakNet | `raknet://127.0.0.1:19132` for a local RakNet UDP listener |
 
-For example, install the RakNet extra in a checkout with
-`python -m pip install -e ".[raknet]"`. Use the
-[installation guide](../README.md#install) for the platform-specific NetherNet
-setup. See the [login tutorial](../docs/tutorials/login.md) for connection options.
+See the [login tutorial](../docs/tutorials/login.md) for connection options.
 
 In the tables, run `python examples/SCRIPT` followed by the listed arguments.
 Many scripts wait for an observation or for Enter. Use a test world where you
@@ -69,7 +64,7 @@ can position the bot and prepare the listed blocks, items or events.
 
 ### NetherNet
 
-These scripts use the `nethernet` extra and a NetherNet signaling `URL`.
+These scripts take a NetherNet signaling `URL`.
 
 | Script | Arguments | Server setup or observation |
 | --- | --- | --- |
@@ -81,8 +76,7 @@ These scripts use the `nethernet` extra and a NetherNet signaling `URL`.
 
 ### RakNet navigation follow
 
-[`follow_navigation.py`](follow_navigation.py) requires the `raknet` extra.
-Its CLI takes a RakNet host and UDP port and requires exactly one target.
+[`follow_navigation.py`](follow_navigation.py) takes a RakNet host and UDP port and requires exactly one target.
 Use `--player NAME` for an exact player name or `--entity-type villager` for
 an ordinary villager. Keep the target within observation range at the start.
 
@@ -96,7 +90,7 @@ python examples/follow_navigation.py --host 127.0.0.1 --port 19132 --entity-type
 
 ### Either transport
 
-Pass a RakNet address or NetherNet signaling `URL` and install its SDK extra.
+Pass a RakNet address or NetherNet signaling `URL`.
 
 #### Observe and interact
 
@@ -163,9 +157,7 @@ For movement input examples, start the bot on level ground with room to move.
 
 ### MCP
 
-Install the `mcp` extra together with the chosen transport extra for live
-MCP examples. For example, a RakNet checkout uses
-`python -m pip install -e ".[mcp,raknet]"`. Use the same `URL` forms as above.
+Use the same `URL` forms as above. [Configure MCP](../docs/getting-started/mcp.md).
 
 | Script | Arguments | Server setup or observation |
 | --- | --- | --- |
@@ -175,7 +167,7 @@ MCP examples. For example, a RakNet checkout uses
 | [`respond_form_mcp.py`](respond_form_mcp.py) | `URL --button-index N [--name NAME] [--message TEXT] [--timeout SECONDS]` | Install the form extension below and trigger an action form. The script starts that extension over stdio. |
 
 [`collect_and_store_mcp.py`](collect_and_store_mcp.py) is a stdio server.
-Start it from the checkout or source distribution root with the `mcp` extra.
+Start it from the checkout or source distribution root.
 
 ```sh
 python -m examples.collect_and_store_mcp
@@ -186,7 +178,7 @@ the collect-and-store task, use `connect` with a live `URL`, observe the
 target blocks and provide a reachable storage chest.
 
 The [action-form extension](form_extension/README.md) is a separate package.
-After installing the SDK with the `mcp` extra, install the extension from
+After installing EndPilot, install the extension from
 the repository root. The extension can initialize and list its tools offline.
 
 ```sh
@@ -194,6 +186,6 @@ python -m pip install --no-deps ./examples/form_extension
 python -m endpilot_form_extension.mcp_server
 ```
 
-To answer a form, add the transport extra, join a server that sends action
+To answer a form, join a server that sends action
 forms, and trigger a form after the watcher starts. You can use the stdio
 server through an MCP client or run `respond_form_mcp.py` from the table.

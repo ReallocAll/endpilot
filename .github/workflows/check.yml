@@ -4,31 +4,54 @@ permissions:
   contents: read
 jobs:
   offline-contracts:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: '3.12'
+          - os: windows-latest
+            python: '3.15.2'
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python }}
       - name: Check architecture boundaries
+        if: runner.os == 'Linux'
         run: python scripts/check_architecture.py src/endpilot
-      - name: Install SDK and native transports
-        run: python -m pip install --only-binary=bedrock-protocol '.[nethernet,raknet,mcp]'
-      - name: Show installed source and protocol provenance
+      - name: Install the default distribution
+        run: |
+          python -m pip install .
+          python -m pip check
+          python -m endpilot join --help
+      - name: Verify installed features
         run: |
           git rev-parse HEAD
           python - <<'PY'
           import importlib.metadata as metadata
           import sys
           import endpilot
+          import httpx, jwt, msal
+          from PIL import Image
           from endpilot.protocol import Protocol
+          from endpilot.mcp_server import create_server
+          from endpilot.xbox import account_cache_path
+          if sys.platform == "win32":
+              import win32crypt
           print(sys.version)
           print(endpilot.__file__)
-          for name in ("endpilot", "bedrock-protocol", "nethernet", "raknet", "mcp"):
+          for name in ("endpilot", "bedrock-protocol", "raknet", "aiortc", "mcp", "Pillow", "msal"):
               print(name, metadata.version(name))
           print("protocols", Protocol(2259).number, Protocol(2225).number)
-          from endpilot.mcp_server import create_server
           print("MCP", type(create_server()).__name__)
           PY
       - name: Run offline wire and receipt contracts
+        if: runner.os == 'Linux'
         run: python -m unittest discover -s tests -v
+      - name: Verify Windows transport startup and shutdown
+        if: runner.os == 'Windows'
+        run: python -m unittest discover -s tests -p test_transport_smoke.py -v

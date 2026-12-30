@@ -453,7 +453,7 @@ results and the active target.
 
 ## Replenish a missing harvest tool
 
-Use a local BDS with NetherNet HTTP signaling and the `nethernet` extra.
+Use a local BDS with NetherNet HTTP signaling.
 Prepare the platform and single chest at the positions from the container
 tutorial. [Prepare a chest](../tutorials/containers.md#prepare-a-chest)
 
@@ -755,8 +755,7 @@ asyncio.run(main())
 and the chest. If the bot picks up two diamonds and slot 0 has room for only
 one, the result is `2`, `1`, `destination_full`.
 
-To run the same task over MCP, install the SDK with the `mcp` and `nethernet`
-extras and launch this command as a stdio server from the SDK source directory.
+To run the same task over MCP, launch the stdio server from the SDK source directory.
 
 ```sh
 python -m examples.collect_and_store_mcp

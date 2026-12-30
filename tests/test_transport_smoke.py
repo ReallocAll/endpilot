@@ -1,12 +1,14 @@
 """Joined Bot through each real transport; the peer is an isolated localhost fixture."""
 
 import asyncio
+from hashlib import sha256
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-import nethernet
+import _endpilot_nethernet as nethernet
 import raknet.asyncio
 from aiortc import RTCIceGatherer
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from endpilot import Bot
 from endpilot.protocol import Protocol, read_batch, write_batch
@@ -73,14 +75,34 @@ class TransportSmoke(IsolatedAsyncioTestCase):
                 await closed.wait()
 
     async def test_nethernet_connect_join_and_close(self):
+        key = nethernet.generate_operator_key()
+        der = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        pin = sha256(der).hexdigest()
         checked, closed = asyncio.Event(), asyncio.Event()
 
         async def accept(connection):
-            await self.peer(connection, checked=checked, closed=closed, disconnect=nethernet.ConnectionClosed,number=2259)
+            await self.peer(connection, checked=checked, closed=closed,
+                            disconnect=nethernet.ConnectionClosed, number=2259)
 
         with (patch("aioice.ice.get_host_addresses", return_value=["127.0.0.1"]),
               patch.object(RTCIceGatherer, "getDefaultIceServers", return_value=[])):
-            async with (asyncio.timeout(8), nethernet.serve_http(accept, host="127.0.0.1") as server):
+            async with asyncio.timeout(8), nethernet.serve(
+                accept, host="127.0.0.1", port=0, lan_host="127.0.0.1", lan_port=0,
+                identity_signer=nethernet.IdentitySigner(key),
+            ) as server:
                 url = f"http://127.0.0.1:{server.bound_port}"
-                await self.check_join(lambda bot: bot.join_nethernet(url, timeout=4), checked,number=2259)
-                await closed.wait()
+                with self.assertRaises(nethernet.InvalidIdentity) as refused:
+                    await self.check_join(
+                        lambda bot: bot.join_nethernet(url, timeout=4, server_key_sha256="0" * 64),
+                        checked, number=2259,
+                    )
+                self.assertEqual(refused.exception.join_failure.reason, "identity_verification")
+                self.assertFalse(checked.is_set())
+                for expected in (pin, None):
+                    checked.clear()
+                    closed.clear()
+                    await self.check_join(
+                        lambda bot: bot.join_nethernet(url, timeout=4, server_key_sha256=expected),
+                        checked, number=2259,
+                    )
+                    await closed.wait()

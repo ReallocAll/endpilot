@@ -3,8 +3,7 @@
 ## Walk on NetherNet or RakNet
 
 From the checkout root, run the walk example against an offline-mode BDS.
-Install the `nethernet` extra for the HTTP endpoint or the `raknet` extra
-for the RakNet listener. Press Enter after the example reports spawn to
+Press Enter after the example reports spawn to
 start walking. [Installation guide](../getting-started/install.md)
 
 ```sh

@@ -316,17 +316,13 @@ class JoinSession:
         cls, target: _JoinAddress, identity, protocol: Protocol | None, timeout: float,
         *, server_key_sha256: str | None = None, raknet_connection_timeout_ms: int | None = None, **options,
     ):
-        from importlib.util import find_spec
-
         if target.scheme in ("https", "http"):
             return await cls.connect_nethernet(
                 target.value, identity, protocol, timeout, server_key_sha256=server_key_sha256, **options,
             )
         attempts: list[JoinFailureDetails] = []
         try:
-            if target.scheme is None and (
-                server_key_sha256 is not None or all(find_spec(module) is not None for module in ("nethernet", "aiohttp"))
-            ):
+            if target.scheme is None:
                 from .transport._nethernet_http import _NetherNetUnavailable
 
                 for scheme in ("https", "http"):
@@ -369,7 +365,7 @@ class JoinSession:
         _raw_boss_bars: bool = False,
         _retain_recipe_catalog: bool = True,
     ):
-        from nethernet import ConnectionClosed
+        from _endpilot_nethernet import ConnectionClosed
 
         from .transport.nethernet import connect
 

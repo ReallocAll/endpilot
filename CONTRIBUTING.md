@@ -1,14 +1,17 @@
 # Contributing
 
-Use the same Python environment for the editable install and all tests. Install
-the transport and MCP extras used in CI from the checkout root.
+Use the same Python environment for the editable install and all tests.
 [Installation guide](docs/getting-started/install.md)
 
 ```sh
-python -m pip install --only-binary=bedrock-protocol -e ".[nethernet,raknet,mcp]"
+python -m pip install -e .
 ```
 
-On Windows, use the NetherNet pins from the installation guide.
+EndPilot ships the MIT-licensed [NetherNet sources](https://github.com/EndstoneMC/nethernet-python/tree/374a9255a5732b34b577aedad573a2ae73384d24/src/nethernet)
+under `src/_endpilot_nethernet` with internal imports renamed to avoid collisions
+and the upstream version recorded locally for the bundled installation.
+Keep `LICENSE.nethernet` with the distribution. When updating the snapshot,
+check the HTTP adapter against upstream and run both transport smoke tests.
 
 Run the small offline suite from the checkout. Its transport smoke tests connect
 only to localhost. Keep tests that detect meaningful user-facing failures; test
