@@ -44,7 +44,7 @@
     "endpilot._movement_route_admission.RouteAdmission._navigate_goal": 201,
     "endpilot._navigation_frontier.propose_frontier": 230,
     "endpilot._navigation_plan.dry_route_candidates": 245,
-    "src/endpilot/blocks.py": 1974,
+    "src/endpilot/blocks.py": 1917,
     "src/endpilot/chat.py": 1066,
     "endpilot.collection_storage._store_at_chest": 215,
     "src/endpilot/commands.py": 1674,

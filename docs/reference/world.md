@@ -421,6 +421,12 @@ on_level = bot.find_blocks(radius=8, predicate=lambda block: block.position[1] =
 print(on_level.matches, on_level.complete)
 ```
 
+For a distant landmark, give the search a name or runtime ID when
+possible. On a partially observed world, EndPilot can skip entire sections
+whose palettes exclude that selector. A positive match is an observation
+at that position. If `complete` is false, closer matches can still be
+missing from the cache. Recheck the block before interacting.
+
 The predicate runs synchronously on each eligible immutable `BlockMatch`.
 Return `True` to include it, `False` to omit it, or `None` to omit it while
 marking the result incomplete. Missing observations can also make

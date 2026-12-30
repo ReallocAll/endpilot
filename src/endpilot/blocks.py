@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from functools import cache
 from heapq import nsmallest
 from itertools import product
-from math import atan2, ceil, degrees, dist, floor, hypot, isclose, isqrt, prod
+from math import atan2, ceil, degrees, dist, floor, hypot, isclose, prod
 from typing import Literal
 from weakref import WeakSet
 
@@ -20,6 +20,7 @@ from ._movement_mining import (
     Mining, MiningAborted, MiningEvent, MiningFaceUnavailable, MiningTarget,
 )
 from .block_location import _cell
+from ._block_search import _sphere_is_covered, sphere_positions
 from .block_view import (
     BlockView, BlockState, BlockStateObservation, FACE_OFFSETS, vanilla_block_state_from_properties,
 )
@@ -220,21 +221,6 @@ class BlockSearchResult:
     dimension_id: int
     matches: tuple[BlockMatch, ...]
     complete: bool
-
-
-def _sphere_is_covered(radius: int, resolved: int) -> bool:
-    # Each X/Y row contains an odd number of Z coordinates. Stop once the
-    # sphere needs more cells than the cache resolved, even for large radii.
-    remaining = resolved
-    squared = radius * radius
-    for dx in range(-radius, radius + 1):
-        cross_section = squared - dx * dx
-        span = isqrt(cross_section)
-        for dy in range(-span, span + 1):
-            remaining -= 2 * isqrt(cross_section - dy * dy) + 1
-            if remaining < 0:
-                return False
-    return remaining == 0
 
 
 def _vein_rows(
@@ -1500,28 +1486,6 @@ class Blocks(BlockView):
     def _has_navigation_terrain(self):
         return any(state.received or state.requestable_sections for state in self._columns.values())
 
-    def _observed_positions_in_sphere(
-        self, center: tuple[int, int, int], radius: int,
-    ) -> Iterator[tuple[tuple[int, int, int], int]]:
-        cx, cy, cz = center
-        squared = radius * radius
-        for sx, sy, sz in self._received_sections():
-            lo_x, lo_y, lo_z = 16 * sx, 16 * sy, 16 * sz
-            if lo_z > cz + radius or lo_z + 15 < cz - radius:
-                continue
-            for x in range(max(lo_x, cx - radius), min(lo_x + 15, cx + radius) + 1):
-                cross_section = squared - (x - cx) ** 2
-                span = isqrt(cross_section)
-                for y in range(max(lo_y, cy - span), min(lo_y + 15, cy + span) + 1):
-                    remaining = cross_section - (y - cy) ** 2
-                    depth = isqrt(remaining)
-                    for z in range(max(lo_z, cz - depth), min(lo_z + 15, cz + depth) + 1):
-                        yield (x, y, z), squared - remaining + (z - cz) ** 2
-        for x, y, z in self._sparse_positions():
-            distance = (x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2
-            if distance <= squared:
-                yield (x, y, z), distance
-
     def find_blocks(
         self, names: str | int | Iterable[str] | Iterable[int] | None = None, *, radius: int, limit: int | None,
         predicate: Callable[[BlockMatch], bool | None] | None = None,
@@ -1574,7 +1538,7 @@ class Blocks(BlockView):
 
         def matches() -> Iterator[BlockMatch]:
             nonlocal resolved, predicates_resolved
-            for cell, distance in self._observed_positions_in_sphere(origin, radius):
+            for cell, distance in sphere_positions(self, origin, radius, wanted_names, wanted_ids):
                 observation = self.observed_block(cell)
                 if observation is None:
                     continue
