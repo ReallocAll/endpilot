@@ -39,6 +39,18 @@ class TerrainAccess:
         """Last server-supplied block, or None until that position is known."""
         return joined(self._live.blocks).observed_block(position, layer=layer)
 
+    def observed_placement_support(self, position: tuple[int, int, int]) -> bool | None:
+        """Check an ordinary standing click against cached support geometry.
+
+        Excludes known window-opening supports. None means missing evidence.
+        A candidate still needs a clear destination, reach and an observed result.
+        """
+        cell = _cell(position, label="placement support")
+        blocks = self._live.blocks
+        if blocks is None or self.session_end is not None or blocks.movement._changing_dimension:
+            return None
+        return blocks._placement_support(cell)
+
     def observed_dry_stance(self, position: tuple[int, int, int]) -> bool | None:
         """Classify a centered, dry full-support candidate from cached geometry.
 

@@ -283,6 +283,13 @@ a support with a trusted vanilla full-cube collision shape and outline. The
 support's extra layer must be observed air. The stance keeps the bot clear
 of the destination.
 
+Use `bot.observed_placement_support(position)` when choosing a face directly.
+It returns `None` for incomplete evidence. Like `BlockPlacementGoal` and
+`place_block(..., anchor_input=True)`, it excludes crafting tables, barrels
+and furnaces (including lit furnaces). A standing click can open their
+window even though the player can stand on top. Other interactions may
+still prevent placement. Check both the world change and item consumption.
+
 With an already connected `bot` and the block selected in Survival,
 navigate to an aiming stance and use the returned match in the separate
 placement call.

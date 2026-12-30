@@ -684,7 +684,7 @@ class ActorIndex:
         if body.on_ground is None:
             x, y, z = state.position
             # Stock can send only the idle spawn and baby metadata for a pig on a full block.
-            if y != math.floor(y) or blocks._placement_support((math.floor(x), int(y) - 1, math.floor(z))) is not True:
+            if y != math.floor(y) or blocks._full_cube_support((math.floor(x), int(y) - 1, math.floor(z))) is not True:
                 return None
         return state.position
 

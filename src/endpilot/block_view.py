@@ -515,11 +515,19 @@ class BlockView(ABC):
         return _terrain_verdict((self._stance_support(below), self.air(below, layer=1)))
 
     def _placement_support(self, position: tuple[int, int, int]) -> bool | None:
+        return self._full_cube_support(position, ordinary_click=True)
+
+    def _full_cube_support(self, position: tuple[int, int, int], *, ordinary_click: bool = False) -> bool | None:
         main = self.observed_block(position)
         extra = self.observed_block(position, layer=1)
         if (main is not None and main.is_air is True) or (extra is not None and extra.is_air is False):
             return False
         state = self._observed_vanilla(main)
+        # Standing use opens a window before the held block can be placed.
+        if ordinary_click and state is not None and state.name in {
+            "minecraft:crafting_table", "minecraft:barrel", "minecraft:furnace", "minecraft:lit_furnace",
+        }:
+            return False
         if self._protocol in _HASHED_REGISTRIES and state is not None and state.collision_boxes is None:
             return None
         if state is not None and (not state.unit_cube or state.outline not in (None, _UNIT_BOX)):
