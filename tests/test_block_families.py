@@ -54,6 +54,23 @@ class BlockFamilies(unittest.TestCase):
                 self.assertFalse(unknown)
                 self.assertAlmostEqual(bounds[0], expected, places=5)
 
+    def test_tulips_keep_dry_footing_only_without_a_liquid_layer(self):
+        from endpilot.block_data import _hashes_for_name
+
+        for protocol in (2193, 2259):
+            actor, blocks = RegionNativeModel().fixture(protocol)
+            def put(layer, name):
+                runtime = _hashes_for_name("minecraft:" + name, protocol=protocol)[0]
+                put_block(blocks, (0, 66, 0, layer), runtime)
+
+            for color in ("orange", "pink", "white", "red"):
+                with self.subTest(protocol=protocol, color=color):
+                    put(0, color + "_tulip")
+                    put(1, "air")
+                    self.assertEqual(actor.stationary_supported_feet(blocks), (.5, 66., .5))
+                    put(1, "water")
+                    self.assertIsNone(actor.stationary_supported_feet(blocks))
+
     def test_dry_plant_near_a_log_does_not_hide_the_interaction_face(self):
         from endpilot.block_data import _hashes_for_name
         from endpilot.block_raycast import trace_blocks_towards

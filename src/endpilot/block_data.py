@@ -351,8 +351,8 @@ _DRY_GROUND_COVER = frozenset(
         "allium", "azure_bluet", "blue_orchid", "brown_mushroom", "bush",
         "cornflower", "crimson_fungus", "crimson_roots",
         "firefly_bush", "lily_of_the_valley", "nether_sprouts", "oxeye_daisy",
-        "poppy", "red_mushroom", "red_tulip", "short_dry_grass",
-        "torchflower", "warped_fungus", "warped_roots",
+        "orange_tulip", "pink_tulip", "poppy", "red_mushroom", "red_tulip", "short_dry_grass",
+        "torchflower", "warped_fungus", "warped_roots", "white_tulip",
     )
 )
 

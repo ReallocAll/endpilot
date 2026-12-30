@@ -551,7 +551,9 @@ in `stand_position`.
 Routes depend on observed support and swept body clearance in both block
 layers. At an edge, support can come from a neighboring block under the
 actual foot footprint. Stair treads, slabs and supported thin surfaces can
-have fractional standing heights.
+have fractional standing heights. On 2193 and 2259, ordinary walking
+can cross red, orange, pink and white tulips on verified dry ground.
+The same flower with a liquid in the second layer does not qualify.
 
 On protocol 2225, verified routes can use source-water crossings, calibrated
 parkour gaps and connected level jumps, and supported lily pads. Water
