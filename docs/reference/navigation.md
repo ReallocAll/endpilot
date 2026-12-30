@@ -258,6 +258,12 @@ faces (0 down, 1 up, 2 north, 3 south, 4 west, 5 east). By default all
 supported samples remain eligible. Check arrival, the live ray and the
 opened window before crafting. A plan only predicts a usable stance.
 
+After a one-block height change on a dry, edit-free approach, the bot can
+keep the remaining path if the landing is settled, the next edge is still
+valid and a fresh endpoint ray reproduces the original match. Each later
+edge still gets its live checks. A changed click can require another search
+within the same budget.
+
 Ordinary Survival entity attacks and interactions use a separate 6.5
 point budget measured on stock BDS. Cursor geometry and pursuit distances
 are independent. Out-of-range direct clicks and entity actions can raise

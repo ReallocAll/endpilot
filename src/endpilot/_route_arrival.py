@@ -9,9 +9,9 @@ from ._route_state import RECHECK
 from ._route_motion import _OrdinaryAscentLanding
 from ._route_input import can_release_input, release as release_route_input
 
-
-
-from .navigation import BlockFaceGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, NearXZGoal
+from .navigation import (
+    BlockFaceGoal, BlockInteractionGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, NearXZGoal,
+)
 from .simulation import _REST_SPEED
 
 
@@ -85,11 +85,12 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     if await retain_transition_window_arrival(owner,landing):
         return True
     block_face = isinstance(owner.cursor.goal, BlockFaceGoal)
+    interaction = isinstance(owner.cursor.goal, BlockInteractionGoal)
     active = owner.cursor.route
     suffix = active.remaining_suffix(landing) if active is not None else None
     if (
         abs(source[1] - landing[1]) != 1
-        or not isinstance(owner.cursor.goal, (FootGoal, NearXZGoal, NearGoal, EntityNearGoal, BlockFaceGoal))
+        or not (block_face or interaction or isinstance(owner.cursor.goal, (FootGoal, NearXZGoal, NearGoal, EntityNearGoal)))
         or owner.cursor.preferred_goal is not None
         or suffix is None
         or (not block_face and (owner.world.rules.max_digs != 0 or owner.world.rules.max_placements != 0))
@@ -110,7 +111,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
         or completion_stamp.changed_reason(transition_completion_stamp(owner)) is not None
     ):
         return False
-    if block_face:
+    if block_face or interaction:
         # Permission to edit does not make this observed route an
         # edit proof. Only retain a wholly ordinary, still-matching
         # suffix, and preserve the existing settled arrival contract.
@@ -145,6 +146,12 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
 
         def goal_still_matches():
             latest = owner.planner.resolve_search_goal(owner.cursor.goal)
+            if interaction:
+                # A newly visible offset is not the original approved click.
+                if plan.status != "found" or not plan.matches:
+                    return False
+                matched, faces = owner.world.graph.check_goal(latest, plan.endpoint)
+                return matched is True and faces == plan.matches
             if latest.block_exists is not True:
                 return False
             if plan.status == "partial":

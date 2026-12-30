@@ -65,6 +65,44 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 replace(goal, center_faces=invalid)
 
+    async def test_rise_reuses_route_only_with_the_original_interaction(self):
+        for remove_target in (False, True):
+            with self.subTest(remove_target=remove_target):
+                actor, blocks, bot, rules, _ = self.fixture()
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                target = (6, 67, 0)
+                for x in range(2, 7):
+                    for z in range(-3, 4):
+                        region.put_block(blocks, (x, 66, z, 0), stone)
+                region.put_block(blocks, (*target, 0), stone)
+                events = []
+
+                def observe(event):
+                    events.append(event)
+                    if event.kind == "transition_completed" and remove_target:
+                        region.put_block(blocks, (*target, 0), air)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                goal = BlockInteractionGoal(target, 2.5, use_block=True, center_faces=(4,))
+                with patch.object(actor, "_send_typed_input", side_effect=send):
+                    result = await bot.navigate(goal, rules=replace(rules, vertical_radius=2), on_event=observe)
+                self.assertTrue(any(e.kind == "transition_completed" for e in events))
+                plans = [e.plan for e in events if e.kind == "plan"]
+                self.assertFalse(result.input_release_unconfirmed)
+                if remove_target:
+                    self.assertFalse(result.arrived)
+                    self.assertFalse(result.matches)
+                    self.assertGreater(len(plans), 1)
+                else:
+                    self.assertTrue(result.arrived)
+                    self.assertEqual(len(plans), 1)
+                    self.assertEqual(result.expanded, plans[0].expanded)
+                    self.assertEqual(result.matches, plans[0].matches)
+
     async def test_preserved_route_avoids_equal_cost_rise_and_drop(self):
         _, blocks, bot, rules, _ = self.fixture()
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
