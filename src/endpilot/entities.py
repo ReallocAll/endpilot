@@ -1397,8 +1397,8 @@ class Entities:
             if item and protocol == 2259 and forced:
                 self.actors.set_cursor_body(runtime_id, None)
             if instance is not None and protocol_2225 and (spawn_only or state.actor_type == _CHICKEN):
-                if not rotation_only:
-                    instance.feet_known = False
+                instance.feet_known = self.actors._retain_spawn_feet(
+                    instance, axes, rotation_only=rotation_only, grounded_delta=on_ground and finite and not forced)
             elif instance is not None:
                 # A delta with omitted axes can only keep a previously verified feet position.
                 strict_feet = state.actor_type in _STRICT_CURSOR_FEET_TYPES

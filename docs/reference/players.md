@@ -802,9 +802,12 @@ invalidate the baby pig's spawn anchor.
 An adult chicken can be selected with its observed default width, height, and
 scale, an upright pose, and a grounded `MoveActorDeltaPacket` with no position
 components and no force flags set to confirm its spawn anchor. Rotation fields are
-optional and were present in the vanilla samples. A position update, forced
-delta, airborne report, or non-idle velocity invalidates that anchor. A fresh
-actor instance can establish a new spawn anchor with the same confirmation.
+optional. Once confirmed, a finite grounded delta carrying both X and Z with Y
+omitted retains the same feet height and updates the box while the adult body
+and upright pose remain confirmed. A vertical or partial position update,
+forced delta, airborne report, or non-idle velocity invalidates that anchor.
+A later ordinary horizontal delta cannot restore it. A fresh actor instance can
+establish a new spawn anchor with the same confirmation.
 
 The query checks the bounding box of the full view segment at the integer part
 of `max_distance` against each actor's observed box. The returned distance is

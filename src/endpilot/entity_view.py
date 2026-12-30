@@ -307,6 +307,20 @@ class ActorIndex:
         actor = self.live.get(runtime_id)
         return actor.cursor_body if actor is not None else None
 
+    def _retain_spawn_feet(self, instance: _ActorInstance, axes, *, rotation_only, grounded_delta) -> bool:
+        if not instance.feet_known or rotation_only:
+            return instance.feet_known
+        # The stock adult chicken reports absolute X/Z and omits unchanged feet Y.
+        # A later grounded delta cannot establish a lost position reference.
+        state = instance.state
+        x, y, z = axes
+        body = instance.cursor_body
+        return (state.actor_type == _CHICKEN and grounded_delta and y is None and x is not None and z is not None
+                and body is not None and body.on_ground is True
+                and body.size == _STANDING_CURSOR_SIZES[_CHICKEN] and body.scale == 1.0
+                and _cursor_pose(body, self.protocol.binding, standing=True)
+                and not instance.death_observed and state.entity_id not in self.rides)
+
     def set_cursor_body(self, runtime_id: int, body: _CursorBody | None):
         if runtime_id == self.own_runtime_id:
             self.own_cursor_body = body
