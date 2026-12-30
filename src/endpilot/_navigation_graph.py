@@ -1,0 +1,840 @@
+"""Standing geometry and allowed edges over observed terrain. Search never commits a move."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Generator
+from contextlib import nullcontext
+from fractions import Fraction
+import math
+from typing import Literal
+
+from .stair_motion import Surface, _footprint, is_stair_ascent, stair_edge, tread_direct, tread_kind
+from .simulation import (
+    _is_stone_ledge_drop, _runout,
+    PlayerSimulationState, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE,
+    _OrdinaryEdge, _capture_terrain, _collision_pose, _feet_support, _ordinary_launch_pose, _ordinary_step_edge,
+)
+from .block_raycast import (
+    _UNIT_BOX,
+)
+from .block_view import BlockView, _terrain_verdict
+from .terrain import _RoofedWaterShore, _WadingShore
+from .passages import _direct_passage_target, _fence_gate, _read_passage
+
+from .navigation import (
+    AllGoal, BlockFaceMatch, Cell, EntityVisibilityGoal, NavigationPlan, NavigationRules, Point, _HORIZONTAL_FACES,
+    _LADDER_APPROACH, _LADDER_STRIDE, _PARKOUR_STRIDE, _WATER_SPANS, _finish_navigation_search,
+)
+from ._navigation_edits import (
+    GraphEdits, _EditedBlockView, _NO_EDITS,
+)
+from ._route_contracts import _NavigationEditResources
+from ._navigation_search import (
+    SearchLaunch, SearchWindow, StandingSearch,
+)
+from ._navigation_goals import (
+    _GoalState, _LadderDescent, _ParkourChain, _is_gap_jump, _is_ladder_climb, _is_lower_slab_lane,
+    _ladder_descent_geometry, _ladder_platform_geometry, _ladder_platform_jump,
+    _parkour_lane, _water_crossing_span,
+)
+
+
+class _StandingGraph(GraphEdits):
+    def __init__(self, blocks, start: Cell, rules: NavigationRules, *, allow_vertical: bool,
+                 allow_gap: bool = False, allow_stone_ledge_drop: bool = False, allow_ladder: bool = False,
+                 allow_water: bool = False, allow_lower_slab_lane: bool = False,
+                  allow_short_descent: bool = False, allow_door: bool = False,
+                 pickup_descent: bool = False,
+                  grass_path_walking: Callable[[], bool] | None = None, carpet_walking: bool = False,
+                  ascent_jump_boost: int | None = 0,
+                  allow_parkour: bool = False,
+                  parkour_chains: Callable[[BlockView, Cell, Callable[[Cell], bool], Callable[[], bool] | None,
+                                            bool, Cell | None],
+                                           dict[Cell, _ParkourChain]] | None = None):
+        self.blocks = blocks
+        self.origin = start
+        self._min_y = start[1] - rules.vertical_radius
+        self._max_y = start[1] + rules.vertical_radius
+        self.rules = rules
+        self.allow_vertical = allow_vertical
+        self.allow_gap = allow_gap
+        self.allow_parkour = allow_parkour and not rules._ordinary_steps_only
+        self._parkour_chains = parkour_chains if self.allow_parkour else None
+        self._parkour_sources = {}
+        self._parkour_terrain = None
+        self.allow_stone_ledge_drop = allow_stone_ledge_drop and not rules._ordinary_steps_only
+        self.allow_ladder = allow_ladder and not rules._ordinary_steps_only
+        dimension = blocks.dimension_bounds if self.allow_ladder else None
+        self._ladder_min_y = self._min_y if dimension is None else max(self._min_y, dimension.min_y)
+        self._ladder_max_y = self._max_y if dimension is None else min(self._max_y, dimension.max_y_exclusive - 1)
+        self.allow_short_descent = allow_short_descent
+        self.pickup_descent = pickup_descent
+        self.allow_door = allow_door and not rules._ordinary_steps_only
+        self.shared_passages = ()
+        self.excluded_pressure_plates = frozenset(plate for plate, door in rules.pressure_passages
+                                                   if door in rules.excluded_passages)
+        self.allow_water = allow_water and not rules._ordinary_steps_only
+        self._water_entry_filter = None
+        self.allow_lower_slab_lane = allow_lower_slab_lane and not rules._ordinary_steps_only
+        self.grass_path_walking = grass_path_walking
+        self.carpet_walking = carpet_walking
+        self.ascent_jump_boost = ascent_jump_boost
+
+    def is_door(self, cell: Cell) -> bool:
+        return self.allow_door and self.blocks._door(cell)
+
+    def passage_click_allowed(self, cell: Cell) -> bool:
+        return (self.allow_door and cell not in self.rules.excluded_passages and cell not in self.shared_passages
+                and (self.rules.allow_open_doors or cell in self.rules.open_passages))
+
+    def possible_passage_click(self, cell: Cell) -> bool:
+        if not self.passage_click_allowed(cell):
+            return False
+        if cell in self.rules.open_passages:
+            return True
+        target = _direct_passage_target(self.blocks, cell)
+        return target is not None and target[0] == cell
+
+    def pressure_passage(self, plate, door):
+        if (not self.allow_door or plate in self.excluded_pressure_plates
+                or (plate, door) not in self.rules.pressure_passages or plate[1] != door[1]
+                or abs(plate[0] - door[0]) + abs(plate[2] - door[2]) != 1):
+            return None
+        state = _read_passage(self.blocks, door)
+        if state is None or len(state.parts) != 2 or plate[state.travel_axis] == door[state.travel_axis]:
+            return None
+        return state
+
+    def pressure_space(self, plate, door):
+        if self.pressure_passage(plate, door) is None:
+            return False
+        before = tuple(2 * a - b for a, b in zip(plate, door, strict=True))
+        beyond = tuple(2 * b - a for a, b in zip(plate, door, strict=True))
+        # Both sides must be known. The opposite side clears the door, and
+        # the pad side lets a returning player get fully off the plate.
+        checks = [self.pressure_stance(plate), self.blocks._door_walk_support(door)]
+        checks.extend(self.pressure_runout(cell) for cell in (before, beyond))
+        return _terrain_verdict(checks)
+
+    def pressure_runout(self, cell):
+        # A stopping cell may be carpeted, but it must stand on its own as
+        # ordinary dry terrain, even if an adjacent mechanism is authorized.
+        stance = (self.blocks.terrain.carpet_walk_stance(cell)
+                  if self.carpet_walking and self.blocks.terrain.walking_carpet(cell)
+                  else self.blocks.terrain.flat_stance(cell, allow_vegetation=True))
+        support = self.blocks._door_walk_support(cell)
+        return _terrain_verdict((stance, support))
+
+    def pressure_approach(self, cell):
+        return any(cell == tuple(2 * b - a for a, b in zip(plate, door, strict=True))
+                   and self.pressure_passage(plate, door) is not None
+                   for plate, door in self.rules.pressure_passages)
+
+    def pressure_stance(self, cell):
+        doors = tuple(door for plate, door in self.rules.pressure_passages if plate == cell)
+        if not doors:
+            return False
+        plate = self.blocks._wood_pressure_plate(cell)
+        if plate is None or not any(self.pressure_passage(cell, door) for door in doors):
+            return False
+        x, y, z = cell
+        checks = self.blocks._door_walk_support(cell), self.blocks.terrain.stance_clearance((x, y + 1, z))
+        return _terrain_verdict(checks)
+
+    @property
+    def _fractional_feet(self) -> bool:
+        return self.allow_gap and self.allow_vertical and self.grass_path_walking is not None
+
+    def tread_kind(self, cell: Cell) -> str | None:
+        if self._fractional_feet:
+            return tread_kind(self.blocks, cell)
+        return None
+
+    def uses_tread(self, source: Cell, destination: Cell) -> bool:
+        if source == destination:
+            return self.tread_kind(source) is not None
+        return (abs(source[1] - destination[1]) <= 1
+                and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) == 1
+                and (self.tread_kind(source) is not None or self.tread_kind(destination) is not None))
+
+    def _traversal_shape_cell(self, cell: Cell) -> bool:
+        if (not self._fractional_feet or self.is_door(cell)
+                or any(plate == cell for plate, _ in self.rules.pressure_passages)):
+            return False
+        x, y, z = cell
+        for position in (cell, (x, y - 1, z)):
+            block = self.blocks.observed_block(position)
+            if block is not None and block.is_air is not True:
+                state = self.blocks._vanilla_state(block.runtime_id)
+                if position == cell and state is not None and _fence_gate(state.name):
+                    # The flat passage check preserves uncertainty about the gate's extra layer.
+                    return False
+                if position != cell and (state is None or state.name == "minecraft:grass_path"
+                                         or not (state.collision_boxes or state.dry_collision_boxes)):
+                    # The calibrated path keeps its existing dry-stance rules. A floor without
+                    # any reported solids supplies no other surface to consider for traversal.
+                    continue
+                if state is None or not state.unit_cube:
+                    return True
+        return False
+
+    def traversal_cell(self, cell: Cell) -> bool:
+        return (self._traversal_shape_cell(cell) and self.tread_kind(cell) is None
+                and not (self.carpet_walking and self.blocks.terrain.walking_carpet(cell))
+                and self._level_stance(cell) is not True)
+
+    def traversal_pose(self, cell: Cell, feet: Point) -> bool:
+        if self.traversal_cell(cell):
+            return True
+        x, height, z = feet
+        return (abs(height - cell[1]) > _POSE_TOLERANCE
+                and any(self.traversal_cell((bx, cell[1], bz))
+                        for bx in _footprint(x) for bz in _footprint(z) if (bx, bz) != cell[::2]))
+
+    def uses_traversal(self, source: Cell, destination: Cell) -> bool:
+        return (abs(source[1] - destination[1]) <= 1
+                and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) == 1
+                and (self.traversal_cell(source) or self.traversal_cell(destination)))
+
+    def traversal_edge(self, source: Cell, destination: Cell, *, feet: Point | None = None) -> bool | None:
+        if feet is None:
+            height = Surface.TRAVERSAL.stance(self.blocks, source)
+            if height is False or height is None:
+                return height
+            feet = source[0] + .5, height, source[2] + .5
+        height = Surface.TRAVERSAL.stance(self.blocks, destination)
+        if height is False or height is None:
+            return height
+        end = destination[0] + .5, destination[2] + .5
+        swept = Surface.TRAVERSAL.sweep(self.blocks, feet, end, end_height=height, axis_orders=True)
+        return None if swept is None else swept is not False
+
+    def walk_stance(self, cell: Cell) -> bool | None:
+        if self.is_door(cell):
+            panel = self.blocks._open_door_panel(cell)
+            support = self.blocks._door_walk_support(cell)
+            if panel is False or support is False:
+                return False
+            return None if panel is None else support
+        if self.carpet_walking and self.blocks.terrain.walking_carpet(cell):
+            return self.blocks.terrain.carpet_walk_stance(cell)
+        if any(plate == cell for plate, _ in self.rules.pressure_passages):
+            return self.pressure_stance(cell)
+        if self.tread_kind(cell) is not None:
+            level = Surface.TREAD.stance(self.blocks, cell)
+            return None if level is None else level is not False
+        if self.traversal_cell(cell):
+            level = Surface.TRAVERSAL.stance(self.blocks, cell)
+            return None if level is None else level is not False
+        return self._level_stance(cell)
+
+    def _level_stance(self, cell: Cell) -> bool | None:
+        stance = self.blocks.terrain.flat_stance(cell, allow_vegetation=True)
+        if stance is False and self.grass_path_walking is not None and self.grass_path_walking():
+            return self.blocks.terrain.dry_grass_path_stance(cell)
+        return stance
+
+    def _observed_goal_tread_height(self, cell: Cell) -> float | Literal[False] | None:
+        if self.tread_kind(cell) is not None:
+            return Surface.TREAD.stance(self.blocks, cell)
+        if self._traversal_shape_cell(cell):
+            return Surface.TRAVERSAL.stance(self.blocks, cell)
+        x, y, z = cell
+        if self.blocks.observed_block(cell) is None or self.blocks.observed_block((x, y - 1, z)) is None:
+            return None
+        return False
+
+    def _goal_feet(self, cell: Cell, eye: Point | None, *, edge_pose: bool = False) -> Point | None:
+        tread = not edge_pose and self.tread_kind(cell) is not None
+        traversal = not (edge_pose or tread) and self._traversal_shape_cell(cell)
+        if eye is not None:
+            feet = eye[0], eye[1] - 1.62, eye[2]
+            if edge_pose or tread or traversal or self.traversal_pose(cell, feet):
+                return feet
+        if tread or traversal:
+            height = (Surface.TRAVERSAL if traversal else Surface.TREAD).stance(self.blocks, cell)
+            if height is not None and height is not False:
+                return cell[0] + .5, height, cell[2] + .5
+        return None
+
+    def _traversal_only_stance(self, cell: Cell, eye: Point | None) -> bool:
+        feet = None if eye is None else (eye[0], eye[1] - 1.62, eye[2])
+        if feet is not None and self.traversal_pose(cell, feet):
+            height = Surface.TRAVERSAL.footing(self.blocks, feet)
+        elif self.traversal_cell(cell):
+            height = Surface.TRAVERSAL.stance(self.blocks, cell)
+        else:
+            return False
+        return height is not None and height is not False
+
+    def _follow_stop_feet(self, cell: Cell) -> Point | None:
+        if self.is_door(cell) or any(plate == cell for plate, _ in self.rules.pressure_passages):
+            return None
+        if self.traversal_cell(cell):
+            height = Surface.TRAVERSAL.stance(self.blocks, cell)
+        elif self.walk_stance(cell) is True:
+            height = Surface.TREAD.stance(self.blocks, cell)
+        else:
+            return None
+        if height is None or height is False:
+            return None
+        return cell[0] + .5, height, cell[2] + .5
+
+    def _region_step_cost(self, source: Cell, destination: Cell) -> Fraction | None:
+        # Scope: ordinary adjacent dry steps. Long/vertical compound motion
+        # cannot silently bypass the region estimate.
+        if (max(abs(a - b) for a, b in zip(source, destination, strict=True)) > 1
+                or (source != destination and source[::2] == destination[::2])):
+            return None
+        return self.rules._region_cost((source[0] + .5, source[1], source[2] + .5),
+                                       (destination[0] + .5, destination[1], destination[2] + .5))
+
+    def check_goal(
+        self, goal: _GoalState, cell: Cell, *, eye: Point | None = None,
+        visibility_standing: Callable[[], bool] | None = None,
+        edge_pose: bool = False,
+    ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
+        if self.rules._ordinary_steps_only and self._region_step_cost(cell, cell) is None:
+            return False, ()
+        # Traversal over partial-height surfaces does not establish a block interaction stance.
+        edited_blocks = self.blocks if isinstance(self.blocks, _EditedBlockView) else None
+        feet = self._goal_feet(cell, eye, edge_pose=edge_pose) if goal.has_near_goal() else None
+        return goal.check(cell, eye=eye, visibility_standing=visibility_standing,
+                          edited_blocks=edited_blocks,
+                          interaction_stance=self._interaction_stance if self.grass_path_walking else None,
+                          edge_pose=edge_pose, feet=feet, traversal_only=self._traversal_only_stance)
+
+    def _interaction_stance(self, cell: Cell) -> bool | None:
+        return self.blocks.terrain.flat_stance(cell, allow_vegetation=True)
+
+    def in_bounds(self, cell: Cell) -> bool:
+        return self._min_y <= cell[1] <= self._max_y and self._in_horizontal_bounds(cell)
+
+    def _in_horizontal_bounds(self, cell: Cell) -> bool:
+        return (abs(cell[0] - self.origin[0]) <= self.rules.search_radius
+                and abs(cell[2] - self.origin[2]) <= self.rules.search_radius)
+
+    def _water_shore(self, source: Cell, landing: Cell, span: int, *, bounded: bool = True):
+        if not self.allow_water:
+            return False
+        x, y, z = landing
+        dx, dz = (x - source[0]) // span, (z - source[2]) // span
+        shore = self.blocks.terrain.still_water_crossing(source, dx, dz, span) if span in _WATER_SPANS else False
+        if shore is False:
+            roofed = self.blocks.terrain.roofed_water_crossing(source, dx, dz, span)
+            if isinstance(roofed, _RoofedWaterShore):
+                return roofed if not bounded or self.in_bounds(landing) else False
+            shore = self.blocks.terrain.wading_water_crossing(source, dx, dz, span)
+            if roofed is None and shore is False:
+                return None
+        if isinstance(shore, _WadingShore):
+            # The last submerged rise must deliver contact at the lip. A
+            # flat wade before it has not supplied the required launch pose.
+            if shore.depths[-2] == 1:
+                return None
+            return shore if not bounded or (self.in_bounds(landing)
+                                             and self.in_bounds((x + dx, y, z + dz))) else False
+        if not bounded or not isinstance(shore, tuple):
+            return shore
+        length, backstop, shallow_entry = shore
+        available = 0
+        for offset in range(length):
+            if not self.in_bounds((x + dx * offset, y, z + dz * offset)):
+                break
+            available += 1
+        # An open landing spans the lip and the next supported cell. A
+        # blocked landing must keep its actual stopping face in the model.
+        if available < (length if backstop else 2):
+            return False
+        return available, backstop, shallow_entry
+
+    def _window_metric(self, goal: _GoalState, *, start: Cell | None = None,
+                       static_progress: bool = False) -> Callable[[Cell], int | Fraction] | None:
+        low, high = (self._min_y, self._max_y) if self.allow_vertical else (self.origin[1], self.origin[1])
+        if not goal.permits_height(low, high, fractional_feet=self._fractional_feet):
+            return None
+        foot = goal.required_foot()
+        if foot is not None and self.walk_stance(foot) is False:
+            # Revalidating an already adopted partial's geometric progress
+            # must not depend on transient live walking calibration at a
+            # *remote* target. Only an exactly known dry path is an exception;
+            # this does not make it an executable stance or change planning.
+            if not (static_progress and self.grass_path_walking is not None
+                    and self.blocks.terrain.dry_grass_path_stance(foot) is True):
+                return None
+        if isinstance(goal.goal, EntityVisibilityGoal) and goal.point is not None:
+            cell = tuple(map(math.floor, goal.point))
+            outline, _ = self.blocks._outline_at(cell)
+            # A ray from another standing position must hit a full cube that contains its aim point.
+            if outline == _UNIT_BOX and self.blocks.terrain.stance_clearance(cell) is False:
+                return None
+        if goal.children:
+            metrics = tuple(metric for child in goal.children
+                            if (metric := self._window_metric(child, start=start, static_progress=static_progress)) is not None)
+            if not metrics:
+                return None
+            if isinstance(goal.goal, AllGoal):
+                return lambda cell: sum(metric(cell) for metric in metrics)
+            # Each alternative must improve on its own best reference distance.
+            origin = self.origin
+            alternatives = tuple((metric, metric(origin) if start is None else min(metric(origin), metric(start)))
+                                 for metric in metrics)
+            return lambda cell: min(metric(cell) - baseline for metric, baseline in alternatives)
+        return goal.progress_distance if goal.progress_distance(self.origin) is not None else None
+
+    def _follow_window_intersects(self, point: Point, radius: float) -> bool:
+        def nearest_column(coordinate, center):
+            cells = self.rules.search_radius
+            upper = center + cells + 1
+            # A foot center may occupy any part of a cell. The upper edge is
+            # already in the next column, even if the footprint straddles it.
+            if coordinate >= upper:
+                return math.nextafter(upper, -math.inf)
+            return max(center - cells, coordinate)
+
+        x, y, z = point
+        # Include fractional and wire-rounded foot heights near either bound.
+        nearest_y = min(max(y, self._min_y - 1), self._max_y + 1)
+        closest = nearest_column(x, self.origin[0]), nearest_y, nearest_column(z, self.origin[2])
+        return math.dist(point, closest) <= math.nextafter(radius, math.inf)
+
+    def parkour_edge(self, source: Cell, landing: Cell, *, bounded=True) -> bool | None:
+        if not self.allow_parkour:
+            return False
+        lane = _parkour_lane(source, landing)
+        if lane is None:
+            return False
+        if bounded and (not self.in_bounds(source) or not self.in_bounds(lane[-1])):
+            return False
+        checks = []
+        for i, (x, y, z) in enumerate(lane):
+            floor = (x, y - 1, z)
+            if 3 <= i < _PARKOUR_STRIDE:
+                support = self.blocks._stance_support(floor)
+                checks.extend((
+                    None if support is None else not support,
+                    self.blocks.air(floor, layer=1),
+                ))
+            else:
+                checks.append(self.blocks._parkour_support(floor))
+            checks.extend(self.blocks.terrain.stance_clearance((x, y + h, z)) for h in range(4))
+        return _terrain_verdict(checks)
+
+    def parkour_chains(self, source: Cell, expired: Callable[[], bool] | None = None, *,
+                       adaptive: bool = True, destination: Cell | None = None) -> dict[Cell, _ParkourChain]:
+        if self._parkour_chains is None:
+            return {}
+        terrain = self.blocks._navigation_revision, self.origin
+        if terrain != self._parkour_terrain:
+            self._parkour_terrain = terrain
+            self._parkour_sources = {}
+        edits = self.blocks._edits if isinstance(self.blocks, _EditedBlockView) else _NO_EDITS
+        complete_key = source, adaptive, edits
+        key = complete_key if destination is None else (*complete_key, destination)
+        if destination is not None and (complete := self._parkour_sources.get(complete_key)) is not None:
+            edge = complete.get(destination)
+            return {} if edge is None else {destination: edge}
+        if key not in self._parkour_sources:
+            generated = self._parkour_chains(self.blocks, source, self.in_bounds, expired, adaptive, destination)
+            if expired is not None and expired():
+                return {}
+            self._parkour_sources[key] = generated
+        return self._parkour_sources[key]
+
+    def ordinary_edge(self, source: Cell, destination: Cell, *, start=None, supported_launch=False):
+        dx = abs(destination[0] - source[0])
+        dz = abs(destination[2] - source[2])
+        dy = destination[1] - source[1]
+        if self.allow_gap and dy == 0 and (
+            _is_gap_jump(source, destination) or start is not None and max(dx, dz) == 1
+        ):
+            kind = "jump"
+        elif self.allow_short_descent and self.allow_vertical and dy == -1 and max(dx, dz) == 1:
+            kind = "drop"
+        else:
+            return False
+        unknown_gap = False
+        if kind == "jump" and _is_gap_jump(source, destination):
+            middle = tuple((a + b) // 2 for a, b in zip(source, destination, strict=True))
+            x, y, z = middle
+            # A supported column between the banks is not a gap. Its closed
+            # passage or other obstacle retains its own crossing contract.
+            floor = (x, y - 1, z)
+            support = self.blocks._stance_support(floor)
+            if support is True:
+                return False
+            boxes = self.blocks.observed_block_collision_boxes(floor)
+            low, high = .5 - _PLAYER_HALF_WIDTH, .5 + _PLAYER_HALF_WIDTH
+            if boxes is not None and any(
+                15 / 16 <= box[4] <= 1.0 and box[0] < high and box[3] > low
+                and box[2] < high and box[5] > low for box in boxes
+            ):
+                return False
+            unknown_gap = support is None or boxes is None
+        stance = self._level_stance(destination)
+        if stance is False:
+            return False
+        # Unknown terrain beyond the lip matters only if takeoff is possible.
+        launch = _ordinary_launch_pose(self.blocks, source, start)
+        if launch is False:
+            return False
+        if launch is None or stance is None or unknown_gap:
+            return None
+        edge = _ordinary_step_edge(self.blocks, destination, kind, launch)
+        if isinstance(edge, _OrdinaryEdge) or kind != "drop" or not self.allow_gap:
+            return edge
+        # A validated dry departure may use a genuinely supported stationary
+        # one-step hop, never a speculative running or parkour launch.
+        hop = _ordinary_step_edge(self.blocks, destination, "jump", launch,
+                                  stationary_launch=supported_launch or self.pickup_descent)
+        return None if edge is None and hop is False else hop
+
+    def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True,
+             bounded: bool = True, ascent_start: tuple[Point, tuple[float, float]] | None = None,
+             tread_origin: Point | None = None, allow_ordinary: bool = True,
+             ordinary_start=None, allow_parkour: bool = True) -> bool | None:
+        if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
+            return False
+        if self.rules._ordinary_steps_only and self._region_step_cost(source, destination) is None:
+            return False
+        for plate, door in self.rules.pressure_passages:
+            if destination == plate and source != plate:
+                space = self.pressure_space(plate, door)
+                if space is not True:
+                    return space
+        platform = self.ladder_platform_edge(source, destination)
+        if platform is not False:
+            return platform
+        ladder = self.ladder_edge(source, destination, bounded=bounded)
+        if ladder is True:
+            return True
+        if is_stair_ascent(source, destination):
+            stairs = stair_edge(self.blocks, source, destination, allow_path_door=(
+                self.allow_door and self.grass_path_walking is not None and self.grass_path_walking()
+            )) if self.allow_gap and self.allow_vertical else False
+            return None if stairs is False and ladder is None else stairs
+        if is_stair_ascent(destination, source):
+            stairs = stair_edge(self.blocks, destination, source) if self.allow_gap and self.allow_vertical else False
+            return None if stairs is False and ladder is None else stairs
+        if self.is_door(source) or self.is_door(destination):
+            if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
+                return False
+            checks = [self.walk_stance(source), self.walk_stance(destination)]
+            for cell in (source, destination):
+                checks.append(self.blocks._door_walk_support(cell))
+                if self.is_door(cell):
+                    panel = self.blocks._open_door_panel(cell)
+                    checks.append(panel if not isinstance(panel, tuple) else source[panel[0]] == destination[panel[0]])
+            return _terrain_verdict(checks)
+        if any(plate in (source, destination) for plate, _ in self.rules.pressure_passages):
+            if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
+                return False
+            checks = self.walk_stance(source), self.walk_stance(destination)
+            return _terrain_verdict(checks)
+        uses_traversal = self.uses_traversal(source, destination)
+        if uses_traversal:
+            traversed = self.traversal_edge(source, destination, feet=tread_origin)
+            if traversed is True or source[1] == destination[1]:
+                return traversed
+        if self.carpet_walking and (self.blocks.terrain.walking_carpet(source) or self.blocks.terrain.walking_carpet(destination)):
+            if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
+                return False
+            allow_path = self.grass_path_walking is not None and self.grass_path_walking()
+            stances = tuple(self.blocks.terrain.carpet_walk_stance(cell, allow_path=allow_path)
+                            for cell in (source, destination))
+            return _terrain_verdict(stances)
+        parkour = self.parkour_edge(source, destination, bounded=bounded) if (
+            self.allow_parkour and allow_parkour
+        ) else False
+        if parkour is True:
+            return True
+        if self.uses_tread(source, destination):
+            direct = False if tread_origin is None else tread_direct(self.blocks, tread_origin, destination)
+            if direct is True:
+                return True
+            entry = True if tread_origin is None else tread_direct(self.blocks, tread_origin, source)
+            if entry is not True:
+                return None if direct is None or entry is None else False
+            first = Surface.TREAD.stance(self.blocks, source)
+            if first is None or first is False:
+                return first
+            x, _, z = source
+            centered = tread_direct(self.blocks, (x + .5, first, z + .5), destination)
+            return None if direct is None and centered is False else centered
+        if (span := _water_crossing_span(source, destination)) is not None:
+            shore = self._water_shore(source, destination, span, bounded=bounded)
+            if isinstance(shore, (tuple, _RoofedWaterShore, _WadingShore)):
+                if self._water_entry_filter is None or self._water_entry_filter(shore):
+                    return True
+                shore = False
+            if not _is_lower_slab_lane(source, destination):
+                return None if shore is False and parkour is None else shore
+        if _is_lower_slab_lane(source, destination):
+            if not self.allow_lower_slab_lane or (bounded and not self.in_bounds(source)):
+                return False
+            span = abs(destination[0] - source[0]) + abs(destination[2] - source[2])
+            dx, dz = (destination[0] - source[0]) // span, (destination[2] - source[2]) // span
+            return self.blocks.terrain.lower_slab_lane(source, dx, dz, span)
+        if _is_gap_jump(source, destination):
+            gap = self.blocks.terrain.gap_jump(source, destination) if self.allow_gap else False
+            if gap is True or not allow_ordinary:
+                return gap
+            ordinary = self.ordinary_edge(source, destination, start=ordinary_start)
+            return True if isinstance(ordinary, _OrdinaryEdge) else None if gap is None else ordinary
+        if source[1] == destination[1]:
+            if (allow_parkour and self._parkour_chains is not None
+                    and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) > 1):
+                return False
+            return self._level_stance(destination)
+        if not self.allow_vertical:
+            return False
+        if destination[1] > source[1]:
+            if _is_ladder_climb(source, destination):
+                return ladder
+            if self.ascent_jump_boost == 0:
+                return destination[1] - source[1] == 1 and self.blocks.terrain.ascent_step(source, destination)
+            if (self.ascent_jump_boost is None or destination[1] - source[1] != 1
+                    or abs(destination[0] - source[0]) + abs(destination[2] - source[2]) != 1):
+                return False
+            speed = _JUMP_TAKEOFF_SPEED + _JUMP_BOOST_PER_LEVEL * self.ascent_jump_boost
+            frames = self.blocks.terrain.boosted_ascent_frames(source, destination, speed, start=ascent_start)
+            return None if frames is None else bool(frames)
+        if _ladder_descent_geometry(source, destination) is not None:
+            return ladder
+        if source[1] - destination[1] == 1 and all(source[a] != destination[a] for a in (0, 2)):
+            ordinary = self.ordinary_edge(source, destination, start=ordinary_start) if allow_ordinary else False
+            return True if isinstance(ordinary, _OrdinaryEdge) else ordinary
+        descent = self._descent_edge(source, destination, bounded, check_descent_source)
+        if (descent is True or not allow_ordinary
+                or self.in_bounds(destination) and not self.in_bounds(_runout(source, destination))):
+            return descent
+        ordinary = self.ordinary_edge(source, destination, start=ordinary_start)
+        return True if isinstance(ordinary, _OrdinaryEdge) else None if descent is None else ordinary
+
+    def _descent_edge(self, source, destination, bounded, check_descent_source):
+        buffer = _runout(source, destination)
+        buffer_in_bounds = not bounded or self.in_bounds(buffer)
+        if not buffer_in_bounds and not self.allow_short_descent:
+            return False
+        if _is_stone_ledge_drop(source, destination):
+            last = _runout(destination, buffer)
+            return self.blocks.terrain.stone_ledge_drop(source, (destination, buffer, last)) if (
+                self.allow_stone_ledge_drop and buffer_in_bounds and (not bounded or self.in_bounds(last))
+            ) else False
+        if source[1] - destination[1] != 1:
+            return False
+        if (buffer_in_bounds and self.allow_short_descent and self.grass_path_walking is not None
+                and self.grass_path_walking() and self.blocks.terrain.dry_grass_path_stance(destination) is not False):
+            return self.blocks.terrain.short_descent(source, destination, buffer, path_landing=True)
+        required = (
+            self.blocks.terrain.flat_stance(source, allow_vegetation=True) if check_descent_source else True,
+            self.blocks.terrain.descent_landing(destination),
+        )
+        if False in required:
+            return False
+        clearance = self.blocks.terrain.descent_landing(buffer, runout=True)
+        if not buffer_in_bounds:
+            # Only the short motion can read the runout without entering it.
+            if clearance is True:
+                return False
+            clearance = self.blocks.terrain.short_descent(source, destination, buffer)
+        elif clearance is not True and self.allow_short_descent:
+            short = self.blocks.terrain.short_descent(source, destination, buffer)
+            if short is not False:
+                clearance = short
+        if clearance is False:
+            return False
+        return True if clearance is True and all(required) else None
+
+    def ladder_edge(self, source: Cell, destination: Cell, *, bounded: bool = True) -> bool | None:
+        if not self.allow_ladder or not self.allow_vertical:
+            return False
+        if _is_ladder_climb(source, destination):
+            return self._ladder_climb(source, destination)
+        if (descent := _ladder_descent_geometry(source, destination)) is not None:
+            return self._ladder_descent(descent, source[1], destination[1], bounded=bounded)
+        return False
+
+    def _ladder_backing(self, cell: Cell) -> bool | None:
+        support = self.blocks._stance_support(cell)
+        dry = self.blocks.air(cell, layer=1)
+        if support is True and not self.blocks._has_full_collision(cell):
+            return False
+        return _terrain_verdict((support, dry))
+
+    def _ladder_moves(self, source: Cell, dx: int, dz: int, up: Fraction, down: Fraction):
+        if not self.allow_ladder or not self.allow_vertical:
+            return
+        x, y, z = source
+        for direction, rx, rz, fx, fz, levels, cost in (
+            (1, x + _LADDER_APPROACH * dx, z + _LADDER_APPROACH * dz, -dx, -dz,
+             range(y, self._ladder_max_y), up),
+            (-1, x + dx, z + dz, dx, dz, range(y - 1, self._ladder_min_y - 1, -1), down),
+        ):
+            facing = _HORIZONTAL_FACES[fx, 0, fz]
+            for height, rung_y in enumerate(levels, 1):
+                if self.blocks.terrain.ladder_rung((rx, rung_y, rz), facing) is False:
+                    break
+                if self._ladder_backing((rx - fx, rung_y, rz - fz)) is False:
+                    break
+                neighbor = (x + _LADDER_STRIDE * dx, y + direction * height, z + _LADDER_STRIDE * dz)
+                if (is_stair_ascent(source, neighbor) or is_stair_ascent(neighbor, source)) and (
+                    self.ladder_edge(source, neighbor, bounded=False) is not True
+                ):
+                    continue  # The regular stair candidate also carries an unknown ladder edge.
+                yield direction * height, _LADDER_STRIDE, height * cost
+
+    def _ladder_column(self, rung: Cell, dx: int, dz: int, top: int) -> bool | None:
+        x, bottom, z = rung
+        facing = _HORIZONTAL_FACES[-dx, 0, -dz]
+        first = self.blocks.terrain.ladder_rung(rung, facing)
+        if first is False:
+            return False
+        required = [first]
+        required.extend(self.blocks.terrain.ladder_rung((x, y, z), facing) for y in range(bottom + 1, top))
+        required.extend(self._ladder_backing((x + dx, y, z + dz)) for y in range(bottom, top))
+        return _terrain_verdict(required)
+
+    def ladder_platform_edge(self, source: Cell, destination: Cell) -> bool | None:
+        if not self.allow_ladder or not self.allow_vertical or self.ascent_jump_boost != 0:
+            return False
+        platform = _ladder_platform_geometry(source, destination)
+        if platform is None:
+            return False
+        ladder, (x, y, z) = platform.ladder, platform.hatch
+        low = platform.lower[1]
+        column = self._ladder_column(ladder.at(0, low), ladder.dx, ladder.dz, y)
+        hatch = self.blocks.observed_block(platform.hatch)
+        if column is False or hatch is not None and hatch.is_air is True:
+            return False
+        state = None if hatch is None else self.blocks._vanilla_state(hatch.runtime_id)
+        if state is None:
+            return None
+        if (not (state.name == "minecraft:trapdoor" or state.name.endswith("_trapdoor"))
+                or not state.collision_boxes or len(state.collision_boxes) != 1):
+            return False
+        panel, = state.collision_boxes
+        axis, sign = (0, ladder.dx) if ladder.dx else (2, ladder.dz)
+        if panel[1] != 0 or panel[4] != 1 or panel[axis + 3] - panel[axis] >= .5:
+            return False
+        required = [column, self.walk_stance(platform.lower), self.walk_stance(platform.upper),
+                    self._ladder_backing(ladder.at(0, low - 1)),
+                    self._ladder_backing(ladder.at(-1, low - 1)),
+                    self._ladder_backing((platform.upper[0], y, platform.upper[2])),
+                    self.blocks.terrain.stance_clearance(ladder.at(-1, low)),
+                    self.blocks.terrain.stance_clearance(ladder.at(-1, low + 1)),
+                    self.blocks.air(platform.hatch, layer=1)]
+        if (verdict := _terrain_verdict(required)) is not True:
+            return verdict
+        face = panel[axis] if sign > 0 else panel[axis + 3]
+        corner = (x, y, z)
+        feet = [x + .5, float(y), z + .5]
+        feet[axis] = corner[axis] + face - sign * _PLAYER_HALF_WIDTH
+        feet = tuple(feet)
+        terrain = _capture_terrain(self.blocks, feet, ladder=True)
+        if (feet := _collision_pose(terrain, feet)) is None:
+            return None
+        body = terrain.body(feet)
+        boxes = terrain.boxes(body)
+        if _feet_support(body, boxes, .00003) != y:
+            return False
+        model = PlayerSimulationState(feet, (0., 0., 0.), True, platform.exit_yaw, terrain)
+        return _ladder_platform_jump(model, platform.upper, launch=True)
+
+    def _moves_toward(self, source: Cell, dx: int, dz: int, moves, up: Fraction, down: Fraction, walk: Fraction):
+        x, y, z = source
+        # A ladder includes support, ascent/descent and settling through its horizontal approach.
+        # Compare it with parkour using at least the cost of that much level walking.
+        ladder_floor = _LADDER_STRIDE * walk if self.allow_parkour else 0
+        for dy, stride, cost in moves:
+            yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
+        for dy, stride, cost in self._ladder_moves(source, dx, dz, up, down):
+            yield (x + stride * dx, y + dy, z + stride * dz), stride, max(ladder_floor, cost)
+        if not self.allow_ladder or not self.allow_vertical or self.ascent_jump_boost != 0:
+            return
+        rx, rz = x + _LADDER_APPROACH * dx, z + _LADDER_APPROACH * dz
+        if self.blocks.terrain.ladder_rung((rx, y, rz), _HORIZONTAL_FACES[-dx, 0, -dz]) is True:
+            for rung_y in range(y, self._ladder_max_y):
+                if self.blocks.terrain.ladder_rung((rx, rung_y, rz), _HORIZONTAL_FACES[-dx, 0, -dz]) is False:
+                    break
+                top = rung_y + 2
+                for side in (-1, 1):
+                    yield (rx + dz * side, top, rz - dx * side), _LADDER_STRIDE, max(ladder_floor, up * (top - y))
+        facing = _HORIZONTAL_FACES[dx, 0, dz]
+        for side in (-1, 1):
+            rx, rz = x + dz * side, z - dx * side
+            if self.blocks.terrain.ladder_rung((rx, y - 2, rz), facing) is not True:
+                continue
+            for rung_y in range(y - 2, self._ladder_min_y - 1, -1):
+                if self.blocks.terrain.ladder_rung((rx, rung_y, rz), facing) is False:
+                    break
+                yield (rx + _LADDER_APPROACH * dx, rung_y, rz + _LADDER_APPROACH * dz), _LADDER_STRIDE, (
+                    max(ladder_floor, down * (y - rung_y))
+                )
+
+    def _ladder_deck_cell(self, cell: Cell) -> bool | None:
+        x, y, z = cell
+        required = [self._ladder_backing((x, y - 1, z))]
+        required.extend(self.blocks.terrain.stance_clearance((x, height, z)) for height in range(y, y + 3))
+        return _terrain_verdict(required)
+
+    def ladder_deck(self, landing: Cell, dx: int, dz: int) -> tuple[Cell, ...]:
+        cells = []
+        x, y, z = landing
+        while self.in_bounds((x, y, z)) and self._ladder_deck_cell((x, y, z)) is True:
+            cells.append((x, y, z))
+            x += dx
+            z += dz
+        return tuple(cells)
+
+    def _ladder_climb(self, source: Cell, landing: Cell) -> bool | None:
+        sx, sy, sz = source
+        tx, ty, tz = landing
+        dx, dz = (tx - sx) // _LADDER_STRIDE, (tz - sz) // _LADDER_STRIDE
+
+        def at(step, y):
+            return sx + step * dx, y, sz + step * dz
+
+        column = self._ladder_column(at(_LADDER_APPROACH, sy), dx, dz, ty)
+        if column is False:
+            return False
+        required = [column, self._ladder_deck_cell(landing), self._ladder_backing(at(0, sy - 1)),
+                    self._ladder_backing(at(1, sy - 1)), self._ladder_backing(at(_LADDER_APPROACH, sy - 1)),
+                    self.blocks.terrain.stance_clearance(source), self.blocks.terrain.stance_clearance(at(0, sy + 1))]
+        required.extend(self.blocks.terrain.stance_clearance(at(1, y)) for y in range(sy, ty + 3))
+        required.extend(self.blocks.terrain.stance_clearance(at(_LADDER_APPROACH, y)) for y in range(ty, ty + 3))
+        return _terrain_verdict(required)
+
+    def _ladder_descent(self, ladder: _LadderDescent, top: int, bottom: int, *, bounded: bool) -> bool | None:
+        at = ladder.at
+        # A handoff recenters on the launch and still needs room for the bottom runout.
+        if (bounded or self.rules.search_radius <= _LADDER_STRIDE) and not self.in_bounds(at(-_LADDER_STRIDE, bottom)):
+            return False
+        column = self._ladder_column(at(0, bottom), ladder.dx, ladder.dz, top)
+        if column is False:
+            return False
+        # The top launch overlaps the backing behind the lip. The bottom exit
+        # crosses two clear columns in front of the backed ladder.
+        required = [column, self._ladder_backing(at(2, top - 1))]
+        required.extend(self._ladder_backing(at(step, bottom - 1))
+                        for step in range(-_LADDER_STRIDE, 1))
+        required.extend(self.blocks.terrain.stance_clearance(at(step, y))
+                        for step in (0, 1, 2) for y in range(top, top + 3))
+        required.extend(self.blocks.terrain.stance_clearance(at(step, y))
+                        for step in (-2, -1) for y in range(bottom, top + 2))
+        required.extend(self.blocks.terrain.stance_clearance(at(-_LADDER_STRIDE, y)) for y in range(bottom, bottom + 3))
+        return _terrain_verdict(required)
+
+    def plan(self, start: Cell, goal: _GoalState, **options) -> NavigationPlan:
+        with self.blocks._cache_navigation_blocks() if isinstance(self.blocks, BlockView) else nullcontext():
+            return _finish_navigation_search(self._plan_steps(start, goal, **options))
+
+
+    def _plan_steps(
+        self, start: Cell, goal: _GoalState, *, limit: int | None,
+        launch: SearchLaunch, resources: _NavigationEditResources, window: SearchWindow,
+        expired: Callable[[], bool] | None = None,
+        should_pause: Callable[[], bool] | None = None,
+    ) -> Generator[int, None, NavigationPlan]:
+        return StandingSearch(self, start, goal, launch, resources, window,
+                              limit, expired, should_pause).plans()

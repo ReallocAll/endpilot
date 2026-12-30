@@ -1,0 +1,315 @@
+"""Collection handoffs with actual typed input and server-receipt peer."""
+import asyncio
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from endpilot import FootGoal, NavigationRules, NavigationResult
+from endpilot.blocks import HASHED_AIR_RUNTIME_ID
+from endpilot.entities import Entities
+import test_public_wire_receipts as core
+
+
+class RouteViews(list):
+    def __call__(self, view):
+        self.append(view)
+        return True
+
+
+class Round4Peer(IsolatedAsyncioTestCase):
+    # Reuse the real local typed message peer without inheriting its tests.
+    bot, peer, connect, task, applied = (core.CoreContracts.bot,core.CoreContracts.peer,
+        core.CoreContracts.connect,core.CoreContracts.task,core.CoreContracts.applied)
+
+    play, stationary_collect_world = core.CoreContracts.play,core.CoreContracts.stationary_collect_world
+    pickup_world = core.CoreContracts.pickup_world
+
+    block, slot, drop, start_break = (core.CoreContracts.block,core.CoreContracts.slot,
+        core.CoreContracts.drop,core.CoreContracts.start_break)
+
+    async def test_take_before_release_with_cancelled_release_retains_uncertainty(self):
+        bot, wire=await self.pickup_world()
+        await self.applied(bot,wire,self.drop())
+        drop,=bot.observed_drops
+        directed=asyncio.Event()
+        releases=[]
+        async def blocked(packet):
+            if not isinstance(packet,self.b.PlayerAuthInputPacket) or core.block_changes(packet):
+                return
+            if packet.move.x or packet.move.y:
+                directed.set()
+                # The first direction entered the real transport, but its
+                # await is still outstanding when the own Take arrives.
+                await asyncio.Future()
+            elif directed.is_set():
+                releases.append(packet)
+                # This is cancellation of the neutral release transport,
+                # not successful delivery or a passive Take.
+                raise asyncio.CancelledError
+        wire.on_send=blocked
+        views=RouteViews()
+        pending=self.task(bot.collect_drop(drop.runtime_id,ticks=5,timeout=2,route_guard=views))
+        await asyncio.wait_for(directed.wait(),1)
+        self.assertTrue(any(v.phase=="adopted" and v.plan_id is not None for v in views))
+        self.assertTrue(any(v.phase=="executing" and v.nodes==v.plan.nodes[v.index:] for v in views))
+        await self.applied(bot,wire,self.b.TakeItemActorPacket(item_id=drop.runtime_id,actor_id=core.PLAYER),
+                           self.slot(core.DIRT,1))
+        self.assertEqual(bot.inventory_count(core.DIRT),1)
+        error=None
+        try:
+            await asyncio.wait_for(pending,2)
+        except (RuntimeError,asyncio.CancelledError) as exc:
+            error=exc
+        self.assertTrue(releases,"the neutral transport actually entered and was cancelled")
+        self.assertIsNotNone(error,"own Take cannot erase an unconfirmed active release")
+        self.assertTrue(error.pickup_progress.input_release_unconfirmed)
+        receipt=error.pickup_progress.take
+        self.assertEqual((receipt.item_runtime_id,receipt.item_entity_id,receipt.collector_runtime_id),
+                         (drop.runtime_id,drop.entity_id,core.PLAYER))
+
+
+    async def test_passive_take_needs_no_extra_release(self):
+        bot,wire=await self.play()
+        await self.applied(bot,wire,self.drop())
+        drop,=bot.observed_drops
+        pending=self.task(bot.collect_drop(drop.runtime_id,ticks=0,timeout=2))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        await self.applied(bot,wire,self.b.TakeItemActorPacket(item_id=drop.runtime_id,actor_id=core.PLAYER),
+                           self.slot(core.DIRT,1))
+        self.assertEqual((await asyncio.wait_for(pending,1)).item,drop)
+        self.assertFalse(any(isinstance(q,self.b.PlayerAuthInputPacket) for q in wire.sent))
+        self.assertEqual(bot.inventory_count(core.DIRT),1)
+
+
+    async def test_mixed_collection_takes_only_the_original_actor(self):
+        for kind in ("own", "other", "replacement"):
+            with self.subTest(kind=kind):
+                bot, wire = await self.play()
+                await self.applied(bot, wire, self.drop())
+                drop, = bot.observed_drops
+                started = asyncio.Event()
+
+                async def passive(*args, **options):
+                    started.set()
+
+                with patch.object(bot._live.movement, "_approach_drop", passive):
+                    pending = self.task(bot.collect_mixed_targets((drop,), ticks=0, timeout=1))
+                    await asyncio.wait_for(started.wait(), 1)
+                    incoming = []
+                    if kind == "replacement":
+                        substitute = self.drop()
+                        substitute.id += 1
+                        incoming.append(substitute)
+                    collector = core.PLAYER + 1 if kind == "other" else core.PLAYER
+                    incoming.append(self.b.TakeItemActorPacket(item_id=drop.runtime_id, actor_id=collector))
+                    await self.applied(bot, wire, *incoming)
+                    outcome, = (await pending).results
+                wanted = {"own": "picked_up", "other": "picked_up_by_other", "replacement": "target_changed"}
+                self.assertEqual(outcome.status, wanted[kind])
+                if kind == "replacement":
+                    self.assertIsNone(outcome.pickup)
+                else:
+                    self.assertEqual(outcome.pickup.item_entity_id, drop.entity_id)
+                    self.assertEqual(outcome.pickup.collector_runtime_id, collector)
+                await bot.close()
+
+    async def make_current(self):
+        with patch("endpilot.login.matches_vanilla_palette",return_value=True):
+            bot,wire=await self.stationary_collect_world(protocol=2259)
+        b=self.b
+        await self.applied(bot,wire,
+            *(self.block((x,y,z),2150698529 if y==99 else HASHED_AIR_RUNTIME_ID)
+              for x in range(-5,3) for y in range(99,104) for z in range(0,7)),
+            *(self.block((x,y,z),HASHED_AIR_RUNTIME_ID,layer=1)
+              for x in range(-5,3) for y in range(99,104) for z in range(0,7)),
+            self.block((-2,100,4),825916963))
+        abilities=sum(1<<int(f) for f in (b.AbilitiesIndex.FLYING,b.AbilitiesIndex.NO_CLIP,b.AbilitiesIndex.WALK_SPEED))
+        await self.applied(bot,wire,b.UpdateAbilitiesPacket(data=b.SerializedAbilitiesData(
+            target_player=core.PLAYER,layers=[b.SerializedAbilitiesData.SerializedLayer(
+                abilities_set=abilities,ability_values=0,walk_speed=.1)])))
+        return bot,wire,(-2,100,4)
+
+
+
+    async def test_mined_drop_timeout_uses_current_owner_release_evidence(self):
+        from endpilot._route_action import NavigationRun
+        from endpilot._navigation_attempt import NavigationBudget
+        from endpilot._route_state import InputState, CONTROL_RELEASE
+        from endpilot._movement_wire import InputReceipt
+
+        for kind, expected in (("no_handoff", False), ("released", False),
+                               ("unconfirmed", None), ("native_debt", True)):
+            with self.subTest(kind=kind):
+                bot, wire, target = await self.make_current()
+                movement = bot._live.movement
+                following = asyncio.Event()
+
+                async def follow(*args, **kwargs):
+                    attempt = kwargs["_pickup"]
+                    self.assertEqual(attempt.phase, "idle")
+                    run = object.__new__(NavigationRun)
+                    run.actor, run.motion = movement, movement._motion
+                    run.controls = InputState()
+                    attempt.budget = run.budget = NavigationBudget(allowance=20, deadline=None)
+                    run._check_frame_allowance = lambda: None
+                    run.dimension_is_current = lambda: True
+                    if kind in ("released", "unconfirmed"):
+                        submission = run._account_frame(
+                            None, True, business=True, ground_release=CONTROL_RELEASE)
+                        receipt = InputReceipt()
+                        receipt.mark(1, (0, None), False, submission)
+                        receipt.complete(submission)
+                        self.assertNotEqual(attempt.phase, "idle")
+                    self.assertEqual(run.budget.input_frames_handed_off,
+                                     int(kind in ("released", "unconfirmed")))
+                    following.set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        if kind == "released":
+                            self.assertTrue(run.settled_controls())
+                        elif kind == "native_debt":
+                            movement._motion.require_ground_release(389, unpredicted=True)
+
+                with patch.object(movement, "_approach_drop", side_effect=follow):
+                    pending = self.task(bot.collect_block(
+                        target, prefer_current=True, ticks=40, timeout=1.5))
+                    await self.start_break(wire, target)
+                    drop = self.drop(position=(-1.5, 100.125, 4.5))
+                    drop.item = self.b.SerializedNetworkItemStackDescriptor(id=21, stack_size=1)
+                    await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID), drop)
+                    await asyncio.wait_for(following.wait(), 1)
+                    result = await asyncio.wait_for(pending, 3)
+                self.assertIs(result.mining_start_submitted, True)
+                self.assertTrue(result.block_after.is_air)
+                self.assertIs(result.input_release_unconfirmed, expected)
+                self.assertFalse(result.pickup_confirmed)
+                self.assertEqual(bot.inventory_count(21), 0)
+
+    async def test_old_pickup_release_cannot_confirm_current_collection_owner(self):
+        from endpilot.collection_receipts import BlockCollection, _CollectionObservation
+        bot, _, target = await self.make_current()
+        blocks = bot._live.blocks
+        ob = _CollectionObservation(
+            blocks, bot._live.entities, BlockCollection(target, "interrupted", blocks.observed_block(target)), blocks.life_epoch)
+        self.assertIs(ob.result().input_release_unconfirmed, False)
+        from endpilot._drop_attempt import _DropAttempt
+        from endpilot._navigation_attempt import NavigationBudget
+        from endpilot._movement_wire import InputReceipt
+
+        def moving_attempt():
+            attempt = _DropAttempt()
+            attempt.budget = NavigationBudget.start(1, 1)
+            submission = attempt.budget.submission(True)
+            receipt = InputReceipt()
+            receipt.mark(1, (0, None), False, submission)
+            receipt.complete(submission)
+            return attempt
+
+        stale = ob.follow = moving_attempt()
+        ob.follow = moving_attempt()
+        stale.budget.settle_input(released=True)
+        self.assertIsNone(ob.result(timed_out=True).input_release_unconfirmed)
+
+    async def test_prefer_current_diagonal_real_start_and_active_pickup(self):
+        bot,wire,target=await self.make_current()
+        # Existing real encoded ray, distance and full dry stance proof.
+        self.assertIsNotNone(bot.mining_face(target).face)
+        writes=len(wire.sent)
+        active=asyncio.Event()
+        b=self.b
+        async def follow(q):
+            if isinstance(q,b.PlayerAuthInputPacket) and (q.move.x or q.move.y) and not core.block_changes(q):
+                active.set()
+        wire.on_send=follow
+        views=RouteViews()
+        pending=self.task(bot.collect_block(target,prefer_current=True,ticks=40,timeout=2,route_guard=views))
+        await self.start_break(wire,target)
+        # No direction before mining START: pickup itself legitimately uses
+        # the shared navigation entry after the actual break.
+        self.assertFalse(active.is_set())
+        drop=self.drop(position=(-1.5,100.125,4.5))
+        drop.item=b.SerializedNetworkItemStackDescriptor(id=21,stack_size=1)
+        await self.applied(bot,wire,self.block(target,HASHED_AIR_RUNTIME_ID),drop)
+        await asyncio.wait_for(active.wait(),1)
+        self.assertTrue(any(v.phase=="adopted" and v.plan_id is not None for v in views))
+        self.assertTrue(any(v.phase=="executing" and v.nodes==v.plan.nodes[v.index:] for v in views))
+        await self.applied(bot,wire,b.TakeItemActorPacket(item_id=drop.runtime_id,actor_id=core.PLAYER),
+                           self.slot(21,1))
+        result=await asyncio.wait_for(pending,2)
+        self.assertEqual(result.approach.source,"current_stance")
+        self.assertEqual(result.approach.frames,0)
+        self.assertIsNone(result.approach.navigation_result)
+        self.assertIs(result.mining_start_submitted,True)
+        self.assertTrue(result.pickup_confirmed)
+        self.assertEqual(result.inventory_delta,1)
+        self.assertTrue(any(core.block_changes(q)==(("START_DESTROY_BLOCK",target),) for q in wire.sent[writes:]))
+
+
+    async def test_original_deadline_includes_wait_for_collection_owner(self):
+        bot,wire,target=await self.make_current()
+        lock=bot._live.block_collector._lock
+        async with lock:
+            start=asyncio.get_running_loop().time()
+            result=await bot.collect_block(target,prefer_current=True,ticks=120,timeout=.04)
+            self.assertLess(asyncio.get_running_loop().time()-start,.35)
+        self.assertEqual(result.status,"budget_exhausted")
+        self.assertIs(result.mining_start_submitted,False)
+        self.assertFalse(any(core.block_changes(q) for q in wire.sent))
+
+
+    async def test_current_selected_then_real_correction_rejects_without_replanning(self):
+        bot,wire,target=await self.make_current()
+        b=self.b;equipped,finish=asyncio.Event(),asyncio.Event()
+        async def paused(q):
+            if isinstance(q,b.MobEquipmentPacket):
+                equipped.set()
+                await finish.wait()
+        wire.on_send=paused
+        with patch.object(bot._live.movement,"_navigate_goal",side_effect=AssertionError("repeat approach")):
+            pending=self.task(bot.collect_block(target,prefer_current=True,ticks=60,timeout=2))
+            try:
+                await asyncio.wait_for(equipped.wait(),1)
+                await self.applied(bot,wire,b.MovePlayerPacket(player_id=core.PLAYER,
+                    pos=b.Vec3(x=-3.5,y=101.62,z=3.5),rot=b.Vec2(),on_ground=True,reset_position=0))
+            finally:
+                finish.set()
+            result=await asyncio.wait_for(pending,1)
+        self.assertEqual(result.approach.source,"current_stance")
+        self.assertIs(result.mining_start_submitted,False)
+        self.assertFalse(any(core.block_changes(q) for q in wire.sent))
+
+
+    async def test_live_guard_rejected_after_real_start_releases_mining_owner(self):
+        bot,wire,target=await self.make_current()
+        allowed=True
+        pending=self.task(bot.collect_block(target,prefer_current=True,ticks=120,timeout=2,
+            route_guard=lambda nodes:allowed))
+        await self.start_break(wire,target)
+        allowed=False
+        result=await asyncio.wait_for(pending,1)
+        self.assertEqual(result.status,"stopped")
+        self.assertIs(result.mining_start_submitted,True)
+        self.assertFalse(result.mining_release_unconfirmed)
+        self.assertFalse(result.pickup_confirmed)
+        self.assertNotEqual(result.block_after and result.block_after.is_air,True)
+        self.assertTrue(any(("ABORT_DESTROY_BLOCK",target) in core.block_changes(q) and ("STOP_DESTROY_BLOCK",(0,0,0)) in core.block_changes(q) for q in wire.sent))
+
+
+    async def test_guard_rejected_after_real_air_before_pickup_preserves_break_only(self):
+        bot,wire,target=await self.make_current()
+        allowed=True
+        pending=self.task(bot.collect_block(target,prefer_current=True,ticks=120,timeout=2,
+            route_guard=lambda nodes:allowed))
+        await self.start_break(wire,target)
+        await self.applied(bot,wire,self.block(target,HASHED_AIR_RUNTIME_ID))
+        allowed=False
+        result=await asyncio.wait_for(pending,1)
+        self.assertEqual(result.status,"stopped")
+        self.assertIs(result.mining_start_submitted,True)
+        self.assertTrue(result.block_after.is_air)
+        self.assertFalse(result.pickup_confirmed)
+        self.assertFalse(result.mining_release_unconfirmed)
+        self.assertEqual(bot.inventory_count(21),0)
+
+

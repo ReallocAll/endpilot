@@ -1,0 +1,153 @@
+"""Park a moving goal only against current search and stance evidence."""
+
+from __future__ import annotations
+
+import math
+
+
+from ._route_execution import _FollowWait
+from .navigation import NavigationResult
+from .simulation import _REST_SPEED
+
+
+def parked_status(owner):
+    result = owner.interrupted(check_deadline=False)
+    if result is not None:
+        return result
+    position = owner.actor.input_position
+    if position is None or not owner.actor._ray_pose_current or not all(map(math.isfinite, position)):
+        return owner.abandon("unknown", "position_changed")
+    cell = owner.actor._foot_cell(position)
+    on_carpet = owner.world.graph.carpet_walking and owner.world.blocks.terrain.walking_carpet(cell)
+    traversal = owner.actor._navigation_traversal_pose(owner.world.graph, cell)
+    if traversal or owner.world.graph.tread_kind(cell) is not None:
+        footing = owner.surfaces.tread_contact(traversal=traversal)
+        if footing is None:
+            return owner.abandon("unknown", "stance_unavailable")
+        standing = stance = footing is not False
+        edge_pose = traversal and owner.actor._navigation_offset_tread(owner.world.graph, cell)
+    else:
+        stance, edge_pose = owner.actor._navigation_walk_stance(owner.world.graph, cell)
+        standing = (
+            owner.actor._idle_motion.contact_at(owner.world.blocks, cell[1]) is not None
+            or owner.surfaces.path_has_footing(cell[1])
+            or owner.surfaces.carpet_has_footing(cell)
+            or owner.actor._navigation_start_is_standing(
+                owner.world.blocks, cell, owner.world.grass_path_walking, carpet=on_carpet
+            )
+        )
+        if (
+            (owner.tracking.follow_wait is not None or owner.goal_spec.pickup is not None)
+            and stance is True
+            and standing
+            and not edge_pose
+            and not on_carpet
+            and not owner.surfaces.at_center(cell, position[0], position[2])
+        ):
+            x, eye_y, z = position
+            feet = x, eye_y - 1.62, z
+            if owner.tracking.follow_wait is not None:
+                with owner.world.blocks._track_navigation_terrain(owner.tracking.follow_wait.search.terrain_reads):
+                    clear = owner.world.blocks.terrain.level_walk_clearance(feet, feet)
+            else:
+                clear = owner.world.blocks.terrain.level_walk_clearance(feet, feet)
+            if clear is not True:
+                return owner.abandon("unknown", "stance_unavailable")
+    if (
+        not owner.world.graph.in_bounds(cell)
+        or not (owner.surfaces.ladder_has_footing(position) or standing)
+        or (
+            not edge_pose
+            and owner.tracking.follow_wait is None
+            and owner.goal_spec.pickup is None
+            and not owner.surfaces.at_center(cell, position[0], position[2])
+        )
+        or owner.surfaces.horizontal_speed() >= _REST_SPEED
+        or owner.reports.teleport_pending is not None
+        or owner.motion.jump.floor is not None
+    ):
+        reason = "position_changed"
+    elif stance is None:
+        return owner.abandon("unknown", "stance_unavailable")
+    elif not stance:
+        reason = "stance_unavailable"
+    elif owner.goal_spec.pickup is not None and owner.goal_spec.pickup.anchor() is None:
+        # The exact live item has no current supported anchor. Do not
+        # consume another direction or search against its stale position.
+        return owner.outcome("budget") if owner.expired() else None
+    elif (
+        owner.world.graph.check_goal(
+            owner.planner.resolve_search_goal(owner.cursor.goal), cell, eye=position, edge_pose=edge_pose
+        )[0]
+        is not True
+    ):
+        reason = "goal_unmatched"
+    else:
+        reason = None
+    if owner.tracking.follow_wait is not None and reason == "goal_unmatched":
+        search = owner.tracking.follow_wait.search
+        if (
+            owner.planner.resolve_search_goal(owner.cursor.goal).point == search.target
+            and position == owner.tracking.follow_wait.position
+            and search.terrain_reads.current
+        ):
+            return owner.outcome(search.plan.status) if owner.expired() else None
+    if owner.goal_spec.pickup is not None and owner.goal_spec.pickup.anchor() is None:
+        return owner.abandon("unknown", reason)
+    if owner.expired():
+        return owner.outcome("reached", cell) if reason is None else owner.outcome("budget")
+    if owner.goal_spec.pickup is not None and reason is None:
+        return owner.outcome("reached", cell)
+    return reason
+
+async def park_outside(owner, search, cell, *, approached=False):
+    before, sequence = owner.actor.input_position, owner.actor._positions.sequence
+    if owner.controls.release_input or owner.surfaces.horizontal_speed() >= _REST_SPEED:
+        await owner.release_at_arrival(cell)
+    if owner.budget.remaining <= 0 or owner.budget.expanded >= owner.world.rules.max_expansions:
+        return owner.outcome("budget")
+    if (result := owner.interrupted()) is not None:
+        return result
+    position = owner.actor.input_position
+    # A failure from one stance cannot be bound to a different
+    # accepted position after a callback or input release. A proved
+    # approach may park at its own endpoint, including local neutral
+    # coasting there, but not at a changed correction position.
+    if position is None or not owner.actor._ray_pose_current:
+        return owner.abandon("unknown", "position_changed")
+    if (
+        owner.actor._foot_cell(position) != cell
+        or (not approached and (cell != search.plan.start or position != search.source_position))
+        or (
+            approached
+            and (
+                search.approach is None
+                or owner.cursor.plan is not search.approach
+                or cell != search.approach.endpoint
+                or (owner.actor._positions.sequence != sequence and position != before)
+            )
+        )
+    ):
+        owner.cursor.aimed_cell = None
+        owner.invalidate("position_changed")
+        return None
+    owner.tracking.follow_wait = _FollowWait(search, position)
+    owner.cursor.retire()
+    owner.tracking.parked = True
+    return None
+
+async def resume(owner):
+    """Clear the wake signal before checking for changes during release."""
+    wake = owner.goal_spec.follow_wake
+    wake.clear()
+    status = parked_status(owner)
+    if status is None:
+        await wake.wait()
+        return None
+    if isinstance(status, NavigationResult):
+        return status
+    owner.tracking.parked = False
+    owner.tracking.follow_wait = None
+    owner.cursor.aimed_cell = None
+    owner.invalidate(status)
+    return None

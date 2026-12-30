@@ -1,0 +1,668 @@
+"""Execute an ordinary transition against observed support and corrections."""
+
+from __future__ import annotations
+from ._movement_intent import FrameIntent, JumpIntent, MotionOverride, Steering, SubmissionChecks
+from ._route_input import can_release_input
+
+import asyncio
+import math
+from typing import Literal
+from contextlib import nullcontext
+from dataclasses import dataclass
+
+from ._route_state import RECHECK
+from ._movement_wire import InputReceipt
+from ._route_contracts import _input_release_outcome
+
+from ._route_motion import _PredictedDescent, _StraightWalkUnsafe, _walking_footprint
+from .navigation import NavigationResult
+from .simulation import (
+    _is_stone_ledge_drop, _runout,
+    _POSE_TOLERANCE,
+    _REST_SPEED,
+    PlayerSimulationControls,
+    PlayerSimulationState,
+    _axial_drop_coast,
+    _capture_pose,
+    _ordinary_coast,
+    _ordinary_ground_profile,
+    _simulate_dry_step,
+)
+
+
+def _landed(before, after):
+    return not before.on_ground and after.on_ground and after.feet_position[1] < before.feet_position[1]
+
+
+@dataclass(slots=True)
+class _CorrectedCoast:
+    """The new server anchor and the frames that actually landed and stopped it."""
+
+    grounding: tuple
+    observation: object
+    pose: tuple
+    terrain: object
+    position: tuple
+    landing: InputReceipt | None = None
+    neutral: InputReceipt | None = None
+
+    def advance(self, before, after, position, receipt):
+        self.position = position
+        if self.landing is not None:
+            self.neutral = receipt
+        elif _landed(before, after):
+            self.landing = receipt
+
+    @property
+    def needs_neutral(self):
+        return self.landing is not None and self.neutral is None
+
+
+class OrdinaryCrossing:
+    """Evidence for a single traversal. Discard on departure from this edge."""
+
+    def __init__(self,owner):
+        self.owner=owner
+
+    @property
+    def supported_hop(self):
+        return self.launch in ("supported_rise", "supported_hop")
+
+    async def run(
+        self,
+        edge,
+        landing,
+        *,
+        axial_source=None,
+        departure=None,
+        launch: Literal["ordinary", "contact_rise", "supported_rise", "supported_drop", "supported_hop"] = "ordinary",
+        contact_drop=None,
+    ):
+        self.edge = edge
+        self.landing = landing
+        self.axial_source = axial_source
+        self.departure = departure
+        # Ascent and a qualified ordinary downward hop share the same
+        # immediate-launch, pose and complete collision/coast proof.
+        self.launch = launch
+        self.contact_hop = (launch in ("contact_rise", "supported_rise", "supported_hop")
+                            or (self.owner.goal_spec.pickup_descent and edge.kind == "jump"
+                                and self.owner.reports.observed_ground is True))
+        if launch == "supported_hop":
+            source = self.owner.actor._foot_cell(self.owner.actor.input_position)
+            if (not self.owner.world.graph.allow_short_descent or edge.kind != "jump" or departure is None
+                    or source[1] - landing[1] != 1 or not self.owner.actor._adjacent_contact_jump(source, landing)):
+                return "landing_unconfirmed"
+        self.contact = self.owner.actor._idle_motion.contact_at(self.owner.world.blocks)
+        self.contact_drop = contact_drop is not None
+        if self.contact_drop and (
+            self.contact is not contact_drop
+            or self.edge.kind != "drop" or self.axial_source is None or self.departure is None
+            or self.owner.actor._foot_cell(self.contact.position) != self.axial_source
+            or (self.axial_source[1] - self.landing[1] != 1
+                and not (_is_stone_ledge_drop(self.axial_source,self.landing)
+                         and self.owner.world.graph.edge(self.axial_source,self.landing,allow_ordinary=False) is True))
+            or sum(abs(a - b) for a, b in zip(self.axial_source[::2], self.landing[::2])) != 1
+        ):
+            return "landing_unconfirmed"
+        if self.contact is not None and not self.contact_drop:
+            start = self.owner.actor._foot_cell(self.contact.position)
+            rise = (
+                launch in ("contact_rise", "supported_rise")
+                and self.landing[1] - start[1] == 1
+                and abs(self.landing[0] - start[0]) + abs(self.landing[2] - start[2]) == 1
+            )
+            if self.edge.kind != "jump" or not (self.owner.actor._adjacent_contact_jump(start, self.landing) or rise):
+                return "landing_unconfirmed"
+        self.generation = self.owner.reports.pose_generation
+        self.from_descent = (
+            self.edge.kind == "drop"
+            and self.owner.reports.observed_ground is False
+            and self.owner.actor._descent_has_footing(self.owner.world.blocks, self.owner.actor._foot_cell(self.owner.actor.input_position)[1])
+        )
+        self.landing_pose = self.owner.actor._ordinary_prediction_pose() if self.from_descent else None
+        self.landing_report = self.owner.reports.server_grounding if self.from_descent else None
+        self.landing_terrain = self.owner.world.blocks.terrain_proof() if self.from_descent else None
+        self.axial_pose = self.owner.actor._ordinary_prediction_pose() if self.axial_source is not None else None
+        self.aligning = self.axial_source is not None and self.edge.kind == "walk"
+        self.hop_pose = self.owner.actor._ordinary_prediction_pose() if self.contact_hop else None
+        self.drop_pose = self.owner.actor._unreported_ground_pose(self.owner.world.blocks) if self.launch == "supported_drop" else None
+        if self.launch == "supported_drop" and (self.edge.kind != "drop" or self.departure is None or self.drop_pose is None):
+            return "edge_unavailable"
+        self.ice_motion = _ordinary_ground_profile(self.edge.frames[-1][1]) == "ice"
+        self.witnessed = (self.ice_motion or self.contact is not None or self.from_descent or self.axial_source is not None
+                          or self.contact_hop or self.launch == "supported_drop" or self.owner.goal_spec.pickup_descent)
+        self.ground_hit = None
+        self.predicted = None
+        self.submitted_position = None
+        self.correction = self.owner.reports.last_correction_tick
+        self.observed_sequence = self.owner.actor._positions.sequence
+        self.indeterminate = self.completed = self.uncertain_jump = False
+        self.last_wire = None
+        self.launch_sequence = self.owner.actor._positions.sequence
+        self.jump_submitted = False
+        self.corrected_release = None
+        self.floor = min(self.owner.actor.input_position[1] - 1.62, self.edge.frames[-1][1].feet_position[1])
+        # Keep the takeoff and landing floors in bounds when refreshing at the apex.
+        self.terrain_origin = self.edge.frames[0][1]._terrain.origin
+        reserved = self.edge.stop_frames + 2
+        if not self.owner.budget.fits(reserved):
+            return self.owner.outcome("budget")
+
+        return await self.drive()
+
+    @property
+    def neutral_sent(self):
+        return self.last_wire is not None and not self.last_wire[1]
+
+    def pose_current(self):
+        return (
+            self.generation == self.owner.reports.pose_generation
+            and self.owner.actor.input_position is not None
+            and self.owner.reports.teleport_pending is None
+            and can_release_input(self.owner)
+        )
+
+    def observed_since_prediction(self):
+        return self.owner.reports.last_correction_tick != self.correction or self.owner.actor._positions.sequence != self.observed_sequence
+
+    def prediction_pose_current(self):
+        # The launch contact is no longer underfoot in the air. Its pose still owns the prediction.
+        if self.contact_hop and (
+            self.owner.actor._ordinary_prediction_pose() != self.hop_pose
+            or self.owner.actor._positions.sequence == self.owner.reports.external_motion_position_sequence
+        ):
+            return False
+        if self.axial_source is not None:
+            if (
+                self.owner.actor._ordinary_prediction_pose() != self.axial_pose
+                or self.owner.actor._positions.sequence == self.owner.reports.external_motion_position_sequence
+            ):
+                return False
+        if self.corrected_release is not None:
+            coast = self.corrected_release
+            return (
+                self.owner.reports.server_grounding is coast.grounding
+                and self.owner.actor.position_observation is coast.observation
+                and self.owner.reports.observed_ground is False
+                and self.owner.actor._positions.sequence == coast.observation.sequence
+                and self.owner.actor._positions.sequence != self.owner.reports.external_motion_position_sequence
+                and self.owner.motion.unconfirmed_ground_release_tick is None
+                and self.owner.actor._dry_prediction_pose(self.owner.actor._ordinary_prediction_pose()) == coast.pose
+                and coast.terrain.current
+            )
+        if self.contact_drop:
+            return self.owner.actor._idle_motion.contact_current(self.contact)
+        if self.launch == "supported_drop":
+            return self.owner.actor._unreported_ground_pose(self.owner.world.blocks) == self.drop_pose
+        if self.from_descent:
+            return self.owner.actor._ordinary_prediction_pose() == self.landing_pose
+        return self.contact is None or self.owner.actor._ordinary_prediction_pose() == self.contact.pose
+
+    def current_pose(self):
+        if (
+            not self.pose_current()
+            or not self.prediction_pose_current()
+            or self.indeterminate
+            or (self.launch == "supported_drop" or self.contact_drop)
+            and self.predicted is not None
+            and self.owner.actor.input_position is not self.submitted_position
+            or self.corrected_release is not None
+            and self.owner.actor.input_position is not self.corrected_release.position
+        ):
+            return None
+        if self.predicted is None:
+            start = (
+                self.departure()
+                if self.departure is not None
+                else self.owner.actor._navigation_ordinary_start(self.owner.world.blocks, idle_contact=self.contact is not None)
+            )
+            if not isinstance(start, tuple):
+                return None
+            grounded = True
+        else:
+            grounded = self.owner.reports.observed_ground if self.observed_since_prediction() else self.predicted.on_ground
+        if grounded is None:
+            return None
+        x, eye_y, z = self.owner.actor.input_position
+        vx, vy, vz = self.owner.motion.velocity
+        reads = self.corrected_release.terrain if self.corrected_release is not None else self.landing_terrain
+        with self.owner.world.blocks._track_navigation_terrain(reads) if reads is not None else nullcontext():
+            return _capture_pose(
+                self.owner.world.blocks,
+                (x, eye_y - 1.62, z),
+                (0.6, 1.8),
+                self.owner.actor._rotation[1],
+                ordinary=True,
+                on_ground=grounded,
+                terrain_origin=self.terrain_origin, allow_ice=self.ice_motion,
+                velocity=(vx, 0.0 if grounded else vy, vz),
+            )
+
+    def matches(self, expected, actual):
+        return (
+            isinstance(actual, PlayerSimulationState)
+            and actual.on_ground == expected.on_ground
+            and (not self.ice_motion or _ordinary_ground_profile(actual) == _ordinary_ground_profile(expected))
+            and math.dist(actual.feet_position, expected.feet_position) <= _POSE_TOLERANCE
+            and math.dist(actual.velocity, expected.velocity) <= _POSE_TOLERANCE
+        )
+
+    def coast_from(self, state):
+        return (
+            _ordinary_coast(state, self.floor)
+            if self.axial_source is None
+            else _axial_drop_coast(state, self.axial_source, self.landing, upper_only=self.aligning)
+        )
+
+    def approach_current(self, control):
+        return (
+            self.axial_source is None
+            or not (control.forward or control.strafe)
+            or (
+                (not self.ice_motion or self.owner.world.blocks.terrain.ice_descent(self.landing,
+                                                         _runout(self.axial_source, self.landing)))
+                and self.owner.world.blocks.terrain.descent_landing(_runout(self.axial_source, self.landing), runout=True) is True
+                and self.owner.world.graph.edge(self.axial_source, self.landing, allow_ordinary=False, check_descent_source=False)
+                is True
+            )
+        )
+
+    def record_axial_contact(self, current):
+        if (
+            self.ground_hit is None
+            or not self.neutral_sent
+            or not isinstance(current, PlayerSimulationState)
+            or not current.on_ground
+            or current.velocity != (0.0, 0.0, 0.0)
+            or self.owner.actor.input_position is not self.submitted_position
+            or not self.prediction_pose_current()
+        ):
+            return
+        tick, report = self.ground_hit
+        if report is None or report[1] or self.owner.reports.server_grounding is not report:
+            return
+        runout = _runout(self.axial_source, self.landing)
+        target = (tick, self.landing[1], frozenset((self.landing[::2], runout[::2])))
+        receipt = _PredictedDescent(
+            target,
+            self.axial_source[::2],
+            self.owner.world.blocks,
+            self.owner.world.dimension,
+            self.axial_pose,
+            correction=report,
+            position=self.submitted_position,
+        )
+        self.owner.actor.accept_local_descent(receipt)
+
+    def proves_contact_hop(self, start, frames):
+        if not isinstance(start, PlayerSimulationState) or not start.on_ground:
+            return False
+        if self.contact is not None:
+            if not self.owner.actor._idle_motion.contact_current(self.contact) or self.owner.actor.input_position is not (
+                self.contact.position if self.predicted is None else self.submitted_position
+            ):
+                return False
+        elif self.supported_hop:
+            # Launch immediately from a fresh witness; never authorize a
+            # later jump from an unreported moving pose.
+            if self.predicted is not None or self.departure is None or self.departure() is None:
+                return False
+        elif (
+            not self.contact_hop
+            or not self.prediction_pose_current()
+            or self.owner.reports.observed_ground is not True
+            or (self.predicted is not None and self.owner.actor.input_position is not self.submitted_position)
+        ):
+            return False
+        for controls, expected in frames:
+            start = _simulate_dry_step(start, controls)
+            if not self.matches(expected, start):
+                return False
+        return (
+            start.on_ground
+            and max(map(abs, start.velocity)) < _REST_SPEED
+            and self.owner.world.blocks.terrain.level_walk_clearance(start.feet_position, start.feet_position) is True
+        )
+
+    def recheck_ordinary_frame(self, before, control, expected):
+        current = _capture_pose(
+            self.owner.world.blocks,
+            before.feet_position,
+            (0.6, 1.8),
+            before.yaw,
+            ordinary=True,
+            on_ground=before.on_ground,
+            velocity=before.velocity,
+            terrain_origin=self.terrain_origin, allow_ice=self.ice_motion,
+        )
+        if not self.matches(before, current):
+            return False
+        step = _simulate_dry_step(current, control)
+        return self.matches(expected, step) and isinstance(self.coast_from(step), tuple)
+
+    async def submit(self, control, state, *, releasing=False, before=None, launch_frames=()):
+        if control.yaw is not None:
+            self.owner.actor._set_facing(0.0, control.yaw)
+        tick = self.owner.actor._tick
+        self.correction = self.owner.reports.last_correction_tick
+        self.observed_sequence = self.owner.actor._positions.sequence
+        send = self.owner.release_frame if releasing else self.owner.send_input
+        receipt = self.receipt = InputReceipt()
+        revision = self.owner.world.blocks._navigation_revision
+        origin, motion = self.owner.actor.input_position, self.owner.motion.velocity
+
+        def mark_ordinary_submission(tick):
+            nonlocal revision
+            if (
+                not self.pose_current()
+                or not self.prediction_pose_current()
+                or self.observed_since_prediction()
+                or not self.owner.actor._standard_ground_motion(self.owner.world.blocks)
+                or self.supported_hop
+                and (self.owner.actor.input_position is not origin or self.owner.motion.velocity != motion)
+                or self.corrected_release is not None
+                and (
+                    not releasing
+                    or control.jump
+                    or control.forward
+                    or control.strafe
+                    or self.owner.actor.input_position is not origin
+                    or self.owner.motion.velocity != motion
+                    or origin is not self.corrected_release.position
+                )
+                or (self.launch == "supported_drop" or self.contact_drop)
+                and (
+                    (self.owner.actor._stop_requested or self.owner.expired())
+                    and not releasing
+                    or (
+                        self.departure() is None
+                        if self.predicted is None
+                        else self.owner.actor.input_position is not self.submitted_position
+                    )
+                )
+                or self.axial_source is not None
+                and (control.forward or control.strafe)
+                and (self.owner.actor._stop_requested or self.owner.expired())
+                or launch_frames
+                and (
+                    self.owner.actor._stop_requested
+                    or self.owner.expired()
+                    or self.contact is not None
+                    and not self.owner.actor._idle_motion.contact_current(self.contact)
+                    or self.contact is None
+                    and not self.supported_hop
+                    and self.owner.reports.observed_ground is not True
+                    or self.supported_hop
+                    and (not control.jump or self.departure() is None)
+                )
+            ):
+                raise _StraightWalkUnsafe
+            if revision != self.owner.world.blocks._navigation_revision:
+                if (
+                    not self.approach_current(control)
+                    or not self.recheck_ordinary_frame(before, control, state)
+                    or launch_frames
+                    and not self.proves_contact_hop(self.current_pose(), launch_frames)
+                ):
+                    raise _StraightWalkUnsafe
+                revision = self.owner.world.blocks._navigation_revision
+
+        moving = bool(control.forward or control.strafe or control.jump)
+        try:
+            await send(FrameIntent(
+                steering=Steering(move_vector=(control.strafe, control.forward)),
+                jump=JumpIntent(jump_pressed=control.jump), override=MotionOverride(ordinary_step=state),
+                hooks=SubmissionChecks(on_transport_send=mark_ordinary_submission if self.witnessed else None),
+            ), count_motion=moving, receipt=receipt)
+        except _StraightWalkUnsafe:
+            if not self.witnessed or receipt.tick is not None:
+                raise
+            return False
+        except (Exception, asyncio.CancelledError):
+            self.indeterminate = receipt.tick is not None
+            self.uncertain_jump = self.indeterminate and control.jump
+            raise
+        finally:
+            transport_tick = receipt.tick
+            if transport_tick is not None:
+                self.last_wire = receipt, moving
+                self.owner.travel.use_ground_velocity = True
+                # All releases from this transition belong to this action.
+                self.owner.transfer_release()
+        if not self.prediction_pose_current() or (
+            self.witnessed
+            and revision != self.owner.world.blocks._navigation_revision
+            and not self.observed_since_prediction()
+            and not self.recheck_ordinary_frame(before, control, state)
+        ):
+            self.indeterminate = True
+            self.uncertain_jump = control.jump
+            return False
+        self.predicted = state
+        self.submitted_position = self.owner.actor.input_position
+        if control.jump:
+            self.jump_submitted = True
+        if self.corrected_release is not None:
+            if (
+                transport_tick is None
+                or self.observed_since_prediction()
+                or self.owner.actor.input_position
+                != (state.feet_position[0], state.feet_position[1] + 1.62, state.feet_position[2])
+                or self.owner.motion.velocity != state.velocity
+            ):
+                self.indeterminate = True
+                return False
+            self.corrected_release.advance(before, state, self.owner.actor.input_position, receipt)
+        if (
+            (self.from_descent or self.axial_source is not None)
+            and transport_tick is not None
+            and not self.observed_since_prediction()
+            and _landed(before, state)
+        ):
+            self.ground_hit = tick, self.owner.reports.server_grounding
+        return True
+
+    async def paced_submit(self, control, state, **options):
+        slot = self.owner.travel.pacing.slot()
+        accepted = await self.submit(control,state,**options)
+        if self.receipt.confirmed:
+            await self.owner.finish_supported_frame(slot,self.receipt)
+        return accepted
+
+    def remember_corrected_contact(self, current):
+        coast = self.corrected_release
+        if (
+            coast is None or coast.neutral is None
+            or not isinstance(current, PlayerSimulationState)
+            or not current.on_ground
+            or current.velocity != (0.0, 0.0, 0.0)
+            or self.owner.motion.velocity != current.velocity
+            or self.owner.actor.input_position is not coast.position
+            or self.owner.interrupted() is not None
+            or not self.prediction_pose_current()
+        ):
+            return
+        x, y, z = current.feet_position
+        cells = _walking_footprint(self.owner.actor._foot_cell(coast.position)[1], x, z)
+        reads = coast.terrain
+        with self.owner.world.blocks._track_navigation_terrain(reads):
+            # A corrected hop can coast onto a narrow edge rather than
+            # its target. Only keep this local contact when a real dry
+            # supporting column has a proved ordinary centering path.
+            if self.owner.world.blocks.terrain.level_walk_clearance(
+                current.feet_position, current.feet_position
+            ) is not True or not any(
+                self.owner.world.blocks.terrain.cruise_stance(cell)
+                and isinstance(self.owner.actor._navigation_entry_path(self.owner.world.blocks, coast.position, cell), tuple)
+                for cell in cells
+            ):
+                return
+        if self.prediction_pose_current():
+            self.owner.actor._idle_motion.commit_landing_contact(
+                self.owner.world.blocks, coast.position, self.owner.actor._ordinary_prediction_pose(),
+                grounding=coast.grounding, terrain=reads, generation=self.generation,
+            )
+
+    async def settle(self):
+        report = self.owner.reports.server_grounding
+        observation = self.owner.actor.position_observation
+        pose = self.owner.actor._dry_prediction_pose(self.owner.actor._ordinary_prediction_pose())
+        if (
+            self.result == "position_changed"
+            and self.edge.kind == "jump"
+            and self.jump_submitted
+            and not self.witnessed
+
+            and self.owner.goal_spec.follow_wake is None
+            and self.owner.goal_spec.pickup is None
+            and self.owner.unassisted_route
+            and not (self.owner.leases.opened_passages or self.owner.leases.pressure_passages)
+            and self.owner.reports.observed_ground is False
+            and observation is not None
+            and observation.source == "CorrectPlayerMovePrediction"
+            and observation.sequence == self.owner.actor._positions.sequence > self.launch_sequence
+            and self.owner.actor._positions.sequence != self.owner.reports.external_motion_position_sequence
+            and report is not None
+            and not report[1]
+            and report[2] is self.owner.actor.position is self.owner.actor.input_position
+            and report[3] == self.owner.motion.velocity
+            and pose is not None
+            and self.owner.motion.unconfirmed_ground_release_tick is None
+            and self.owner.interrupted() is None
+        ):
+            # The prior hop failed, but this is a new real own pose
+            # and velocity. Track its neutral release independently.
+            self.corrected_release = _CorrectedCoast(
+                report, observation, pose, self.owner.world.blocks.terrain_proof(),
+                self.owner.actor.input_position,
+            )
+            self.witnessed = True
+        if await self.owner.drive_supported_ground(self, releasing=True):
+            return True
+        if self.pose_current():
+            self.owner.actor.defer_ground_release()
+            # The reserved frame could have delivered a raw jump press.
+            if self.uncertain_jump:
+                self.owner.actor.owe_jump_release()
+            await self.owner.release_frame(FrameIntent(override=MotionOverride(hold_position=True)))
+        return False
+
+    async def coast_step(self):
+        if not (self.owner.budget.remaining > 1 and self.pose_current()
+                and self.owner.actor._standard_ground_motion(self.owner.world.blocks)):
+            return False
+        current = self.current_pose()
+        if not isinstance(current,PlayerSimulationState):
+            return False
+        coast = self.coast_from(current)
+        if not isinstance(coast,tuple):
+            return False
+        if coast:
+            controls, frame = coast[0]
+            return RECHECK if await self.paced_submit(controls,frame,releasing=True,before=current) else False
+        if not self.neutral_sent or (self.corrected_release is not None and self.corrected_release.needs_neutral):
+            if self.launch in ("supported_drop", "supported_hop") or self.contact_drop or self.corrected_release is not None:
+                if not await self.submit(PlayerSimulationControls(),current,releasing=True,before=current):
+                    return False
+            else:
+                await self.owner.release_frame(FrameIntent(override=MotionOverride(ordinary_step=current)))
+                if not self.prediction_pose_current():
+                    return False
+        settled = self.current_pose()
+        self.remember_corrected_contact(settled)
+        if (self.contact_drop and self.neutral_sent and isinstance(settled,PlayerSimulationState)
+                and settled.on_ground and settled.velocity == self.owner.motion.velocity == (0.,0.,0.)):
+            self.owner.actor._idle_motion.transfer_contact(self.contact,self.owner.actor.input_position)
+        return True
+
+    async def step(self):
+        next_frame = next(self.frames, None)
+        if next_frame is None:
+            return self.complete()
+        index, (controls, expected) = next_frame
+        if not self.owner.actor._standard_ground_motion(self.owner.world.blocks):
+            return "edge_unavailable"
+        current = self.current_pose()
+        if not isinstance(current,PlayerSimulationState):
+            return "edge_unavailable"
+        if self.predicted is not None and not self.matches(self.predicted,current):
+            return "position_changed"
+        step = _simulate_dry_step(current,controls)
+        if (not self.approach_current(controls) or not self.matches(expected,step)
+                or not isinstance(self.coast_from(step),tuple)):
+            return "edge_unavailable"
+        launch_frames = ()
+        if (self.contact is not None or self.contact_hop) and (self.predicted is None or controls.jump):
+            launch_frames = self.edge.frames[index:]
+            if not self.proves_contact_hop(current,launch_frames):
+                return "edge_unavailable"
+        if not await self.paced_submit(controls,step,before=current,launch_frames=launch_frames):
+            return "edge_unavailable"
+        return RECHECK
+
+    def complete(self):
+        current = self.current_pose()
+        if not self.matches(self.predicted,current) or not (
+            self.contact is None and not self.contact_hop or (
+                current.on_ground and max(map(abs,current.velocity)) < _REST_SPEED
+                and self.owner.world.blocks.terrain.level_walk_clearance(current.feet_position,current.feet_position) is True
+            )
+        ):
+            return "position_changed"
+        self.owner.travel.accepted_level = self.axial_source[1] if self.aligning else self.landing[1]
+        self.completed = True
+        if self.contact is not None and self.owner.actor.input_position is self.submitted_position:
+            self.owner.actor._idle_motion.transfer_contact(self.contact,self.submitted_position)
+        elif self.from_descent and (stop := self.owner.interrupted()) is not None:
+            self.completed = False
+            return stop
+        elif (self.from_descent and self.ground_hit is not None and current.on_ground and self.neutral_sent
+                and current.velocity == (0.,0.,0.) and self.owner.reports.server_grounding is self.landing_report
+                and self.landing_terrain.current):
+            self.owner.actor._idle_motion.commit_landing_contact(
+                self.owner.world.blocks,self.submitted_position,self.landing_pose,
+                grounding=self.landing_report,terrain=self.landing_terrain,generation=self.generation,full_footprint=True,
+            )
+        return None
+
+    async def drive(self):
+        self.result = "edge_unavailable"
+        settled = True
+        unwinding = False
+        self.frames = iter(enumerate(self.edge.frames))
+        try:
+            result = await self.owner.drive_supported_ground(self)
+            if result is not None:
+                self.result = result
+        except (Exception, asyncio.CancelledError):
+            unwinding = True
+            raise
+        finally:
+            if not self.completed and self.last_wire is not None and not self.contact_drop and self.owner.actor._idle_motion.contact is self.contact:
+                self.owner.actor._idle_motion.discard_contact()
+            if self.last_wire is not None and not self.completed:
+                try:
+                    settled = await self.settle()
+                except (Exception, asyncio.CancelledError):
+                    if not unwinding:
+                        raise
+                finally:
+                    if self.contact_drop and self.owner.actor._idle_motion.contact is self.contact:
+                        self.owner.actor._idle_motion.discard_contact()
+        if self.completed:
+            if self.axial_source is not None and self.owner.interrupted() is None:
+                self.record_axial_contact(self.current_pose())
+            return None
+        if self.last_wire is not None and not settled:
+            if isinstance(self.result, NavigationResult):
+                return _input_release_outcome(self.result, unconfirmed=True)
+            self.owner.invalidate("input_release_unconfirmed")
+            return _input_release_outcome(
+                self.owner.outcome("unknown", reason="input_release_unconfirmed"), unconfirmed=True
+            )
+        if self.last_wire is not None and self.pose_current():
+            if self.axial_source is not None and self.owner.interrupted() is None:
+                self.record_axial_contact(self.current_pose())
+            self.owner.travel.accepted_level = self.owner.actor._foot_cell(self.owner.actor.input_position)[1]
+        return self.result

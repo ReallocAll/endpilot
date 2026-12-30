@@ -1,0 +1,366 @@
+"""One execution cycle. Return RECHECK for a new observation, None to advance, or a terminal receipt."""
+from __future__ import annotations
+from ._route_arrival import cross
+from ._route_direct import direct_window_handoff, walk_direct
+from ._route_input import brake_sprint, release as release_route_input
+from ._route_jumps import GapCrossing, cross_parkour, recenter_gap_entry
+from ._route_parkour import ParkourChain
+from ._route_ladders import LadderClimb, LadderPlatform
+from ._route_ladder_descent import LadderDescent
+from ._route_ordinary import OrdinaryCrossing
+from ._route_stairs import SlabLane, StairAscent, descend_stair, tread_run
+from ._route_tread import TreadCrossing
+from ._route_vertical import Descent, ascend, descend_stone_ledge, ordinary_contact_drop
+from ._route_water import SwimCrossing
+from functools import partial
+from typing import TYPE_CHECKING
+
+from ._route_motion import (
+    _walking_footprint,
+)
+from .terrain import _RoofedWaterShore, _WadingShore
+from .navigation import FootGoal, NavigationEdit, NavigationResult, _aim_point
+from ._navigation_goals import (
+    _is_gap_jump, _is_lower_slab_lane, _ladder_descent_geometry, _water_crossing_span,
+)
+from .simulation import (
+    _is_stone_ledge_drop,
+    _REST_SPEED,
+    _OrdinaryEdge,
+)
+from .stair_motion import (
+    is_stair_ascent,
+    tread_direct,
+)
+
+
+from ._route_state import RECHECK, RouteStep
+if TYPE_CHECKING:
+    from ._route_action import NavigationRun
+
+
+async def advance(run: NavigationRun, step: RouteStep):
+    active = run.cursor.route
+    if (not run.world.rules._ordinary_steps_only and run.travel.use_ground_velocity and not run.travel.direct_walk_failed
+            and run.unassisted_route and not run.cursor.passage_pause
+            and run.goal_spec.follow_wake is None and run.goal_spec.pickup is None and not run.cursor.current_goal.moving_anchors()
+            and run.motion.velocity == (0., 0., 0.) and run.surfaces.direct_grounded(run.cursor.anchor[1], ice=True)
+            and run.world.blocks.terrain.ice_stance(run.cursor.anchor)):
+        leg = run.surfaces.ice_straight_leg(run.cursor.anchor, run.cursor.route)
+        if leg is not None:
+            # A fully observed ice field can also use the existing direct shortcut.
+            destination = run.cursor.route[-1]
+            if (destination != leg and run.cursor.plan.status == "found"
+                    and isinstance(run.cursor.current_goal.goal, FootGoal)
+                    and destination == run.cursor.current_goal.goal.position
+                    and all(node[1] == run.cursor.anchor[1] and run.world.blocks.terrain.ice_stance(node) for node in run.cursor.route)):
+                advanced = await walk_direct(run,destination, ice=True)
+                if advanced:
+                    leg = destination
+            else:
+                advanced = False
+            if not advanced:
+                advanced = await walk_direct(run,leg, ice=True)
+            if isinstance(advanced, NavigationResult):
+                return advanced
+            if advanced:
+                if run.cursor.route is active:
+                    if not run.cursor.consume(active, leg, retain=leg == active[-1]):
+                        return run.abandon("unknown", "position_changed")
+                    run.travel.rolling = False
+                    run.travel.corner_corridor = run.travel.last_cruise_corridor = run.travel.recenter_corridor = None
+                return RECHECK
+
+    if run.launch.gap_side_corridor is not None:
+        if (result := await recenter_gap_entry(run)) is not None:
+            return result
+        return RECHECK
+
+    step.extra = None if run.launch.parkour_ground_cells else run.surfaces.cruise_target(run.cursor.anchor, run.cursor.route)
+    step.corner = None
+    if not run.launch.parkour_ground_cells and (run.travel.corner_corridor is None or step.current == run.cursor.route[0]):
+        # An active turn's exit can be the next pivot. Keep its corridor
+        # until the next pivot and exit alone can contain the full coast.
+        allow_wide = run.travel.corner_corridor is None and run.travel.skipped_corner != (run.cursor.anchor, run.cursor.route[0])
+        step.corner = run.surfaces.corner_clearance(run.cursor.anchor, run.cursor.route, allow_wide=allow_wide)
+    step.wide_corner = step.corner is not None and len(step.corner) > 2
+    step.turning = False
+    if step.corner is not None and step.current == step.corner[0] and not run.surfaces.reached_cell(step.current, step.x, step.z):
+        pivot = step.corner[0]
+        if step.wide_corner:
+            along = ((step.x - pivot[0] - .5) * (pivot[0] - run.cursor.anchor[0])
+                     + (step.z - pivot[2] - .5) * (pivot[2] - run.cursor.anchor[2]))
+            step.turning = -.09 <= along <= .20
+        else:
+            step.turning = _walking_footprint(pivot[1], step.x, step.z).issubset(step.corner)
+    through_center = step.extra is not None and step.current == run.cursor.route[0] and (
+        (step.x - step.current[0] - 0.5) * (step.current[0] - run.cursor.anchor[0])
+        + (step.z - step.current[2] - 0.5) * (step.current[2] - run.cursor.anchor[2]) >= 0
+    )
+    stopped_here = run.surfaces.reached_cell(run.cursor.route[0], step.x, step.z)
+    ladder_top = False
+    if len(run.cursor.route) > 1 and run.cursor.route[0] == step.current and run.world.graph.ladder_edge(step.current, run.cursor.route[1]) is True:
+        ladder = _ladder_descent_geometry(step.current, run.cursor.route[1])
+        if ladder is not None:
+            lateral, forward = ladder.offsets(step.x, step.z)
+            ladder_top = abs(lateral) <= 0.20 and forward >= 1.30
+    # The stair executor must validate the starting stripe before any recentering.
+    door_stair_start = (not stopped_here and step.current == run.cursor.anchor == run.cursor.route[0] and len(run.cursor.route) > 1
+                        and is_stair_ascent(step.current, run.cursor.route[1]) and run.world.graph.is_door(run.cursor.route[1]))
+    starting_route = step.current == run.cursor.anchor == run.cursor.route[0] and len(run.cursor.route) > 1
+    entering_traversal = starting_route and run.world.graph.uses_traversal(step.current, run.cursor.route[1])
+    entering_tread = starting_route and run.world.graph.uses_tread(step.current, run.cursor.route[1])
+    tread_start = entering_traversal and run.edges.traverses(step.current, run.cursor.route[1])
+    if entering_tread and not tread_start:
+        height = run.surfaces.tread_contact()
+        tread_start = (height is not None and height is not False
+                       and tread_direct(run.world.blocks, (step.x, height, step.z), run.cursor.route[1]) is True)
+    step.tread_align = entering_tread and not tread_start
+    if (run.cursor.route[0][1] == step.current_y and not step.tread_align
+            and (stopped_here or through_center or ladder_top or door_stair_start or tread_start)):
+        if len(run.cursor.route) == 1 and await run.travel.pacing.finish():
+            return RECHECK
+        if stopped_here:
+            run.travel.rolling = False
+            # An edge entry keeps its coast check until ordinary movement takes over.
+            run.controls.clear_surface(keep_entry=True)
+        run.travel.corner_corridor = step.corner = run.travel.recenter_corridor = None
+        step.wide_corner = False
+        if run.cursor.route is not active or not run.cursor.consume(active, active[0]):
+            return run.abandon("unknown", "position_changed")
+        if not run.cursor.route:
+            if (run.cursor.action is not None or run.cursor.passage_pause
+                    or run.cursor.partial):
+                await run.release_at_arrival(run.cursor.anchor)
+                return RECHECK
+            matches, faces = run.world.graph.check_goal(run.cursor.current_goal, run.cursor.anchor, eye=(step.x, step.y, step.z),
+                                              visibility_standing=run.planner.visibility_standing)
+            if matches is not True:
+                run.invalidate("goal_unmatched")
+                return RECHECK
+            point = _aim_point(faces)
+            if point is not None:
+                await run.actor.look_at(point)
+            await run.release_at_arrival(run.cursor.anchor)
+            return RECHECK
+        if run.launch.parkour_ground_cells and run.reports.observed_ground is False:
+            next_cell = run.cursor.route[0]
+            if (next_cell[1] == run.cursor.anchor[1]
+                    and abs(next_cell[0] - run.cursor.anchor[0]) + abs(next_cell[2] - run.cursor.anchor[2]) == 1
+                    and run.world.blocks._parkour_support((next_cell[0], next_cell[1] - 1, next_cell[2])) is True):
+                run.launch.parkour_ground_cells = (run.cursor.anchor, next_cell)
+            elif (run.world.graph.edge(run.cursor.anchor, next_cell) is True
+                  or run.edges.parkour_chain(run.cursor.anchor, next_cell) is None):
+                return run.abandon("unknown", "landing_unconfirmed")
+        else:
+            run.launch.parkour_ground_cells = ()
+        edge = run.edges.walks(run.cursor.anchor, run.cursor.route[0], live_departure=step.current == run.cursor.anchor)
+        if edge is not True:
+            stopped = run.invalidate_walk_leg(run.cursor.anchor, run.cursor.route[0], edge, live_departure=step.current == run.cursor.anchor)
+            if stopped is not None:
+                return stopped
+            return RECHECK
+        step.extra = run.surfaces.cruise_target(run.cursor.anchor, run.cursor.route)
+
+    if (run.travel.use_ground_velocity and run.budget.remaining > 0 and run.world.window_origins is not None
+            and run.unassisted_route and run.cursor.partial and not run.cursor.passage_pause
+            and run.travel.sprint_start is None and run.goal_spec.pickup is None and run.goal_spec.follow_wake is None
+            and isinstance(run.cursor.current_goal.goal, FootGoal) and run.cursor.current_goal.goal.position[1] == step.current_y
+            and len(run.cursor.route) == 1 and run.cursor.route[0] == run.cursor.plan.endpoint
+            and run.world.direct_corridor((run.cursor.anchor, run.cursor.route[0])) and run.surfaces.direct_grounded(step.current_y)):
+        step.stance = run.cursor.route[0]
+        exit_cell = tuple(b + (b - a) for a, b in zip(run.cursor.anchor, step.stance, strict=True))
+        attempt = run.cursor.plan, run.world.blocks._navigation_revision
+        if run.local_window_attempt != attempt and not run.world.graph.in_bounds(exit_cell):
+            run.local_window_attempt = attempt
+            staged = await direct_window_handoff(run,step.current, run.cursor.current_goal, exit_cell,
+                                                 approach=(step.stance, exit_cell))
+            if isinstance(staged, NavigationResult):
+                return staged
+            if staged is None:
+                return RECHECK
+            continued = await walk_direct(run,exit_cell, local_crossing=staged)
+            if isinstance(continued, NavigationResult):
+                return continued
+            if continued:
+                return RECHECK
+
+    step.idle_contact = run.actor._idle_motion.contact_at(run.world.blocks, step.current_y)
+    step.sprint_strip = run.surfaces.sprint_runout(run.cursor.anchor, run.cursor.route, step.extra, deck_walk=step.deck_walk, descent_walk=step.descent_walk,
+                                idle_contact=step.idle_contact)
+    if run.travel.sprint_start is not None and step.sprint_strip is None:
+        result = await brake_sprint(run)
+        if result is not None:
+            return result
+        return RECHECK
+
+
+async def choose(run: NavigationRun, step: RouteStep):
+    """Bind one crossing. Only the arrival policy survives selection."""
+    source, landing = run.cursor.anchor, run.cursor.route[0]
+    graph = run.world.graph
+    dy = landing[1] - source[1]
+    mode = "normal"
+    # A full observed runway through slabs/stairs can keep its speed on
+    # intermediate dry platforms. Unknown geometry, actual falls, edits,
+    # doors, and contact-only launches keep their specific admission.
+    if (not run.world.rules._ordinary_steps_only
+            and run.travel.use_ground_velocity
+            and (run.reports.observed_ground is True or step.idle_contact is not None
+                 and run.actor._idle_motion.contact_current(step.idle_contact))
+            and not (step.deck_walk or step.water_walk or step.descent_walk)
+            and step.current == run.cursor.anchor and run.unassisted_route
+            and not (run.cursor.passage_pause or run.leases.opened_passages
+                     or run.leases.pressure_passages or run.travel.sprint_start or run.launch.parkour_ground_cells
+                     or run.goal_spec.follow_wake or run.goal_spec.pickup)
+            and run.actor._standard_ground_motion(run.world.blocks)):
+        cluster, platforms = tread_run(run,run.cursor.anchor,run.cursor.route,whole=True)
+        if len(cluster)>1:
+            return await cross_treads(run, step, cluster, platforms)
+
+    if graph.ladder_platform_edge(source, landing) is True:
+        crossing = LadderPlatform(run).run
+    elif graph.ladder_edge(source, landing) is True:
+        crossing = (LadderClimb if dy > 0 else LadderDescent)(run).run
+    elif run.edges.traverses(source, landing):
+        return await cross_treads(run, step, traversal=True)
+    elif step.idle_contact is not None and not graph.is_door(landing) and (
+            is_stair_ascent(source, landing) or dy == 1 and graph.uses_tread(source, landing)):
+        return await cross_treads(run, step, [landing])
+    elif step.idle_contact is not None and dy == 1:
+        return await rise(run, step)
+    elif ((_is_gap_jump(source, landing) or dy == -1) and not graph.uses_tread(source, landing)
+          and graph.edge(source, landing, allow_ordinary=False) is not True):
+        return await ordinary_departure(run, landing)
+    elif is_stair_ascent(source, landing):
+        if not graph.is_door(landing):
+            treads, platforms = tread_run(run, source, run.cursor.route)
+            if platforms or run.reports.observed_ground is None:
+                return await cross_treads(run, step, treads, platforms)
+        crossing = StairAscent(run).run
+    elif is_stair_ascent(landing, source):
+        crossing = partial(descend_stair, run)
+    elif step.tread_align or graph.uses_tread(source, landing):
+        return await cross_treads(run, step)
+    elif (run.edges.allows_parkour() and graph.edge(source, landing) is not True
+          and (chain := run.edges.parkour_chain(source, landing)) is not None):
+        mode = "flight"
+        crossing = partial(ParkourChain(run).run, chain=chain)
+    elif _is_gap_jump(source, landing):
+        crossing = GapCrossing(run).run
+    elif _is_stone_ledge_drop(source, landing):
+        mode = "ledge"
+        crossing = partial(descend_stone_ledge, run)
+    elif run.edges.allows_parkour() and graph.parkour_edge(source, landing) is True:
+        mode = "flight"
+        crossing = partial(cross_parkour, run)
+    elif ((span := _water_crossing_span(source, landing)) is not None
+          and (not _is_lower_slab_lane(source, landing)
+               or isinstance(graph._water_shore(source, landing, span), (tuple, _RoofedWaterShore, _WadingShore)))):
+        mode = "water"
+        crossing = SwimCrossing(run).run
+    elif _is_lower_slab_lane(source, landing):
+        continuation = run.cursor.route[1] if len(run.cursor.route) > 1 else None
+        crossing = partial(SlabLane(run).run, continuation=continuation)
+    elif dy > 0:
+        return await rise(run, step)
+    elif dy < 0:
+        mode = "drop"
+        crossing = partial(Descent(run).run, terminal=len(run.cursor.route) == 1, descent_footing=step.descent_walk)
+    else:
+        return None
+
+    contact = step.idle_contact
+    if contact is not None and not (mode == "ledge" or mode == "drop" and dy == -1
+                                    and abs(source[0]-landing[0]) + abs(source[2]-landing[2]) == 1):
+        return run.abandon("unknown", "landing_unconfirmed")
+    decision = await prepare_crossing(run, step, mode)
+    if decision is not None:
+        return decision
+    if mode == "water":
+        shore = run.world.graph._water_shore(source, landing, span)
+        if isinstance(shore, (tuple, _RoofedWaterShore, _WadingShore)) and not run.planner.water_entry_fits(shore):
+            run.invalidate("edge_unavailable")
+            return RECHECK
+    if contact is not None:
+        if run.controls.release_input:
+            if not await release_route_input(run, budgeted=True):
+                return run.outcome("budget")
+            return RECHECK
+        return await cross(run, mode, ordinary_contact_drop(run, source, landing, contact))
+    return await cross(run, mode, crossing(source, landing))
+
+
+async def ordinary_departure(run, landing):
+    edge = run.world.graph.ordinary_edge(run.cursor.anchor, landing, start=run.world.ordinary_departure)
+    drop_departure = None
+    if (edge is None
+            and run.world.graph.edge(run.cursor.anchor, landing, allow_ordinary=False) is False
+            and run.actor._navigation_supported_drop_start(run.world.blocks, run.cursor.anchor, landing) is not None):
+        if await run.travel.pacing.finish():
+            return RECHECK
+        if run.controls.release_input:
+            if not await release_route_input(run,budgeted=True):
+                return run.outcome("budget")
+            return RECHECK
+        drop_departure = run.edges.supported_drop_departure(run.cursor.anchor, landing)
+        if drop_departure is not None:
+            edge = run.world.graph.ordinary_edge(run.cursor.anchor, landing, start=drop_departure, supported_launch=True)
+            if isinstance(edge, _OrdinaryEdge) and edge.kind not in ("drop", "jump"):
+                edge = None
+    if not isinstance(edge, _OrdinaryEdge):
+        run.invalidate("edge_unavailable")
+        return RECHECK
+    launch = "ordinary" if drop_departure is None else (
+        "supported_hop" if edge.kind == "jump" else "supported_drop")
+    mode = "ordinary_gap" if _is_gap_jump(run.cursor.anchor, landing) else "ordinary"
+    return await cross(run, mode, OrdinaryCrossing(run).run(edge, landing, departure=drop_departure, launch=launch))
+
+
+async def rise(run: NavigationRun, step: RouteStep):
+    source, landing = run.cursor.anchor, run.cursor.route[0]
+    edge = run.actor._proved_axis_ascent_edge(run.world.graph, source, landing)
+    departure = None
+    if not isinstance(edge, _OrdinaryEdge):
+        if step.idle_contact is not None:
+            return run.abandon("unknown", "landing_unconfirmed")
+        if run.unassisted_route and not (run.leases.opened_passages or run.leases.pressure_passages):
+            departure = partial(run.actor._navigation_supported_ascent_start, run.world.blocks, source, landing)
+            if departure() is not None:
+                edge = run.actor._proved_axis_ascent_edge(run.world.graph, source, landing, supported_ascent=True)
+        if not isinstance(edge, _OrdinaryEdge):
+            tick = run.actor._tick
+            decision = await prepare_crossing(run, step, "rise")
+            if decision is not None:
+                return decision
+            return await cross(run, "rise", ascend(
+                run, source, landing, descent_footing=step.descent_walk, transition_tick=tick))
+    if await run.travel.pacing.finish():
+        return RECHECK
+    return await cross(run, "supported_rise" if departure else "ordinary", OrdinaryCrossing(run).run(
+        edge, landing, departure=departure, launch="supported_rise" if departure else "contact_rise"))
+
+
+async def prepare_crossing(run, step, mode):
+    if await run.travel.pacing.finish():
+        return RECHECK
+    run.travel.water_runout = None
+    if (step.deck_walk or run.travel.water_footing is not None
+            or (step.descent_walk and mode != "drop"
+                and (mode != "rise" or run.world.graph.ascent_jump_boost != 0))):
+        return run.abandon("unknown", "edge_unavailable")
+
+
+async def cross_treads(run, step, treads=None, platforms=(), *, traversal=False):
+    decision = await prepare_crossing(run, step, "tread")
+    if decision is not None:
+        return decision
+    if treads is None:
+        treads, platforms = tread_run(run,run.cursor.anchor, run.cursor.route, traversal=traversal)
+    finishing = (not isinstance(run.cursor.action, NavigationEdit) and run.cursor.plan is not None
+                 and run.cursor.plan.status == "found" and len(treads) == len(run.cursor.route)
+                 and (run.world.graph.tread_kind(treads[-1]) is not None or traversal)
+                 and run.cursor.current_goal.has_near_goal())
+    movement = TreadCrossing(run).run(run.cursor.anchor, treads, platforms=platforms,
+                                      arrival_goal=run.cursor.current_goal if finishing else None, traversal=traversal)
+    return await cross(run, "tread", movement, prefix=treads)

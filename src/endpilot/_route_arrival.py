@@ -1,0 +1,273 @@
+"""Validate transition arrival and retain or retire the exact remaining suffix."""
+
+from __future__ import annotations
+
+import asyncio
+
+from ._route_execution import _RouteActivationStamp
+from ._route_state import RECHECK
+from ._route_motion import _OrdinaryAscentLanding
+from ._route_input import can_release_input, release as release_route_input
+
+
+
+from .navigation import BlockFaceGoal, FootGoal, NavigationEvent, NavigationResult, NearXZGoal
+from .simulation import _REST_SPEED
+
+
+def ordinary_transition_arrival_proven(owner, landing, *, settling=False):
+    """Use the same settled dry contact for suffix and window arrivals."""
+    if (
+        owner.actor._stop_requested
+        or owner.expired()
+        or owner.actor.input_position is None
+        or owner.actor._foot_cell(owner.actor.input_position) != landing
+        or not (owner.surfaces.at_center if settling else owner.surfaces.reached_cell)(
+            landing, owner.actor.input_position[0], owner.actor.input_position[2]
+        )
+        or owner.reports.teleport_pending is not None
+        or owner.motion.pending_landing is not None
+        or owner.motion.unconfirmed_ground_release_tick is not None
+        or owner.motion.jump.floor is not None
+        or owner.motion.jump_was_pressed
+        or owner.actor._positions.sequence == owner.reports.external_motion_position_sequence
+        or not owner.actor._standard_ground_motion(owner.world.blocks)
+        or not owner.actor._ray_pose_current
+        or (not settling and (owner.surfaces.horizontal_speed() >= _REST_SPEED or owner.controls.release_input))
+        or abs(owner.motion.velocity[1]) >= _REST_SPEED
+        or abs(owner.actor.input_position[1] - landing[1] - 1.62) > 0.001
+        # An idle-fall witness may retain the last airborne correction's
+        # velocity despite a committed dry contact. Require the same current
+        # contact proof whenever that velocity is still present.
+        or (
+            (owner.motion.fall_velocity is not None or owner.reports.observed_ground is not True)
+            and owner.actor._idle_motion.contact_at(owner.world.blocks, landing[1]) is None
+        )
+    ):
+        return False
+    x, eye_y, z = owner.actor.input_position
+    feet = x, eye_y - 1.62, z
+    return owner.world.blocks.terrain.level_walk_clearance(feet, feet) is True
+
+async def retain_transition_window_arrival(owner, landing):
+    """Let the ordinary partial-endpoint arrival own a proved window handoff."""
+    if (
+        owner.world.window_origins is None
+        or owner.cursor.plan is None
+        or owner.cursor.plan.status != "partial"
+        or owner.cursor.plan.endpoint != landing
+        or landing in owner.world.window_origins
+        or not owner.partial_advances(owner.cursor.current_goal, landing)
+        or not ordinary_transition_arrival_proven(owner,landing)
+    ):
+        return False
+    # Preserve route_plan.current, including any proof handoffs; the usual
+    # arrival continuation rechecks the stance, advances the window
+    # only under its existing metric, and retains the original bounds.
+    await owner.release_at_arrival(landing)
+    return True
+
+def transition_completion_stamp(owner):
+    return _RouteActivationStamp.capture(owner.actor, owner.world.blocks)
+
+
+def anchor_transition_suffix(owner, landing):
+    # Keep the landing at the head for the normal arrival and next-edge checks.
+    owner.cursor.land(landing)
+    owner.cursor.aimed_cell = None
+    owner.travel.reset_walk()
+    owner.launch.gap_walk_origin = None
+    owner.controls.last_ground_release = None
+    owner.controls.bind_contact(None)
+    owner.controls.path_frames = ()
+
+async def retain_ordinary_transition_arrival(owner, source, landing, *, completion_stamp):
+    if await retain_transition_window_arrival(owner,landing):
+        return True
+    block_face = isinstance(owner.cursor.goal, BlockFaceGoal)
+    active = owner.cursor.route
+    suffix = active.remaining_suffix(landing) if active is not None else None
+    if (
+        abs(source[1] - landing[1]) != 1
+        or not isinstance(owner.cursor.goal, (FootGoal, NearXZGoal, BlockFaceGoal))
+        or owner.cursor.preferred_goal is not None
+        or suffix is None
+        or (not block_face and (owner.world.rules.max_digs != 0 or owner.world.rules.max_placements != 0))
+        or owner.cursor.terrain_prefix
+        or owner.cursor.action is not None
+        or owner.edits.edit_submitted
+        or owner.cursor.handoffs
+        or owner.cursor.passage_pause
+        or owner.leases.passage_hold
+        or owner.leases.opened_passages
+        or owner.leases.pressure_passages
+        or owner.leases.unrestored_passage
+        or owner.goal_spec.pickup is not None
+        or owner.goal_spec.follow_wake is not None
+        or owner.launch.parkour_ground_cells
+        or owner.travel.ladder_deck is not None
+        or owner.travel.water_footing is not None
+        or completion_stamp.changed_reason(transition_completion_stamp(owner)) is not None
+    ):
+        return False
+    if block_face:
+        # Permission to edit does not make this observed route an
+        # edit proof. Only retain a wholly ordinary, still-matching
+        # suffix, and preserve the existing settled arrival contract.
+        plan = suffix.plan
+        target = owner.world.blocks.observed_block(owner.cursor.goal.position)
+        if target is None or target.is_air is not False or plan.goal != owner.cursor.goal:
+            return False
+
+        def resource_stamp():
+            if owner.planner.edit_resources is None:
+                return None
+            value = owner.planner.edit_resources(owner.planner.search_rules(), None)
+            return value.stamp
+
+        resources = resource_stamp()
+
+        def unchanged():
+            # Neutral coasting may legitimately move the input origin.
+            # A new correction, incompatible pose or terrain revision
+            # invalidates this particular transition witness.
+            stamp = transition_completion_stamp(owner)
+            return (
+                not owner.actor._stop_requested
+                and not owner.expired()
+                and can_release_input(owner)
+                and owner.motion.unconfirmed_ground_release_tick is None
+                and completion_stamp.same_report_and_terrain(stamp)
+                and suffix.matches(owner.cursor.route)
+                and owner.world.blocks.observed_block(owner.cursor.goal.position) == target
+                and resource_stamp() == resources
+            )
+
+        def goal_still_matches():
+            latest = owner.planner.resolve_search_goal(owner.cursor.goal)
+            if latest.block_exists is not True:
+                return False
+            if plan.status == "partial":
+                return owner.partial_advances(latest, plan.endpoint)
+            return owner.world.graph.check_goal(latest, plan.endpoint)[0] is True
+
+        if not unchanged() or not goal_still_matches():
+            return False
+        if not ordinary_transition_arrival_proven(owner,landing):
+            # Do only the same neutral release an ordinary arrival
+            # would already need before a replan. Never force a pose.
+            if (
+                owner.budget.remaining <= 0
+                or not (owner.controls.release_input or owner.surfaces.horizontal_speed() >= _REST_SPEED)
+                or not ordinary_transition_arrival_proven(owner,landing, settling=True)
+                or not await release_route_input(owner,budgeted=True, guard=unchanged)
+            ):
+                return False
+        if not unchanged() or not goal_still_matches():
+            return False
+    if not ordinary_transition_arrival_proven(owner,landing):
+        return False
+    # An idle contact can enter an axial descent through the existing
+    # fresh-plan entry-motion proof. Do not exchange that for the
+    # ordinary in-route descent executor, which needs other footing.
+    if (
+        owner.cursor.route[1][1] < landing[1]
+        and owner.actor._idle_motion.contact_at(owner.world.blocks, landing[1]) is not None
+    ):
+        return False
+    # A committed transition proves only the landing. The remaining
+    # route owns no old movement lease; recheck its next live edge,
+    # and let the normal route loop validate each subsequent edge.
+    if owner.edges.walks(landing, owner.cursor.route[1], live_departure=True) is not True:
+        return False
+    owner.flat_watch.update(owner.cursor.route)
+    anchor_transition_suffix(owner,landing)
+    return True
+
+async def cross(owner, mode, movement, *, prefix=None):
+    """Execute against one adoption and publish only its confirmed transition.
+
+    Physical drivers own their trajectories. The cursor advances here, after
+    the driver has finished its input cleanup and any landing checks.
+    """
+    active, source = owner.cursor.route, owner.cursor.anchor
+    landing = active[0]
+    result = await movement
+    owner.travel.water_window_approach = None
+    if isinstance(result, NavigationResult):
+        return result
+    if owner.cursor.route is not active:
+        return owner.abandon("unknown", "position_changed")
+    if isinstance(result, _OrdinaryAscentLanding):
+        owner.travel.land(result.cell[1])
+        owner.ascent_grounding = result.replan_grounding
+    elif result is not None:
+        if mode == "supported_rise":
+            # A contradicted takeoff witness must not authorize a second jump.
+            return owner.interrupted() or owner.abandon("unknown", result)
+        owner.invalidate(result)
+        return RECHECK
+
+    if mode == "flight":
+        owner.cursor.land(landing)
+        owner.launch.parkour_ground_cells = (landing,)
+        owner.launch.parkour_landing_stamp = owner.surfaces.parkour_pose_stamp()
+    ordinary = mode in ("ordinary", "ordinary_gap", "supported_rise")
+    gap_stamp = None
+    pose = owner.actor.input_position
+    if (mode == "ordinary_gap" and len(active) > 1 and isinstance(owner.cursor.goal, FootGoal)
+            and owner.unassisted_route and active.plan.status == "found"
+            and not (active.action or owner.edits.edit_submitted or owner.cursor.passage_pause
+                     or owner.leases.passage_hold or owner.leases.opened_passages or owner.leases.pressure_passages
+                     or owner.leases.unrestored_passage)
+            and owner.actor._foot_cell(pose) == landing and owner.surfaces.horizontal_speed() < _REST_SPEED):
+        gap_stamp = owner.surfaces.gap_prediction_stamp()
+        if gap_stamp is not None:
+            owner.flat_watch.update(active)
+    completion = transition_completion_stamp(owner)
+    if owner.callbacks.emit_event is not None:
+        owner.callbacks.emit_event(NavigationEvent("transition_completed", owner.goal_spec.goal, plan=active.plan))
+        await asyncio.sleep(0)
+    if owner.cursor.route is not active:
+        return owner.abandon("unknown", "position_changed")
+    if gap_stamp is not None:
+        if (owner.actor.input_position is not pose or owner.reports.teleport_pending is not None
+                or owner.surfaces.gap_prediction_stamp() != gap_stamp):
+            owner.invalidate("position_changed")
+            return RECHECK
+        first = active[1]
+        if owner.world.direct_corridor((landing, first)):
+            x, y, z = pose
+            feet = x, y - 1.62, z
+            if owner.world.blocks.terrain.level_walk_clearance(feet, (first[0] + .5, feet[1], first[2] + .5)) is not True:
+                owner.invalidate("edge_unavailable")
+                return RECHECK
+        anchor_transition_suffix(owner, landing)
+        return RECHECK
+    if mode == "tread":
+        if (not prefix or active[:len(prefix)] != tuple(prefix) or owner.actor.input_position is None
+                or owner.actor._foot_cell(owner.actor.input_position) != prefix[-1]
+                or completion.changed_reason(transition_completion_stamp(owner)) is not None
+                or owner.motion.unconfirmed_ground_release_tick is not None):
+            return owner.abandon("unknown", "position_changed")
+        if (stop := owner.interrupted()) is not None:
+            return stop
+        if not owner.cursor.consume(active, prefix[-1], retain=True):
+            return owner.abandon("unknown", "position_changed")
+        return RECHECK
+    if ordinary or (mode in ("rise", "drop") and owner.ascent_grounding is None and landing != active.plan.endpoint):
+        if await retain_ordinary_transition_arrival(owner, source, landing, completion_stamp=completion):
+            return RECHECK
+    if not ordinary and owner.cursor.partial:
+        if mode == "water" and len(active) > 1 and active.action is None:
+            if not owner.cursor.consume(active, landing):
+                return owner.abandon("unknown", "position_changed")
+            return RECHECK
+        if landing == active.plan.endpoint:
+            owner.cursor.land(landing)
+            return RECHECK
+        owner.edits.resume_handoffs = owner.cursor.handoffs
+    owner.cursor.retire()
+    if not owner.launch.parkour_ground_cells:
+        owner.travel.corner_corridor = None
+    return RECHECK

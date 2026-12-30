@@ -1,0 +1,162 @@
+# Start EndPilot over MCP
+
+Use the Python environment where you installed EndPilot with the `mcp` extra.
+Install the extra for your server's transport if you want to connect a player.
+For example, from the checkout root, install MCP and RakNet together.
+[Installation guide](install.md)
+
+```sh
+python -m pip install --only-binary=bedrock-protocol -e ".[mcp,raknet]"
+```
+
+Configure your MCP client to launch this command over stdio. Use the absolute
+path to the environment's Python executable if your client has a separate
+`PATH`. Set the server working directory to the directory containing any
+scripts you plan to pass by path to `run_script`.
+
+```sh
+python -m endpilot.mcp_server
+```
+
+You can initialize the MCP connection and list tools before starting BDS.
+
+## Script Bot API
+
+`run_script(code=None, path=None, mode="asyncio", args=None)` starts an
+`async def main(bot, ...)` task. Provide exactly one of `code` or `path`; `path`
+must resolve to a file under the server's working directory. A list passes
+positional arguments and a mapping passes keyword arguments. The default
+`mode="asyncio"` is native: the script runs as a task on the Bot/MCP event loop
+with the actual `Bot`, so public members, private attributes, native handles and
+synchronous callbacks are directly available. Treat native code as trusted
+local code that can modify the server process.
+
+Explicit `mode="worker"` uses the spawn/Pipe worker, a `_BotProxy` and a JSON
+boundary for arguments and results. Private members, native connection handles,
+and non-serializable values are unavailable there. Native stop is cooperative;
+worker stop force-kills the process.
+
+Native scripts keep the MCP server's working directory and do not add the
+workspace or script directory to `sys.path`. Relative filesystem paths use the
+server CWD; use `Path(__file__).parent` for script-adjacent files. Worker scripts
+run with the server workspace as their working directory and add the workspace
+and script directory to `sys.path`, so sibling imports work there. Both modes
+capture stdout, stderr and logging output for `observe_script`, and the terminal
+result must be JSON-serializable. Native subscriptions use the actual Bot and
+are automatically unsubscribed when the run settles.
+
+## Connect and disconnect a player
+
+1. For a local BDS with `online-mode=false` and a RakNet listener, call
+   `connect` with `{"url": "raknet://127.0.0.1:19132"}`. Use your server's
+   actual host and port. The tool returns after spawn and reports the
+   transport and runtime player ID.
+2. Call `session_status` and look for `state="connected"`. The status includes
+   the selected protocol and server authority.
+3. Call `disconnect` with no arguments to leave the player session. The
+   stdio server stays available for the next connection.
+
+For NetherNet, install the `nethernet` extra and pass a full `https://` or
+`http://` signaling URL. A bare `host:port` or `[IPv6]:port` uses the SDK's
+HTTPS, HTTP, then RakNet selection rules. A port number alone does not
+identify the transport. [Server addresses](../tutorials/login.md#choose-a-server-address)
+
+`connect` defaults to the player name `EndPilot`, locale `en_US` and Bedrock
+protocol 2259. Pass an integer such as `{"protocol": 2225}` along with the URL
+to select another protocol supported by the installed codec. Gameplay support
+depends on the protocol. The SDK accepts Xbox login on protocols 2225 and 2259.
+[Protocol selection](../reference/session.md#select-a-protocol-for-one-server)
+
+For a stable offline identity, pass both `offline_uuid` and
+`offline_self_signed_id` as canonical nonzero UUID strings. Pass both or
+neither; both are rejected with `xuid`. `reconnect` reuses the exact pair.
+`switch_account(name=...)` preserves it only for the same offline name; a
+changed name or an Xbox switch clears it. EndPilot still generates a fresh
+private key and random client ID for each connection. These IDs are client
+declarations, not credentials or secrets, so do not use them for
+authentication.
+
+If a join fails, inspect the tool error and
+`session_status.last_join_failure.diagnostic` for the known transport, stage
+and machine codes when available. Refusal messages are omitted for URLs that
+contain user information, a non-root path, a query or a fragment.
+
+`reconnect` opens a fresh connection using the last address and identity.
+With the `xbox` extra, call `account_list` to find a remembered XUID for
+`connect(url=..., xuid=...)`. Use `switch_account(xuid=...)` to join the last
+server with another remembered account. Both `reconnect` and `switch_account`
+retain the selected protocol and locale. [Xbox account setup](../tutorials/login.md#manage-saved-xbox-accounts)
+
+For offline login, pass a host-local PNG, single-entry `.mcpack`, or
+single-entry skin-pack directory as `skin_path` and install the `skin` extra.
+`reconnect` reads the source again. Switching identities clears the explicit
+path. Use `account_skin_set` for a remembered Xbox account.
+[Custom skins](../tutorials/skins.md#load-a-skin-at-login)
+
+## Send and observe public chat
+
+`send_chat(message=...)` submits a public player chat and does not confirm
+delivery. `wait_for_chat(author=..., timeout=...)` observes the next matching
+public chat; the optional timeout is at most 60 seconds. On 2259 the result
+includes room, decoration and signature status when the server uses managed
+chat. A plain stdio instance has no service signer; managed sends report the
+missing prerequisite instead of falling back to an unsigned or legacy
+message. A Python MCP host with an authorized adapter can supply it to
+`create_server`. See [public and managed chat](../reference/display.md#public-and-managed-chat).
+
+## Observe chat in a script
+
+With the player connected, pass this Python snippet as the `code` argument to
+`run_script`. The default native mode runs it on the Bot's event loop, so
+`subscribe_chat` uses the actual Bot.
+
+```python
+import asyncio
+
+
+async def main(bot):
+    def record(entry):
+        print(entry.kind, entry.author, entry.message, entry.translation_key, flush=True)
+
+    unsubscribe = bot.subscribe_chat(record)
+    try:
+        print("Observing chat for 10 seconds.", flush=True)
+        await asyncio.sleep(10)
+    finally:
+        unsubscribe()
+```
+
+Call `observe_script` with the returned `run_id`. After the readiness line
+appears, send a chat message from another player on the server. Pass the
+returned `cursor` to the next observation to read just the new output. The default
+`wait_seconds=0` returns the current snapshot immediately. A value from 0 to
+30 seconds lets you wait at the current cursor until more output arrives,
+the script finishes or the wait expires. `lost` counts expired output
+chunks. Cancelling an observation leaves the script and other observers
+running. Use `stop_script` with the run ID to end a running script. Both modes
+share this observation and stop lifecycle; stopping native code requests
+cooperative cancellation, while stopping a worker kills its process.
+
+To render translated chat, add a local Bedrock `.lang` file to the launch
+arguments, then pass `locale="zh_CN"` to `connect`. Repeat `--chat-language`
+to provide more locales.
+
+```sh
+python -m endpilot.mcp_server --chat-language zh_CN /path/to/zh_CN.lang
+```
+
+The callback keeps ordinary text and exposes the original translation key and
+parameters when a translation is unavailable. Inspect compound or preformatted
+text through `raw_message`. Player command output arrives one record at a
+time in receive order, including repeats and errors. Formatted messages retain
+Bedrock formatting codes.
+[Chat entries](../reference/display.md#subscribe-to-chat-entries)
+
+Use the separately installable form extension to watch and answer server forms
+over MCP. [Action-form extension](../../examples/form_extension/README.md)
+
+
+On protocol 2259, `set_armor_hidden(hidden=true)` submits a visibility
+preference. The response describes submission and the last advertised
+`invisibleArmor` game rule and last observed flag, not acceptance or rendered armor. Earlier
+protocols reject the tool call without sending a packet.

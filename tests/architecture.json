@@ -1,0 +1,80 @@
+{
+  "forbidden": [
+    "gameplay.",
+    "autopilot."
+  ],
+  "owners": {
+    "_tick": [
+      "endpilot.movement",
+      "endpilot._movement_frame"
+    ],
+    "_input_owner": [
+      "endpilot.movement",
+      "endpilot.compression"
+    ],
+    "_submit_auth()": [
+      "endpilot._movement_frame",
+      "endpilot._navigation_owned_session"
+    ],
+    "_send_typed_input()": [
+      "endpilot._movement_frame"
+    ],
+    "require_ground_release()": [
+      "endpilot._movement_frame"
+    ],
+    "observe_ground_release()": [
+      "endpilot._movement_server_motion"
+    ],
+    "_pending_requests": [
+      "endpilot.inventory"
+    ],
+    "_input_owner=": [
+      "endpilot._movement_frame",
+      "endpilot._navigation_owned_session"
+    ],
+    "_claim_player_input()": [
+      "endpilot.movement"
+    ],
+    "_revoke_player_input()": [
+      "endpilot.movement"
+    ]
+  },
+  "exceptions": {
+    "src/endpilot/_mcp_scripts.py": 1347,
+    "endpilot._movement_route_admission.RouteAdmission._navigate_goal": 201,
+    "endpilot._navigation_frontier.propose_frontier": 230,
+    "endpilot._navigation_plan.dry_route_candidates": 245,
+    "src/endpilot/blocks.py": 1974,
+    "src/endpilot/chat.py": 1066,
+    "endpilot.collection_storage._store_at_chest": 215,
+    "src/endpilot/commands.py": 1674,
+    "src/endpilot/containers.py": 3538,
+    "endpilot.containers.Containers._on_packet": 207,
+    "endpilot.containers.Containers.swap_items": 255,
+    "endpilot.containers.Containers._transfer": 755,
+    "src/endpilot/creative_inventory.py": 1303,
+    "src/endpilot/entities.py": 1832,
+    "src/endpilot/harvest.py": 1398,
+    "endpilot.harvest.HarvestTools._equip_from_chest": 313,
+    "src/endpilot/inventory.py": 2929,
+    "endpilot.inventory.Inventory._move_cursor_step": 213,
+    "src/endpilot/login.py": 1045,
+    "endpilot.login.JoinSession._join": 291,
+    "src/endpilot/mcp_server.py": 1113,
+    "src/endpilot/placement.py": 1071,
+    "endpilot.placement.observe_entity_placement": 282,
+    "src/endpilot/range_transfer.py": 1538,
+    "endpilot.range_transfer._click_window_slot": 230,
+    "endpilot.range_transfer._transfer_range": 241,
+    "endpilot.range_transfer._transfer_within": 203,
+    "src/endpilot/recipes.py": 1709,
+    "endpilot.recipes.Recipes._transfer_grid": 227,
+    "endpilot.recipes.Recipes.craft_grid": 235,
+    "src/endpilot/terrain.py": 1045,
+    "src/endpilot/trading.py": 1074
+  },
+  "reference": {
+    "import edges": 1007,
+    "branch nodes": 23173
+  }
+}

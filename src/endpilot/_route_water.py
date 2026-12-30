@@ -1,0 +1,796 @@
+"""Execute swimming and wading legs and preserve shore evidence."""
+
+from __future__ import annotations
+from .navigation_terrain_facts import footprint_cells
+from ._route_approach import verified_prefix
+
+import asyncio
+import math
+
+from ._route_state import CONTROL_RELEASE
+
+from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering
+
+from ._route_motion import _WATER_PHASE_TICKS, _StraightWalkUnsafe, _walking_footprint
+from .terrain import _RoofedWaterShore, _WadingShore
+from .navigation import _WATER_SHORT_SPAN
+from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _REST_SPEED, _manual_acceleration
+
+
+def check_footing(owner, current_y):
+    """Retire a carried shore witness only on a matching grounded correction."""
+    if owner.travel.water_footing is not None:
+        generation, sequence, _ = owner.travel.water_footing
+        correction = owner.reports.server_grounding
+        if (
+            owner.reports.pose_generation != generation
+            or owner.reports.teleport_pending is not None
+            or sequence == owner.reports.external_motion_position_sequence
+        ):
+            return owner.abandon("unknown", "position_changed")
+        if owner.actor._positions.sequence != sequence:
+            if (
+                correction is None
+                or not correction[1]
+                or correction[2] is not owner.actor.position
+                or not owner.actor._at_standing_height(current_y)
+            ):
+                return owner.abandon("unknown", "position_changed")
+            owner.travel.water_footing = None
+        elif not owner.surfaces.water_has_footing(current_y):
+            return owner.abandon("unknown", "edge_unavailable")
+    return None
+
+
+class SwimCrossing:
+    """Evidence for a single traversal. Discard on departure from this edge."""
+
+    def __init__(self,owner):
+        self.owner=owner
+
+    async def run(self, source, landing):
+        self.source = source
+        self.landing = landing
+        self.sx, self.sy, self.sz = self.source
+        lx, _, lz = self.landing
+        self.span = abs(lx - self.sx) + abs(lz - self.sz)
+        self.dx, self.dz = (lx - self.sx) // self.span, (lz - self.sz) // self.span
+        self.heading = math.degrees(math.atan2(-self.dx, self.dz))
+        self.eye_y = self.sy + 1.62
+        self.wire_eye = float(self.owner.actor.packets.protocol.binding.Vec3(y=self.eye_y).y)
+        self.height_step = math.ldexp(1.0, math.frexp(self.wire_eye)[1] - 24)
+        self.lip_distance = self.span - 0.5
+        self.shore = self.owner.world.graph._water_shore(self.source, self.landing, self.span)
+        if isinstance(self.shore, _WadingShore):
+            return await WadingCrossing(self.owner).run(self.source, self.landing, self.shore)
+        self.roofed = isinstance(self.shore, _RoofedWaterShore)
+        if self.roofed:
+            self.length, self.backstop, shallow_entry = 1, True, False
+        elif isinstance(self.shore, tuple):
+            self.length, self.backstop, shallow_entry = self.shore
+        else:
+            return self.owner.abandon(self.owner.surfaces.stance_failure(self.shore), "edge_unavailable")
+        self.active_entry = shallow_entry or self.backstop
+        self.early_ascent = not self.backstop and self.span > _WATER_SHORT_SPAN
+        self.needs_level_input = self.early_ascent and self.span == 8
+        self.aim_distance = 3.25 if self.needs_level_input else 3.0 if self.early_ascent else 0.35
+        self.entry_face = (0.5 if self.roofed else 1.5) + _PLAYER_HALF_WIDTH
+        self.minimum_eye = self.eye_y - (self.shore.depth if self.roofed else 3) - 0.001
+        self.maximum_eye = self.eye_y + (self.shore.headroom - 1.8 if self.roofed else 0.70)
+        self.runout_end = self.lip_distance + self.length - _PLAYER_HALF_WIDTH
+        self.deck = frozenset((lx + self.dx * n, lz + self.dz * n) for n in range(self.length))
+        self.entry_tick = self.owner.actor._tick
+        self.entry_generation = self.owner.reports.pose_generation
+        self.first_tick = self.last_sent = self.swim_tick = self.wall_contact_tick = self.tilt_tick = self.rise_tick = self.rim_tick = None
+        self.confirmed_swim_tick = None
+        self.settle_ground_tick = None
+        self.air_at_entry = 0
+        self.roofed_rise_speed = 0.0
+        self.roofed_cutover = None
+        self.cleared_submerged_step = False
+        self.observation = self.grounded = None
+        self.departed = False
+        self.owns_sprint = self.owns_sneak = False
+        self.phase, self.frames = "enter", 0
+
+        return await self.drive()
+
+    def stage(self, name):
+        self.phase, self.frames = name, 0
+
+    def progress(self, position):
+        return (position[0] - self.sx - 0.5) * self.dx + (position[2] - self.sz - 0.5) * self.dz
+
+    def in_lane(self, position):
+        return abs((position[0] - self.sx - 0.5) * self.dz - (position[2] - self.sz - 0.5) * self.dx) <= 0.20
+
+    def submerged_step_face(self, position):
+        # A small dip can expose a one-block rise under the last wet
+        # column. At this depth only the preceding source column is clear.
+        if self.roofed or not self.backstop or not self.eye_y - 4.001 <= position[1] < self.minimum_eye:
+            return None
+        column = self.span - 2
+        face = column + 0.5 - _PLAYER_HALF_WIDTH
+        if not column - 0.5 + _PLAYER_HALF_WIDTH <= self.progress(position) <= face + 0.001:
+            return None
+        water = (self.sx + column * self.dx, self.sy - 4, self.sz + column * self.dz)
+        step = (water[0] + self.dx, water[1], water[2] + self.dz)
+        if self.owner.world.blocks.terrain.still_water(water) is True and self.owner.world.blocks._dry_full_support(step) is True:
+            return face
+        return None
+
+    def constrain_step(self, origin, proposal):
+        if not self.in_lane(origin) or not self.in_lane(proposal):
+            raise _StraightWalkUnsafe
+        start, end = self.progress(origin), self.progress(proposal)
+        low = -0.20
+        high = self.runout_end
+        face = self.backstop
+        if self.roofed and not self.minimum_eye <= proposal[1] <= self.maximum_eye:
+            raise _StraightWalkUnsafe
+        if proposal[1] < self.eye_y - 0.001:
+            low = self.entry_face
+            high = self.lip_distance - _PLAYER_HALF_WIDTH
+            face = True
+            if proposal[1] < self.minimum_eye:
+                face_at_depth = self.submerged_step_face(origin)
+                if face_at_depth is None:
+                    raise _StraightWalkUnsafe
+                high = face_at_depth
+        if start < low - 0.001 or start > high + 0.001 or end < low - 0.001:
+            raise _StraightWalkUnsafe
+        if end > high:
+            if not face:
+                raise _StraightWalkUnsafe
+            # Keep thrust at the known solid face while reporting the
+            # contact pose and removing velocity into the wall.
+            adjustment = high - 0.0001 - end
+            return proposal[0] + self.dx * adjustment, proposal[2] + self.dz * adjustment
+        return proposal[0], proposal[2]
+
+    def on_deck(self, position):
+        return (
+            position is not None
+            and self.in_lane(position)
+            and abs(position[1] - self.eye_y) <= 0.05
+            and self.lip_distance + _PLAYER_HALF_WIDTH <= self.progress(position) <= self.runout_end + 0.001
+        )
+
+    def observed_water(self, position):
+        x, y, z = position
+        minimum_progress = self.entry_face if self.roofed else 2.50 if self.active_entry else 1.60
+        return (
+            minimum_progress <= self.progress(position) <= self.lip_distance - 0.29
+            and self.owner.world.blocks.terrain.still_water((math.floor(x), math.floor(y - 1.62), math.floor(z))) is True
+        )
+
+    def exited_swimming(self):
+        return (
+            self.confirmed_swim_tick is not None
+            and self.owner.actor._swimming is False
+            and self.owner.actor._swim_metadata_tick > self.confirmed_swim_tick
+        )
+
+    def observe(self, tick, on_ground, position, dy):
+        if self.first_tick is None or (tick is not None and tick < self.first_tick):
+            return
+        along, y = self.progress(position), position[1]
+        if (
+            not self.in_lane(position)
+            or not -0.20 <= along <= self.runout_end + 0.001
+            or y > self.maximum_eye
+            or (y < self.minimum_eye and self.submerged_step_face(position) is None)
+            or (along > self.lip_distance - _PLAYER_HALF_WIDTH + 0.03 and y < self.eye_y - 0.05)
+        ):
+            self.departed = True
+            return
+        if self.rim_tick is not None and y < self.eye_y - 0.05:
+            self.departed = True
+            return
+        if self.grounded is not None and (
+            on_ground is False or not self.on_deck(position) or math.dist(self.grounded[1], position) > 0.035
+        ):
+            self.grounded = None
+        if tick is None:
+            return
+        self.observation = (tick, on_ground, position)
+        if self.tilt_tick is not None and tick >= self.tilt_tick and not on_ground:
+            if self.roofed:
+                self.roofed_rise_speed = dy if 0.0 < dy <= 0.300001 else 0.0
+            if (
+                dy > 0.05
+                and y < self.eye_y - 0.05
+                and (self.observed_water(position) if self.early_ascent else self.lip_distance - 0.36 <= along < self.lip_distance)
+            ):
+                self.rise_tick = tick
+            if (
+                self.rise_tick is not None
+                and tick > self.rise_tick
+                and y >= self.eye_y - 0.05
+                and self.lip_distance - 0.32 <= along <= self.lip_distance + 1.5
+            ):
+                self.rim_tick = tick if self.rim_tick is None else self.rim_tick
+        if (
+            (self.roofed or self.cleared_submerged_step)
+            and self.rise_tick is not None
+            and tick > self.rise_tick
+            and on_ground
+            and self.on_deck(position)
+        ):
+            self.rim_tick = tick if self.rim_tick is None else self.rim_tick
+        if self.rim_tick is not None and tick >= self.rim_tick and on_ground and self.on_deck(position) and self.grounded is None:
+            self.grounded = (tick, position)
+
+    def roofed_rise_height(self, x, z):
+        y = self.owner.actor.input_position[1]
+        if self.phase == "rise" and self.rise_tick is not None and self.owner.actor._tick <= self.rise_tick + 6 and y < self.eye_y:
+            # Carry the measured climb towards the lip between sparse
+            # corrections. The roof leaves room for the standing pose.
+            return min(self.eye_y, y + self.roofed_rise_speed)
+        return y
+
+    def advance_swim(self, air):
+        """Advance through entry, submersion and lift only on current swim evidence."""
+        current = self.observation
+        if current is not None and (
+            self.last_sent is None or current[0] > self.last_sent or current[2] != self.owner.actor.position
+        ):
+            current = None
+        if self.phase == "enter" and current is not None and not current[1] and self.observed_water(current[2]):
+            self.air_at_entry = air
+            self.stage("submerge")
+        if self.phase == "submerge" and self.active_entry and self.owns_sneak and air < self.air_at_entry:
+            self.stage("stand")
+        if (
+            self.phase == "submerge"
+            and not self.active_entry
+            and current is not None
+            and not current[1]
+            and air < self.air_at_entry
+            and current[2][1] < self.sy - 0.03
+            and self.observed_water(current[2])
+            and max(abs(self.owner.motion.velocity[0]), abs(self.owner.motion.velocity[2])) <= 0.035
+        ):
+            self.stage("prime")
+        if (
+            self.phase == "start"
+            and self.swim_tick is not None
+            and self.owner.actor._swimming is True
+            and self.owner.actor._swim_metadata_tick >= self.swim_tick
+        ):
+            self.confirmed_swim_tick = self.owner.actor._swim_metadata_tick
+            self.stage("wall")
+        # Longer crossings start rising from a correction after swim input
+        # and confirmed by the current pose. A six-column crossing first
+        # commits a level input from that correction.
+        if (
+            self.phase == "step_lift"
+            and current is not None
+            and not current[1]
+            and current[2] is self.owner.actor.position
+            and current[2][1] >= self.minimum_eye
+        ):
+            # Clear the submerged step before entering the ordinary
+            # wall approach. Holding the same rise through both
+            # contacts otherwise changes the dry bank takeoff.
+            self.cleared_submerged_step = True
+            self.stage("wall")
+            self.wall_contact_tick = None
+        if self.phase == "wall" and self.owner.actor._swimming is True and current is not None and not current[1]:
+            step_face = self.submerged_step_face(current[2])
+            touching_step = (
+                step_face is not None
+                and abs(self.progress(current[2]) - step_face) <= 0.001
+                and current[2] is self.owner.actor.position
+            )
+            close = (
+                self.progress(self.owner.actor.input_position) >= self.lip_distance - 0.80
+                if self.roofed
+                else self.progress(current[2]) >= self.lip_distance - self.aim_distance
+                or (self.wall_contact_tick is not None and self.owner.actor._swim_metadata_tick >= self.wall_contact_tick)
+            )
+            if touching_step:
+                self.stage("step_lift")
+            elif (
+                self.observed_water(current[2])
+                and close
+                and (
+                    not self.early_ascent
+                    or (
+                        current[0] > self.swim_tick
+                        and current[0] >= self.confirmed_swim_tick
+                        and current[2] is self.owner.actor.position
+                        and self.owner.reports.observed_ground is False
+                    )
+                )
+                and (
+                    not self.needs_level_input
+                    or (self.owner.actor._tick >= current[0] + 2 and self.owner.actor.input_position is not current[2])
+                )
+            ):
+                self.stage("rise")
+                self.tilt_tick = self.owner.actor._tick
+
+    def settle_deck(self):
+        """Keep reported footing distinct from a carried, roof-constrained rise."""
+        # Once clear of the lip, an open bank allows a coast.
+        # A short bank holds forward against the step until ground is observed.
+        coast_start = self.lip_distance + (0.30 if self.length <= 3 else 0.55)
+        along = self.progress(self.owner.actor.input_position)
+        vx, _, vz = self.owner.motion.velocity
+        air_thrust = _manual_acceleration(self.owner.actor._movement_speed, grounded=False, sprinting=True)
+        one_more_coast = along + (vx * self.dx + vz * self.dz + air_thrust) / (1 - _AIR_FRICTION)
+        if (
+            self.roofed
+            and self.phase == "rise"
+            and self.roofed_cutover is None
+            and self.rise_tick is not None
+            and self.roofed_rise_speed > 0.0
+            and self.owner.actor._tick <= self.rise_tick + 7
+            and self.observation is not None
+            and self.observation[2] is self.owner.actor.position
+            and along > self.lip_distance - _PLAYER_HALF_WIDTH
+            and abs(self.owner.actor.input_position[1] - self.eye_y) <= 0.001
+        ):
+            # A submitted frame carried the measured rise over the
+            # support. The single backed bank contains the rest of the sweep.
+            self.roofed_cutover = self.owner.actor._positions.sequence
+        modeled_deck = (
+            self.roofed_cutover is not None
+            and self.owner.actor._positions.sequence == self.roofed_cutover
+            and self.owner.reports.pose_generation == self.entry_generation
+            and self.exited_swimming()
+            and self.on_deck(self.owner.actor.input_position)
+        )
+        if self.phase == "rise" and modeled_deck:
+            self.stage("brake")
+            self.owner.actor.steer_sprint(False)
+        if (
+            self.phase == "rise"
+            and self.rim_tick is not None
+            and self.rim_tick <= self.last_sent
+            and (
+                self.grounded is not None or (not self.backstop and (along >= coast_start or one_more_coast > self.runout_end))
+            )
+        ):
+            self.stage("brake")
+            self.owner.actor.steer_sprint(False)
+        actual_deck = (
+            self.grounded is not None
+            and self.grounded[0] <= self.last_sent
+            and self.owner.reports.observed_ground is True
+            and self.exited_swimming()
+            and self.on_deck(self.owner.actor.position)
+        )
+        if self.phase == "brake" and (actual_deck or modeled_deck):
+            self.settle_ground_tick = self.grounded[0] if actual_deck else None
+            self.stage("settle")
+        if self.phase == "settle":
+            if not (actual_deck or modeled_deck):
+                return self.owner.abandon("unknown", "edge_unavailable")
+            if actual_deck and self.grounded[0] != self.settle_ground_tick:
+                self.settle_ground_tick = self.grounded[0]
+                self.frames = 0
+            if (
+                self.frames >= 6
+                and math.isclose(self.owner.actor._movement_speed, 0.1, rel_tol=0, abs_tol=1e-6)
+                and max(abs(self.owner.motion.velocity[0]), abs(self.owner.motion.velocity[2])) < _REST_SPEED
+            ):
+                correction = self.owner.reports.server_grounding
+                cells = frozenset((x, self.sy, z) for x, z in self.deck)
+                if (
+                    actual_deck
+                    and correction is not None
+                    and correction[1]
+                    and correction[2] is self.owner.actor.position
+                ):
+                    self.owner.travel.water_runout = (self.owner.reports.pose_generation, self.owner.actor.position, cells)
+                elif modeled_deck:
+                    self.owner.travel.water_footing = self.entry_generation, self.roofed_cutover, cells
+                self.owner.actor.finish_landing()
+                self.owner.actor._set_facing(0.0, self.heading)
+                self.owner.settled_controls()
+                return True
+        return False
+
+    async def drive(self):
+        try:
+            with self.owner.actor.route_signals.track_position(self.observe):
+                return await self._drive_observed()
+        except _StraightWalkUnsafe:
+            return self.owner.abandon("unknown", "position_changed")
+        finally:
+            self.owner.actor.route_signals.water_swim_tick = None
+            if self.owner.controls.release_input:
+                # A neutral abort is safe at the current pose. Its
+                # remaining drift has not necessarily passed the sweep.
+                self.owner.travel.use_ground_velocity = False
+            if self.owns_sneak:
+                self.owner.actor.steer_sneak(False, release_generation=self.entry_generation)
+            if self.owns_sprint:
+                self.owner.actor.release_sprint_key()
+
+    async def _drive_observed(self):
+        while True:
+            result = self.owner.interrupted()
+            if result is not None:
+                return result
+            if (
+                self.owner.reports.pose_generation != self.entry_generation
+                or self.owner.actor._positions.sequence == self.owner.reports.external_motion_position_sequence
+                or self.owner.reports.teleport_pending is not None
+                and self.owner.actor._tick > self.entry_tick
+            ):
+                return self.owner.abandon("unknown", "position_changed")
+            if self.departed:
+                return self.owner.abandon("unknown", "position_changed")
+            air = self.owner.actor._navigation_air_supply()
+            current_shore = self.owner.world.graph._water_shore(self.source, self.landing, self.span)
+            clear = (
+                current_shore == self.shore if isinstance(current_shore, (tuple, _RoofedWaterShore)) else current_shore
+            )
+            status = self.owner.surfaces.stance_failure(
+                clear,
+                self.owner.actor._standard_motion(self.owner.world.blocks, owns_sprint=self.owns_sprint, owns_sneak=self.owns_sneak),
+            )
+            if status is not None:
+                return self.owner.abandon(status, "edge_unavailable")
+            if air is None or air < 80:
+                return self.owner.abandon("unknown", "edge_unavailable")
+            if self.first_tick is None:
+                if not self.owner.planner.water_entry_fits(self.shore):
+                    return self.owner.outcome("budget")
+                observed = self.owner.actor.position
+                x, y, z = self.owner.actor.input_position
+                at_source = observed is not None and (
+                    self.owner.surfaces.at_center(self.source, observed[0], observed[2])
+                    or verified_prefix(self.owner,self.source, observed, carried=self.owner.travel.water_window_approach)
+                )
+                if (
+                    not self.owner.actor._standard_ground_motion(self.owner.world.blocks)
+                    or not self.owner.actor._water_ready()
+                    or not self.owner.actor._at_standing_height(self.sy)
+                    or self.owner.reports.observed_ground is False
+                    or not at_source
+                    or not self.owner.surfaces.at_center(self.source, x, z)
+                    or max(abs(self.owner.motion.velocity[0]), abs(self.owner.motion.velocity[2])) >= _REST_SPEED
+                    or y != observed[1]
+                    or (self.owner.reports.ground_correction_tick is None and abs(y - self.wire_eye) > self.height_step)
+                ):
+                    return self.owner.abandon("unknown", "edge_unavailable")
+                if self.owner.reports.teleport_pending is not None or self.owner.motion.jump_was_pressed:
+                    await self.owner.send_input(FrameIntent(steering=Steering(move_vector=(0.0, 0.0))))
+                    await asyncio.sleep(0.05)
+                    continue
+                self.first_tick = self.owner.actor._tick
+                self.owner.travel.use_ground_velocity = True
+
+            self.advance_swim(air)
+            deck = self.settle_deck()
+            if deck is not False:
+                return None if deck is True else deck
+
+            if self.owner.budget.remaining <= 2:
+                return self.owner.outcome("budget")
+            if self.frames >= _WATER_PHASE_TICKS[self.phase]:
+                return self.owner.abandon("unknown", "edge_unavailable")
+            if self.roofed and self.phase in ("enter", "submerge", "stand"):
+                forward = 0.70 if self.phase == "enter" else 0.38
+            elif self.phase == "enter":
+                forward = 1.0 if self.active_entry else 0.45
+            else:
+                forward = float(
+                    self.phase in ("start", "wall", "step_lift", "rise")
+                    or (self.active_entry and self.phase in ("submerge", "stand", "prime"))
+                )
+            self.owner.actor._set_facing(-60.0 if self.phase in ("step_lift", "rise", "brake", "settle") else 0.0, self.heading)
+            sneak_changed = self.active_entry and self.frames == 0 and self.phase in ("submerge", "stand")
+            if sneak_changed:
+                self.owner.actor.steer_sneak(self.phase == "submerge")
+                self.owns_sneak = True
+            if self.phase == "prime":
+                self.owns_sprint = True
+                self.owner.actor.steer_sprint(True)
+            if self.phase == "start" and self.swim_tick is None:
+                self.owner.actor.route_signals.water_swim_tick = self.owner.actor._tick
+                self.swim_tick = self.last_sent = await self.owner.start_swimming((0.0, forward), constrain_horizontal=self.constrain_step)
+            else:
+                self.last_sent = await self.owner.send_input(FrameIntent(
+                                           jump=JumpIntent(landing_target=(self.sy, self.deck) if self.last_sent is None else None),
+                                           steering=Steering(move_vector=(0.0, forward), sneak_changed=sneak_changed),
+                                           ground=GroundConstraints(constrain_horizontal=self.constrain_step, walk_height=self.roofed_rise_height if self.roofed else None),
+                                       ), count_motion=forward > 0, ground_release=CONTROL_RELEASE)
+            self.frames += 1
+            if (
+                self.backstop
+                and self.phase == "wall"
+                and self.wall_contact_tick is None
+                and self.owner.actor.input_position[1] < self.eye_y - 0.001
+                and self.progress(self.owner.actor.input_position) >= self.lip_distance - _PLAYER_HALF_WIDTH - 0.001
+            ):
+                # A correct contact prediction can suppress redundant position
+                # corrections. Wait for swim metadata covering this frame.
+                self.wall_contact_tick = self.last_sent
+            if self.phase == "stand":
+                self.owns_sneak = False
+                self.stage("prime")
+            elif self.phase == "prime":
+                self.stage("start")
+                if not self.active_entry:
+                    continue
+            await asyncio.sleep(0.05)
+
+
+class WadingCrossing:
+    """Evidence for a single traversal. Discard on departure from this edge."""
+
+    def __init__(self,owner):
+        self.owner=owner
+
+    async def run(self, source, landing, shore):
+        self.source = source
+        self.landing = landing
+        self.shore = shore
+        self.sx, self.sy, self.sz = self.source
+        lx, _, lz = self.landing
+        self.span = len(self.shore.depths)
+        self.dx, self.dz = (lx - self.sx) // self.span, (lz - self.sz) // self.span
+        self.yaw = math.degrees(math.atan2(-self.dx, self.dz))
+        lip = self.span - 0.5
+        self.eye_y = self.sy + 1.62
+        self.shelf_start = self.shore.depths.index(1, self.shore.shoal)
+        self.deck = frozenset((lx + self.dx * n, self.sy, lz + self.dz * n) for n in range(self.shore.length))
+        self.finish = lip + self.shore.length - _PLAYER_HALF_WIDTH
+        deep = self.shore.depths.count(3)
+        air = self.owner.actor._navigation_air_supply()
+        if not self.owner.planner.water_entry_fits(self.shore):
+            return self.owner.outcome("budget")
+        x, y, z = self.owner.actor.input_position
+        if (
+            not self.owner.actor._standard_ground_motion(self.owner.world.blocks)
+            or not self.owner.surfaces.at_center(self.source, x, z)
+            or not self.owner.actor._at_standing_height(self.sy)
+            or self.owner.reports.observed_ground is False
+            or self.owner.reports.teleport_pending is not None
+            or self.owner.motion.jump_was_pressed
+            or self.owner.surfaces.horizontal_speed() >= _REST_SPEED
+            or air is None
+            or air < 80 + 8 * deep
+        ):
+            return self.owner.abandon("unknown", "edge_unavailable")
+        self.first_tick = self.owner.actor._tick
+        self.generation = self.owner.reports.pose_generation
+        self.source_air = None
+        self.swim_tick = self.swim_confirmed = self.jump_tick = None
+        self.jump_sequence = None
+        self.phase, self.held_sneak, self.held_sprint = "wade", False, False
+        self.wet_ticks = self.settled = self.waiting_for_shelf = 0
+
+        return await self.drive()
+
+    def along(self, pos):
+        return (pos[0] - self.sx - 0.5) * self.dx + (pos[2] - self.sz - 0.5) * self.dz
+
+    def clear_lane(self, pos):
+        x, y, z = pos
+        return (
+            abs((x - self.sx - 0.5) * self.dz - (z - self.sz - 0.5) * self.dx) <= 0.20
+            and -0.20 <= self.along(pos) <= self.finish + 0.001
+            and self.eye_y - 3.001 <= y <= self.eye_y + 0.70
+        )
+
+    def below_bed(self, column, y):
+        depth = self.shore.depths[column] if column < self.span else 0
+        return depth < 3 and y < self.eye_y - depth - 0.001
+
+    def bed_face(self, column):
+        return column - 0.5 - _PLAYER_HALF_WIDTH
+
+    def constrain(self, origin, proposal):
+        if not self.clear_lane(origin) or not self.clear_lane(proposal):
+            raise _StraightWalkUnsafe
+        start, end = self.along(origin), self.along(proposal)
+        if end < start - 0.001:
+            raise _StraightWalkUnsafe
+        # The known bed tops can clip motion into either a submerged
+        # ledge or the last dry rise. Vertical proposal comes first.
+        first = max(1, math.floor(start + 0.5 - _PLAYER_HALF_WIDTH))
+        last = min(self.span, math.floor(end + 0.5 + _PLAYER_HALF_WIDTH))
+        for column in range(first, last + 1):
+            if not self.below_bed(column, proposal[1]):
+                continue
+            wall = self.bed_face(column)
+            if start > wall + 0.001:
+                raise _StraightWalkUnsafe
+            offset = min(0.0, wall - 0.0001 - end)
+            return proposal[0] + self.dx * offset, proposal[2] + self.dz * offset
+        return proposal[0], proposal[2]
+
+    def dry_surface(self, x, z):
+        cells = _walking_footprint(self.sy, x, z)
+        return self.eye_y if cells & self.deck else None
+
+    def on_wet_shelf(self, position):
+        return (
+            abs(position[1] - (self.eye_y - 1)) <= 0.001
+            and self.shelf_start - 0.5 + _PLAYER_HALF_WIDTH <= self.along(position) <= self.bed_face(self.span) + 0.001
+        )
+
+    def upper_footing(self, position):
+        x, y, z = position
+        if abs(y - self.eye_y) > 0.001:
+            return False
+        vx, _, vz = self.owner.motion.velocity
+        return self.deck.issuperset(footprint_cells(x, self.sy, z, vx / (1 - _GROUND_FRICTION), vz / (1 - _GROUND_FRICTION)))
+
+    async def drive(self):
+        self.owner.travel.use_ground_velocity = True
+        try:
+            while True:
+                result = self.owner.interrupted()
+                if result is not None:
+                    return result
+                if (
+                    self.owner.reports.pose_generation != self.generation
+                    or self.owner.reports.teleport_pending is not None
+                    or self.owner.actor._positions.sequence == self.owner.reports.external_motion_position_sequence
+                    or not self.clear_lane(self.owner.actor.input_position)
+                ):
+                    return self.owner.abandon("unknown", "position_changed")
+                current = self.owner.world.graph._water_shore(self.source, self.landing, self.span)
+                status = self.owner.surfaces.stance_failure(
+                    current == self.shore if isinstance(current, _WadingShore) else current,
+                    self.owner.actor._standard_motion(self.owner.world.blocks, owns_sprint=self.held_sprint, owns_sneak=self.held_sneak),
+                )
+                if status is not None:
+                    return self.owner.abandon(status, "edge_unavailable")
+                air = self.owner.actor._navigation_air_supply()
+                if air is None or air < 80:
+                    return self.owner.abandon("unknown", "edge_unavailable")
+                ground = self.owner.reports.server_grounding
+                confirmed = ground is not None and ground[0] >= self.first_tick and ground[2] is self.owner.actor.position
+                if (
+                    self.phase == "wade"
+                    and confirmed
+                    and not ground[1]
+                    and self.along(ground[2]) >= self.shore.deep - 0.5
+                    and ground[2][1] < self.eye_y - 0.25
+                ):
+                    self.phase, self.source_air = "submerge", air
+                if self.phase == "submerge" and self.held_sneak and air < self.source_air:
+                    self.phase = "stand"
+                if (
+                    self.phase == "swim_start"
+                    and self.swim_tick is not None
+                    and (self.owner.actor._swimming is True and self.owner.actor._swim_metadata_tick >= self.swim_tick)
+                ):
+                    self.phase, self.swim_confirmed = "swim", self.owner.actor._swim_metadata_tick
+                # The clipped approach can reach a bed face without a new
+                # position packet. A native swim report is required to
+                # command upward swim; shelf contact is a separate receipt.
+                if (
+                    self.phase == "swim"
+                    and self.owner.actor._swimming is True
+                    and any(
+                        self.below_bed(column, self.owner.actor.input_position[1])
+                        and abs(self.along(self.owner.actor.input_position) - self.bed_face(column)) <= 0.001
+                        for column in range(self.shore.shoal, self.span)
+                    )
+                ):
+                    self.phase = "rise"
+                if (
+                    self.phase in ("rise", "await_shelf")
+                    and self.owner.actor._swimming is False
+                    and self.owner.actor._swim_metadata_tick > self.swim_confirmed
+                ):
+                    if (
+                        confirmed
+                        and ground[0] >= self.swim_tick
+                        and ground[1]
+                        and self.owner.reports.observed_ground is True
+                        and self.on_wet_shelf(ground[2])
+                    ):
+                        self.owner.actor.accept_shelf_report(ground)
+                        self.jump_sequence = self.owner.actor._positions.sequence
+                        self.owner.actor.steer_sprint(False)
+                        self.phase = "shelf_approach"
+                    elif (
+                        abs(self.owner.actor.input_position[1] - (self.eye_y - 1)) <= 0.05
+                        and self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.001
+                    ):
+                        if self.waiting_for_shelf >= 12:
+                            return self.owner.abandon("unknown", "edge_unavailable")
+                        self.owner.actor.steer_sprint(False)
+                        self.phase = "await_shelf"
+                if self.phase in ("shelf_approach", "shelf"):
+                    if self.owner.actor._swimming is not False or not self.on_wet_shelf(self.owner.actor.input_position):
+                        return self.owner.abandon("unknown", "position_changed")
+                    if self.owner.actor._positions.sequence != self.jump_sequence:
+                        if not confirmed or not ground[1] or not self.on_wet_shelf(ground[2]):
+                            return self.owner.abandon("unknown", "position_changed")
+                        self.owner.actor.accept_shelf_report(ground)
+                        self.jump_sequence, self.wet_ticks = self.owner.actor._positions.sequence, 0
+                    if self.phase == "shelf_approach" and self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.10:
+                        self.phase = "shelf"
+                if self.phase == "shelf":
+                    if (
+                        self.wet_ticks >= 6
+                        and self.owner.surfaces.horizontal_speed() < _REST_SPEED
+                        and math.isclose(self.owner.actor._movement_speed, 0.1, abs_tol=1e-6)
+                    ):
+                        # The grounded approach does not license a leap
+                        # from a different contact that BDS has never confirmed.
+                        if not confirmed or not ground[1] or self.along(ground[2]) < self.bed_face(self.span) - 0.10:
+                            return self.owner.abandon("unknown", "edge_unavailable")
+                        self.phase = "jump"
+                if self.phase == "air" and self.owner.actor._positions.sequence != self.jump_sequence:
+                    if (
+                        not confirmed
+                        or not ground[1]
+                        or ground[0] < self.jump_tick
+                        or not self.upper_footing(self.owner.actor.input_position)
+                    ):
+                        return self.owner.abandon("unknown", "position_changed")
+                    self.jump_sequence = self.owner.actor._positions.sequence
+                    self.phase = "stop"
+                if self.phase == "air" and self.owner.motion.jump.floor is None and self.upper_footing(self.owner.actor.input_position):
+                    self.phase = "stop"
+                if self.phase == "stop":
+                    if self.owner.actor._positions.sequence != self.jump_sequence or not self.upper_footing(self.owner.actor.input_position):
+                        return self.owner.abandon("unknown", "position_changed")
+                    if self.settled >= 2 and self.owner.surfaces.horizontal_speed() < _REST_SPEED:
+                        if not (confirmed and ground[1] and ground[0] >= self.jump_tick and self.upper_footing(ground[2])):
+                            self.owner.travel.water_footing = self.generation, self.jump_sequence, self.deck
+                        self.owner.settled_controls()
+                        return None
+                if self.owner.budget.remaining <= 2:
+                    return self.owner.outcome("budget")
+                forward = 1.0
+                if self.phase in ("await_shelf", "shelf", "stop"):
+                    forward = 0.0
+                elif self.phase in ("shelf_approach", "jump", "air"):
+                    forward = 0.65
+                self.owner.actor._set_facing(-60.0 if self.phase == "rise" else 0.0, self.yaw)
+                sneak_changed = (self.phase == "submerge" and not self.held_sneak) or self.phase == "stand"
+                if sneak_changed:
+                    self.owner.actor.steer_sneak(self.phase == "submerge")
+                    self.held_sneak = True
+                if self.phase == "prime":
+                    self.held_sprint = True
+                    self.owner.actor.steer_sprint(True)
+                if self.phase == "swim_start" and self.swim_tick is None:
+                    self.owner.actor.route_signals.water_swim_tick = self.owner.actor._tick
+                    self.swim_tick = await self.owner.start_swimming((0.0, forward), constrain_horizontal=self.constrain)
+                else:
+                    tick = await self.owner.send_input(FrameIntent(
+                                     jump=JumpIntent(jump_pressed=self.phase == 'jump', jump_surface=self.dry_surface),
+                                     steering=Steering(move_vector=(0.0, forward), sneak_changed=sneak_changed),
+                                     ground=GroundConstraints(constrain_horizontal=self.constrain),
+                                 ), count_motion=forward > 0, ground_release=CONTROL_RELEASE)
+                    if self.phase == "jump":
+                        self.jump_tick, self.phase = tick, "air"
+                if self.phase == "stand":
+                    self.held_sneak, self.phase = False, "prime"
+                elif self.phase == "prime":
+                    self.phase = "swim_start"
+                elif self.phase == "await_shelf":
+                    self.waiting_for_shelf += 1
+                elif self.phase == "shelf":
+                    self.wet_ticks += 1
+                elif self.phase == "stop":
+                    self.settled += 1
+                await asyncio.sleep(0.05)
+        except _StraightWalkUnsafe:
+            return self.owner.abandon("unknown", "position_changed")
+        finally:
+            self.owner.actor.route_signals.water_swim_tick = None
+            if self.owner.controls.release_input:
+                # A contradicted or cancelled leap cannot drive the release
+                # frames with the old predicted vertical impulse.
+                if self.jump_tick is not None and self.owner.reports.pose_generation == self.generation:
+                    self.owner.actor._finish_jump(keep_momentum=True)
+                self.owner.travel.use_ground_velocity = False
+            if self.held_sneak:
+                self.owner.actor.steer_sneak(False, release_generation=self.generation)
+            if self.held_sprint:
+                self.owner.actor.release_sprint_key()

@@ -1,0 +1,443 @@
+"""Model candidate terrain edits, passage states, and cross-window proofs without mutating live blocks."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable, Generator
+from copy import copy
+from dataclasses import dataclass, replace
+from fractions import Fraction
+
+from .simulation import _is_stone_ledge_drop, _runout
+from .block_raycast import (
+    trace_mining_face,
+)
+from .block_data import BlockObservation
+from .block_view import BlockState, BlockView
+from .terrain import Terrain, _RoofedWaterShore, _WadingShore
+from .passages import _passage_hit, _read_passage
+
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from ._navigation_graph import _StandingGraph
+from .navigation import (
+    BlockPlacementGoal, Cell, NavigationEdit, NavigationPassage, Point, _LADDER_STRIDE,
+)
+from ._navigation_goals import (
+    PlacementProbe, _block_placement_probe, _is_lower_slab_lane,
+    _ladder_descent_geometry, _parkour_lane, _tower_column, _tower_top_probe,
+    _water_crossing_span,
+)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _RouteRank:
+    cost: Fraction
+    parent: "_RouteRank | None"
+    move: int
+    openings: int = 0
+    detours: int = 0
+
+    def __lt__(self, other: "_RouteRank") -> bool:
+        # Dijkstra enqueues equal-cost routes in predecessor settlement
+        # order, then move order. Walk linked ranks without recursion.
+        ordered = False
+        left, right = self, other
+        while left is not right:
+            if left.cost != right.cost:
+                return left.cost < right.cost
+            if left.openings != right.openings:
+                return left.openings < right.openings
+            if left.move != right.move:
+                ordered = left.move < right.move
+            if left.parent is None or right.parent is None:
+                break
+            left, right = left.parent, right.parent
+        return ordered
+
+
+@dataclass(frozen=True, slots=True)
+class _EditState:
+    dug: frozenset[Cell] = frozenset()
+    placed: frozenset[tuple[Cell, int]] = frozenset()
+    opened: frozenset[tuple[Cell, int]] = frozenset()
+    dig_count: int = 0
+
+
+_NO_EDITS = _EditState()
+
+
+@dataclass(frozen=True, slots=True)
+class _WindowHandoff:
+    stance: Cell
+    next_cell: Cell
+    remaining_nodes: int
+    prefix_cost: Fraction
+    before_edit: bool
+    detour: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _TerrainFrontier:
+    nodes: tuple[Cell, ...]
+    cost: Fraction
+    sections: frozenset[tuple[int, int, int]]
+    exit_to: Cell | None = None
+    observation_only: bool = False
+    clipped_observation: bool = False
+
+
+class _EditedBlockView(BlockView):
+    """Apply conditional effects only to the read side of the standing graph."""
+
+    def __init__(self, source: BlockView, edits: _EditState, supports: tuple[tuple[BlockState, int], ...] | None):
+        self.terrain = Terrain(self)
+        self._source = source
+        self._edits = edits
+        available = {state.runtime_id: state for state, _ in supports or ()}
+        self._placed = {cell: available[runtime_id] for cell, runtime_id in edits.placed}
+        self.dimension_id = source.dimension_id
+        self.hashed_runtime_ids = source.hashed_runtime_ids
+        self._protocol = source._protocol
+        self._custom_blocks = source._custom_blocks
+        self._opened = dict(edits.opened)
+
+    @property
+    def _navigation_revision(self):
+        return self._source._navigation_revision
+
+    @property
+    def _survival_touch(self) -> bool:
+        return self._source._survival_touch
+
+    @property
+    def ordinary_mining_selection_range(self) -> float:
+        return self._source.ordinary_mining_selection_range
+
+    @property
+    def ordinary_placement_selection_range(self) -> float:
+        return self._source.ordinary_placement_selection_range
+
+    def _can_read_block_state(self) -> bool:
+        # A hypothetical view has no transport of its own. Keep the original
+        # session's protocol and verified vanilla palette authority.
+        return self._source._can_read_block_state()
+
+    def observed_block(self, position, *, layer=0):
+        if layer == 0:
+            if position in self._opened:
+                return BlockObservation(position, self._opened[position], layer, False)
+            if position in self._edits.dug:
+                return BlockObservation(position, None, layer, True)
+            if (placed := self._placed.get(position)) is not None:
+                return BlockObservation(position, placed.runtime_id, layer, False)
+        return self._source.observed_block(position, layer=layer)
+
+    def _cache_navigation_blocks(self):
+        return self._source._cache_navigation_blocks()
+
+    def _observation_light(self, observation):
+        pos = observation.position
+        if observation.layer == 0 and (pos in self._opened or pos in self._placed or pos in self._edits.dug):
+            return None, None
+        return self._source._observation_light(observation)
+
+
+class GraphEdits:
+    def _straighten_flat_dogleg_steps(
+        self, nodes: tuple[Cell, ...],
+        expired: Callable[[], bool] | None, should_pause: Callable[[], bool] | None, expanded: int,
+    ) -> Generator[int, None, tuple[Cell, ...]]:
+        for i, (a, b, c, d, e) in enumerate(zip(nodes, nodes[1:], nodes[2:], nodes[3:], nodes[4:])):
+            if should_pause is not None and should_pause():
+                yield expanded
+            if expired is not None and expired():
+                break
+            if not a[1] == b[1] == c[1] == d[1] == e[1]:
+                continue
+            first = (b[0] - a[0], b[2] - a[2])
+            second = (c[0] - b[0], c[2] - b[2])
+            if (sum(map(abs, first)) != 1 or sum(map(abs, second)) != 1
+                    or first[0] * second[0] + first[1] * second[1]):
+                continue
+            third = (d[0] - c[0], d[2] - c[2])
+            fourth = (e[0] - d[0], e[2] - d[2])
+            if third == first and fourth == second:
+                # XYXY and XXYY have the same four walk edges, but the latter can cruise.
+                elbow = (b[0] + first[0], b[1], b[2] + first[1])
+                if (self.in_bounds(elbow) and all(map(self.blocks.terrain.cruise_stance, (a, b, c, d, e, elbow)))
+                        and self.edge(b, elbow) is True and self.edge(elbow, d) is True):
+                    return nodes[:i + 2] + (elbow,) + nodes[i + 3:]
+            elif (fourth == first and _is_lower_slab_lane(c, d)
+                  and third[0] * first[0] + third[1] * first[1] > 0):
+                if i + 5 < len(nodes):
+                    f = nodes[i + 5]
+                    following = (f[0] - e[0], f[2] - e[2])
+                    if following[0] * first[0] + following[1] * first[1] > 0 and not (
+                            following[0] * second[0] + following[1] * second[1]):
+                        continue  # Moving the turn would only add it back at the join.
+                # Keep the slab span and its straight runout, but move the sideways step after them.
+                bank = (d[0] - second[0], d[1], d[2] - second[1])
+                runout = (e[0] - second[0], e[1], e[2] - second[1])
+                if (all(self.in_bounds(cell) and self.blocks.terrain.cruise_stance(cell) for cell in (b, bank, runout, e))
+                        and self.edge(b, bank) is True and self.edge(bank, runout) is True
+                        and self.edge(runout, e) is True):
+                    return nodes[:i + 2] + (bank, runout) + nodes[i + 4:]
+        return nodes
+
+    def _window_clips_edge(self, source: Cell, destination: Cell, dx: int, dz: int) -> bool:
+        # Some edges need room beyond the landing.
+        if not self._min_y <= destination[1] <= self._max_y:
+            return False
+        if not self.in_bounds(destination):
+            return True
+        if self.uses_tread(source, destination):
+            return False
+        if (self.allow_parkour and (lane := _parkour_lane(source, destination)) is not None
+                and not self.in_bounds(lane[-1]) and self.parkour_edge(source, destination, bounded=False) is not False):
+            return True
+        x, y, z = destination
+        descent = _ladder_descent_geometry(source, destination)
+        if (descent is not None and not self.in_bounds(descent.at(-_LADDER_STRIDE, y))
+                and self.ladder_edge(source, destination, bounded=False) is not False):
+            return True
+        if (span := _water_crossing_span(source, destination)) is not None:
+            if (self._water_shore(source, destination, span) is False
+                    and isinstance(self._water_shore(source, destination, span, bounded=False),
+                                   (tuple, _RoofedWaterShore, _WadingShore))):
+                return True
+        if _is_stone_ledge_drop(source, destination):
+            extra = 2
+        elif source[1] - y == 1:
+            extra = 1
+        else:
+            return False
+        return not self.in_bounds((x + dx * extra, y, z + dz * extra))
+
+    def _window_handoff_open(
+        self, source: Cell, destination: Cell, dx: int, dz: int, *,
+        next_window: "_StandingGraph | None" = None, **edge_options,
+    ) -> bool:
+        if (not self._window_clips_edge(source, destination, dx, dz)
+                or self.edge(source, destination, **edge_options) is not False
+                or self.edge(source, destination, bounded=False, **edge_options) is not True):
+            return False
+        if next_window is None:
+            next_window = self._with_origin(source)
+        return next_window.edge(source, destination, **edge_options) is True
+
+    def _with_origin(self, origin: Cell) -> "_StandingGraph":
+        graph = copy(self)
+        graph.origin = origin
+        return graph
+
+    def _with_edits(self, edits: _EditState, support: tuple[tuple[BlockState, int], ...] | None) -> "_StandingGraph":
+        if edits == _NO_EDITS:
+            return self
+        graph = copy(self)
+        graph.blocks = _EditedBlockView(self.blocks, edits, support)
+        return graph
+
+    def _supports_to_place(self, placement_materials) -> tuple[tuple[BlockState, int], ...]:
+        if (self.blocks._protocol != 2225
+                and not (self.blocks._protocol == 2259 and self.blocks._can_read_block_state())):
+            return ()
+        names = self.rules.support_blocks
+        explicit = isinstance(self.rules.support_block, str)
+        supports = []
+        for block, count in placement_materials:
+            if count <= 0 or names is not None and block not in names:
+                continue
+            # An automatically selected support must not power surrounding blocks.
+            if not explicit and block == "minecraft:redstone_block":
+                continue
+            support = self.blocks._navigation_support_state(block, ordinary_friction=not explicit)
+            if support is not None:
+                supports.append((support, count))
+        return tuple(supports)
+
+    def _tower_step(self, graph, source, edits, support, place_count, occupied, eye):
+        x, y, z = source
+        above = x, y + 1, z
+        blocks = graph.blocks
+        # Stationary ordinary placement and jumping onto a freshly placed tower
+        # block have different motion/receipt contracts. Keep the latter scoped.
+        if (graph.blocks._protocol != 2225 or not graph.allow_gap or not graph.allow_vertical or graph.ascent_jump_boost != 0
+                or not graph.in_bounds(above) or len(edits.placed) >= place_count or source in edits.dug
+                or _tower_column(blocks, source) is not True
+                or any(occupied((x, height, z)) for height in range(y, y + 4))):
+            return None
+        used = Counter(runtime_id for _, runtime_id in edits.placed)
+        for state, count in support:
+            if used[state.runtime_id] >= count:
+                continue
+            updated = replace(edits, placed=edits.placed | {(source, state.runtime_id)})
+            if _tower_column(self._with_edits(updated, support).blocks, source, placed=True) is not True:
+                continue
+            if eye is None:
+                eye = x + .5, y + 1.62, z + .5
+            if _tower_top_probe(blocks, source)(eye).status == "hit":
+                return above, updated, NavigationEdit("place", source, source, state.name)
+        return None
+
+    def _edit_step(
+        self, graph: "_StandingGraph", source: Cell, destination: Cell, edits: _EditState,
+        support: tuple[tuple[BlockState, int], ...], eye: Point | None,
+        can_dig: Callable[[Cell], bool] | None, place_count: int,
+        ascent_start: tuple[Point, tuple[float, float]] | None, occupied: PlacementProbe,
+        *, clear_runout: bool = False,
+    ) -> tuple[_EditState, tuple[NavigationEdit, ...], bool] | None:
+        sx, sy, sz = source
+        x, y, z = destination
+        rising = y == sy + 1
+        descending = y == sy - 1
+        if not graph.in_bounds(destination) or (y != sy and not graph.allow_vertical):
+            return None
+        blocks = graph.blocks
+        floor = (x, y - 1, z)
+        source_floor = (sx, sy - 1, sz)
+        stance_evidence = [
+            blocks.terrain.flat_stance(source, allow_vegetation=descending),
+            blocks.air(source_floor, layer=1),
+            blocks.air(floor, layer=1),
+        ]
+        clearance = [(destination, not rising and not descending), ((x, y + 1, z), False)]
+        if descending:
+            # The descent crosses the lower column at the upper standing height.
+            clearance.append(((x, y + 2, z), False))
+            buffer = _runout(source, destination)
+            bx, by, bz = buffer
+            stance_evidence.append(blocks.air((bx, by - 1, bz), layer=1))
+            if clear_runout:
+                if not graph.in_bounds(buffer):
+                    return None
+                feet = blocks.observed_block_state(buffer)
+                fern = feet is not None and feet.name == "minecraft:fern"
+                clearance.extend(((buffer, fern), ((bx, by + 1, bz), False), ((bx, by + 2, bz), False)))
+        if False in stance_evidence:
+            return None
+        confirmed = all(stance_evidence)
+        if eye is None:
+            eye = (sx + 0.5, sy + 1.62, sz + 0.5)
+        if rising:
+            clearance.extend((((sx, sy + 2, sz), False), ((sx, sy + 3, sz), False)))
+            ceiling = (x, y + 2, z)
+            if blocks.terrain.ascent_low_roof(ceiling) is not True:
+                clearance.append((ceiling, False))
+        digs = {}
+        placed_cells = {position for position, _ in edits.placed}
+        dig_limit = self.rules.max_digs
+        dig_materials = self.rules.dig_blocks
+        protected = self.rules._resolve_dimensions(blocks.dimension_id).protected_digs if self.rules.protected_digs else ()
+        for position, vegetation in clearance:
+            clear = blocks.terrain.stance_clearance(position, allow_vegetation=vegetation)
+            if clear is not False:
+                continue
+            target = blocks._navigation_dig_target(position)
+            if can_dig is None or target is None:
+                return None
+            material, parts = target
+            affected = tuple(part.position for part in parts)
+            edit = NavigationEdit("dig", source, affected[0], material.name)
+            if edit in digs:
+                continue
+            extra = tuple(blocks.air(cell, layer=1) for cell in affected)
+            if (dig_limit is not None and edits.dig_count + len(digs) >= dig_limit or False in extra
+                    or any(cell in protected or cell in placed_cells for cell in affected)):
+                return None
+            # Equipment eligibility is independent of the secondary layer checked here.
+            if dig_materials is not None and material.name not in dig_materials or not can_dig(edit.position):
+                return None
+            confirmed &= all(extra)
+            digs[edit] = affected
+
+        place = not descending and blocks._stance_support(floor) is False
+        material_to_place = None
+        if place:
+            if (not support or len(edits.placed) >= place_count or floor in edits.dug
+                    or blocks.air(floor) is not True
+                    or occupied(floor)):
+                return None
+            counts = Counter(runtime_id for _, runtime_id in edits.placed)
+            material_to_place = next((state for state, count in support if counts[state.runtime_id] < count), None)
+            if material_to_place is None:
+                return None
+        if not digs and not place:
+            return None
+
+        actions = []
+        while digs:
+            unresolved = None
+            for edit, affected in digs.items():
+                safety = tuple(blocks._navigation_dig_clearance(cell) for cell in affected)
+                if False in safety:
+                    continue
+                outline_at = blocks._navigation_door_outline_at if len(affected) > 1 else blocks._outline_at
+                hit = trace_mining_face(eye, edit.position, dimension_id=blocks.dimension_id,
+                                        max_distance=blocks.ordinary_mining_selection_range, outline_at=outline_at)
+                if all(safety) and hit.status == "hit":
+                    break
+                if hit.status in ("hit", "unknown"):
+                    unresolved = edit
+            else:
+                if unresolved is None:
+                    return None
+                edit = unresolved
+                confirmed = False
+            affected = digs.pop(edit)
+            actions.append(edit)
+            edits = replace(edits, dug=edits.dug.union(affected), dig_count=edits.dig_count + 1)
+            blocks = self._with_edits(edits, support).blocks
+        if material_to_place is not None:
+            probe = _block_placement_probe(BlockPlacementGoal(floor), blocks)
+            if probe is None:
+                return None
+            hit = probe(eye)
+            if hit.status == "miss":
+                return None
+            confirmed &= hit.status == "hit"
+            actions.append(NavigationEdit("place", source, floor, material_to_place.name))
+            edits = replace(edits, placed=edits.placed | {(floor, material_to_place.runtime_id)})
+        edge = self._with_edits(edits, support).edge(source, destination, ascent_start=ascent_start)
+        if edge is False:
+            return None
+        return edits, tuple(actions), confirmed and edge is True
+
+    def _passage_step(self, graph, source, destination, edits, support, eye, ascent_start):
+        if not self.in_bounds(destination):
+            return None
+        passage = _read_passage(graph.blocks, destination)
+        if passage is None or passage.opened:
+            return None
+        axis = passage.travel_axis
+        if source[2 - axis] != destination[2 - axis] or source[axis] == destination[axis]:
+            return None
+        if eye is None:
+            x, y, z = source
+            eye = (x + .5, y + 1.62, z + .5)
+        pressure = graph.pressure_passage(source, destination) is not None
+        hit = None
+        if not pressure:
+            if not graph.passage_click_allowed(destination):
+                return None
+            hit = _passage_hit(graph.blocks, destination, passage, eye, include_unknown=True)
+            if hit is None:
+                return None
+        updated = replace(edits, opened=edits.opened | {(destination, passage.toggled_id)})
+        opened_graph = self._with_edits(updated, support)
+        edge = opened_graph.edge(source, destination, ascent_start=ascent_start)
+        if edge is False:
+            return None
+        if pressure:
+            runout = tuple(2 * b - a for a, b in zip(source, destination, strict=True))
+            exit_edge = opened_graph.edge(destination, runout, bounded=False)
+            if exit_edge is False:
+                return None
+            confirmed = edge is True and exit_edge is True
+        else:
+            confirmed = edge is True and hit.status == "hit"
+        return updated, NavigationPassage(source, destination, passage.parts), confirmed
+
+    def passage_edge_current(self, action, eye, ascent_start):
+        step = self._passage_step(self, action.stance, action.position, _NO_EDITS, None, eye, ascent_start)
+        return step is not None and step[2] and step[1] == action

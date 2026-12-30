@@ -1,0 +1,340 @@
+"""Explicit prepared-route ownership; synthetic terrain and typed peer only."""
+import asyncio
+from dataclasses import replace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from endpilot._movement_intent import FrameIntent
+from endpilot import Bot, FootGoal, EntityNearGoal
+from endpilot.entities import Entities
+from endpilot.block_data import _hashes_for_name
+import native_ground as region
+
+
+class NavigationAttemptContracts(IsolatedAsyncioTestCase):
+    def fixture(self, *, max_expansions=128, timeout=12):
+        actor, blocks = region.RegionNativeModel().fixture()
+        bot = Bot("Attempt", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        rules = replace(region.RULES, preserve_ordinary_route=True, max_expansions=max_expansions)
+        return actor, blocks, bot, rules, bot.navigation_attempt(rules=rules, ticks=120, timeout=timeout)
+
+
+    async def test_workbench_rest_needs_release_evidence_and_no_residual_motion(self):
+        actor, blocks = region.RegionNativeModel().fixture(protocol=2225)
+        motion = actor._motion
+        motion.require_ground_release(389, unpredicted=True)
+        loop = asyncio.get_running_loop()
+        with self.assertRaises(TimeoutError):
+            await actor._await_stationary_block_input(blocks, loop.time(), validate=lambda: None)
+        self.assertEqual(motion.unconfirmed_ground_release_tick, 389)
+        motion.velocity = (.02451, 0., -.02441)
+        observations = iter((388, 390, 391))
+
+        async def advance(ticks):
+            tick = next(observations)
+            if tick == 391:
+                motion.velocity = (0., 0., 0.)
+            motion.observe_ground_release((tick, True, actor.input_position, (0., 0., 0.)),
+                                          actor._reports.pose_generation)
+
+        with patch.object(actor._clock, "wait_ticks", side_effect=advance) as wait:
+            await actor._await_stationary_block_input(blocks, loop.time()+1, validate=lambda: None)
+            self.assertEqual(wait.await_count, 3)
+        self.assertTrue(actor._stationary_motion())
+
+
+    async def test_workbench_ready_waits_for_ground_witness_even_at_zero_velocity(self):
+        actor, blocks = region.RegionNativeModel().fixture(protocol=2225)
+        p = actor.packets.protocol
+        b = p.binding
+        actor._reports.observed_ground = False
+        self.assertEqual(actor._motion.velocity, (0., 0., 0.))
+        self.assertFalse(actor._capture_stationary_block_input(blocks)[1]()[0])
+        checks = []
+
+        async def advance(ticks):
+            self.assertEqual(ticks, 1)
+            checks.append(actor._capture_stationary_block_input(blocks)[1]()[0])
+            x, y, z = actor.input_position
+            actor._on_packet(p.encode(b.MovePlayerPacket(
+                player_id=1, pos=b.Vec3(x=x, y=y, z=z),
+                rot=b.Vec2(x=0, y=0), on_ground=True, reset_position=0)))
+
+        with patch.object(actor._clock, "wait_ticks", side_effect=advance) as wait, \
+                patch.object(actor, "_send_typed_input") as send:
+            await actor._await_stationary_block_input(
+                blocks, asyncio.get_running_loop().time()+1, validate=lambda: None)
+            self.assertEqual(wait.await_count, 1)
+            send.assert_not_called()
+        self.assertEqual(checks, [False])
+        self.assertTrue(actor._capture_stationary_block_input(blocks)[1]()[0])
+
+    async def test_workbench_ready_rechecks_validity_and_session_before_more_waits(self):
+        for fault in ("target", "window", "session"):
+            with self.subTest(fault=fault):
+                actor, blocks = region.RegionNativeModel().fixture(protocol=2225)
+                actor._reports.observed_ground = False
+                invalid = False
+
+                def validate():
+                    if invalid and fault != "session":
+                        raise RuntimeError(fault)
+
+                async def advance(ticks):
+                    nonlocal invalid
+                    invalid = True
+                    if fault == "session":
+                        actor._dimension_epoch += 1
+
+                with patch.object(actor._clock, "wait_ticks", side_effect=advance) as wait, \
+                        patch.object(actor, "_send_typed_input") as send:
+                    with self.assertRaisesRegex(RuntimeError,
+                            "idle motion unavailable" if fault == "session" else fault):
+                        await actor._await_stationary_block_input(
+                            blocks, asyncio.get_running_loop().time()+1, validate=validate)
+                    self.assertEqual(wait.await_count, 1)
+                    send.assert_not_called()
+
+    async def test_final_slice_and_claim_use_the_same_pose_proof(self):
+        actor, blocks, bot, rules, attempt = self.fixture()
+        calls = 0
+
+        def guard(view):
+            nonlocal calls
+            calls += 1
+            if calls == 2:  # after capture, immediately before the first search step
+                actor._reports.correction_count += 1
+            return True
+
+        guarded = bot.navigation_attempt(rules=rules, ticks=120, timeout=12, guard=guard)
+        stale = await guarded.prepare(FootGoal((0,66,0)))
+        self.assertEqual(stale.plan.status, "found")
+        self.assertFalse(stale.executable)
+        self.assertEqual(stale.reason, "prepared_route_invalid")
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        proposal = await attempt.prepare(FootGoal((2,66,0)))
+        with patch.object(actor, "_send_typed_input", side_effect=send):
+            async with actor._action_lock:
+                await actor._send_input(FrameIntent())
+                check = proposal._proof.invalidated_by
+                self.assertIsNone(check(actor, blocks, rules, phase="claim", plan=proposal.plan))
+                p = actor.packets.protocol
+                b = p.binding
+                x, y, z = actor.input_position
+                actor._on_packet(p.encode(b.CorrectPlayerMovePredictionPacket(
+                    tick=actor._tick - 1, pos=b.Vec3(x=x, y=y, z=z), on_ground=True)))
+                self.assertEqual(check(actor, blocks, rules, phase="claim", plan=proposal.plan), "pose")
+
+    async def test_explicit_older_proposal_survives_independent_plans_and_charges_all_searches(self):
+        actor, blocks, bot, rules, attempt = self.fixture()
+        packets, adopted = [], []
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            packets.append(actor.packets.protocol.decode(actor.packets.protocol.encode(packet)))
+        a_goal, b_goal = FootGoal((3,66,0)), FootGoal((0,66,4))
+        with patch.object(actor, "_send_typed_input", side_effect=send):
+            a = await attempt.prepare(a_goal)
+            b = await attempt.prepare(b_goal)
+            self.assertTrue(a.executable and b.executable)
+            self.assertEqual(attempt.expanded, a.plan.expanded + b.plan.expanded)
+            self.assertGreater(a.plan.expanded, 0)
+            self.assertGreater(b.plan.expanded, 0)
+            pure = await bot.plan_navigation_async(FootGoal((2,66,2)), rules=rules)
+            self.assertEqual(pure.status, "found")
+            self.assertEqual(packets, [])
+            self.assertEqual(attempt.expanded, a.plan.expanded + b.plan.expanded)
+            other = bot.navigation_attempt(rules=rules, ticks=120, timeout=10)
+            for invalid, owner in ((a, other), (replace(a), attempt)):
+                with self.assertRaises(ValueError):
+                    await owner.execute(invalid)
+            self.assertEqual(packets, [])
+            result = await attempt.execute(a, on_plan=adopted.append)
+            self.assertEqual(result.status, "reached")
+            self.assertEqual(result.stand_position, a_goal.position)
+            self.assertTrue(adopted[0].reused)
+            self.assertEqual(adopted[0].nodes, a.plan.nodes)
+            self.assertEqual(result.expanded, a.plan.expanded + b.plan.expanded)
+            self.assertEqual(attempt.expanded, result.expanded)
+            self.assertGreater(len(packets), 0)
+            self.assertTrue(any(p.move.x or p.move.y for p in packets))
+            self.assertFalse(result.input_release_unconfirmed)
+            count = len(packets)
+            for invalid in (a,b):
+                with self.assertRaises(RuntimeError):
+                    await attempt.execute(invalid)
+            self.assertEqual(len(packets), count)
+
+
+    async def test_level_proposal_survives_report_and_unrelated_observer_update(self):
+        for x in (11, 2):
+            with self.subTest(obstacle=x):
+                actor, blocks, _, _, attempt = self.fixture()
+                p = actor.packets.protocol
+                b = p.binding
+                # Round-trip twice so a changed float is not mistaken for a new sequence alone.
+                report = p.encode(b.ServerPlayerPostMovePositionPacket(pos=b.Vec3(x=.5, y=67.62, z=.5)))
+                actor._on_packet(report)
+                proposal = await attempt.prepare(FootGoal((3, 66, 0)))
+                actor._on_packet(report)
+                adopted, packets = [], []
+
+                def observe(plan):
+                    adopted.append(plan)
+                    block = b.UpdateBlockPacket(pos=b.BlockPos(x=x, y=66, z=0),
+                                                runtime_id=_hashes_for_name("minecraft:stone", protocol=2259)[0])
+                    asyncio.get_running_loop().call_soon(blocks._on_packet, p.encode(block))
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packets.append(packet)
+
+                with patch.object(actor, "_send_typed_input", side_effect=send):
+                    result = await attempt.execute(proposal, on_plan=observe, max_expansions=0)
+                self.assertEqual([plan.reused for plan in adopted], [True])
+                self.assertEqual(result.expanded, proposal.plan.expanded)
+                self.assertEqual(result.status, "reached" if x == 11 else "budget")
+                self.assertEqual(bool(packets), x == 11)
+                if x == 11:
+                    self.assertTrue(result.arrived)
+                else:
+                    self.assertEqual(result.input_frames_handed_off, 0)
+                    self.assertEqual(result.budget_ticks_charged, 0)
+
+    async def test_prepared_terrain_aba_pose_and_session_invalidated_without_input(self):
+        for fault in ("terrain_aba", "displaced_report", "disconnect"):
+            with self.subTest(fault=fault):
+                actor, blocks, bot, rules, attempt = self.fixture()
+                p = actor.packets.protocol
+                b = p.binding
+                goal = FootGoal((3,66,0))
+                proposal = await attempt.prepare(goal)
+                self.assertTrue(proposal.executable)
+                if fault == "terrain_aba":
+                    for material in ("stone", "air"):
+                        blocks._on_packet(p.encode(b.UpdateBlockPacket(
+                            pos=b.BlockPos(x=2,y=66,z=0),
+                            runtime_id=_hashes_for_name("minecraft:"+material,protocol=2259)[0])))
+                elif fault == "displaced_report":
+                    x,y,z=actor.input_position
+                    actor._on_packet(p.encode(b.ServerPlayerPostMovePositionPacket(
+                        pos=b.Vec3(x=x+.25,y=y,z=z))))
+                else:
+                    actor._on_packet(p.encode(b.DisconnectPacket()))
+                with patch.object(actor,"_send_typed_input") as send:
+                    result=await attempt.execute(proposal)
+                    send.assert_not_called()
+                self.assertEqual((result.status,result.frames),("unknown",0))
+                self.assertIs(result.input_attempted,False)
+                self.assertIs(result.movement_attempted,False)
+                self.assertEqual(result.expanded, proposal.plan.expanded)
+
+
+    async def test_dynamic_actor_goals_never_gain_static_execution_authority(self):
+        actor, blocks, bot, rules, attempt = self.fixture()
+        p=actor.packets.protocol
+        b=p.binding
+        actor._entities=Entities(actor.packets, own_runtime_id=1)
+        def add(runtime):
+            actor._entities._on_packet(p.encode(b.AddActorPacket(
+                entity_id=7,runtime_id=runtime,actor_type="minecraft:villager_v2",
+                pos=b.Vec3(x=3.5,y=66.,z=.5))))
+        add(2)
+        with patch.object(actor,"_send_typed_input") as send:
+            proposal=await attempt.prepare(EntityNearGoal(7,1.))
+            self.assertEqual(proposal.plan.status,"found")
+            self.assertFalse(proposal.executable)
+            add(3)
+            result=await attempt.execute(proposal)
+            self.assertEqual((result.status,result.frames),("unknown",0))
+            self.assertIs(result.input_attempted,False)
+            send.assert_not_called()
+
+
+    async def test_original_deadline_survives_prepare_and_caller_cannot_extend_it(self):
+        actor, blocks, bot, rules, attempt = self.fixture(timeout=.5)
+        proposal=await attempt.prepare(FootGoal((2,66,0)))
+        self.assertTrue(proposal.executable)
+        await asyncio.sleep(.55)
+        with patch.object(actor,"_send_typed_input") as send:
+            result=await attempt.execute(proposal,timeout=30)
+            self.assertEqual((result.status,result.frames,result.reason),("budget",0,"attempt_budget"))
+            self.assertEqual(result.expanded,proposal.plan.expanded)
+            self.assertIs(result.input_attempted,False)
+            send.assert_not_called()
+
+
+    async def test_adopted_route_replacement_uses_only_remaining_expansions(self):
+        actor, blocks, bot, rules, attempt = self.fixture(max_expansions=14)
+        p=actor.packets.protocol
+        b=p.binding
+        proposal=await attempt.prepare(FootGoal((6,66,0)))
+        alternate=await attempt.prepare(FootGoal((0,66,4)))
+        self.assertTrue(proposal.executable and alternate.executable)
+        charged=attempt.expanded
+        self.assertGreater(charged,0)
+        self.assertGreater(attempt.remaining_expansions,0)
+        packets, events = [], []
+        directions=0
+
+        async def send(packet, before_send=None):
+            nonlocal directions
+            if before_send:
+                before_send()
+            packet=p.decode(p.encode(packet))
+            packets.append(packet)
+            if packet.move.x or packet.move.y:
+                directions+=1
+                if directions==5:
+                    blocks._on_packet(p.encode(b.UpdateBlockPacket(
+                        pos=b.BlockPos(x=3,y=66,z=0),
+                        runtime_id=_hashes_for_name("minecraft:stone",protocol=2259)[0])))
+
+        with patch.object(actor,"_send_typed_input",side_effect=send):
+            result=await attempt.execute(proposal,on_event=events.append)
+        self.assertGreater(directions,0)
+        self.assertTrue(any(e.kind=="invalidated" for e in events))
+        self.assertEqual(result.status,"budget")
+        self.assertEqual(result.expanded,rules.max_expansions)
+        self.assertEqual(attempt.expanded,rules.max_expansions)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertTrue(all(not (q.move.x or q.move.y) for q in packets[directions:]))
+
+
+
+    async def test_cancelled_native_search_and_waiting_claim_keep_original_budget(self):
+        actor,blocks,bot,rules,_=self.fixture(max_expansions=128)
+        cancel = True
+
+        def guard(view):
+            if cancel and attempt.expanded > 0:
+                raise asyncio.CancelledError()
+            return True
+
+        attempt = bot.navigation_attempt(rules=rules, ticks=120, timeout=12, guard=guard)
+        with patch('endpilot._movement_route_admission._NAVIGATION_SEARCH_SLICE_NS', 1):
+            with self.assertRaises(asyncio.CancelledError):
+                await attempt.prepare(FootGoal((5,66,0)))
+        cancel=False
+        self.assertGreater(attempt.expanded,0)
+        previous=attempt.expanded
+        proposal=await attempt.prepare(FootGoal((2,66,0)))
+        self.assertTrue(proposal.executable)
+        total=attempt.expanded
+        self.assertEqual(total,previous+proposal.plan.expanded)
+        with patch.object(actor,'_send_typed_input') as send:
+            async with actor._action_lock:
+                task=asyncio.create_task(attempt.execute(proposal))
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):await task
+            send.assert_not_called()
+        self.assertEqual(attempt.expanded,total)
+        with self.assertRaises(RuntimeError):await attempt.execute(proposal)

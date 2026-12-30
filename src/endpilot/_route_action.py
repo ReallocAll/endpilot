@@ -1,0 +1,843 @@
+"""Navigation lifecycle, action boundaries and domain bindings."""
+from ._route_follow import parked_status
+from ._route_input import release as release_route_input, send_ground_frame
+from ._route_passages import passage_timeout_outcome, watch_passages
+from dataclasses import dataclass, replace
+import asyncio
+from collections.abc import Callable
+from contextlib import asynccontextmanager, closing
+
+
+
+from ._route_contracts import _input_release_outcome
+from ._route_clearance import PassageChecks
+
+
+
+from ._route_edges import RouteEdges
+from ._route_execution import _DescentRecoveryMemory, _RouteActivationStamp
+
+from ._route_footing import SurfaceChecks
+
+
+
+from ._route_motion import (
+    _StraightWalkUnsafe,
+    _WalkInterrupted,
+)
+
+
+from ._route_search import (RouteSearch, SearchHistory, TerrainObservations,
+                            descent_failure_stamp, route_capabilities)
+
+from ._movement_intent import FrameIntent
+from ._movement_wire import InputReceipt
+from ._navigation_attempt import NavigationBudget
+from ._route_state import (
+    EditState,
+    FollowState,
+    RouteTarget,
+    InputState,
+    JumpState,
+    ReleaseGeometry, CONTROL_RELEASE,
+    PassageState,
+    RouteCursor,
+    RouteWorld,
+    TravelState,
+)
+
+from ._route_watch import _FlatRouteWatch
+
+from .client_clock import TICK_PERIOD_NS
+from .navigation import EntityNearGoal, FootGoal, NavigationResult, NavigationRules
+from ._navigation_goals import _VisibilityBudgetExhausted, _VisibilityScanBudget
+from .simulation import (
+    _REST_SPEED,
+)
+
+from ._movement_types import (
+    _NavigationMiningEvidence, _FollowTargetLost, _PickupGoalMoved, _NavigationGroundSpeedLost, _NAVIGATION_SEARCH_SLICE_NS
+)
+
+
+from ._route_state import RECHECK, RouteStep
+from ._route_execution import RouteCandidate
+from ._route_admission import (
+    admit as admit_route,
+    recover as recover_route,
+    resolve_goal,
+    revalidate,
+    select_plan,
+)
+from ._route_dispatch import advance as advance_route, choose as choose_traversal
+from ._route_walk import pace as pace_walk, prepare_walk, steer as steer_walk, turn as turn_walk
+
+
+@dataclass(frozen=True, slots=True)
+class RouteInteractions:
+    on_plan: Callable | None
+    emit_event: Callable | None
+    speed_start_current: Callable
+    guard: object | None = None
+
+
+class NavigationRun:
+    """Serial owner of plan publication, invalidation, deadline and final release."""
+
+    def __init__(self, actor, world: RouteWorld, goal_spec: RouteTarget, callbacks: RouteInteractions,
+                 *, budget: NavigationBudget, plan_rules: NavigationRules, prepared, interactions):
+        self.actor = actor
+        self.reports = actor._reports
+        self.motion = actor._motion
+        self.world = world
+        self.goal_spec = goal_spec
+        self.budget, self.plan_rules, self.prepared = budget, plan_rules, prepared
+        self.callbacks = callbacks
+        self.interactions = interactions
+        self.mining = _NavigationMiningEvidence()
+
+    async def execute(self):
+        self._start()
+        self._bind_readers()
+        try:
+            result = await self._drive()
+        except (Exception, asyncio.CancelledError) as error:
+            self.mining.attach(error)
+            raise
+        finally:
+            unresolved = (self.controls.release_input or self.controls.release_sneak
+                          or self.motion.unconfirmed_ground_release_tick is not None)
+            if unresolved and self.dimension_is_current():
+                self.actor.defer_ground_release()
+            self.budget.settle_input(released=not unresolved and self.dimension_is_current())
+        # Both releases are final only after all input and edit tasks drain.
+        return self.mining.outcome(_input_release_outcome(
+            result, unconfirmed=unresolved))
+
+    def _start(self):
+        self.inherited_sprint = self.actor._observed_sprint_speed_at is not None
+        self.timeout = asyncio.timeout_at(self.budget.deadline)
+        self.controls = InputState()
+        self.travel = TravelState(
+            accepted_level=self.world.start[1],
+            use_ground_velocity=(
+                self.reports.observed_ground is not False or self.actor._descent_has_footing(self.world.blocks, self.world.start[1])
+                or self.actor._idle_motion.contact_at(self.world.blocks, self.world.start[1]) is not None
+            ),
+        )
+        self.cursor = RouteCursor(target=self.goal_spec, emit_event=self.callbacks.emit_event)
+        self.tracking = FollowState()
+        self.leases = PassageState()
+        self.edits = EditState()
+        self._used_ascents = set()
+        self.descent_recovery = _DescentRecoveryMemory()
+        self.launch = JumpState()
+        self.route_observation_sequence = self.actor._positions.sequence
+        self.recovered_walk_cells = set()
+        self.airborne_walk_recovery = False
+        self.ascent_grounding = None
+        self.budget_arrival = False
+        self.refreshed_stance_sections = set()
+        self.pending_error = None
+        self.observations = TerrainObservations()
+        self.moving_anchors = ()
+        self.world.graph.shared_passages = self.leases.shared_passages
+        self.has_passage_permissions = bool(self.world.rules.allow_open_doors or self.world.rules.open_passages or self.world.rules.pressure_passages)
+        self.local_window_attempt = None
+        if self.world.rules.pressure_passages and self.actor._supported_pressure_carpet_start(self.world.graph, self.world.start):
+            self.controls.bind_contact(self.actor._idle_motion.unreported_reference(
+                self.world.blocks,self.actor._unreported_ground_pose(self.world.blocks),self.actor.input_position))
+        if self.callbacks.guard is not None:
+            self.callbacks.guard.attach(self.cursor, self.budget)
+        self.flat_watch = _FlatRouteWatch(self.world.dimension)
+        self.bound_target = (self.goal_spec.instances.get(self.goal_spec.goal.entity_id)
+                        if isinstance(self.goal_spec.goal, EntityNearGoal) and self.goal_spec.pickup is None
+                        and (self.goal_spec.follow_wake is not None or self.goal_spec.goal._checks_identity) else None)
+        self.target_check = (self.check_navigation_direction if self.bound_target is not None else
+                             self.check_pickup_direction if self.goal_spec.pickup is not None else None)
+        self.follow_input = self.goal_spec.follow_wake is not None or self.target_check is not None
+        self.parkour_control_deadline = None if self.budget.deadline is None else self.budget.deadline - 3 * TICK_PERIOD_NS / 1e9
+
+    async def send_input(self, intent=FrameIntent(), *, count_motion=None, ground_release=None, receipt=None):
+        if self.follow_input:
+            hooks = intent.hooks
+            intent = replace(intent, hooks=replace(
+                hooks, before_send=hooks.before_send or self.check_follow_target,
+                before_direction_submit=hooks.before_direction_submit or self.target_check,
+            ))
+        steer = intent.steering
+        moving = (bool(steer.forward or steer.backward or steer.strafe)
+                  if steer.move_vector is None else max(map(abs, steer.move_vector)) > .01)
+        return await self._submit_frame(intent, moving if count_motion is None else count_motion,
+                                        business=True, ground_release=ground_release, receipt=receipt)
+
+    def check_control_budget(self, until):
+        if until is not None and self.budget.loop.time() >= until:
+            raise _WalkInterrupted(self.outcome("budget"))
+
+    @asynccontextmanager
+    async def control_window(self, until):
+        if self.actor._stop_requested:
+            raise _WalkInterrupted(self.outcome("stopped"))
+        self.check_control_budget(until)
+        budget = asyncio.timeout_at(until)
+        operation_error = None
+        try:
+            async with budget:
+                self.actor.route_signals.parkour_control = budget
+                try:
+                    yield
+                except TimeoutError as error:
+                    operation_error = error
+                    raise
+                finally:
+                    self.actor.route_signals.parkour_control = None
+        except TimeoutError as error:
+            if error is operation_error or not budget.expired():
+                raise
+            status = "stopped" if self.actor._stop_requested else "budget"
+            raise _WalkInterrupted(self.outcome(status)) from error
+
+    def _check_frame_allowance(self):
+        if not self.dimension_is_current():
+            raise _WalkInterrupted(self.abandon("unknown", "dimension_changed"))
+        if self.actor._stop_requested:
+            raise _WalkInterrupted(self.outcome("stopped"))
+        if self.budget.remaining <= 0 or self.expired():
+            raise _WalkInterrupted(self.outcome("budget"))
+
+    def _account_frame(self, check, moving, *, business, ground_release: ReleaseGeometry | None = None, receipt: InputReceipt | None = None):
+        def verify(tick):
+            if business:
+                self._check_frame_allowance()
+            if check is not None:
+                check(tick)
+                if business:
+                    self._check_frame_allowance()
+                    if self.target_check is not None:
+                        self.target_check()
+            if business and not self.budget.input_frames_handed_off and self.cursor.active is not None:
+                reads = self.cursor.active.candidate.activation_reads
+                if reads is not None and not reads.current:
+                    raise _WalkInterrupted(self.abandon("unknown", "edge_unavailable"))
+
+        def account(tick, displaced):
+            if ground_release is not None and (moving or displaced or ground_release.stationary_control):
+                self.controls.record_ground(ground_release)
+                if ground_release.walkoff:
+                    self.controls.unsettled_walkoff = (tick, self.reports.pose_generation, self.reports.teleport_pending)
+
+        return self.budget.submission(moving, business=business, check=verify, handoff=account,
+                                      receipt=receipt)
+
+    async def start_swimming(self, directions, *, constrain_horizontal=None):
+        return await self.actor._submit_swim(
+            True, directions, constrain_horizontal=constrain_horizontal,
+            before_send=self.check_follow_target, before_direction_submit=self.target_check,
+            on_transport_send=self._account_frame(None, directions[1] > 0, business=True, ground_release=CONTROL_RELEASE),
+        )
+
+    async def release_frame(self, intent=FrameIntent(), *, count_motion=False, ground_release=None, receipt=None):
+        return await self._submit_frame(intent, count_motion, business=False,
+                                        ground_release=ground_release, receipt=receipt)
+
+    async def _submit_frame(self, intent, moving, *, business, ground_release, receipt):
+        hooks = intent.hooks
+        check = hooks.on_transport_send
+        if business and self.goal_spec.pickup is not None and intent.jump.jump_pressed:
+            # An irreversible launch requires the current nearby actor anchor.
+            goal=self.cursor.current_goal
+            anchor=None if goal is None else goal.point
+            prior=check
+            def check(tick):
+                if anchor is None or self.goal_spec.pickup.anchor()!=anchor:
+                    raise _FollowTargetLost
+                if prior is not None:
+                    prior(tick)
+                if self.goal_spec.pickup.anchor()!=anchor:
+                    raise _FollowTargetLost
+        submission = self._account_frame(check, moving, business=business, ground_release=ground_release, receipt=receipt)
+        return await self.actor._send_input(replace(intent, hooks=replace(hooks, on_transport_send=submission)))
+
+    def settled_controls(self, *, sneak=False) -> bool:
+        """Close the route's release intent only after the native stream has no unknown debt."""
+        if not self.dimension_is_current() or self.motion.unconfirmed_ground_release_tick is not None:
+            return False
+        if sneak:
+            self.controls.release_sneak = False
+        else:
+            self.controls.acknowledge_release()
+        if not self.controls.release_input and not self.controls.release_sneak:
+            self.budget.settle_input(released=True)
+        return True
+
+    def retain_release(self, geometry: ReleaseGeometry = CONTROL_RELEASE):
+        self.controls.record_ground(geometry)
+
+    def transfer_release(self):
+        """A specialized action/lease takes responsibility for its own release;
+        native unresolved transport debt is never cleared here."""
+        self.controls.transfer_ground()
+
+    def passage_release(self, needs_release: bool, geometry: ReleaseGeometry):
+        # A known passage coast replaces the previous geometry even at rest.
+        self.controls.record_ground(geometry)
+        if not needs_release:
+            self.settled_controls()
+
+    async def drive_supported_ground(self, segment, *, releasing=False):
+        """Run a geometry segment through one owner, one clock and actual submissions."""
+        while True:
+            if not releasing and (stop := self.interrupted()) is not None:
+                return stop
+            decision = await (segment.coast_step() if releasing else segment.step())
+            if decision is not RECHECK:
+                return decision
+
+    async def finish_supported_frame(self, slot, receipt):
+        # A transport reservation is not a physical transition. The next
+        # geometry decision observes the actual post-submit pose.
+        if not receipt.confirmed:
+            raise _StraightWalkUnsafe
+        self.travel.pacing.book_next(slot)
+        await self.travel.pacing.await_next()
+
+    async def supported_frame(self, directions, profile: FrameIntent, validate, geometry, *, bypass=False, track_walk=False):
+        self._check_frame_allowance()
+        receipt = InputReceipt()
+        slot = await send_ground_frame(self,
+            directions, profile, validate, self.travel.pacing.slot(),
+            bypass=bypass, track_walk=track_walk, release_geometry=geometry, receipt=receipt,
+        )
+        if geometry.walkoff and receipt.confirmed:
+            self.controls.unsettled_walkoff = None
+        await self.finish_supported_frame(slot, receipt)
+        return receipt
+
+    async def activate_crossing(self, handoff, *, local_crossing):
+        self.world.advance_window(handoff.stance)
+        active = self.cursor.adopt(RouteCandidate(handoff.plan), None, crossing=local_crossing is not None)
+        if local_crossing is not None:
+            if not self.cursor.consume(active, handoff.stance):
+                return "position_changed"
+            self.travel.cruise((self.cursor.anchor, self.cursor.route[0]))
+            self.flat_watch.update(handoff.plan.nodes)
+        return await self.before_first_input()
+
+    async def settle_supported_ground(self, *, budgeted=False, force=False):
+        await self.travel.pacing.finish()
+        if not (force or self.controls.release_input):
+            return True
+        if budgeted and self.budget.remaining < 2:
+            return False
+        return await release_route_input(self,budgeted=budgeted)
+
+    async def search_live(self, *args, staged_window=None, **options):
+        """Drive the search budget and pacing. Probes cannot publish a graph or a route."""
+        history = SearchHistory(frozenset(self._used_ascents),
+            self.descent_recovery.deferred if self.descent_recovery.has_failures else None)
+        with closing(self.planner.live_steps(*args, history=history, staged_window=staged_window, **options)) as steps:
+            while True:
+                try:
+                    next(steps)
+                except StopIteration as done:
+                    return done.value
+                # A staged window has no authority to interrupt the live
+                # certified coast. Ordinary planning relinquishes input.
+                if staged_window is None and self.controls.release_input:
+                    await release_route_input(self,planning=True)
+                    self.check_active()
+                await asyncio.sleep(0)
+                self.check_active()
+                if self.actor.input_position is None or not self.actor._ray_pose_current:
+                    raise _WalkInterrupted(self.abandon("unknown", "position_changed"))
+
+    async def select_candidate(
+        self,
+        current,
+        goal,
+        start_eye,
+        bounds,
+        resources,
+        *,
+        entry_edge,
+        offset_tread,
+        start_confirmed: bool,
+    ) -> RouteCandidate | None:
+        """Only current candidates are reusable. Frontier proposals live for one search."""
+        terrain = waiting = None
+        blocks = self.world.blocks
+
+        def accept(frontier):
+            nonlocal terrain, waiting
+            requestable, approach = self.planner.terrain_coverage(frontier, start_confirmed=start_confirmed)
+            if frontier.observation_only and (not requestable or not self.observations.allows(frontier)):
+                return False
+            if requestable:
+                terrain = frontier
+                return True
+            if approach and waiting is None:
+                waiting = frontier
+            return False
+
+        enabled = self.world.window_origins is not None and blocks._has_navigation_terrain()
+        proof, self.edits.replacement = self.edits.replacement, None
+        if proof is None or (proof.plan.start != current
+                or not self.planner.edit_proof_current(proof.stamp, goal, resources)):
+            proof = None
+        if proof is None and self.prepared is not None:
+            prepared, self.prepared = self.prepared, None
+            with blocks._track_navigation_terrain(prepared._proof.terrain):
+                proof = self.planner.prepared_route(prepared, current, goal, start_eye, bounds,
+                                                    entry_edge=entry_edge, offset_tread=offset_tread)
+        if proof is None:
+            proof = await self.search_live(
+                current,
+                goal,
+                start_eye,
+                bounds,
+                resources,
+                entry_edge=entry_edge,
+                offset_tread=offset_tread,
+                resume=self.edits.resume_handoffs,
+                accept_terrain=accept if enabled else None,
+            )
+        if proof is None:
+            return None
+        self.edits.resume_handoffs = ()
+        plan = proof.plan
+        frontier = (terrain or waiting) if plan.status == "unknown" else None
+        announced = wait = False
+        if frontier is not None:
+            announced, wait = self.planner.terrain_coverage(frontier, start_confirmed=start_confirmed)
+            if wait and not announced and len(frontier.nodes) > 1 and frontier.nodes[-1] not in self.world.window_origins:
+                plan = replace(plan, status="partial", nodes=frontier.nodes, cost=frontier.cost)
+        failure = proof.follow
+        if (
+            failure is not None
+            and plan is failure.plan
+            and plan.status in ("unknown", "unreachable", "range_limited")
+            and failure.approach is not None
+            and not (announced or wait)
+        ):
+            plan = failure.approach
+        return replace(proof, plan=plan, frontier=frontier, announced=announced, wait_for_announcement=wait)
+
+    def adopt(self, candidate):
+        if candidate.graph is not None:
+            self.world.install(candidate.graph)
+        plan = candidate.plan
+        if candidate.descent_certificate is not None:
+            self.descent_recovery.certify(plan, *candidate.descent_certificate)
+        self.leases.deferred_shared_passages.intersection_update(plan.nodes)
+        self.cursor.adopt(candidate, self.leases.opened_passages)
+
+    async def observe_candidate(
+        self,
+        candidate: RouteCandidate,
+        current,
+        goal,
+        start_eye,
+        *,
+        actual_footing,
+        edge_pose,
+    ) -> bool:
+        """Wait only while the same pose, goal match and window progress still justify the request."""
+        frontier = candidate.frontier
+        blocks = self.world.blocks
+        pose = self.reports.pose_generation
+        target_points = goal.moving_points()
+        checked_points = target_points
+        match_reads = None
+
+        def current_frontier():
+            nonlocal checked_points, match_reads
+            if self.interrupted() is not None:
+                return False
+            if (
+                self.reports.pose_generation != pose
+                or self.actor.input_position is None
+                or self.actor._foot_cell(self.actor.input_position) != current
+                or actual_footing
+                and self.actor.input_position != start_eye
+            ):
+                return False
+            if not target_points:
+                return True
+            latest_goal = self.planner.resolve_search_goal(goal.goal)
+            latest_points = latest_goal.moving_points()
+            if latest_points == checked_points and (
+                match_reads is None or match_reads.current
+            ):
+                return True
+            match_reads = blocks.terrain_proof()
+            with blocks._track_navigation_terrain(match_reads):
+                if not self.planner.same_search_matches(
+                    goal, latest_goal, self.world.graph, current, start_eye, edge_pose=edge_pose
+                ):
+                    return False
+            if frontier.exit_to is not None:
+                metric_goal = latest_goal.terrain_goal()
+                distance = (
+                    self.world.graph._window_metric(metric_goal, start=current) if metric_goal is not None else None
+                )
+                if distance is None or distance(frontier.exit_to) >= min(
+                    distance(self.world.graph.origin), distance(current)
+                ):
+                    return False
+            checked_points = latest_points
+            return not self.expired()
+
+        self.observations.reserve(frontier)
+        return await self.actor._observe_navigation_terrain(
+            blocks, frontier.sections, current_frontier, await_announcement=candidate.wait_for_announcement
+        )
+
+    def _bind_readers(self):
+        self.surfaces=SurfaceChecks(actor=self.actor,reports=self.reports,motion=self.motion,world=self.world,
+                                   travel=self.travel,controls=self.controls,launch=self.launch)
+        self.edges=RouteEdges(actor=self.actor,world=self.world,controls=self.controls,cursor=self.cursor,
+                              budget=self.budget,timeout=self.timeout,surfaces=self.surfaces)
+        self.clearance=PassageChecks(actor=self.actor,world=self.world,reports=self.reports,motion=self.motion,
+            has_passage_permissions=self.has_passage_permissions,
+            surfaces=self.surfaces,walk_leg=self.edges.walks)
+        self.planner = RouteSearch(
+            actor=self.actor, world=self.world, target=self.goal_spec, budget=self.budget,
+            slice_ns=_NAVIGATION_SEARCH_SLICE_NS,
+            edit_resources=(self.interactions.resources if self.interactions is not None
+                            and (self.world.rules.max_digs != 0 or self.world.rules.max_placements != 0) else None),
+            plan_rules=self.plan_rules,
+            edits=self.edits,
+            visibility_standing=self.surfaces.visibility_standing,
+            visibility_budget=_VisibilityScanBudget(self.world.rules.max_expansions, self.expired),
+        )
+
+
+    async def before_first_input(self):
+        """One observer boundary for ordinary plans and direct window crossings."""
+        callbacks = self.callbacks
+        if callbacks.emit_event is None and callbacks.on_plan is None and callbacks.guard is None:
+            return None
+        active = self.cursor.active
+        goal = self.cursor.current_goal
+        points = goal.moving_points() if goal is not None else ()
+        stamp = _RouteActivationStamp.capture(self.actor, self.world.blocks)
+        self.cursor.report_considered(active.plan, adopted=True)
+        if callbacks.on_plan is not None:
+            try:
+                callbacks.on_plan(active.plan)
+            except (Exception, asyncio.CancelledError) as error:
+                # Preserve observer failure if a deadline interrupts cleanup.
+                self.pending_error = error
+                raise
+        if callbacks.guard is not None:
+            callbacks.guard.check(adopted=True)
+        # A scheduled stop must run before even a synchronous transport.
+        await asyncio.sleep(0)
+        if (stop := self.interrupted()) is not None:
+            return stop
+        if self.cursor.active is not active:
+            return "position_changed"
+        current = _RouteActivationStamp.capture(self.actor, self.world.blocks)
+        if (reason := stamp.changed_reason(current, active.candidate.activation_reads)):
+            return reason
+        if points and self.planner.resolve_search_goal(goal.goal).moving_points() != points:
+            return "goal_unmatched"
+        return None
+
+    def outcome(self, status, cell=None, matches=(), *, reason=None):
+        restoration = self.leases.unrestored_passage
+        if restoration is None and (self.leases.opened_passages or self.leases.pressure_passages):
+            restoration = "passage_restore_unconfirmed"
+        if restoration is not None:
+            reason = reason or restoration
+            if status not in ("stopped", "rejected"):
+                status = "unknown"
+        if reason is None and (self.airborne_walk_recovery and self.motion.unconfirmed_ground_release_tick is not None):
+            reason = "input_release_unconfirmed"
+        return NavigationResult(status, self.budget.submitted, self.budget.expanded, cell, matches, reason)
+
+    def invalidate(self, reason, *, preserve_cruise=False):
+        # A new target can replace the path while the current footprint still
+        # straddles a cell from the previous, already checked cruise.
+        if self.cursor.route is not None and (preserve_cruise or (self.goal_spec.follow_wake is not None and reason == "goal_unmatched")):
+            self.travel.recenter_corridor = self.travel.last_cruise_corridor
+        elif not (reason == "position_changed" and self.travel.recenter_corridor is not None
+                  and self.reports.teleport_pending is None
+                  and self.actor._foot_cell(self.actor.input_position) in self.travel.recenter_corridor):
+            self.travel.recenter_corridor = None
+        self.travel.corner_corridor = self.travel.last_cruise_corridor = None
+        self.travel.water_window_approach = self.travel.edge_entry = self.travel.shore_entry = None
+        self.cursor.invalidate(reason)
+
+    def abandon(self, status, reason):
+        self.invalidate(reason)
+        return self.outcome(status, reason=reason)
+
+    @property
+    def unassisted_route(self) -> bool:
+        """No planned edits, passage actions, terrain prefix or proof handoffs.
+
+        A live passage lease or pending release is a separate execution constraint.
+        """
+        return self.cursor.movement_only and not (self.cursor.terrain_prefix or self.cursor.handoffs)
+
+    def partial_advances(self, current_goal, endpoint):
+        distance = self.world.graph._window_metric(current_goal, static_progress=True)
+        if distance is None:
+            return False
+        if distance(endpoint) < distance(self.world.graph.origin):
+            return True
+        # A complete verified detour proof may authorize its exact next
+        # window center, not an arbitrary backwards partial route.
+        return bool(self.cursor.partial
+                    and self.cursor.plan.goal == current_goal.goal and self.cursor.plan.endpoint == endpoint
+                    and self.cursor.handoffs and self.cursor.handoffs[0].detour
+                    and self.cursor.handoffs[0].stance == endpoint and self.handoff_open(self.cursor.handoffs[0]))
+
+    def launched_ascent(self, source, landing):
+        self._used_ascents.add((source,landing))
+
+    @property
+    def descent_recovery_route(self):
+        rules = self.world.rules
+        return (isinstance(self.cursor.goal, FootGoal) and rules.max_digs==rules.max_placements==0
+                and not self.has_passage_permissions and self.unassisted_route
+                and self.cursor.plan.status=="found")
+
+    def proved_descent_handoff(self, source, landing):
+        certificate = self.descent_recovery.handoff_for(self.cursor.plan, (source,landing))
+        if certificate is None or not self.descent_recovery_route or self.world.ordinary_departure() is not None:
+            return False
+        pose = self.actor._unreported_ground_pose(self.world.blocks)
+        return pose is not None and self.descent_recovery.motion_current(
+            certificate, route_capabilities(self.actor,self.world), pose)
+
+    def unresolved_descent_cycle(self, source, destination, status, *, live_departure):
+        if (status is not None or not live_departure
+                or not self.descent_recovery_route
+                or source[1] - destination[1] != 1
+                or max(abs(source[0] - destination[0]), abs(source[2] - destination[2])) != 1
+                or self.world.graph.uses_tread(source, destination) or self.world.graph.uses_traversal(source, destination)
+                or self.world.ordinary_departure() is not None
+                or self.world.graph.edge(source, destination, allow_ordinary=False) is not False):
+            return None
+        pose = self.actor._unreported_ground_pose(self.world.blocks)
+        if pose is None:
+            self.descent_recovery.clear_failures()
+            return None
+
+        def read_terrain():
+            reads = self.world.blocks.terrain_proof()
+            # Watch the launch and landing footprint's local collision volume.
+            with self.world.blocks._track_navigation_terrain(reads):
+                for x in range(min(source[0], destination[0]) - 1, max(source[0], destination[0]) + 2):
+                    for z in range(min(source[2], destination[2]) - 1, max(source[2], destination[2]) + 2):
+                        for y in range(destination[1] - 1, source[1] + 3):
+                            self.world.blocks.observed_block((x, y, z))
+                            self.world.blocks.observed_block((x, y, z), layer=1)
+            return reads
+
+        stamp = descent_failure_stamp(self.actor,self.world,self.world.graph,pose)
+        cycle = self.descent_recovery.record((source, destination), stamp, read_terrain)
+        if cycle is not None:
+            def current():
+                actual_pose = self.actor._unreported_ground_pose(self.world.blocks)
+                return actual_pose == pose and self.descent_recovery.motion_current(
+                    cycle, route_capabilities(self.actor,self.world), actual_pose)
+            return current
+        return None
+
+    def invalidate_walk_leg(self, source, destination, status, *, live_departure):
+        cycle_current = self.unresolved_descent_cycle(source, destination, status, live_departure=live_departure)
+        revision = self.world.blocks._navigation_revision
+        self.invalidate("edge_unavailable")
+        if cycle_current is not None:
+            ended = self.interrupted()
+            if ended is not None:
+                return ended
+            if (self.budget.remaining > 0 and self.budget.expanded < self.world.rules.max_expansions
+                    and revision == self.world.blocks._navigation_revision and cycle_current()):
+                return self.outcome("unknown")
+        return None
+
+    def dimension_is_current(self):
+        return not self.actor._changing_dimension and self.world.blocks.dimension_id == self.world.dimension and self.actor._dimension_epoch == self.world.epoch
+
+    def handoff_open(self,handoff):
+        self.world.graph.ascent_jump_boost=self.actor._navigation_ascent_boost(self.world.blocks)
+        return self.edges.handoff_open(handoff)
+
+    def expired(self):
+        return self.timeout.expired() or self.budget.expired()
+
+    def crossing_interruption(self, entry_tick):
+        """Check owner loss before interpreting corrections on a committed edge."""
+        stop = self.interrupted()
+        if stop is None and self.reports.teleport_pending is not None and self.actor._tick > entry_tick:
+            return "position_changed"
+        return stop
+
+    def check_active(self):
+        if (stop := self.interrupted()) is not None:
+            raise _WalkInterrupted(stop)
+
+    def interrupted(self, *, check_deadline=True):
+        if self.actor._server_disconnected:
+            self.actor._raise_server_disconnected()
+        if self.goal_spec.follow_wake is not None:
+            self.actor._require_follow_reader()
+            if self.actor._closing:
+                return self.outcome("stopped")
+        if not self.dimension_is_current():
+            return self.abandon("unknown", "dimension_changed")
+        if self.actor._stop_requested:
+            return self.outcome("stopped")
+        if (self.actor._navigation_ground_speed is not None
+                and not self.actor._navigation_speed_walk_current(self.actor._navigation_ground_speed)):
+            return self.abandon("unknown", "position_changed")
+        if self.motion.unconfirmed_ground_release_tick is not None:
+            status = "budget" if self.budget.remaining <= 0 or (check_deadline and self.expired()) else "unknown"
+            self.invalidate("input_release_unconfirmed")
+            return self.outcome(status, reason="input_release_unconfirmed")
+        if self.goal_spec.pickup is not None:
+            if not self.goal_spec.pickup.live():
+                return self.abandon("unknown", "goal_unmatched")
+        elif ((self.goal_spec.follow_wake is not None and self.actor._navigation_entity_feet(
+                  self.cursor.goal, self.goal_spec.instances) is None)):
+            return self.abandon("unknown", "goal_unmatched")
+        self.actor._require_ground_input()
+        if check_deadline and self.expired():
+            return passage_timeout_outcome(self)
+        return None
+
+    def check_follow_target(self):
+        if self.goal_spec.pickup is not None:
+            if not self.goal_spec.pickup.live():
+                raise _FollowTargetLost
+        elif ((self.goal_spec.follow_wake is not None and self.goal_spec.instances[self.cursor.goal.entity_id] is None)):
+            raise _FollowTargetLost
+
+    def check_pickup_direction(self):
+        # The bound actor may move on its proved support while we approach.
+        # Reuse a still-valid adopted endpoint, not an old target coordinate.
+        point = self.goal_spec.pickup.anchor()
+        current = self.cursor.current_goal
+        if point is None or current is None:
+            if self.goal_spec.pickup.live() is not None:
+                raise _PickupGoalMoved
+            raise _FollowTargetLost
+        if point == current.point:
+            return
+        fresh = self.planner.resolve_search_goal(current.goal)
+        if fresh.point is None:
+            if self.goal_spec.pickup.live() is not None:
+                raise _PickupGoalMoved
+            raise _FollowTargetLost
+        plan = self.cursor.plan
+        if (plan is not None and self.cursor.route is not None and (
+                plan.status == "found" and self.world.graph.check_goal(fresh,plan.endpoint)[0] is True
+                or plan.status == "partial" and self.partial_advances(fresh,plan.endpoint))
+                and self.goal_spec.pickup.anchor()==fresh.point):
+            self.cursor.current_goal=fresh
+            return
+        raise _PickupGoalMoved
+
+    def check_navigation_direction(self):
+        entities = self.actor._entities
+        target = None if entities is None else entities.actors._navigation_target(
+            self.goal_spec.goal.entity_id, exclude_dead=True, expected_actor_type=self.goal_spec.goal.expected_actor_type,
+            expected_player_uuid=self.goal_spec.goal.expected_player_uuid,
+        )
+        if target is None or target[0] is not self.bound_target:
+            raise _FollowTargetLost
+
+    async def release_at_arrival(self, cell):
+        moving = self.surfaces.horizontal_speed() >= _REST_SPEED
+        if self.controls.release_input or moving or self.reports.teleport_pending is not None:
+            if moving:
+                self.retain_release()
+            await release_route_input(self)
+        self.cursor.aimed_cell = cell
+        self.cursor.clear_route()
+
+    @asynccontextmanager
+    async def release_on_exit(self, *, sneak_changed=False, budgeted=False, guard=None):
+        unwinding_error = False
+        try:
+            yield
+            if not sneak_changed and self.controls.release_input and not self.controls.release_sneak:
+                await self.travel.pacing.finish()
+        except (Exception, asyncio.CancelledError) as error:
+            unwinding_error = not isinstance(error, _VisibilityBudgetExhausted) or self.pending_error is error
+            if not sneak_changed and unwinding_error and not isinstance(error, asyncio.CancelledError):
+                self.pending_error = error
+            raise
+        finally:
+            needs_release = (self.controls.release_sneak if sneak_changed else
+                             self.travel.sprint_start is not None or (self.controls.release_input and not self.controls.release_sneak))
+            if needs_release:
+                try:
+                    await release_route_input(self,sneak_changed=sneak_changed, budgeted=budgeted, guard=guard,
+                                  planning=(self.cursor.route is None or self.cursor.staging_window)
+                                  and guard is None and not sneak_changed,
+                                  follow_budget_exit=(self.goal_spec.follow_wake is not None and self.budget.remaining <= 0 and not unwinding_error
+                                                      and guard is None and not sneak_changed and not self.actor._stop_requested))
+                except (Exception, asyncio.CancelledError):
+                    if not unwinding_error:
+                        raise
+
+    async def _step(self):
+        step = RouteStep()
+        # Only a continuing phase may pass this observation to its successor.
+        for phase in (admit_route, recover_route, resolve_goal, revalidate, select_plan,
+                      advance_route, choose_traversal, prepare_walk):
+            decision = await phase(self, step)
+            if decision is not None:
+                return decision
+        steer = steer_walk if self.travel.use_ground_velocity or step.door_entry or step.door_exit else turn_walk
+        decision = await steer(self, step)
+        if decision is not None:
+            return decision
+        await pace_walk(self, step)
+        return RECHECK
+
+    async def _drive(self):
+        # A held sneak release must still be sent after the action deadline.
+        async with self.release_on_exit(sneak_changed=True):
+            try:
+                async with (self.timeout, self.release_on_exit(), self.flat_watch.observe(
+                        self.world.blocks, active=lambda: self.cursor.route is not None,
+                        accepted_level=lambda: self.travel.accepted_level), watch_passages(self)):
+                    while True:
+                        try:
+                            decision = await self._step()
+                        except _PickupGoalMoved:
+                            self.invalidate("goal_unmatched",preserve_cruise=True)
+                            if self.controls.release_input and not await release_route_input(self,budgeted=True,planning=True):
+                                return self.outcome("budget")
+                            continue
+                        if decision is not RECHECK:
+                            return decision
+            except _WalkInterrupted as stop:
+                return stop.result
+            except _FollowTargetLost:
+                return self.abandon("unknown", "goal_unmatched")
+            except _NavigationGroundSpeedLost:
+                return self.abandon("unknown", "position_changed")
+            except _VisibilityBudgetExhausted as error:
+                if self.pending_error is error:
+                    raise
+                return self.outcome("budget")
+            except TimeoutError as error:
+                if not self.timeout.expired() or self.pending_error is error:
+                    raise
+                if self.pending_error is not None:
+                    raise self.pending_error from error
+                if self.edits.edit_submitted:
+                    return self.outcome("unknown")
+                if self.leases.passage_arrival is not None:
+                    return passage_timeout_outcome(self)
+                if self.goal_spec.follow_wake is not None:
+                    return parked_status(self) if self.tracking.parked else self.interrupted()
+                return self.outcome("budget")

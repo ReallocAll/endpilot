@@ -1,0 +1,512 @@
+"""Rank and expand standing states, retaining evidence for window exits and missing terrain."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from copy import copy
+from dataclasses import dataclass, replace
+from fractions import Fraction
+from heapq import heappop, heappush
+from itertools import pairwise
+
+from .stair_motion import (
+    is_stair_ascent,
+)
+
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from ._navigation_graph import _StandingGraph
+from .navigation import (
+    Cell, FootGoal, NavigationPlan, _ENTRY_STEPS, _PARKOUR_STRIDE, _PARKOUR_VERTICAL_COST, _WATER_SPANS,
+)
+from ._navigation_edits import (
+    _EditState, _NO_EDITS, _RouteRank, _TerrainFrontier,
+)
+from ._navigation_goals import (
+    _VisibilityBudgetExhausted,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Expansion:
+    state: object
+    rank: _RouteRank
+    cell: Cell
+    edits: _EditState
+    origin: Cell
+    window: _StandingGraph
+    graph: _StandingGraph
+    is_start: bool
+    entering: bool
+
+
+class SearchPass:
+    """Own the open set and predecessor evidence for one capability set."""
+
+    def __init__(self, search, optimistic: bool, allow_edits: bool):
+        self.search = search
+        self.optimistic = optimistic
+        self.allow_edits = allow_edits
+        self.using_states = self.allow_edits or self.search.can_use_passages
+        self.search_graph = self.search.graph
+        if self.allow_edits and self.search.graph.allow_parkour:
+            self.search_graph = copy(self.search.graph)
+            self.search_graph.allow_parkour = False
+            self.search_graph._parkour_chains = None
+        self.moves = self.search.water_steps if self.search.water else self.search.steps
+        if self.search_graph.allow_parkour and (not self.search.water or _PARKOUR_STRIDE not in _WATER_SPANS):
+            self.moves = [*self.moves, (0, _PARKOUR_STRIDE, _PARKOUR_STRIDE * self.search.walk)]
+        self.search_goal = self.search.terrain_goal if self.optimistic and self.search.terrain_goal is not None else self.search.goal
+        self.lower_bound = self.search.goal_bounds.estimate_for(self.search.graph, self.search_graph, self.moves, self.search.up, self.search.down, self.search.walk,
+                                          has_entry=self.search.launch.entry_edge is not None)
+        self.moves_per_direction = len(self.moves) + int(self.search.water) + 3 * max(0, self.search.graph._ladder_max_y - self.search.graph._ladder_min_y + 1)
+
+
+        start_rank = _RouteRank(Fraction(0), None, -1)
+        self.initial = (self.search.start, _NO_EDITS, self.search.graph.origin) if self.using_states else self.search.start
+        self.queue = [(self.lower_bound(self.search.start), start_rank, self.initial)]
+        self.previous = {self.initial: None}
+        self.ranks = {self.initial: start_rank}
+        self.edits_by_arrival = {}
+        self.unknown_steps = {}
+
+    def run(self):
+        while self.queue:
+            # All per-node terrain collectors have exited at this boundary.
+            yield from self.search.pause()
+            _, rank, state = heappop(self.queue)
+            if rank is not self.ranks[state]:
+                continue
+            if self.search.exhausted():
+                return self.search.budget_result()
+            self.search.expanded += 1
+            cell, edits, origin = state if self.using_states else (state, _NO_EDITS, self.search.graph.origin)
+            window = self.search_graph if origin == self.search.graph.origin else self.search_graph._with_origin(origin)
+            graph = window._with_edits(edits, self.search.support) if self.using_states else window
+            is_start = state == self.initial
+            entering = is_start and self.search.launch.entry_edge is not None
+            try:
+                track_goal = self.optimistic and self.search.accept_terrain is not None and not (edits.dug or edits.placed)
+                with self.search.graph.blocks._track_missing_sections() if track_goal else nullcontext(()) as goal_missing:
+                    matches, faces = graph.check_goal(
+                        self.search_goal, cell, eye=self.search.launch.start_eye if is_start else None,
+                        visibility_standing=self.search.launch.start_visibility_standing if is_start else None,
+                        edge_pose=entering,
+                    )
+                    if track_goal and matches is None:
+                        # Block-face goals resolve their target before testing the stance.
+                        self.search.read_face_targets(self.search_goal, cell)
+                terrain_match = matches is not False
+                if (self.search_goal is not self.search.goal and not terrain_match
+                        and (not self.search.optimistic_match or cell == self.search.required_foot)):
+                    # An unobserved entity can keep the outcome unknown without justifying a request.
+                    matches, _ = graph.check_goal(self.search.goal, cell, eye=self.search.launch.start_eye if is_start else None,
+                                                  visibility_standing=self.search.launch.start_visibility_standing if is_start else None,
+                                                  edge_pose=entering)
+            except _VisibilityBudgetExhausted:
+                return self.search.budget_result()
+            if not entering and edits == _NO_EDITS and cell == self.search.required_foot and matches is False:
+                # A different search window cannot give a conjunction a different required stance.
+                self.search.foot_unmatched = True
+                self.search.partial = None
+                self.search.clipped = self.search.unresolved_exit = False
+            if self.optimistic and matches is not False:
+                if self.search.accept_terrain is None or (terrain_match and (yield from self.capture_frontier(
+                        state, self.previous, self.ranks, using_states=self.using_states, goal_missing=goal_missing,
+                ))):
+                    return (yield from self.search.finish_without_route("unknown"))
+                self.search.optimistic_match = True
+            self.search.uncertain |= matches is None
+            if (not self.optimistic and matches is True
+                    and (not self.search.prove_across_windows or not self.search.window.require_edit or edits.dug or edits.placed)):
+                nodes, actions, passages = yield from self.search.route_to(state, self.previous, using_states=self.using_states,
+                                                                edits_by_arrival=self.edits_by_arrival, ranks=self.ranks)
+                return NavigationPlan(*self.search.args, "found", nodes, faces, rank.cost, self.search.expanded, actions, passages)
+
+            node = Expansion(state, rank, cell, edits, origin, window, graph, is_start, entering)
+            self.expand(node)
+            if not entering:
+                if self.allow_edits and self.search.place_count:
+                    self.tower(node)
+                elif not self.allow_edits and graph._parkour_chains is not None:
+                    result = self.parkour(node)
+                    if result is not None:
+                        return result
+        return (yield from self.finish())
+
+    def relax(self, state, neighbor, arrival, rank, actions):
+        if actions:
+            self.edits_by_arrival[arrival] = actions
+        elif self.using_states:
+            self.edits_by_arrival.pop(arrival, None)
+        self.previous[arrival] = state
+        self.ranks[arrival] = rank
+        heappush(self.queue, (rank.cost + self.lower_bound(neighbor), rank, arrival))
+
+    def expand(self, node: Expansion):
+        state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
+        graph, window, is_start, entering = node.graph, node.window, node.is_start, node.entering
+        edge_start = self.search.launch.ascent_start if is_start else None
+        x, y, z = cell
+        recentered = None
+        may_continue = ((not self.search.window.require_edit or edits.dug or edits.placed)
+                        and (self.search.preferred_exits is None or self.search.preferred_exits.get(origin) == cell))
+        distance = self.search.proof_metric(cell) if self.search.proof_metric is not None and may_continue else None
+        # Before an edit receipt, ordinary search already had the chance to continue without edits.
+        # A previously proved exit may be used after an edit when the suffix is still viable.
+        progressing = distance is not None and distance < min(self.search.proof_start_distance, self.search.proof_metric(origin))
+        # Permit up to four non-progressing centers in a verified
+        # detour proof. Costs still dominate the same (cell, edits,
+        # origin) state; actual movement takes only its proved prefix.
+        detour_step = self.search.window.detour and distance is not None and distance >= self.search.proof_metric(origin)
+        can_handoff = (distance is not None and (
+            (cell not in self.search.window.window_origins and progressing)
+            or (self.search.window.detour and (not detour_step or rank.detours < 4))))
+        for i, (dx, dz) in enumerate(_ENTRY_STEPS if entering else self.search.directions):
+            for j, (neighbor, stride, cost) in enumerate(self.neighbor_moves(graph, cell, dx, dz, entering)):
+                dy = neighbor[1] - y
+                if dy == 1 and (cell, neighbor) in self.search.launch.used_ascents:
+                    continue
+                next_state = (neighbor, edits, origin) if self.using_states else neighbor
+                if (graph.allow_parkour and stride == 1 and dy in _PARKOUR_VERTICAL_COST
+                        and not graph.uses_tread(cell, neighbor)
+                        and not is_stair_ascent(cell, neighbor) and not is_stair_ascent(neighbor, cell)):
+                    # Compare the ordinary lip / rise and settling time with a proved level chain.
+                    cost *= _PARKOUR_VERTICAL_COST[dy]
+                if self.search.graph.rules._ordinary_steps_only:
+                    extra = graph._region_step_cost(cell, neighbor)
+                    if extra is None:
+                        continue
+                    cost += extra
+                candidate = rank.cost + cost
+                can_edit_step = (not entering and not (dx and dz) and self.allow_edits and self.search.can_edit and stride == 1
+                                 and (dy in (0, 1) or (dy == -1 and self.search.dig_enabled)))
+                can_open = not entering and (neighbor in self.search.pressure_doors or graph.possible_passage_click(neighbor))
+                can_take_exit = can_handoff and graph._window_clips_edge(cell, neighbor, dx, dz)
+                old_rank = self.ranks.get(next_state)
+                move = i * self.moves_per_direction + j
+                if not (can_edit_step or can_take_exit or can_open) and old_rank is not None and candidate > old_rank.cost:
+                    continue
+                next_rank = _RouteRank(candidate, rank, move, rank.openings, rank.detours)
+                ranked = old_rank is None or next_rank < old_rank
+                if not (ranked or can_edit_step or can_take_exit or can_open):
+                    continue
+                edge = self.search.walk_edge(graph, cell, neighbor, first=is_start)
+                self.search.uncertain |= edge is None
+                if (edge is None and self.search.accept_terrain is not None and not self.optimistic and not self.allow_edits
+                        and (not self.search.goal_in_window or any(
+                            plate == neighbor for plate, _ in self.search.graph.rules.pressure_passages
+                        ))):
+                    self.unknown_steps[state, neighbor] = cell
+                actions = ()
+                if edge is False and can_open:
+                    opened = window._passage_step(graph, cell, neighbor, edits, self.search.support,
+                                                  self.search.launch.start_eye if is_start else None, edge_start)
+                    self.search.uncertain |= opened is not None and not opened[2]
+                    if opened is not None and (self.optimistic or opened[2]):
+                        updated, action, confirmed_opening = opened
+                        edge = True if confirmed_opening else None
+                        actions = (action,)
+                        next_state = neighbor, updated, origin
+                        next_rank = _RouteRank(candidate, rank, move, rank.openings + 1)
+                        old_rank = self.ranks.get(next_state)
+                        ranked = old_rank is None or next_rank < old_rank
+                if edge is False and can_take_exit:
+                    exit_edge = self.search.walk_edge(graph, cell, neighbor, first=is_start, bounded=False)
+                    self.search.uncertain |= exit_edge is None
+                    if exit_edge is True:
+                        if recentered is None:
+                            recentered = graph._with_origin(cell)
+                        # The same exit must also fit the new window.
+                        if self.search.walk_edge(recentered, cell, neighbor, first=is_start) is True:
+                            edge = True
+                            next_state = neighbor, edits, cell
+                            if detour_step:
+                                next_rank = replace(next_rank, detours=rank.detours + 1)
+                            old_rank = self.ranks.get(next_state)
+                            ranked = old_rank is None or next_rank < old_rank
+                if edge is False and can_edit_step:
+                    eye = self.search.launch.start_eye if is_start else None
+                    edited = window._edit_step(graph, cell, neighbor, edits, self.search.support, eye, self.search.resources.can_dig,
+                                               self.search.place_count, edge_start, self.search.launch.placements,
+                                               clear_runout=dy == -1 and not graph.allow_short_descent)
+                    if dy == -1 and graph.allow_short_descent and (edited is None or not edited[2]):
+                        # A bounded descent can keep an observed wall beyond the landing.
+                        extended = window._edit_step(graph, cell, neighbor, edits, self.search.support, eye, self.search.resources.can_dig,
+                                                     self.search.place_count, edge_start, self.search.launch.placements, clear_runout=True)
+                        if extended is not None and (edited is None or extended[2]):
+                            edited = extended
+                    if edited is None:
+                        continue
+                    updated, actions, edit_confirmed = edited
+                    self.search.uncertain |= not edit_confirmed
+                    if not edit_confirmed and not self.optimistic:
+                        continue
+                    candidate += sum(self.search.edit_costs[action.kind] for action in actions)
+                    next_state = neighbor, updated, origin
+                    next_rank = _RouteRank(candidate, rank, move, rank.openings)
+                    old_rank = self.ranks.get(next_state)
+                    ranked = old_rank is None or next_rank < old_rank
+                elif edge is False or (edge is None and not self.optimistic):
+                    continue
+                if not ranked:
+                    continue
+                self.relax(state, neighbor, next_state, next_rank, actions)
+
+    def tower(self, node: Expansion):
+        state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
+        graph, window, is_start = node.graph, node.window, node.is_start
+        tower = window._tower_step(graph, cell, edits, self.search.support, self.search.place_count, self.search.launch.placements,
+                                   self.search.launch.start_eye if is_start else None)
+        if tower is not None:
+            neighbor, updated, action = tower
+            next_state = neighbor, updated, origin
+            candidate = rank.cost + self.search.up + self.search.edit_costs["place"]
+            next_rank = _RouteRank(candidate, rank, len(_ENTRY_STEPS) * self.moves_per_direction, rank.openings)
+            if next_state not in self.ranks or next_rank < self.ranks[next_state]:
+                self.relax(state, neighbor, next_state, next_rank, (action,))
+
+    def parkour(self, node: Expansion):
+        state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
+        graph = node.graph
+        x, _, z = cell
+        target_chain = {}
+        best_cost = None
+        short_floor = rank.cost + self.lower_bound(cell) + self.search.walk
+        adaptive_floor = short_floor + self.search.walk
+        if isinstance(self.search.destination, FootGoal):
+            target_state = (self.search.destination.position, edits, origin) if self.using_states else self.search.destination.position
+            incumbent = self.ranks.get(target_state)
+            best_cost = None if incumbent is None else incumbent.cost
+            if best_cost is None or best_cost > short_floor:
+                target_chain = graph.parkour_chains(cell, self.search.expired, adaptive=False,
+                                                    destination=self.search.destination.position)
+            if not target_chain and (best_cost is None or best_cost > adaptive_floor):
+                target_chain = graph.parkour_chains(cell, self.search.expired, destination=self.search.destination.position)
+            if target_chain:
+                nx, _, nz = self.search.destination.position
+                drive = target_chain[self.search.destination.position].second_drive_limit
+                direct_cost = rank.cost + (abs(nx - x) + abs(nz - z) + (1 if drive == 1 else 2)) * self.search.walk
+                best_cost = direct_cost if best_cost is None else min(best_cost, direct_cost)
+        if best_cost is None or best_cost > adaptive_floor:
+            chains = graph.parkour_chains(cell, self.search.expired)
+        elif best_cost >= short_floor:
+            chains = graph.parkour_chains(cell, self.search.expired, adaptive=False)
+        else:
+            chains = {}
+        if self.search.timed_out():
+            return self.search.budget_result()
+        if target_chain and self.search.destination.position not in chains:
+            chains = chains | target_chain
+        for i, (neighbor, chain) in enumerate(chains.items()):
+            steps_to_landing = abs(neighbor[0] - x) + abs(neighbor[2] - z)
+            candidate = rank.cost + (steps_to_landing + (1 if chain.second_drive_limit == 1 else 2)) * self.search.walk
+            next_state = (neighbor, edits, origin) if self.using_states else neighbor
+            next_rank = _RouteRank(candidate, rank, len(_ENTRY_STEPS) * self.moves_per_direction + i, rank.openings)
+            if next_state not in self.ranks or next_rank < self.ranks[next_state]:
+                self.relax(state, neighbor, next_state, next_rank, ())
+
+    def neighbor_moves(self, graph, cell, dx, dz, entering):
+        if dx and dz:
+            candidates = self.search.diagonal_entry_steps if entering else self.search.diagonal_drop
+        elif entering:
+            candidates = self.search.entry_steps
+        else:
+            yield from graph._moves_toward(cell, dx, dz, self.direction_moves(graph, cell, dx, dz), self.search.up, self.search.down, self.search.walk)
+            return
+        x, y, z = cell
+        for dy, stride, cost in candidates:
+            yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
+
+
+    def direction_moves(self, graph, cell, dx, dz):
+
+        if not self.search.water:
+            return self.moves
+        axis, sign = (0, dx) if dx else (2, dz)
+        limit = graph.rules.search_radius + sign * (graph.origin[axis] - cell[axis])
+        span = graph.blocks.terrain.water_surface_extent(cell, dx, dz, limit + 1)
+        if span == -1:
+            self.search.unresolved_exit = True
+        if span is not None and span >= 4 and span not in _WATER_SPANS:
+            return [*self.moves, (0, span, span * self.search.walk)]
+        return self.moves
+
+    def capture_frontier(self, state, previous, ranks, *, using_states, exit_to=None, goal_missing=(),
+                         observation_only=False, clipped_observation=False):
+        if self.search.stance is None:
+            return self.search.capture_start_frontier()
+        path = []
+        while state is not None:
+            yield from self.search.pause()
+            cell, edits, _ = state if using_states else (state, _NO_EDITS, self.search.graph.origin)
+            path.append((cell, ranks[state].cost, edits))
+            state = previous[state]
+        nodes, costs, edits_by_node = zip(*reversed(path))
+        steps = nodes if exit_to is None else (*nodes, exit_to)
+        approach = 0
+        for index, (source, destination) in enumerate(pairwise(steps)):
+            yield from self.search.pause()
+            edits = edits_by_node[min(index + 1, len(nodes) - 1)]
+            if edits.dug or edits.placed:
+                return False
+            # Request terrain beyond a provable opening, but approach only
+            # as far as the live terrain permits with the door still closed.
+            graph = self.search_graph._with_edits(edits, None)
+            before = edits_by_node[index]
+            first = index == 0
+            with self.search.graph.blocks._track_missing_sections() as missing:
+                if before.opened != edits.opened:
+                    opening = self.search.graph._passage_step(
+                        self.search_graph._with_edits(before, None), source, destination, before, None,
+                        self.search.launch.start_eye if first else None, self.search.launch.ascent_start if first else None,
+                    )
+                    if opening is None:
+                        return False
+                    edge = (self.search.walk_edge(graph, source, destination, first=first) if opening[2] else None)
+                else:
+                    edge = self.search.walk_edge(graph, source, destination, first=first, bounded=index < len(nodes) - 1)
+            if edge is not True:
+                if edge is not None or not missing:
+                    return False
+                if observation_only:
+                    if clipped_observation and (index != len(nodes) - 1
+                                                or graph.walk_stance(source) is not True):
+                        return False
+                    # A real missing section, not an executable or waiting prefix.
+                    section = next((key for key in sorted(missing)
+                                    if not self.search.graph.blocks._section_observed(key)
+                                    and self.search.graph.blocks._requestable_column(tuple(a << 4 for a in key)) is not None), None)
+                    return bool(section is not None and self.search.accept_terrain(
+                        _TerrainFrontier((self.search.start,), Fraction(0), frozenset({section}),
+                                         observation_only=True, clipped_observation=clipped_observation)))
+                return bool(self.search.accept_terrain(
+                    _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(missing), exit_to)))
+            if not edits.opened:
+                approach = min(index + 1, len(nodes) - 1)
+        return bool(goal_missing and self.search.accept_terrain(
+            _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(goal_missing))))
+
+
+    def finish(self):
+        # The first fully confirmed pass has every reachable no-edit state.
+        # Keep its native predecessors for follow without probing all the
+        # stopping poses on the way to an otherwise complete route.
+        if self.search.follow_point is not None and not self.optimistic and not self.allow_edits:
+            self.search.follow_search = self.search_graph, self.ranks, self.previous, self.using_states, self.edits_by_arrival
+        if self.search.prove_across_windows:
+            return NavigationPlan(*self.search.args, "unknown" if self.search.uncertain else "unreachable", expanded=self.search.expanded)
+        if self.search.window.window_origins is None or self.search.foot_unmatched or self.search.partial is not None or (self.allow_edits and not self.optimistic):
+            return None
+        if self.search.timed_out():
+            return self.search.budget_result()
+        if self.search.distance_to_goal is None:
+            metric_goal = self.search.terrain_goal or self.search.goal
+            self.search.origin_distance = self.search.graph._window_metric(metric_goal)
+            self.search.distance_to_goal = (self.search.origin_distance if self.search.start == self.search.graph.origin
+                                else self.search.graph._window_metric(metric_goal, start=self.search.start))
+        if self.search.distance_to_goal is None or self.search.origin_distance is None:
+            return None
+        origin_limit = self.search.origin_distance(self.search.graph.origin)
+        progress_limit = min(self.search.distance_to_goal(self.search.graph.origin), self.search.distance_to_goal(self.search.start))
+        # A bounded search may stop at an otherwise usable edge. Check its
+        # observed geometry without adding the edge to the route.
+        best = best_state = None
+        unknown_exits = []
+        side_clipped = []
+        side_observation = (not self.optimistic and not self.allow_edits and self.search.stance is True
+                            and self.search.accept_terrain is not None and self.search.graph.rules.prefer_feasible_ordinary
+                            and isinstance(self.search.goal.goal, FootGoal) and not self.search.graph._in_horizontal_bounds(self.search.goal.goal.position)
+                            and not (self.search.graph.rules.allow_open_doors or self.search.graph.rules.open_passages
+                                     or self.search.graph.rules.pressure_passages or self.search.graph.rules.allow_swimming
+                                     or self.search.graph.rules.max_digs or self.search.graph.rules.max_placements))
+        for state, rank in self.ranks.items():
+            yield from self.search.pause()
+            if self.search.timed_out():
+                return self.search.budget_result()
+            cell, edits, _ = state if self.using_states else (state, _NO_EDITS, self.search.graph.origin)
+            if edits.dug or edits.placed:
+                continue
+            if self.optimistic and not edits.opened and cell in self.search.confirmed:
+                continue
+            y = cell[1]
+            distance = self.search.distance_to_goal(cell)
+            graph = self.search_graph._with_edits(edits, self.search.support) if self.using_states else self.search_graph
+            first = state == self.initial
+            entering = self.search.launch.entry_edge is not None and first
+            for dx, dz in _ENTRY_STEPS if entering else self.search.directions:
+                for neighbor, _, _ in self.neighbor_moves(graph, cell, dx, dz, entering):
+                    dy = neighbor[1] - y
+                    if (dy == 1 and (cell, neighbor) in self.search.launch.used_ascents
+                            or not graph._window_clips_edge(cell, neighbor, dx, dz)
+                            or self.search.walk_edge(graph, cell, neighbor, first=first) is not False):
+                        continue
+                    exit_edge = self.search.walk_edge(graph, cell, neighbor, first=first, bounded=False)
+                    if exit_edge is False:
+                        continue
+                    if self.optimistic or exit_edge is None:
+                        if self.search.graph.rules.search_radius > 0:
+                            self.search.unresolved_exit |= not self.optimistic or self.search.distance_to_goal(neighbor) < progress_limit
+                            if self.search.accept_terrain is not None and not self.allow_edits:
+                                candidate = (self.search.distance_to_goal(neighbor), rank.cost, cell, neighbor, state)
+                                if candidate[0] < progress_limit:
+                                    unknown_exits.append(candidate)
+                                elif (side_observation and abs(dy) <= 1
+                                      and abs(neighbor[0] - cell[0]) + abs(neighbor[2] - cell[2]) == 1
+                                      and graph.walk_stance(cell) is True):
+                                    # The clipped edge is outside the bounded
+                                    # unknown_steps collection, but its source
+                                    # is a verified stance in this window.
+                                    side_clipped.append(candidate)
+                    else:
+                        self.search.clipped = True
+                        # Mid-window replans must also pass the origin-only execution recheck.
+                        if (distance < progress_limit and cell not in self.search.window.window_origins
+                                and (self.search.start == self.search.graph.origin or self.search.origin_distance(cell) < origin_limit)):
+                            candidate = (distance, rank.cost, rank.openings, cell)
+                            if best is None or candidate < best:
+                                best = candidate
+                                best_state = state
+        if best is not None:
+            _, cost, _, _ = best
+            nodes, _, passages = yield from self.search.route_to(best_state, self.previous, using_states=self.using_states,
+                                                      edits_by_arrival=self.edits_by_arrival)
+            self.search.partial = nodes, cost, passages
+        else:
+            for (state, neighbor), cell in self.unknown_steps.items():
+                yield from self.search.pause()
+                distance = self.search.distance_to_goal(neighbor)
+                if distance < progress_limit:
+                    unknown_exits.append((distance, self.ranks[state].cost, cell, neighbor, state))
+            accepted = False
+            for _, _, _, neighbor, state in sorted(unknown_exits, key=lambda item: item[:4]):
+                if (yield from self.capture_frontier(state, self.previous, self.ranks, using_states=self.using_states,
+                                                exit_to=neighbor)):
+                    accepted = True
+                    if not self.search.goal_in_window:
+                        return (yield from self.search.finish_without_route("unknown"))
+                    break
+            # A usable detour can begin sideways or uphill. Only examine
+            # first unknown edges from the verified graph, without movement.
+            if not accepted and side_observation:
+                sides = ((self.search.distance_to_goal(neighbor), self.ranks[state].cost, cell, neighbor, state)
+                         for (state, neighbor), cell in self.unknown_steps.items()
+                         if self.search.distance_to_goal(neighbor) >= progress_limit)
+                for _, _, _, neighbor, state in sorted(sides, key=lambda item: item[:4])[:32]:
+                    if self.search.timed_out():
+                        return self.search.budget_result()
+                    if (yield from self.capture_frontier(state, self.previous, self.ranks, using_states=self.using_states,
+                                                    exit_to=neighbor, observation_only=True)):
+                        return (yield from self.search.finish_without_route("unknown"))
+                # Preserve existing in-window observation priority. A
+                # sideways clipped edge can only request actual terrain;
+                # never adopt its unknown direction as a route.
+                for _, _, _, neighbor, state in sorted(side_clipped, key=lambda item: item[:4])[:32]:
+                    if self.search.timed_out():
+                        return self.search.budget_result()
+                    if (yield from self.capture_frontier(state, self.previous, self.ranks, using_states=self.using_states,
+                                                    exit_to=neighbor, observation_only=True,
+                                                    clipped_observation=True)):
+                        return (yield from self.search.finish_without_route("unknown"))
+        if not self.optimistic:
+            self.search.confirmed = ({cell for cell, edits, _ in self.ranks if not edits.opened} if self.using_states else self.ranks.keys())

@@ -1,0 +1,643 @@
+"""Resolve and evaluate observed goals, interaction probes and traversal geometry."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
+from fractions import Fraction
+from functools import cache
+import math
+from typing import Literal
+
+from .simulation import (
+    PlayerSimulationControls, PlayerSimulationState, simulate_player_step,
+)
+from .block_raycast import (
+    BlockRaycastResult, _UNIT_BOX, _block_interaction_probe, _trace_blocks,
+)
+from .blocks import _ORDINARY_MINING_REACH
+from .block_view import BlockView, FACE_OFFSETS, _terrain_verdict
+from .entity_cursor import Box
+
+from .navigation import (
+    AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
+    BlockPlacementGoal, BlockPlacementMatch, BoxGoal, Cell, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationGoal,
+    NearGoal, NearXZGoal, Point, XZGoal, YGoal, _HORIZONTAL_FACES, _HORIZONTAL_STEPS, _LADDER_APPROACH,
+    _LADDER_STRIDE, _LOWER_SLAB_STRIDES, _OutlineAt, _PARKOUR_STRIDE, _STANDING_HEAD_HEIGHT,
+)
+
+
+class _VisibilityBudgetExhausted(Exception):
+    pass
+
+
+class _VisibilityScanBudget:
+    def __init__(self, limit: int, expired: Callable[[], bool] | None = None):
+        self._remaining = limit
+        self._expired = expired
+
+    def check_deadline(self) -> None:
+        if self._expired is not None and self._expired():
+            raise _VisibilityBudgetExhausted
+
+    def visit_cell(self) -> None:
+        self.check_deadline()
+        if self._remaining <= 0:
+            raise _VisibilityBudgetExhausted
+        self._remaining -= 1
+
+
+@dataclass(frozen=True, slots=True)
+class _GoalState:
+    goal: NavigationGoal
+    point: Point | None = None
+    block_exists: bool | None = None
+    children: "tuple[_GoalState, ...]" = ()
+    interaction_probe: Callable[[Point], BlockRaycastResult] | None = None
+    visibility_probe: Callable[[Point, _OutlineAt | None], bool | None] | None = None
+
+    def moving_points(self) -> tuple[Point | None, ...]:
+        if isinstance(self.goal, (EntityNearGoal, EntityVisibilityGoal)):
+            return (self.point,)
+        return tuple(point for child in self.children for point in child.moving_points())
+
+    def moving_anchors(self) -> tuple[Cell | None, ...]:
+        return tuple(None if point is None else tuple(map(math.floor, point)) for point in self.moving_points())
+
+    def same_moving_matches(
+        self, other: "_GoalState", bounds: tuple[tuple[int, int] | None, tuple[int, int], tuple[int, int] | None],
+        expired: Callable[[], bool], *,
+        start_feet: tuple[Cell, Point] | None = None,
+        tread_height: Callable[[Cell], float | Literal[False] | None] | None = None,
+    ) -> bool:
+        if isinstance(self.goal, EntityVisibilityGoal):
+            return self.point == other.point
+        if not isinstance(self.goal, EntityNearGoal):
+            return all(a.same_moving_matches(b, bounds, expired, start_feet=start_feet, tread_height=tread_height)
+                       for a, b in zip(self.children, other.children, strict=True))
+        if self.point == other.point:
+            return True
+        if self.point is None or other.point is None or self.moving_anchors() != other.moving_anchors():
+            return False
+
+        def same_at(cell, feet=None):
+            return self.check(cell, feet=feet)[0] == other.check(cell, feet=feet)[0]
+
+        if start_feet is not None and not same_at(*start_feet):
+            return False
+        fractional_feet = tread_height is not None
+        if self.permits_height(*bounds[1], fractional_feet=fractional_feet) != other.permits_height(
+                *bounds[1], fractional_feet=fractional_feet):
+            return False
+        # Include rounded boundary matches and the full possible tread height for each cell.
+        outer = math.nextafter(self.goal.radius, math.inf)
+        if not math.isfinite(outer):
+            return False
+        radius = Fraction(outer)
+        before_point, after_point = self.point, other.point
+        axes = []
+        for axis, (a, b) in enumerate(zip(before_point, after_point, strict=True)):
+            offset = 0 if axis == 1 else Fraction(1, 2)
+            height_margin = Fraction(1, 2) if axis == 1 and fractional_feet else 0
+            low = math.ceil(Fraction(min(a, b)) - offset - radius - height_margin)
+            high = math.floor(Fraction(max(a, b)) - offset + radius + height_margin)
+            if bounds[axis] is not None:
+                low, high = max(low, bounds[axis][0]), min(high, bounds[axis][1])
+            if high < low:
+                return True
+            axes.append((low, high))
+
+        # Leave rounded boundary cases to the same inclusive matcher used by the search.
+        inside = math.nextafter(self.goal.radius, -math.inf, steps=2)
+        outside = math.nextafter(self.goal.radius, math.inf, steps=2)
+
+        def uniform_match(point, feet_box):
+            coordinates = tuple(zip(point, feet_box, strict=True))
+            closest = tuple(max(low, min(high, p)) for p, (low, high) in coordinates)
+            if math.dist(point, closest) > outside:
+                return False
+            farthest = tuple(low if abs(p - low) >= abs(p - high) else high
+                             for p, (low, high) in coordinates)
+            if math.dist(point, farthest) < inside:
+                return True
+            return None
+
+        # Skip regions that both spheres cover or miss, leaving feet near their boundaries to check.
+        pending = [tuple(axes)]
+        height_margin = .5 if fractional_feet else 0
+        while pending:
+            if expired():
+                return False
+            box = pending.pop()
+            (min_x, max_x), (min_y, max_y), (min_z, max_z) = box
+            feet_box = ((min_x + .5, max_x + .5), (min_y - height_margin, max_y + height_margin),
+                        (min_z + .5, max_z + .5))
+            before = uniform_match(before_point, feet_box)
+            after = uniform_match(after_point, feet_box)
+            if before is not None and after is not None:
+                if before != after:
+                    return False
+                continue
+            axis = max(range(3), key=lambda i: box[i][1] - box[i][0])
+            low, high = box[axis]
+            if low != high:
+                middle = (low + high) // 2
+                pending.append(box[:axis] + ((middle + 1, high),) + box[axis + 1:])
+                pending.append(box[:axis] + ((low, middle),) + box[axis + 1:])
+                continue
+
+            cell = min_x, min_y, min_z
+            if not same_at(cell):
+                return False
+            if tread_height is None:
+                continue
+            cx, cz = min_x + .5, min_z + .5
+            # Identical distance components for every height also cover missing terrain.
+            a, b = before_point, after_point
+            if a[1] == b[1] and abs(cx - a[0]) == abs(cx - b[0]) and abs(cz - a[2]) == abs(cz - b[2]):
+                continue
+            height = tread_height(cell)
+            if height is None or (height is not False and not same_at(cell, (cx, height, cz))):
+                return False
+        return not expired()
+
+    def terrain_goal(self) -> "_GoalState | None":
+        """Keep alternatives that can be matched by observing terrain."""
+        if not self.children:
+            if isinstance(self.goal, (EntityNearGoal, EntityVisibilityGoal)) and self.point is None:
+                return None
+            return self
+        children = tuple(available for child in self.children if (available := child.terrain_goal()) is not None)
+        if children == self.children:
+            return self
+        if not children or (isinstance(self.goal, AllGoal) and len(children) != len(self.children)):
+            return None
+        return replace(self, children=children)
+
+    def required_foot(self) -> Cell | None:
+        if isinstance(self.goal, FootGoal):
+            return self.goal.position
+        if isinstance(self.goal, AllGoal):
+            return next((cell for child in self.children if (cell := child.required_foot()) is not None), None)
+        return None
+
+    def has_near_goal(self) -> bool:
+        return (isinstance(self.goal, (NearGoal, EntityNearGoal))
+                or any(child.has_near_goal() for child in self.children))
+
+    def permits_height(self, low: int, high: int, *, fractional_feet: bool = False) -> bool:
+        goal = self.goal
+        if isinstance(goal, (FootGoal, BlockFaceGoal)):
+            return low <= goal.position[1] <= high
+        if isinstance(goal, YGoal):
+            return low <= goal.y <= high
+        if isinstance(goal, BoxGoal):
+            return low <= goal.upper[1] and goal.lower[1] <= high
+        if isinstance(goal, (NearGoal, EntityNearGoal)) and self.point is not None:
+            height, radius = Fraction(self.point[1]), Fraction(goal.radius)
+            # Tread and slab heights can belong to a rounded feet cell at either half-block boundary.
+            half = Fraction(1, 2) if fractional_feet else 0
+            return low - half <= height + radius and height - radius <= high + half
+        if isinstance(goal, EntityVisibilityGoal) and self.point is not None and low == high:
+            head_y = Fraction(low + _STANDING_HEAD_HEIGHT)
+            return abs(Fraction(self.point[1]) - head_y) <= Fraction(goal.max_distance)
+        if isinstance(goal, (AnyGoal, AllGoal)):
+            return (any if isinstance(goal, AnyGoal) else all)(
+                child.permits_height(low, high, fractional_feet=fractional_feet) for child in self.children
+            )
+        return True
+
+    def progress_distance(self, cell: Cell) -> int | Fraction | None:
+        """Rank confirmed window endpoints without changing the goal matcher."""
+        goal = self.goal
+        x, y, z = cell
+        if isinstance(goal, (XZGoal, NearXZGoal)):
+            distance = (x - goal.position[0]) ** 2 + (z - goal.position[1]) ** 2
+            return max(0, distance - Fraction(goal.radius) ** 2) if isinstance(goal, NearXZGoal) else distance
+        if isinstance(goal, YGoal):
+            return (y - goal.y) ** 2
+        if isinstance(goal, BoxGoal):
+            return goal._distance_squared(cell)
+        if isinstance(goal, (NearGoal, EntityNearGoal, EntityVisibilityGoal)):
+            if self.point is None:
+                return None
+            height = y + Fraction(_STANDING_HEAD_HEIGHT) if isinstance(goal, EntityVisibilityGoal) else y
+            radius = goal.max_distance if isinstance(goal, EntityVisibilityGoal) else goal.radius
+            center = (x + Fraction(1, 2), height, z + Fraction(1, 2))
+            distance = sum((a - Fraction(b)) ** 2 for a, b in zip(center, self.point, strict=True))
+            return max(0, distance - Fraction(radius) ** 2)
+        if isinstance(goal, BlockFaceGoal):
+            if self.block_exists is False:
+                return None
+            return min(sum((a - b) ** 2 for a, b in zip(cell, target, strict=True))
+                       for target in _block_face_cells(goal.position))
+        if isinstance(goal, (FootGoal, BlockInteractionGoal, BlockPlacementGoal)):
+            if isinstance(goal, BlockPlacementGoal) and self.interaction_probe is None:
+                return None
+            target = goal.destination if isinstance(goal, BlockPlacementGoal) else goal.position
+            return sum((a - b) ** 2 for a, b in zip(cell, target, strict=True))
+        return None
+
+    def check(
+        self, cell: Cell, *, eye: Point | None = None, visibility_standing: Callable[[], bool] | None = None,
+        edited_blocks: "BlockView | None" = None,
+        interaction_stance: Callable[[Cell], bool | None] | None = None,
+        edge_pose: bool = False,
+        feet: Point | None = None,
+        traversal_only: Callable[[Cell, Point | None], bool] | None = None,
+    ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
+        goal = self.goal
+        if (isinstance(goal, (BlockFaceGoal, BlockInteractionGoal, BlockPlacementGoal))
+                and (edge_pose or traversal_only is not None and traversal_only(cell, eye))):
+            return False, ()
+        if edge_pose:
+            assert eye is not None
+            if isinstance(goal, FootGoal):
+                return False, ()
+        if isinstance(goal, FootGoal):
+            return cell == goal.position, ()
+        if isinstance(goal, BoxGoal):
+            return not edge_pose and goal._distance_squared(cell) == 0, ()
+        if isinstance(goal, XZGoal):
+            return (cell[0], cell[2]) == goal.position, ()
+        if isinstance(goal, NearXZGoal):
+            return goal._contains_column((cell[0], cell[2])), ()
+        if isinstance(goal, YGoal):
+            return cell[1] == goal.y, ()
+        if isinstance(goal, (NearGoal, EntityNearGoal)):
+            if self.point is None:
+                return None, ()
+            center = feet if feet is not None else (cell[0] + 0.5, cell[1], cell[2] + 0.5)
+            return math.dist(center, self.point) <= goal.radius, ()
+        if isinstance(goal, BlockFaceGoal):
+            delta = tuple(a - b for a, b in zip(cell, goal.position))
+            face = _HORIZONTAL_FACES.get(delta)
+            if face is None:
+                return False, ()
+            exists = self.block_exists if edited_blocks is None else _block_exists(edited_blocks, goal.position)
+            if exists is False:
+                return False, ()
+            if exists is None:
+                return None, ()
+            return True, (BlockFaceMatch(goal.position, face),)
+        if isinstance(goal, EntityVisibilityGoal):
+            if self.visibility_probe is None or (visibility_standing is not None and not visibility_standing()):
+                return None, ()
+            if eye is None:
+                x, y, z = cell
+                head = (x + 0.5, y + _STANDING_HEAD_HEIGHT, z + 0.5)
+            else:
+                # The synchronized input origin is 1.62 blocks above the feet.
+                x, y, z = eye
+                head = (x, y - 1.62 + _STANDING_HEAD_HEIGHT, z)
+            return self.visibility_probe(head, None if edited_blocks is None else edited_blocks._outline_at), ()
+        if isinstance(goal, (BlockInteractionGoal, BlockPlacementGoal)):
+            probe = self.interaction_probe if edited_blocks is None else _interaction_probe(goal, edited_blocks)
+            if probe is None:
+                return False, ()
+            x, y, z = cell
+            if isinstance(goal, BlockPlacementGoal) and goal.destination in (cell, (x, y + 1, z)):
+                return False, ()
+            stance = (interaction_stance(cell)
+                      if isinstance(goal, BlockInteractionGoal) and interaction_stance is not None else True)
+            if stance is False:
+                return False, ()
+            hit = probe(eye if eye is not None else (x + 0.5, y + 1.62, z + 0.5))
+            if hit.status == "hit":
+                if stance is None:
+                    return None, ()
+                assert hit.position is not None and hit.face is not None and hit.click_pos is not None
+                if isinstance(goal, BlockPlacementGoal):
+                    return True, (BlockPlacementMatch(hit.position, hit.face, hit.click_pos, goal.destination),)
+                return True, (BlockInteractionMatch(hit.position, hit.face, hit.click_pos),)
+            return (None if hit.status == "unknown" else False), ()
+
+        values = []
+        children = self.children
+        if isinstance(goal, AllGoal):
+            # An exact-foot mismatch makes every other requirement irrelevant.
+            # Check it before ray probes, without changing unknown or matches
+            # when the foot requirement actually holds.
+            children = tuple(sorted(children, key=lambda child: not isinstance(child.goal, FootGoal)))
+        for child in children:
+            value = child.check(cell, eye=eye, visibility_standing=visibility_standing,
+                                edited_blocks=edited_blocks, interaction_stance=interaction_stance,
+                                edge_pose=edge_pose, feet=feet, traversal_only=traversal_only)
+            if isinstance(goal, AllGoal) and value[0] is False:
+                return False, ()
+            values.append(value)
+        if isinstance(goal, AllGoal):
+            fulfilled = all(value is True for value, _ in values)
+        else:
+            fulfilled = any(value is True for value, _ in values)
+        if fulfilled:
+            return True, tuple(match for value, matches in values if value is True for match in matches)
+        return (None if any(value is None for value, _ in values) else False), ()
+
+
+class PlacementProbe:
+    """One search's observed placement cells, shared by all passes and rechecks."""
+
+    def __init__(self, observe: Callable[[], Iterable[Box]]):
+        self._observe = observe
+        self._boxes = None
+        self._checked: dict[Cell, bool] = {}
+
+    def __call__(self, position: Cell) -> bool:
+        if position not in self._checked:
+            if self._boxes is None:
+                self._boxes = tuple(self._observe())
+            self._checked[position] = _placement_blocked(position, self._boxes)
+        return self._checked[position]
+
+    def current(self) -> bool:
+        if not self._checked:
+            return True
+        boxes = tuple(self._observe())
+        if boxes == self._boxes:
+            return True
+        if any(_placement_blocked(cell, boxes) != value for cell, value in self._checked.items()):
+            return False
+        self._boxes = boxes
+        return True
+
+
+def _placement_blocked(position: Cell, boxes: Iterable[Box]) -> bool:
+    return any(
+        all(lo < cell + 1 and cell < hi for cell, lo, hi in zip(position, low, high, strict=True))
+        for low, high in boxes
+    )
+
+
+def _tower_column(blocks, source: Cell, *, placed: bool = False) -> bool | None:
+    x, y, z = source
+    destination = (blocks._dry_full_support(source, ordinary_friction=True) if placed
+                   else blocks.terrain.stance_clearance(source))
+    required = (blocks._dry_full_support((x, y - 1, z), ordinary_friction=True),
+                destination, *(blocks.terrain.stance_clearance((x, height, z)) for height in range(y + 1, y + 4)))
+    return _terrain_verdict(required)
+
+
+def _tower_top_probe(blocks, source: Cell):
+    x, y, z = source
+    support = (x, y - 1, z)
+    reach = blocks.ordinary_placement_selection_range if blocks._survival_touch else _ORDINARY_MINING_REACH
+    return _interaction_face_probe(blocks, support, reach, blocks._outline_at, face=1, use_block=True)
+
+
+def _interaction_face_probe(blocks, position, max_distance, outline_at, *, face=None, track_terrain=False, use_block=False):
+    def prepare():
+        check_use = use_block and blocks._survival_touch
+        limit = min(max_distance, blocks.ordinary_block_use_selection_range) if check_use else max_distance
+        probe = _block_interaction_probe(position, dimension_id=blocks.dimension_id, max_distance=limit,
+                                         outline_at=outline_at, required_face=face)
+        if not check_use:
+            return probe
+        miss = BlockRaycastResult("miss", blocks.dimension_id)
+        return lambda eye: probe(eye) if blocks._use_position_in_range(eye, position) else miss
+
+    if not track_terrain:
+        return prepare()
+    with blocks._track_missing_sections() as target_missing:
+        probe = prepare()
+
+    @cache
+    def sample(eye):
+        with blocks._track_missing_sections() as ray_missing:
+            hit = probe(eye)
+        return hit, target_missing | ray_missing if hit.status == "unknown" else ()
+
+    def trace(eye):
+        hit, missing = sample(eye)
+        if missing:
+            blocks._record_missing_sections(missing)
+        return hit
+
+    return trace
+
+
+def _block_placement_probe(goal: BlockPlacementGoal, blocks, *, track_terrain=False) -> Callable[[Point], BlockRaycastResult] | None:
+    dimension = blocks.dimension_id
+    miss = BlockRaycastResult("miss", dimension)
+    unknown = BlockRaycastResult("unknown", dimension)
+    with blocks._track_missing_sections() if track_terrain else nullcontext(frozenset()) as destination_missing:
+        layers = tuple(blocks.observed_block(goal.destination, layer=layer) for layer in (0, 1))
+    if any(block is not None and block.is_air is False for block in layers):
+        return None
+    destination_known = all(block is not None and block.is_air is True for block in layers)
+
+    max_distance = (blocks.ordinary_placement_selection_range if goal.max_distance is None
+                    else goal.max_distance)
+    candidates = []
+    x, y, z = goal.destination
+    for face, (dx, dy, dz) in FACE_OFFSETS.items():
+        support = (x - dx, y - dy, z - dz)
+        with blocks._track_missing_sections() if track_terrain else nullcontext(frozenset()) as support_missing:
+            supported = blocks._placement_support(support)
+        if supported is False:
+            continue
+        confirmed = destination_known and supported is True
+        outline_at = blocks._outline_at
+        if not confirmed:
+            # Test feasibility under the missing observations a placement would require.
+            def outline_at(position, support=support, supported=supported):
+                if position == goal.destination and not destination_known:
+                    return (), False
+                if position == support and supported is None:
+                    return _UNIT_BOX, False
+                return blocks._outline_at(position)
+        probe = _interaction_face_probe(blocks, support, max_distance, outline_at, face=face, use_block=True,
+                                        track_terrain=track_terrain)
+        candidates.append((confirmed, probe, destination_missing | support_missing))
+
+    if not candidates:
+        return None
+
+    def trace(eye):
+        unresolved = False
+        for confirmed, probe, missing in candidates:
+            hit = probe(eye)
+            if hit.status == "hit" and confirmed:
+                return hit
+            if missing and hit.status != "miss":
+                blocks._record_missing_sections(missing)
+            unresolved |= hit.status != "miss"
+        return unknown if unresolved else miss
+
+    return trace
+
+
+def _entity_visibility_probe(
+    goal: EntityVisibilityGoal, point: Point, blocks, budget: _VisibilityScanBudget,
+) -> Callable[[Point, _OutlineAt | None], bool | None]:
+    dimension = blocks.dimension_id
+    outline_at = blocks._outline_at
+    target = tuple(map(Fraction, point))
+    range_squared = Fraction(goal.max_distance) ** 2
+
+    def visible(eye: Point, edited_outline: _OutlineAt | None) -> bool | None:
+        origin = tuple(map(Fraction, eye))
+        direction = tuple(end - start for end, start in zip(target, origin, strict=True))
+        length_squared = sum(value * value for value in direction)
+        if length_squared > range_squared:
+            return False
+        hit = _trace_blocks(origin, direction, dimension, goal.max_distance, edited_outline or outline_at,
+                            direction_length_squared=length_squared, stop_at_point=True, any_known_hit=True,
+                            visit_cell=budget.visit_cell)
+        budget.check_deadline()
+        return None if hit.status == "unknown" else hit.status == "miss"
+
+    return visible
+
+
+def _block_exists(blocks, position: Cell) -> bool | None:
+    block = blocks.observed_block(position)
+    return None if block is None or block.is_air is None else not block.is_air
+
+
+def _interaction_probe(goal: BlockInteractionGoal | BlockPlacementGoal, blocks, *, track_terrain=False
+                       ) -> Callable[[Point], BlockRaycastResult] | None:
+    if isinstance(goal, BlockPlacementGoal):
+        return _block_placement_probe(goal, blocks, track_terrain=track_terrain)
+    return _interaction_face_probe(blocks, goal.position, goal.max_distance, blocks._outline_at,
+                                   track_terrain=track_terrain, use_block=goal.use_block)
+
+
+def _resolve_goal(
+    goal: NavigationGoal, blocks, entity_feet: Callable[[int], Point | None],
+    visibility_budget: _VisibilityScanBudget | None, *, track_terrain=False,
+) -> _GoalState:
+    if isinstance(goal, BlockFaceGoal):
+        return _GoalState(goal, block_exists=_block_exists(blocks, goal.position))
+    if isinstance(goal, (BlockInteractionGoal, BlockPlacementGoal)):
+        return _GoalState(goal, interaction_probe=_interaction_probe(goal, blocks, track_terrain=track_terrain))
+    if isinstance(goal, NearGoal):
+        return _GoalState(goal, point=goal.position)
+    if isinstance(goal, EntityNearGoal):
+        return _GoalState(goal, point=entity_feet(goal.entity_id))
+    if isinstance(goal, EntityVisibilityGoal):
+        feet = entity_feet(goal.entity_id)
+        if feet is not None:
+            point = tuple(value + offset for value, offset in zip(feet, goal.aim_offset, strict=True))
+            if all(map(math.isfinite, point)):
+                assert visibility_budget is not None
+                return _GoalState(goal, point=point,
+                                  visibility_probe=_entity_visibility_probe(goal, point, blocks, visibility_budget))
+    if isinstance(goal, (AnyGoal, AllGoal)):
+        children = tuple(_resolve_goal(child, blocks, entity_feet, visibility_budget, track_terrain=track_terrain)
+                         for child in goal.goals)
+        return _GoalState(goal, children=children)
+    return _GoalState(goal)
+
+
+def _is_gap_jump(source: Cell, landing: Cell) -> bool:
+    dx, dz = abs(landing[0] - source[0]), abs(landing[2] - source[2])
+    return source[1] == landing[1] and (dx, dz) in ((2, 0), (0, 2))
+
+
+def _is_lower_slab_lane(source: Cell, destination: Cell) -> bool:
+    dx, dz = abs(destination[0] - source[0]), abs(destination[2] - source[2])
+    return destination[1] == source[1] and (dx == 0 or dz == 0) and dx + dz in _LOWER_SLAB_STRIDES
+
+
+def _parkour_lane(source: Cell, landing: Cell) -> tuple[Cell, ...] | None:
+    x, y, z = source
+    dx, dz = landing[0] - x, landing[2] - z
+    if y != landing[1] or (abs(dx), abs(dz)) not in ((_PARKOUR_STRIDE, 0), (0, _PARKOUR_STRIDE)):
+        return None
+    dx, dz = dx // _PARKOUR_STRIDE, dz // _PARKOUR_STRIDE
+    return tuple((x + i * dx, y, z + i * dz) for i in range(_PARKOUR_STRIDE + 2))
+
+
+@dataclass(frozen=True, slots=True)
+class _ParkourChain:
+    runway: tuple[Cell, ...]
+    middle: Cell
+    landing: Cell
+    second_drive_limit: int = 1
+    first_yaw: float | None = None
+
+
+def _water_crossing_span(source: Cell, landing: Cell) -> int | None:
+    dx, dz = abs(landing[0] - source[0]), abs(landing[2] - source[2])
+    span = dx + dz
+    if landing[1] == source[1] and (dx == 0 or dz == 0) and span >= 4:
+        return span
+    return None
+
+
+def _is_ladder_climb(source: Cell, landing: Cell) -> bool:
+    dx, dz = landing[0] - source[0], landing[2] - source[2]
+    return landing[1] > source[1] and (abs(dx), abs(dz)) in ((_LADDER_STRIDE, 0), (0, _LADDER_STRIDE))
+
+
+@dataclass(frozen=True, slots=True)
+class _LadderDescent:
+    rung_x: int
+    rung_z: int
+    dx: int
+    dz: int
+
+    def at(self, step: int, y: int) -> Cell:
+        return self.rung_x + step * self.dx, y, self.rung_z + step * self.dz
+
+    def offsets(self, x: float, z: float) -> tuple[float, float]:
+        """Measure across the rung center and forward from its exposed edge."""
+        x -= self.rung_x + 0.5
+        z -= self.rung_z + 0.5
+        return x * self.dz - z * self.dx, 0.5 + (x * self.dx + z * self.dz)
+
+
+def _ladder_descent_geometry(source: Cell, landing: Cell) -> _LadderDescent | None:
+    dx, dz = source[0] - landing[0], source[2] - landing[2]
+    if (source[1] <= landing[1]
+            or (abs(dx), abs(dz)) not in ((_LADDER_STRIDE, 0), (0, _LADDER_STRIDE))):
+        return None
+    dx, dz = dx // _LADDER_STRIDE, dz // _LADDER_STRIDE
+    return _LadderDescent(source[0] - dx, source[2] - dz, dx, dz)
+
+
+@dataclass(frozen=True, slots=True)
+class _LadderPlatform:
+    lower: Cell
+    upper: Cell
+    ladder: _LadderDescent
+
+    @property
+    def hatch(self) -> Cell:
+        return self.ladder.at(0, self.upper[1] - 1)
+
+    @property
+    def exit_yaw(self) -> float:
+        x, _, z = self.hatch
+        return math.degrees(math.atan2(x - self.upper[0], self.upper[2] - z))
+
+
+def _ladder_platform_geometry(source: Cell, destination: Cell) -> _LadderPlatform | None:
+    lower, upper = (source, destination) if source[1] < destination[1] else (destination, source)
+    dx, dz = upper[0] - lower[0], upper[2] - lower[2]
+    if upper[1] - lower[1] < 2 or sorted((abs(dx), abs(dz))) != [1, _LADDER_APPROACH]:
+        return None
+    dx, dz = (dx if abs(dx) == _LADDER_APPROACH else 0), (dz if abs(dz) == _LADDER_APPROACH else 0)
+    return _LadderPlatform(lower, upper, _LadderDescent(lower[0] + dx, lower[2] + dz,
+                                                       dx // _LADDER_APPROACH, dz // _LADDER_APPROACH))
+
+
+def _ladder_platform_jump(model: PlayerSimulationState, landing: Cell, *, launch: bool) -> bool | None:
+    for frame in range(14):
+        model = simulate_player_step(model, PlayerSimulationControls(forward=.65, jump=launch and frame == 0))
+        if model is None:
+            return None
+        if model.on_ground:
+            if tuple(map(math.floor, model.feet_position)) == landing:
+                return True
+            if model.feet_position[1] < landing[1]:
+                return False
+    return False
+
+
+def _block_face_cells(position: Cell):
+    x, y, z = position
+    for dx, dz in _HORIZONTAL_STEPS:
+        yield x + dx, y, z + dz

@@ -1,0 +1,522 @@
+"""Plan cooperatively within one action and reject stale terrain, poses and edit evidence."""
+
+from __future__ import annotations
+
+from ._navigation_search import SearchWindow
+from contextlib import closing
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from itertools import pairwise
+from time import perf_counter_ns
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .movement import Movement
+    from ._navigation_attempt import NavigationBudget
+
+from ._route_contracts import _NO_EDIT_RESOURCES, _EditResources, _FollowNearState, _StandingNearState
+from ._route_execution import RouteCandidate, _DescentFailureStamp, _FollowSearchEvidence
+from ._route_motion import _WATER_MIN_TICKS
+from ._route_state import (
+    EditState,
+    RouteTarget, RouteWorld,
+)
+from .terrain import _WadingShore
+from .navigation import AnyGoal, Cell, FootGoal, NavigationRules
+from ._navigation_goals import _VisibilityScanBudget
+from ._navigation_edits import _TerrainFrontier
+
+
+@dataclass(slots=True)
+class TerrainObservations:
+    """Action-wide request history. A refused observation cannot spin across replans."""
+
+    clipped: set[Cell] = field(default_factory=set)
+    side_used: bool = False
+
+    def allows(self, frontier: _TerrainFrontier) -> bool:
+        if frontier.clipped_observation:
+            return len(self.clipped) < 4 and self.clipped.isdisjoint(frontier.sections)
+        return not self.side_used
+
+    def reserve(self, frontier: _TerrainFrontier) -> None:
+        if frontier.observation_only:
+            if frontier.clipped_observation:
+                self.clipped.update(frontier.sections)
+            else:
+                self.side_used = True
+
+
+def route_capabilities(actor, world):
+    return (actor._sprint_key, actor._sneaking, actor._standard_ground_motion(world.blocks),
+            actor._navigation_ascent_boost(world.blocks),
+            actor._water_ready() if world.rules.allow_swimming else None)
+
+
+def descent_failure_stamp(actor, world, graph, pose):
+    return _DescentFailureStamp(graph.origin, graph.allow_gap, graph.allow_short_descent,
+                                graph.allow_parkour, route_capabilities(actor,world), pose)
+
+
+@dataclass(frozen=True, slots=True)
+class SearchHistory:
+    used_ascents: frozenset
+    deferred_descent: Callable | None
+
+
+@dataclass(slots=True, kw_only=True)
+class RouteSearch:
+    # Search has no action writer, route cursor, or input/release state.
+    actor: Movement
+    world: RouteWorld
+    target: RouteTarget
+    budget: NavigationBudget
+    slice_ns: int
+    edit_resources: _EditResources | None
+    plan_rules: NavigationRules
+    edits: EditState
+    visibility_standing: Callable[[],bool]
+    visibility_budget: _VisibilityScanBudget
+    detour_proof_used: bool = False
+
+    def search_rules(self):
+        if self.edits.digs or self.edits.placements or self.world.graph.shared_passages:
+            return replace(
+                self.world.rules,
+                max_digs=None if self.world.rules.max_digs is None else self.world.rules.max_digs - self.edits.digs,
+                max_placements=None
+                if self.world.rules.max_placements is None
+                else self.world.rules.max_placements - self.edits.placements,
+                open_passages=tuple(
+                    cell for cell in self.world.rules.open_passages if cell not in self.world.graph.shared_passages
+                ),
+            )
+        return self.world.rules
+
+    def water_entry_fits(self, shore):
+        reserve = _WATER_MIN_TICKS
+        if isinstance(shore, _WadingShore):
+            shallow = shore.depths.count(1) + shore.depths.count(2)
+            reserve = 80 + 9 * shallow + 5 * shore.depths.count(3)
+        return self.budget.fits(reserve)
+
+    def resolve_search_goal(self, target, *, track_terrain=False):
+        if self.target.pickup is not None:
+            return _StandingNearState(
+                target, point=self.target.pickup.anchor(), clearance=self.target.pickup.clearance
+            )
+        if self.target.follow_wake is not None:
+            return _FollowNearState(target, point=self.actor._navigation_entity_feet(target, self.target.instances))
+        return self.actor._navigation_goal(
+            self.world.blocks,
+            target,
+            self.target.instances,
+            visibility_budget=self.visibility_budget,
+            track_terrain=track_terrain,
+        )
+
+    def edit_observations(self, current_goal, resources):
+        targets = current_goal.moving_points()
+        boost = self.actor._navigation_ascent_boost(self.world.blocks)
+        return targets, resources.stamp, route_capabilities(self.actor,self.world), self.actor._navigation_ascent_start(boost)
+
+    def edit_proof_current(self, proof, current_goal, resources):
+        if proof is None:
+            return False
+        reads, observations, placements = proof
+        return (reads.current
+                and observations == self.edit_observations(current_goal, resources)
+                and placements.current())
+
+    def same_search_matches(
+        self, before, after, window, cell, start_eye, *, edge_pose, across_windows=False, editable=False
+    ):
+        if before.moving_points() == after.moving_points():
+            return True
+        if self.target.pickup is not None:
+            return False
+        x, _, z = window.origin
+        radius = window.rules.search_radius
+        bounds = (
+            None if across_windows else (x - radius, x + radius),
+            (window._min_y, window._max_y),
+            None if across_windows else (z - radius, z + radius),
+        )
+        end = perf_counter_ns() + self.slice_ns
+        actual_feet = window._goal_feet(cell, start_eye, edge_pose=edge_pose) if start_eye is not None else None
+        tread_height = None
+        if window._fractional_feet:
+            # An unconfirmed edit or opening can change the available heights under the same cell.
+            tread_height = (
+                (lambda _: None)
+                if editable or window.rules.allow_open_doors or window.rules.open_passages
+                else window._observed_goal_tread_height
+            )
+        return before.same_moving_matches(
+            after,
+            bounds,
+            lambda: perf_counter_ns() >= end or self.budget.expired(),
+            start_feet=(cell, actual_feet) if actual_feet is not None else None,
+            tread_height=tread_height,
+        )
+
+    @staticmethod
+    def window_prefix(plan, handoffs, current, start_eye):
+        """Return only the authorized prefix and any pending interaction origin."""
+        expected_eye = None
+        if handoffs and handoffs[0].before_edit:
+            # The proven suffix authorizes movement only to the next window center.
+            waypoint = handoffs[0]
+            nodes = plan.nodes[: -waypoint.remaining_nodes]
+            plan = replace(
+                plan,
+                status="partial",
+                nodes=nodes,
+                cost=waypoint.prefix_cost,
+                matches=(),
+                edits=(),
+                passages=tuple(action for action in plan.passages if action.position in nodes),
+            )
+        elif handoffs and plan.edits:
+            stance = plan.edits[0].stance
+            x, y, z = stance
+            expected_eye = start_eye if stance == current and start_eye is not None else (x + 0.5, y + 1.62, z + 0.5)
+        return plan, expected_eye
+
+    def search_steps(
+        self,
+        current,
+        current_goal,
+        start_eye,
+        planning_graph,
+        resources,
+        launch,
+        history,
+        *,
+        origins=None,
+        ignore_permissions=False,
+        resume=(),
+        accept_terrain=None,
+        should_pause=None,
+    ):
+        before = self.budget.expanded
+        used_deferrals = []
+        can_edit = resources.editable
+        preferred = tuple(handoff.stance for handoff in resume) if self.budget.remaining > 0 else ()
+        follow_partial = [] if self.target.follow_wake is not None and self.target.pickup is None and not ignore_permissions else None
+
+        def plan_from_current(
+            *, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True, detour=False
+        ):
+            skipped_water = False
+
+            def filter_water(shore):
+                nonlocal skipped_water
+                fits = self.water_entry_fits(shore)
+                skipped_water |= not fits
+                return fits
+
+            def probe_deferral(search_graph, source, destination):
+                pose = self.actor._unreported_ground_pose(self.world.blocks)
+                if pose is None or self.world.ordinary_departure() is not None:
+                    return False
+                record = history.deferred_descent((source,destination),
+                    descent_failure_stamp(self.actor,self.world,search_graph,pose))
+                if record is None:
+                    return False
+                if not any(record is saved for saved in used_deferrals):
+                    used_deferrals.append(record)
+                return True
+
+            def run_plan(out_handoffs, *, defer=True):
+                used_deferrals.clear()
+                steps = planning_graph._plan_steps(
+                    current,
+                    current_goal,
+                    limit=self.world.rules.max_expansions-self.budget.expanded,
+                    expired=self.budget.expired,
+                    should_pause=should_pause,
+                    launch=(replace(launch, defer_walk_edge=probe_deferral)
+                            if defer and history.deferred_descent is not None else launch),
+                    resources=resources if allow_edits else _NO_EDIT_RESOURCES,
+                    window=SearchWindow(
+                        window_origins=origins,
+                        handoffs=out_handoffs,
+                        preferred_handoffs=preferred_handoffs,
+                        require_edit=require_edit,
+                        detour=detour,
+                        accept_terrain=accept_terrain if out_handoffs is None else None,
+                        follow_partial=follow_partial if out_handoffs is None else None,
+                    ),
+                )
+                return (yield from self.budget.track_search(steps))
+
+            previous_filter = planning_graph._water_entry_filter
+            planning_graph._water_entry_filter = filter_water if planning_graph.allow_water else None
+            try:
+                plan = yield from run_plan(handoffs)
+                if (
+                    used_deferrals
+                    and plan.status in ("unknown", "unreachable", "range_limited")
+                    and not self.budget.expired()
+                    and self.budget.expanded < self.world.rules.max_expansions
+                ):
+                    # An advisory deferral cannot establish impossibility or hide the existing
+                    # bounded retry when no checked alternate was found.
+                    if handoffs is not None:
+                        handoffs.clear()
+                    plan = yield from run_plan(handoffs, defer=False)
+            finally:
+                planning_graph._water_entry_filter = previous_filter
+            if skipped_water and plan.status not in ("found", "partial", "budget"):
+                # Prove that the missing route was a budget issue using the
+                # same expansion and time allowance as the filtered search.
+                available = yield from run_plan(None if handoffs is None else [])
+                if available.status == "found":
+                    return replace(available, status="budget", nodes=(), matches=(), cost=None, edits=(), passages=())
+                if available.status in ("budget", "unknown"):
+                    return available
+            return plan
+
+        handoffs = []
+        plan = None
+        if preferred:
+            plan = yield from plan_from_current(
+                handoffs=handoffs,
+                preferred_handoffs=preferred,
+                allow_edits=False,
+                require_edit=False,
+                detour=bool(resume and resume[0].detour),
+            )
+        if (
+            self.edits.confirmed_window_edit
+            and can_edit
+            and not ignore_permissions
+            and self.budget.remaining > 0
+            and (plan is None or plan.status not in ("found", "budget"))
+        ):
+            # Another observed exit may reach the goal without another edit.
+            plan = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False)
+        if plan is None or plan.status not in ("found", "budget"):
+            plan = yield from plan_from_current()
+        if (
+            plan.status == "range_limited"
+            and self.world.window_origins is not None
+            and origins is self.world.window_origins
+            and not ignore_permissions
+            and not self.detour_proof_used
+            and self.budget.remaining > 0
+            and self.budget.expanded < self.world.rules.max_expansions
+            and not self.budget.expired()
+            and isinstance(current_goal.goal, FootGoal)
+            and not can_edit
+            and not (
+                self.world.rules.allow_open_doors
+                or self.world.rules.open_passages
+                or self.world.rules.pressure_passages
+                or self.world.rules.allow_swimming
+            )
+        ):
+            # range_limited proves at least one usable clipped edge. Try
+            # one complete verified detour using the remaining allowance.
+            self.detour_proof_used = True
+            proof = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False, detour=True)
+            if proof.status in ("found", "budget"):
+                plan = proof
+        if preferred and can_edit and plan.status not in ("found", "budget"):
+            proof = yield from plan_from_current(handoffs=handoffs, preferred_handoffs=preferred, require_edit=False)
+            if proof.status in ("found", "budget"):
+                plan = proof
+        if (
+            self.world.window_origins is not None
+            and self.budget.remaining > 0
+            and can_edit
+            and plan.status not in ("found", "partial", "budget")
+        ):
+            proof = yield from plan_from_current(handoffs=handoffs)
+            if proof.status in ("found", "budget", "unknown"):
+                plan = proof
+        plan, expected_eye = self.window_prefix(plan, handoffs, current, start_eye)
+        # Publish the call's permissions, including other dimensions. Searches
+        # account for spent edits separately, for the lifetime of this action.
+        plan = replace(plan, rules=self.plan_rules, expanded=self.budget.expanded - before)
+        descent_certificate = None
+        if used_deferrals and plan.status == "found" and not (plan.edits or plan.passages):
+            for source, destination in pairwise(plan.nodes):
+                if (
+                    source[1] - destination[1] == 1
+                    and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) == 1
+                    and planning_graph.edge(source, destination, allow_ordinary=False) is True
+                ):
+                    descent_certificate = (source, destination), tuple(used_deferrals)
+                    break
+        approach = (
+            replace(follow_partial[0], rules=self.plan_rules, expanded=plan.expanded)
+            if follow_partial and plan.status in ("unknown", "unreachable", "range_limited")
+            else None
+        )
+        return plan, expected_eye, tuple(handoffs), approach, descent_certificate
+
+    def live_steps(
+        self, current, current_goal, start_eye, bounds, resources, *, history, staged_window=None,
+        entry_edge=None, offset_tread=False, **options
+    ):
+        """Yield cooperative checkpoints without performing movement or installing a graph."""
+        if staged_window is None:
+            # All replans use current abilities and keep the original vertical bounds.
+            planning_graph = self.actor._navigation_graph(
+                self.world.blocks, self.world.start, bounds, pickup=self.target.pickup
+            )
+            planning_graph.origin = self.world.graph.origin
+            origins = self.world.window_origins
+        else:
+            planning_graph = staged_window
+            origins = self.world.window_origins | {planning_graph.origin}
+        planning_graph.shared_passages = self.world.graph.shared_passages
+        terrain_reads = self.world.blocks.terrain_proof()
+        ignore_permissions = options.get("ignore_permissions", False)
+        with self.world.blocks._track_navigation_terrain(terrain_reads):
+            current_goal = self.resolve_search_goal(
+                current_goal.goal, track_terrain=options.get("accept_terrain") is not None
+            )
+            observations = self.edit_observations(current_goal, resources) if self.edit_resources is not None else None
+
+        def pose_stamp():
+            return self.actor._planning_pose(
+                self.world.blocks, self.world.rules, owned=True,
+                visibility=self.visibility_standing())
+
+        def finish(answer, latest_goal):
+            plan, expected_eye, handoffs, approach, descent_certificate = answer
+            if (
+                latest_goal.moving_points() != points
+                and self.target.follow_wake is not None
+                and plan.status != "found"
+            ):
+                return None
+            if latest_goal.moving_points() != points and plan.status == "partial":
+                distance = planning_graph._window_metric(latest_goal)
+                if distance is None or distance(plan.endpoint) >= distance(planning_graph.origin):
+                    return None
+            graph = planning_graph if staged_window is None else None
+            follow = (
+                _FollowSearchEvidence(plan, latest_goal.point, terrain_reads, approach, search_position)
+                if graph is not None and self.target.follow_wake is not None and not ignore_permissions
+                else None
+            )
+            proof = (terrain_reads, observations, launch.placements) if self.edit_resources is not None else None
+            return RouteCandidate(plan, proof, expected_eye, handoffs, graph=graph, follow=follow,
+                               descent_certificate=descent_certificate,
+                               activation_reads=terrain_reads if graph is not None and plan.status == "found"
+                               and plan.rules._ordinary_steps_only and not self.target.instances else None)
+
+        pose = pose_stamp()
+        if pose is None:
+            return None
+        search_position = self.actor.input_position
+        points = current_goal.moving_points()
+        latest_goal = current_goal
+        available = resources if ignore_permissions else resources.permitted()
+        editable = available.editable
+        launch = self.actor._search_launch(
+            planning_graph, start_eye=start_eye, entry_edge=entry_edge,
+            offset_tread=offset_tread, used_ascents=history.used_ascents, read_only=False,
+            ordinary_start=(self.world.ordinary_departure if self.actor._foot_cell(search_position) == current else None),
+            visibility=self.visibility_standing,
+        )
+        across_windows = self.world.window_origins is not None and (editable or (options.get("resume") and self.budget.remaining > 0))
+        slice_end = perf_counter_ns() + self.slice_ns
+        steps = self.search_steps(
+            current,
+            current_goal,
+            start_eye,
+            planning_graph,
+            available,
+            launch,
+            history,
+            origins=origins,
+            should_pause=lambda: perf_counter_ns() >= slice_end,
+            **options,
+        )
+        with closing(steps):
+            while True:
+                try:
+                    with (
+                        self.world.blocks._track_navigation_terrain(terrain_reads),
+                        self.world.blocks._cache_navigation_blocks(),
+                    ):
+                        next(steps)
+                except StopIteration as done:
+                    return finish(done.value,latest_goal)
+                yield
+                # The action can yield or release input at this boundary. Its
+                # observed result must be re-read before continuing the search.
+                if not terrain_reads.current or pose_stamp() != pose:
+                    return None
+                if points:
+                    updated_goal = self.resolve_search_goal(current_goal.goal)
+                    if updated_goal.moving_points() != latest_goal.moving_points():
+                        with self.world.blocks._track_navigation_terrain(terrain_reads):
+                            if not self.same_search_matches(
+                                current_goal,
+                                updated_goal,
+                                planning_graph,
+                                current,
+                                start_eye,
+                                edge_pose=launch.entry_edge is not None,
+                                across_windows=across_windows,
+                                editable=editable,
+                            ):
+                                return None
+                    latest_goal = updated_goal
+                if (
+                    self.edit_resources is not None
+                    and self.edit_observations(latest_goal, self.edit_resources(bounds, None))[1:] != observations[1:]
+                ):
+                    return None
+                if not launch.placements.current():
+                    return None
+                slice_end = perf_counter_ns() + self.slice_ns
+
+    def terrain_coverage(self, frontier, *, start_confirmed):
+        fx, fy, fz = (axis >> 4 for axis in frontier.nodes[-1])
+        announced = any(
+            self.world.blocks._requestable_column(tuple(axis << 4 for axis in section)) is not None
+            for section in frontier.sections
+        )
+        # An observed section may be air even when the starting footprint still lacks known support.
+        approach = (
+            (start_confirmed or len(frontier.nodes) > 1)
+            and self.world.blocks._section_observed((fx, fy, fz))
+            and any(
+                (sx, sz) != (fx, fz) and not self.world.blocks.column_coverage((sx, sz)).announced
+                for sx, _, sz in frontier.sections
+            )
+        )
+        return announced, approach and not frontier.observation_only
+
+    def prepared_route(self, candidate, current, goal, start_eye, bounds, *, entry_edge, offset_tread):
+        """Recheck the one proposal already claimed by the new action."""
+        actor, world = self.actor, self.world
+        plan, evidence = candidate.plan, candidate._proof
+        if (self.world.window_origins is None or self.edit_resources is not None
+                or self.target.pickup is not None or self.target.follow_wake is not None
+                or self.target.preferred_goal is not None or self.target.instances
+                or self.edits.resume_handoffs
+                or plan.start != current or world.graph.origin != current or plan.nodes[0] != current
+                or bounds != world.rules or plan.expanded > self.plan_rules.max_expansions
+                or replace(plan.rules, max_expansions=self.plan_rules.max_expansions) != self.plan_rules
+                or not (goal.goal == plan.goal or isinstance(plan.goal, AnyGoal) and goal.goal in plan.goal.goals)
+                or evidence.contact_entry != (entry_edge is not None) or evidence.offset_tread != offset_tread
+                or evidence.invalidated_by(actor, world.blocks, world.rules, phase="active", plan=plan) is not None
+                or (entry_edge is not None and entry_edge(plan.nodes[1] if len(plan.nodes)>1 else current) is not True)):
+            return RouteCandidate(replace(plan, goal=goal.goal, status="unknown", nodes=(), matches=()))
+        matched, faces = world.graph.check_goal(
+            goal, plan.endpoint, eye=start_eye if plan.endpoint == current else None,
+            visibility_standing=self.visibility_standing if plan.endpoint == current else None)
+        if matched is not True or self.budget.expired():
+            status = "budget" if self.budget.expired() else "unknown"
+            return RouteCandidate(replace(plan, goal=goal.goal, status=status, nodes=(), matches=()))
+        # The attempt already charged every candidate, including this one.
+        adopted = replace(plan, goal=goal.goal, rules=self.plan_rules, matches=faces, reused=True)
+        return RouteCandidate(adopted, activation_reads=evidence.terrain)

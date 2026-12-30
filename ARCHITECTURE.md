@@ -1,0 +1,22 @@
+# EndPilot ownership map
+
+Follow a public action from a script or MCP through Bot to its owner. The transport carries messages, protocol decodes packets and login establishes the session. Client reports, predictions and observed effects have distinct lifetimes. A caller decides what to do next.
+
+| Fact | Write or invalidate here | Consumers |
+| --- | --- | --- |
+| Player input | Movement claims one stream from compression. `_movement_frame` records tick and handoff using the movement receipt. | Ordinary movement and `_navigation_owned_session` share submission. Cancellation after handoff retains the release obligation. |
+| Pose | `_movement_position` distinguishes accepted reports from predicted input origins. Equal coordinates may have a newer sequence. | `_movement_idle` and `_movement_stationary_input` evaluate support under the footprint and operation-specific readiness. Unknown support cannot establish readiness. |
+| Terrain | `blocks` applies observations. Terrain readers derive geometry from the observed cells. | Invalidate a route on relevant changes. An unrelated update alone must not spend another search budget. |
+| Route | `_navigation_attempt` associates proposals with one attempt. `_movement_route_admission` controls entry. `_route_execution` tracks the adopted route and suffix. | Search charges expansions. Recheck relevant pose, terrain, cancellation and deadline through the first input. Replacing a cursor preserves the action budget. |
+| Actor and pickup | `entities` tracks instances. Pickup evidence follows the original item and collector through Take and inventory observations. | `Bot.collect_drop` returns ItemPickup. Inspect PickupProgress on exceptional exit. Runtime IDs can be reused. |
+| Item request | Inventory owns pending requests and ordinary within-inventory or within-container two-slot settlement. Containers owns the current window instance. | Range transfers and recipes use the applicable slot layout. A window ID alone cannot identify a reopened window. |
+
+## What completes an action
+
+A proposal can be valid while a later handoff is unsafe. An accepted send can precede a failed response. Keep the last completed frame and any outstanding handoff when deciding release. Inspect stationary support, reach and sight separately before an interaction. A block edit requires the corresponding observed effect. A pickup or slot transaction needs its own correlated evidence.
+
+## Keeping boundaries visible
+
+Run `python scripts/check_architecture.py src/endpilot` at the repository root. The standard-library scan reads [the policy](tests/architecture.json). It checks explicit internal imports including local ones, skips common TYPE_CHECKING blocks and excludes generated protocol data. It rejects cycles, application imports, out-of-module writes or calls for the listed names, and new or enlarged length exceptions. An equals suffix denotes a keyword argument and parentheses denote a call. The check uses syntax and cannot resolve aliases, dynamic loading or actual receiver types.
+
+Import edge and branch counts are advisory snapshots for this scanner. Review a changed exception with the ownership decision and lower or remove it as the code shrinks. Never regenerate the policy as part of a build. Use [navigation contracts](tests/test_navigation_attempts.py) for irrelevant changes versus first-frame blockage and [contact contracts](tests/test_landed_contact_receipt.py) for offset support versus missing support.

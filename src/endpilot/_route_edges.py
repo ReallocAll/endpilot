@@ -1,0 +1,159 @@
+"""Live route-edge validation; independent of the transport and planner queues."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ._route_state import RouteCursor, InputState, RouteWorld
+from ._navigation_attempt import NavigationBudget
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    import asyncio
+    from .movement import Movement
+from ._route_footing import SurfaceChecks
+from .simulation import _OrdinaryEdge
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RouteEdges:
+    actor: Movement
+    world: RouteWorld
+    controls: InputState
+    cursor: RouteCursor
+    budget: NavigationBudget
+    timeout: asyncio.Timeout
+    surfaces: SurfaceChecks
+
+    def handoff_open(self, handoff):
+        source, destination = handoff.stance, handoff.next_cell
+        dx, dz = destination[0] - source[0], destination[2] - source[2]
+        dx, dz = (dx > 0) - (dx < 0), (dz > 0) - (dz < 0)
+        ascent_start = self.actor._navigation_ascent_start(
+            self.world.graph.ascent_jump_boost
+        )
+        return self.world.graph._window_handoff_open(
+            source, destination, dx, dz, ascent_start=ascent_start
+        )
+
+    def allows_parkour(self):
+        return self.world.graph.allow_parkour and (
+            self.cursor.plan is None or not self.cursor.plan.edits
+        )
+
+    def supported_drop_departure(self, source, landing):
+        """Bind the same released local stance for any ordinary one-step drop."""
+        start = self.actor._navigation_supported_drop_start(
+            self.world.blocks, source, landing
+        )
+        if self.controls.release_input or start is None:
+            return None
+        stamp = (
+            self.actor._unreported_ground_pose(self.world.blocks),
+            self.actor._dimension_epoch,
+            self.actor._positions.origin_revision,
+            self.world.blocks._navigation_revision,
+        )
+
+        def current():
+            if self.controls.release_input or stamp != (
+                self.actor._unreported_ground_pose(self.world.blocks),
+                self.actor._dimension_epoch,
+                self.actor._positions.origin_revision,
+                self.world.blocks._navigation_revision,
+            ):
+                return None
+            actual = self.actor._navigation_supported_drop_start(
+                self.world.blocks, source, landing
+            )
+            return start if actual == start else None
+
+        return current
+
+    def traverses(self, source, destination):
+        if (
+            not self.world.graph.uses_traversal(source, destination)
+            or self.world.graph.is_door(source)
+            or self.world.graph.is_door(destination)
+            or any(
+                plate in (source, destination)
+                for plate, _ in self.world.rules.pressure_passages
+            )
+        ):
+            return False
+        if self.actor._foot_cell(self.actor.input_position) != source:
+            return self.world.graph.traversal_edge(source, destination) is True
+        height = self.surfaces.tread_contact(traversal=True)
+        if height is None or height is False:
+            return False
+        x, _, z = self.actor.input_position
+        return (
+            self.world.graph.traversal_edge(source, destination, feet=(x, height, z))
+            is True
+        )
+
+    def walks(self, source, destination, *, live_departure=False):
+        if source == destination and self.world.graph.is_door(source):
+            return self.world.graph.walk_stance(source)
+        traversal = self.world.graph.uses_traversal(source, destination)
+        if (
+            traversal or self.world.graph.uses_tread(source, destination)
+        ) and self.actor._foot_cell(self.actor.input_position) == source:
+            height = self.surfaces.tread_contact(traversal=traversal)
+            if height is not None and height is not False:
+                x, _, z = self.actor.input_position
+                return self.world.graph.edge(
+                    source, destination, tread_origin=(x, height, z)
+                )
+        if (
+            self.world.graph.ascent_jump_boost
+            and destination[1] > source[1]
+            and self.actor._foot_cell(self.actor.input_position) == source
+        ):
+            return self.world.graph.edge(
+                source,
+                destination,
+                ascent_start=self.actor._navigation_ascent_start(
+                    self.world.graph.ascent_jump_boost
+                ),
+            )
+        ordinary = self.world.graph.edge(
+            source,
+            destination,
+            ordinary_start=self.world.ordinary_departure if live_departure else None,
+            allow_parkour=self.allows_parkour(),
+        )
+        if (
+            ordinary is None
+            and live_departure
+
+            and self.world.graph.edge(source, destination, allow_ordinary=False)
+            is False
+        ):
+            # Revalidate the live dry launch instead of using the old spawn
+            # report or the fictional centered start used for future edges.
+            launch = self.actor._navigation_supported_drop_start(
+                self.world.blocks, source, destination
+            )
+            if launch is not None:
+                edge = self.world.graph.ordinary_edge(source, destination, start=launch, supported_launch=True)
+                if isinstance(edge, _OrdinaryEdge) and edge.kind in ("drop", "jump"):
+                    return True
+        if ordinary is not True and self.parkour_chain(source, destination) is not None:
+            return True
+        return ordinary
+
+    def expired(self):
+        return self.timeout.expired() or self.budget.expired()
+
+    def parkour_chain(self, source, destination):
+        if (
+            not self.allows_parkour()
+            or source[1] != destination[1]
+            or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) <= 1
+        ):
+            return None
+        return self.world.graph.parkour_chains(
+            source, self.expired, adaptive=False, destination=destination
+        ).get(destination) or self.world.graph.parkour_chains(
+            source, self.expired, destination=destination
+        ).get(destination)

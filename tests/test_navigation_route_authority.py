@@ -1,0 +1,170 @@
+"""Typed route inputs, actual adopted plan ids and reentrant guard boundaries."""
+from dataclasses import replace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from endpilot import Bot, FootGoal
+from endpilot.block_data import _hashes_for_name
+import native_ground as region
+
+
+def directional(packet):
+    return max(abs(packet.move.x), abs(packet.move.y)) > .001
+
+
+class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
+    def fixture(self):
+        actor, blocks = region.RegionNativeModel().fixture()
+        bot=Bot("GuardCursor", protocol=2259)
+        bot._live.movement, bot._live.blocks=actor,blocks
+        rules=replace(region.RULES,preserve_ordinary_route=True,max_expansions=128)
+        return actor,blocks,bot,rules
+
+
+    async def trial(self, mode):
+        actor,blocks,bot,rules=self.fixture()
+        p=actor.packets.protocol; b=p.binding
+        views, packets, events, cut=[],[],[],[]
+        in_handoff=False
+        activated=False
+
+        def guard(view):
+            nonlocal activated
+            views.append(view)
+            if in_handoff and view.phase=="executing" and view.frames>=6 and not activated and mode in ("pose","terrain","stop","far_same","far_change"):
+                activated=True
+                cut.append((len(packets),view))
+                if mode=="terrain":
+                    blocks._on_packet(p.encode(b.UpdateBlockPacket(pos=b.BlockPos(x=2,y=66,z=0),
+                        runtime_id=_hashes_for_name("minecraft:stone",protocol=2259)[0])))
+                elif mode in ("far_same","far_change"):
+                    material="air" if mode=="far_same" else "stone"
+                    blocks._on_packet(p.encode(b.UpdateBlockPacket(pos=b.BlockPos(x=10,y=66,z=8),
+                        runtime_id=_hashes_for_name("minecraft:"+material,protocol=2259)[0])))
+                elif mode=="pose":
+                    x,y,z=actor.input_position
+                    actor._on_packet(p.encode(b.ServerPlayerPostMovePositionPacket(pos=b.Vec3(x=x,y=y,z=z))))
+                else:
+                    actor._request_motion_stop(actor._active_done)
+            if activated and mode in ("ahead","behind"):
+                cell=(4,66,0) if mode=="ahead" else (1,66,0)
+                return cell not in view.nodes
+            return True
+
+        attempt=bot.navigation_attempt(rules=rules,ticks=120,timeout=12,guard=guard)
+        proposal=await attempt.prepare(FootGoal((6,66,0)))
+        self.assertTrue(proposal.executable)
+        async def send(packet,before_send=None):
+            nonlocal activated,in_handoff
+            if len(packets)==12 and not activated and mode in ("ahead","behind","replan"):
+                activated=True
+                if mode=="replan":
+                    blocks._on_packet(p.encode(b.UpdateBlockPacket(pos=b.BlockPos(x=4,y=66,z=0),
+                        runtime_id=_hashes_for_name("minecraft:stone",protocol=2259)[0])))
+            in_handoff=True
+            try:
+                if before_send: before_send()
+            finally:
+                in_handoff=False
+            q=p.decode(p.encode(packet))
+            packets.append((q,views[-1]))
+        with patch.object(actor,"_send_typed_input",side_effect=send):
+            result=await attempt.execute(proposal,on_event=events.append)
+        self.assertEqual(events[-1].kind,"finished")
+        self.assertEqual(result.expanded,attempt.expanded)
+        return actor,blocks,proposal,result,views,packets,events,cut
+
+
+    async def test_direct_and_prepared_sdk_navigation_use_the_same_view_guard(self):
+        for prepared in (False, True):
+            with self.subTest(prepared=prepared):
+                actor, _, bot, rules = self.fixture()
+                goal=FootGoal((6,66,0))
+                views, sent = [], []
+                def guard(view):
+                    views.append(view)
+                    return not (view.phase=="executing" and len(sent)>=12 and (4,66,0) in view.nodes)
+
+                async def send(packet,before_send=None):
+                    if before_send: before_send()
+                    sent.append(actor.packets.protocol.decode(actor.packets.protocol.encode(packet)))
+
+                with patch.object(actor,"_send_typed_input",side_effect=send):
+                    if prepared:
+                        attempt=bot.navigation_attempt(rules=rules,ticks=120,timeout=12)
+                        proposal=await attempt.prepare(goal)
+                        result=await attempt.execute(proposal,route_guard=guard)
+                    else:
+                        result=await bot.navigate(goal,rules=rules,ticks=120,timeout=12,route_guard=guard)
+                self.assertEqual(result.status,"stopped")
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertTrue(any(directional(q) for q in sent[:12]))
+                self.assertTrue(all(not directional(q) for q in sent[12:]))
+                self.assertTrue(any(v.phase=="adopted" and v.nodes==v.plan.nodes for v in views))
+                self.assertTrue(any(v.phase=="executing" and v.index>0 and v.nodes==v.plan.nodes[v.index:] for v in views))
+
+    async def test_consumed_cells_not_future_suffix_but_future_veto_at_handoff(self):
+        for mode in ("behind","ahead"):
+            with self.subTest(mode=mode):
+                actor,blocks,proposal,result,views,packets,events,_=await self.trial(mode)
+                adopted=[v for v in views if v.phase=="adopted"]
+                self.assertEqual(len(adopted),1)
+                self.assertEqual(adopted[0].nodes,proposal.plan.nodes)
+                self.assertEqual(adopted[0].frames,0)
+                self.assertEqual(adopted[0].expanded,proposal.plan.expanded)
+                direction_views=[v for q,v in packets if directional(q)]
+                self.assertTrue(direction_views)
+                self.assertEqual(direction_views[0].index,1)
+                self.assertEqual(direction_views[0].frames,0)
+                for v in direction_views:
+                    self.assertEqual(v.nodes,v.plan.nodes[v.index:])
+                    self.assertEqual(v.plan_id,adopted[0].plan_id)
+                    self.assertEqual(v.expanded,proposal.plan.expanded)
+                self.assertEqual([v.index for v in direction_views],sorted(v.index for v in direction_views))
+                self.assertEqual([v.frames for v in direction_views],sorted(v.frames for v in direction_views))
+                self.assertNotIn((1,66,0),direction_views[-1].nodes)
+                self.assertFalse(result.input_release_unconfirmed)
+                if mode=="behind":
+                    self.assertEqual((result.status,result.stand_position),("reached",(6,66,0)))
+                    self.assertGreater(actor.input_position[0],6.3)
+                else:
+                    self.assertEqual(result.status,"stopped")
+                    self.assertIsNone(result.stand_position)
+                    self.assertTrue(direction_views)
+                    self.assertTrue(all(not directional(q) for q,_ in packets[12:]))
+
+
+    async def test_reentrant_typed_obstacle_cannot_submit_stale_direction(self):
+        actor,blocks,proposal,result,views,packets,events,cut=await self.trial("terrain")
+        self.assertEqual(len(cut),1)
+        n,view=cut[0]
+        self.assertEqual(n,view.frames)
+        self.assertEqual(view.nodes[0],(2,66,0))
+        self.assertIs(blocks.terrain.level_walk_clearance(view.feet,view.feet),True)
+        stale=[q for q,v in packets[n:] if directional(q) and v.plan_id==view.plan_id]
+        if stale:
+            # Confirm the exact typed proposal no longer has geometric
+            # clearance; the current support/body is not itself embedded.
+            self.assertIs(blocks.terrain.level_walk_clearance(view.feet,view.feet),True)
+            q=stale[0]
+            actual_next=(q.pos.x,q.pos.y-1.62,q.pos.z)
+            self.assertIs(blocks.terrain.level_walk_clearance(view.feet,actual_next),False)
+        self.assertEqual(stale,[], "a reentrant guard must not send the old now obstructed direction")
+
+
+    async def test_reentrant_unrelated_packet_does_not_abort_proven_step(self):
+        for mode in ("far_same","far_change"):
+            with self.subTest(mode=mode):
+                actor,blocks,proposal,result,views,packets,events,cut=await self.trial(mode)
+                self.assertEqual(len(cut),1)
+                n,view=cut[0]
+                self.assertEqual(n,view.frames)
+                q,actual_view=packets[n]
+                self.assertTrue(directional(q))
+                self.assertEqual(actual_view.plan_id,view.plan_id)
+                self.assertEqual((result.status,result.stand_position),("reached",(6,66,0)))
+                self.assertEqual(result.expanded,proposal.plan.expanded)
+                self.assertEqual(sum(e.kind=="invalidated" for e in events),0)
+                self.assertFalse(result.input_release_unconfirmed)
+
+
