@@ -36,7 +36,7 @@ from .harvest import HarvestTools
 from .inventory import (
     Inventory,
 )
-from .item_registry import _matches_2259_item_registry
+from .item_registry import _matches_recipe_item_names
 from .item_use import ItemUse
 from .movement import (
     Movement,
@@ -328,8 +328,8 @@ class SessionFeatures:
             self.recipes = Recipes(
                 session.packets, session.item_names, session.crafting_data_packets if observe_recipe_catalog else (),
                 inventory=self.inventory, containers=self.containers, environment=self.environment,
-                vanilla_recipe_tags=(session.vanilla_recipe_tags and (
-                    session.packets.protocol.number != 2259 or _matches_2259_item_registry(session.item_names)
+                vanilla_recipe_tags=(session.vanilla_recipe_tags and _matches_recipe_item_names(
+                    session.packets.protocol.number, session.item_names,
                 )), initial_inventory_packets=initial_grid_packets,
                 game_mode_generation=lambda: creative._game_mode_generation,
                 _observe_inventory=bot._inventory_enabled, _observe_catalog=observe_recipe_catalog,

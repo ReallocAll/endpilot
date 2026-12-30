@@ -7,7 +7,7 @@ from typing import Literal
 
 from .navigation_terrain_facts import footprint_cells
 from .block_data import BlockCollisionBoxes, VanillaBlockState, _SOURCE_WATER_HASH, _ORDINARY_FLUID_BLOCKS, _vanilla_state_properties
-from .block_data import _ordinary_dry_vegetation_2259
+from .block_data import _HASHED_REGISTRIES, _ordinary_dry_vegetation
 from .block_view import BlockView, _is_falling_block, _terrain_verdict, _WOOD_DOOR_OUTLINE_NAMES
 from .block_raycast import _UNIT_BOX
 from .simulation import (
@@ -61,7 +61,7 @@ class Terrain:
         if self.world._dry_full_support((x, y - 1, z), ordinary_friction=True) is not True:
             return False
         cover = self.world._observed_vanilla(self.world.observed_block(cell))
-        vegetation = (_ordinary_dry_vegetation_2259(cover) if self.world._protocol == 2259 else
+        vegetation = (_ordinary_dry_vegetation(cover) if self.world._protocol in _HASHED_REGISTRIES else
                       cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))
         return self.flat_stance(cell, allow_vegetation=vegetation) is True
 
@@ -114,8 +114,8 @@ class Terrain:
         self, position: tuple[int, int, int],
     ) -> tuple[BlockCollisionBoxes, BlockCollisionBoxes] | Literal[False] | None:
         """Return support and body shapes for ordinary dry movement through a cell."""
-        if (self.world._protocol not in (2225,2259) or self.world._custom_blocks
-                or (self.world._protocol==2259 and not self.world._can_read_block_state())):
+        if ((self.world._protocol != 2225 and self.world._protocol not in _HASHED_REGISTRIES) or self.world._custom_blocks
+                or (self.world._protocol in _HASHED_REGISTRIES and not self.world._can_read_block_state())):
             return None
         support, body = [], []
         for layer in (0, 1):
@@ -125,7 +125,7 @@ class Terrain:
             if observed.is_air is True:
                 continue
             state = self.world._vanilla_state(observed.runtime_id)
-            if state is None or (self.world._protocol==2259 and state.collision_boxes is None):
+            if state is None or (self.world._protocol in _HASHED_REGISTRIES and state.collision_boxes is None):
                 return None
             if (state.unsafe_support or state.piston_face is not None or _is_falling_block(state.name)
                     or state.name in _CONDITIONAL_TRAVERSAL_BLOCKS
@@ -172,7 +172,7 @@ class Terrain:
         body = None if block is None else block.is_air
         if body is False:
             state = self.world._vanilla_state(block.runtime_id)
-            if state is None or (self.world._protocol==2259 and state.collision_boxes is None):
+            if state is None or (self.world._protocol in _HASHED_REGISTRIES and state.collision_boxes is None):
                 body = None
             elif state.name == "minecraft:snow_layer":
                 body = state.collision_boxes == ()
@@ -180,7 +180,7 @@ class Terrain:
                   and (state.collision_boxes == () or state.dry_collision_boxes == ())):
                 shapes = self.static_traversal_shapes(position)
                 body = shapes if shapes is None or shapes is False else not shapes[1]
-            elif allow_vegetation and self.world._protocol==2259:
+            elif allow_vegetation and self.world._protocol in _HASHED_REGISTRIES:
                 # Only a matching known general empty collision is usable;
                 # historical thin-cover traversal calibration is version-local.
                 body = state.collision_boxes == () and not state.unsafe_support
@@ -212,7 +212,7 @@ class Terrain:
         self, state: VanillaBlockState, runtime_id: int,
     ) -> tuple[tuple[float, ...], ...] | None:
         name = state.name
-        if self.world._protocol==2259:
+        if self.world._protocol in _HASHED_REGISTRIES:
             return state.collision_boxes
         if state.unit_cube:
             return ((0, 0, 0, 1, 1, 1),)
@@ -626,7 +626,7 @@ class Terrain:
         state = self.world._observed_vanilla(block)
         if state is None:
             return False
-        if self.world._protocol==2259:
+        if self.world._protocol in _HASHED_REGISTRIES:
             return (state.name.endswith("_carpet") and not state.unsafe_support
                     and state.collision_boxes == ((0, 0, 0, 1, 1 / 16, 1),))
         if state.name == "minecraft:moss_carpet":
@@ -663,7 +663,7 @@ class Terrain:
         state = self.world._vanilla_state(block.runtime_id)
         if (state is None or state.name != "minecraft:grass_path"
                 or state.outline != (0, 0, 0, 1, 15 / 16, 1)
-                or (self.world._protocol==2259 and state.collision_boxes != ((0,0,0,1,15/16,1),))):
+                or (self.world._protocol in _HASHED_REGISTRIES and state.collision_boxes != ((0,0,0,1,15/16,1),))):
             return False
         clearance = (self.world.air(floor, layer=1),
                      self.stance_clearance(position), self.stance_clearance((x, y + 1, z)))

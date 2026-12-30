@@ -429,7 +429,7 @@ class PlayerState:
                     self._cycle.ready = raw
         elif raw.packet_id == b.SetHealthPacket.ID:
             self.health = self._read_health(raw)
-        elif raw.packet_id == b.UpdateAbilitiesPacket.ID:
+        elif raw.packet_id == b.packet_id("UpdateAbilitiesPacket"):
             data = self._own_abilities(raw)
             if data is not None:
                 self.abilities = self._read_abilities(data)
@@ -477,7 +477,7 @@ class PlayerState:
                         and _low_actor_flag(packet, b, b.ActorFlags.GLIDING) is False):
                     _, received_tick = self._glide_boost_timing
                     self._glide_boost_timing = (0, received_tick)
-        elif self._glide_boost_tick is not None and raw.packet_id == b.MovementEffectPacket.ID:
+        elif self._glide_boost_tick is not None and raw.packet_id == b.packet_id("MovementEffectPacket"):
             if self._awaiting_spawn_alive or (self._cycle is not None and self._cycle.ready is None):
                 return
             tick = self._glide_boost_tick()

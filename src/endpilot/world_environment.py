@@ -79,7 +79,7 @@ class Weather:
 class WorldRule:
     name: str
     value: bool | int | float | None
-    can_be_modified_by_player: bool
+    can_be_modified_by_player: bool | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,8 +91,9 @@ class WorldSpawn:
 
 
 def world_time_packet_ids(binding) -> tuple[int, ...]:
-    return (binding.StartGamePacket.ID, binding.SetTimePacket.ID,
-            binding.GameRulesChangedPacket.ID, binding.SyncWorldClocksPacket.ID)
+    ids = (binding.StartGamePacket.ID, binding.SetTimePacket.ID, binding.GameRulesChangedPacket.ID)
+    clocks = getattr(binding, "SyncWorldClocksPacket", None)
+    return ids if clocks is None else (*ids, clocks.ID)
 
 
 def world_environment_packet_ids(binding) -> tuple[int, ...]:
@@ -179,7 +180,8 @@ class WorldEnvironment:
                 self._set_world_spawn(settings.default_spawn, _OVERWORLD_DIMENSION)
             self._game_ticks_at_join = int(packet.level_current_time)
             self._daylight_ticks = int(settings.time) if settings.time >= 0 else None
-            self._apply_rules(settings.game_rules.rules)
+            rules = settings.game_rules
+            self._apply_rules(rules if isinstance(rules, list) else rules.rules)
             rain = float(settings.rain_level)
             thunder = float(settings.lightning_level)
             self.weather = Weather(rain > 0, thunder > 0, rain, thunder)
@@ -187,7 +189,7 @@ class WorldEnvironment:
             self._daylight_ticks = int(packet.time)
         elif isinstance(packet, b.GameRulesChangedPacket):
             self._apply_rules(packet.rule_data.rules)
-        elif isinstance(packet, b.SyncWorldClocksPacket):
+        elif isinstance(packet, getattr(b, "SyncWorldClocksPacket", ())):
             self._apply_clocks(packet.data)
         elif isinstance(packet, b.LevelEventPacket):
             self._apply_weather(packet.event_id)
@@ -209,7 +211,7 @@ class WorldEnvironment:
     def _apply_rules(self, rules) -> None:
         for rule in rules:
             name = rule.name.lower()
-            self._rules[name] = WorldRule(rule.name, rule.value, rule.can_be_modified_by_player)
+            self._rules[name] = WorldRule(rule.name, rule.value, getattr(rule, "can_be_modified_by_player", None))
             if name == "dodaylightcycle" and isinstance(rule.value, bool):
                 self._do_daylight_cycle = rule.value
             elif name == "dolimitedcrafting":

@@ -6,6 +6,7 @@ from typing import Literal
 
 from bedrock_protocol import nbt
 
+from ._item_use_wire import item_use_packet
 from .blocks import FACE_OFFSETS, HASHED_UNKNOWN_RUNTIME_ID
 
 
@@ -193,7 +194,7 @@ class Signs:
             return
         protocol = self.packets.protocol
         binding = protocol.binding
-        if raw.packet_id == binding.OpenSignPacket.ID:
+        if raw.packet_id == binding.packet_id("OpenSignPacket"):
             packet = protocol.decode(raw)
             position = _position(packet)
             side = "front" if packet.is_front_side else "back"
@@ -220,7 +221,7 @@ class Signs:
             x, _, z = self._editor.position
             if not self.blocks._column_is_published(x >> 4, z >> 4):
                 self._invalidate_editor(self._editor.position)
-        elif raw.packet_id in (binding.SubChunkPacket.ID, binding.LevelChunkPacket.ID):
+        elif raw.packet_id in (binding.packet_id("SubChunkPacket"), binding.LevelChunkPacket.ID):
             editor = self._editor
             if editor is not None:
                 # A section may replace the block when no actor root was
@@ -402,20 +403,10 @@ class Signs:
                 ), _before_send=check_deadline)
                 self._check_edit_target(target, epoch)
                 slot = self.inventory.selected_slot
-                transaction = b.ItemUseInventoryTransaction(
-                    transaction=b.InventoryTransaction(actions=[]),
-                    action_type=b.ItemUseInventoryTransaction.ActionType.PLACE,
-                    trigger_type=b.ItemUseInventoryTransaction.TriggerType.PLAYER_INPUT,
-                    pos=pos, face=face, slot=slot, hand=b.HandSlot.MAINHAND,
-                    item=self.inventory.item_or_empty(slot), from_pos=b.Vec3(x=x, y=y, z=z),
-                    click_pos=b.Vec3(x=0.5 + dx * 0.25, y=0.75 + dy * 0.20, z=0.5 + dz * 0.25),
-                    target_block_id=block.runtime_id,
-                    client_predicted_result=b.ItemUseInventoryTransaction.PredictedResult.SUCCESS,
-                    client_cooldown_state=b.ItemUseInventoryTransaction.ClientCooldownState.OFF,
-                )
-                await packets.send(b.InventoryTransactionPacket(
-                    legacy_request_id=b.ItemStackLegacyRequestId(raw_id=0),
-                    legacy_set_item_slots=None, variant_transaction=transaction,
+                await packets.send(item_use_packet(
+                    b, "PLACE", position=position, face=face, slot=slot, item=self.inventory.item_or_empty(slot),
+                    origin=(x, y, z), click=(0.5 + dx * 0.25, 0.75 + dy * 0.20, 0.5 + dz * 0.25),
+                    target=block.runtime_id,
                 ), _before_send=check_deadline)
                 await pending
                 self._check_edit_target(target, epoch)

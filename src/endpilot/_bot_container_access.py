@@ -485,7 +485,7 @@ class ContainerAccess:
         return await joined(self._live.containers).open_inventory_screen(timeout=timeout)
 
     async def refresh_personal_inventory(self, *, timeout: float = 15) -> None:
-        """Refresh main inventory and cursor content in a protocol 2225 personal inventory or workbench.
+        """Refresh main inventory and cursor content in a supported personal inventory or workbench.
 
         At a workbench, also wait for all nine input slots in the player UI.
         """

@@ -234,11 +234,10 @@ class CreativeInventory:
         return unsubscribe
 
     def _item(self, descriptor):
-        item_id = int(descriptor.id)
+        item = _stack_snapshot(descriptor)
         return CreativeItemDescriptor(
-            item_id, self._item_names.get(item_id),
-            int(descriptor.stack_size), int(descriptor.aux_value),
-            int(descriptor.block_runtime_id), bytes(descriptor.user_data_buffer),
+            item.item_id, self._item_names.get(item.item_id), item.count, item.aux_value,
+            item.block_runtime_id, item.user_data_buffer,
         )
 
     def _load(self, packet):
@@ -285,7 +284,7 @@ class CreativeInventory:
         b = self._binding
         if raw.packet_id == b.DisconnectPacket.ID:
             self._reset()
-        elif raw.packet_id == b.ItemRegistryPacket.ID and self._content is not None:
+        elif raw.packet_id == b.packet_id("ItemRegistryPacket") and self._content is not None:
             self._load(self._content)
         elif raw.packet_id in self._packet_ids:
             previous_mode = self.game_mode

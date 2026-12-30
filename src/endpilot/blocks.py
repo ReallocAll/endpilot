@@ -14,7 +14,8 @@ from weakref import WeakSet
 
 from bedrock_protocol import GameType, nbt
 
-from .block_catalog import _blocks_2225, vanilla_blocks
+from ._item_use_wire import item_use_packet
+from .block_catalog import vanilla_blocks
 from ._movement_mining import (
     Mining, MiningAborted, MiningEvent, MiningFaceUnavailable, MiningTarget,
 )
@@ -26,16 +27,16 @@ from .terrain import Terrain
 from .block_data import (
     BlockObservation, BlockUpdate, HASHED_AIR_RUNTIME_ID, HASHED_UNKNOWN_RUNTIME_ID,
     _ORDINARY_FLUID_BLOCKS,
-    _catalog, _state_lookup, _registry_2259, _vanilla_state_properties, _vanilla_state_survival_break_observed,
+    _HASHED_REGISTRIES, _catalog, _state_lookup, _vanilla_state_properties, _vanilla_state_survival_break_observed,
 )
 from .block_raycast import (
     BlockRaycastResult, MiningFaceResult,
     trace_block_visibility, trace_blocks, trace_blocks_towards, trace_mining_face,
 )
 from .compression import PacketConnection
-from .protocol import RawPacket
+from .protocol import RawPacket, _supports_feature
 from .recoverable_error import RecoverableError
-from .subchunks import SubChunk, _PalettedStorage, _decode_sub_chunk_actor, parse_biome_sections, parse_sub_chunk_prefix
+from .subchunks import _request_limit, _section_entries, SubChunk, _PalettedStorage, _decode_sub_chunk_actor, parse_biome_sections, parse_sub_chunk_prefix
 from .terrain_storage import TerrainSectionData, _TerrainEncoder, _TerrainWriter, _cell_key, _state_bytes
 
 _ORDINARY_MINING_REACH = 4.5
@@ -104,21 +105,15 @@ _EXPLOSION_COLLISION_SHAPES = {
 }
 
 async def _prepare_block_palette(protocol: int = 2225) -> None:
-    if protocol == 2259:
-        if not _registry_2259.cache_info().currsize:
-            def load_2259():
-                _registry_2259()
-                vanilla_blocks(2259)
-            await asyncio.to_thread(load_2259)
-        return
-    if (_catalog.cache_info().currsize and _state_lookup.cache_info().currsize
-            and _blocks_2225.cache_info().currsize):
+    if protocol != 2225 and protocol not in _HASHED_REGISTRIES:
         return
 
     def load() -> None:
+        # Build shared state indices before the server starts streaming chunks.
+        # Every family lookup is cached independently of the active session.
         _catalog()
         _state_lookup()
-        vanilla_blocks(2225)
+        vanilla_blocks(protocol)
 
     await asyncio.to_thread(load)
 
@@ -466,7 +461,7 @@ class Blocks(BlockView):
             self._invalidate_columns(previous_dimension, lambda: ColumnCoverageInvalidated("dimension_changed"),
                                      lambda column: True)
             self._notify_observers(leave_callbacks, previous_dimension, new_dimension)
-        elif raw.packet_id == b.DimensionDataPacket.ID:
+        elif raw.packet_id == b.packet_id("DimensionDataPacket"):
             if self._replayed_dimension_data and raw is self._replayed_dimension_data[0][0]:
                 _, definitions = self._replayed_dimension_data.popleft()
             else:
@@ -498,19 +493,19 @@ class Blocks(BlockView):
             for waiter in self._direct_updates.pop((update.position, update.layer), ()):
                 if not waiter.done():
                     waiter.set_result(update)
-        elif raw.packet_id == b.UpdateSubChunkBlocksPacket.ID:
+        elif raw.packet_id == b.packet_id("UpdateSubChunkBlocksPacket"):
             changes = self.packets.protocol.decode(raw).blocks_changed
             primary = tuple(self._apply_update(change, 0) for change in changes.standards)
             for change in changes.extras:
                 self._apply_update(change, 1)
             # Settle paired removals only after all members of the packet.
             self._report_primary(primary, direct=False)
-        elif raw.packet_id == b.SubChunkPacket.ID:
+        elif raw.packet_id == b.packet_id("SubChunkPacket"):
             packet = self.packets.protocol.decode(raw)
             if int(packet.dimension_type) != self.dimension_id:
                 return
             center = packet.center_pos
-            for entry in packet.sub_chunk_data:
+            for entry in _section_entries(packet):
                 delta = entry.sub_chunk_pos_offset
                 key = (int(center.x) + int(delta.x),
                        int(center.y) + int(delta.y), int(center.z) + int(delta.z))
@@ -626,7 +621,7 @@ class Blocks(BlockView):
                 if bounds.dimension_id == dimension:
                     return bounds
         bounds = self._dimension_definitions.get(dimension)
-        if bounds is None and (self._protocol == 2225 or self._verified_vanilla_palette_protocol == self._protocol == 2259):
+        if bounds is None and (self._protocol == 2225 or self._verified_vanilla_palette_protocol == self._protocol in _HASHED_REGISTRIES):
             sections = _VANILLA_SECTION_RANGES.get(dimension)
             if sections is not None:
                 lower, upper = sections
@@ -635,7 +630,7 @@ class Blocks(BlockView):
 
     def _observe_column(self, packet) -> None:
         x, z = column = (int(packet.pos.x), int(packet.pos.z))
-        if int(packet.dimension_id) != self.dimension_id or not self._column_is_published(x, z):
+        if int(getattr(packet, "dimension_id", self.dimension_id)) != self.dimension_id or not self._column_is_published(x, z):
             return
         if getattr(packet, "is_client_biome_update", False):
             state = self._columns.get(column)
@@ -648,7 +643,7 @@ class Blocks(BlockView):
         state.biomes = ()
         state.requestable_sections = range(0)
         bounds = self._section_range(self.dimension_id)
-        limit = packet.client_request_sub_chunk_limit
+        limit = _request_limit(packet, self._protocol)
         announced_air = range(0)
         if bounds is not None and not packet.cache_enabled and limit is not None:
             lower, upper = bounds
@@ -1066,7 +1061,7 @@ class Blocks(BlockView):
     def _can_read_block_state(self) -> bool:
         return self._protocol == getattr(self.packets.protocol, "number", None) and (
             self._protocol == 2225 or self._protocol == self._verified_vanilla_palette_protocol == 2193
-            or (self._protocol == self._verified_vanilla_palette_protocol == 2259
+            or (self._protocol == self._verified_vanilla_palette_protocol in _HASHED_REGISTRIES
                 and self.hashed_runtime_ids and not self._custom_blocks)
         )
 
@@ -1371,8 +1366,8 @@ class Blocks(BlockView):
     def can_mine_block(self, position: tuple[int, int, int], *, creative: bool = False,
                        creative_hand: Literal["minecraft:air", "minecraft:diamond_sword"] | None = None,
                        creative_size: tuple[float | None, float | None] = (None, None)) -> bool | None:
-        if (self._protocol not in (2225,2259) or self._custom_blocks or self._closed
-                or (self._protocol==2259 and (creative or not self._can_read_block_state()))
+        if (not _supports_feature(self._protocol, "ordinary_survival_actions") or self._custom_blocks or self._closed
+                or (self._protocol != 2225 and (creative or not self._can_read_block_state()))
                 or self.packets._reader_end_result()[0] or self.movement._changing_dimension):
             return None
         block = self.observed_block(position)
@@ -1451,7 +1446,7 @@ class Blocks(BlockView):
     @property
     def _survival_touch(self) -> bool:
         return (getattr(self, "_player_game_type", None) == "SURVIVAL"
-                and self._protocol in (2225, 2259))
+                and _supports_feature(self._protocol, "ordinary_survival_actions"))
 
     @property
     def ordinary_block_use_selection_range(self) -> float:
@@ -1886,25 +1881,9 @@ class Blocks(BlockView):
         if click_pos is None:
             dx, dy, dz = FACE_OFFSETS.get(face, (0, 0, 0))
             click_pos = (0.5 + dx * 0.5, 0.5 + dy * 0.5, 0.5 + dz * 0.5)
-        transaction = b.ItemUseInventoryTransaction(
-            transaction=b.InventoryTransaction(actions=[]),
-            action_type=b.ItemUseInventoryTransaction.ActionType.PLACE,
-            trigger_type=b.ItemUseInventoryTransaction.TriggerType.PLAYER_INPUT,
-            pos=b.BlockPos(x=px, y=py, z=pz),
-            face=face,
-            slot=slot,
-            hand=b.HandSlot.MAINHAND,
-            item=item,
-            from_pos=b.Vec3(x=x, y=y, z=z),
-            click_pos=b.Vec3(x=click_pos[0], y=click_pos[1], z=click_pos[2]),
-            target_block_id=against.runtime_id or 0,
-            client_predicted_result=b.ItemUseInventoryTransaction.PredictedResult.SUCCESS,
-            client_cooldown_state=b.ItemUseInventoryTransaction.ClientCooldownState.OFF,
-        )
-        packed = b.PackedItemUseLegacyInventoryTransaction(
-            id=b.ItemStackLegacyRequestId(raw_id=0),
-            slots=None,
-            transaction=transaction,
+        packed = item_use_packet(
+            b, "PLACE", position=against.position, face=face, slot=slot, item=item,
+            origin=(x, y, z), click=click_pos, target=against.runtime_id or 0, packed=True,
         )
         return await self.movement.send_item_use(packed)
 

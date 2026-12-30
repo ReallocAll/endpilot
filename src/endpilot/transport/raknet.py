@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 from ipaddress import IPv4Address
 from math import isfinite
@@ -13,6 +14,7 @@ import raknet
 import raknet.asyncio
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from ._raknet10 import LegacyConnection
 from .._join_failure import (
     _cleanup_failed_candidate, _join_progress, _mark_candidate_cleanup_failed, _record_connection_failure,
     _record_join_failure, _symbol_code,
@@ -93,8 +95,13 @@ async def _close_peer(peer: raknet.asyncio.Peer, timeout: float) -> None:
 
 
 class RakNetTransport:
-    def __init__(self, connection, *, peer: raknet.asyncio.Peer | None = None):
+    def __init__(self, connection, *, peer: raknet.asyncio.Peer | None = None, protocol: int | None = None):
+        self._protocol = protocol
         self._connection = connection
+        self._send_frame = (connection.send if isinstance(connection, LegacyConnection) else partial(
+            connection.send, reliability=raknet.PacketReliability.RELIABLE_ORDERED,
+            priority=raknet.PacketPriority.MEDIUM_PRIORITY, channel=0,
+        ))
         self._peer = peer
         self._key = None
         self._encryptor = None
@@ -103,8 +110,16 @@ class RakNetTransport:
         self._received = 0
 
     def enable_encryption(self, key: bytes) -> None:
-        # BDS uses the AES-GCM keystream without GCM tags, followed by a SHA256 checksum.
-        cipher = Cipher(algorithms.AES(key), modes.GCM(key[:12]))
+        # The server selects the cipher by protocol. Never change mode on a bad checksum.
+        if self._protocol is not None and self._protocol < 431:
+            try:
+                from cryptography.hazmat.decrepit.ciphers.modes import CFB8
+            except ImportError:  # cryptography before the modes migration
+                from cryptography.hazmat.primitives.ciphers.modes import CFB8
+            mode = CFB8(key[:16])
+        else:
+            mode = modes.GCM(key[:12])
+        cipher = Cipher(algorithms.AES(key), mode)
         self._key = key
         self._encryptor = cipher.encryptor()
         self._decryptor = cipher.decryptor()
@@ -114,12 +129,7 @@ class RakNetTransport:
             data = self._encryptor.update(data + _checksum(self._sent, data, self._key))
             self._sent += 1
         try:
-            await self._connection.send(
-                b"\xfe" + data,
-                reliability=raknet.PacketReliability.RELIABLE_ORDERED,
-                priority=raknet.PacketPriority.MEDIUM_PRIORITY,
-                channel=0,
-            )
+            await self._send_frame(b"\xfe" + data)
         except OSError as error:
             progress = _join_progress.get()
             if progress is not None and progress.transport is self:
@@ -151,7 +161,10 @@ class RakNetTransport:
                 await _close_peer(self._peer, 0.5)
 
 
-async def connect(host: str, port: int, *, _connection_timeout_ms: int | None = None) -> RakNetTransport:
+async def connect(host: str, port: int, *, _connection_timeout_ms: int | None = None,
+                  _protocol: int | None = None) -> RakNetTransport:
+    if _protocol is not None and _protocol < 554:
+        return RakNetTransport(await LegacyConnection.connect(host, port, _connection_timeout_ms), protocol=_protocol)
     try:
         peer = await _create_peer()
     except raknet.StartupError as error:

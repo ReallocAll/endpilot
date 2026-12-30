@@ -10,17 +10,31 @@ from bedrock_protocol import v407, v568, v898, v924, v2168
 
 DEFAULT_PROTOCOL = 2259
 
+# bedrock-protocol 0.5.2 lists these releases but emits modules only at schema
+# boundaries. These releases share the preceding modelled codec.
+_CODEC_ALIASES = {545: 544, 860: 859, 2169: 2168}
+
 _FEATURE_PROTOCOLS = {
     "preview_anvil": (2225,),
     "virtual_containers": (2259,),
     "armor_visibility_request": (2259,),
     "xbox_login": (2225, 2259),
-    "ordinary_survival_actions": (2225, 2259),
+    "ordinary_survival_actions": (776, 786, 800, 818, 819, 827, 844, 859, 860, 898, 924, 944, 975, 1001, 2168, 2169, 2193, 2225, 2259),
 }
+
+
+def _registry_protocol(number: int) -> int:
+    """Stock 1.26.44 and 1.26.45 announce identical block registries."""
+    return 2169 if number == 2168 else number
 
 
 def _supports_feature(number: int, name: str) -> bool:
     return number in _FEATURE_PROTOCOLS[name]
+
+
+def _inventory_transaction_actions(packet):
+    variant = getattr(packet, "variant_transaction", getattr(packet, "transaction", None))
+    return getattr(getattr(variant, "transaction", None), "actions", ())
 
 
 # These packet constructors use helper types declared in earlier codec modules.
@@ -113,6 +127,11 @@ class _Binding:
         self._version = import_module(f"bedrock_protocol.v{number}")
         self._packet_types = {packet.__name__: packet for packet in self._version.packets.values()}
 
+    def packet_id(self, name: str) -> int | None:
+        """Resolve a packet that exists only in some protocol families."""
+        packet = self._packet_types.get(name)
+        return packet.ID if packet is not None else None
+
     def __getattr__(self, name: str):
         if (packet := self._packet_types.get(name)) is not None:
             return packet
@@ -134,7 +153,7 @@ class Protocol:
 
     def __init__(self, number: int = DEFAULT_PROTOCOL):
         self.number = number
-        self.binding = _Binding(number)
+        self.binding = _Binding(_CODEC_ALIASES.get(number, number))
 
     def supports_feature(self, name: str) -> bool:
         """Report SDK support for a feature on this protocol.

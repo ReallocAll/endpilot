@@ -646,7 +646,7 @@ def create_server(
 
         Set accept_resource_packs to true to download and verify the server's resource packs.
         Set locale to the Bedrock language code for this connection.
-        Omit protocol to read the server advertisement on each join (fallback 2259).
+        Omit protocol to read the server advertisement on each join (start at 2259 if absent).
         Pass an integer to pin a protocol. The result reports the protocol used.
         Xbox login supports 2225 and 2259.
         Set skin_path to a host-local PNG, single-entry .mcpack, or single-entry skin-pack

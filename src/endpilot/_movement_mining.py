@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from ._item_use_wire import item_use_packet
 from .block_data import (
     BlockObservation, BlockUpdate, HASHED_AIR_RUNTIME_ID, HASHED_UNKNOWN_RUNTIME_ID, _SOURCE_WATER_HASH,
 )
@@ -520,21 +521,10 @@ class Mining:
                 actions.extend((("CONTINUE_DESTROY_BLOCK", position, face),
                                 ("PREDICT_DESTROY_BLOCK", position, face)))
                 slot = self.world.inventory.selected_slot
-                transaction = b.ItemUseInventoryTransaction(
-                    transaction=b.InventoryTransaction(actions=[]),
-                    action_type=b.ItemUseInventoryTransaction.ActionType.DESTROY,
-                    trigger_type=b.ItemUseInventoryTransaction.TriggerType.PLAYER_INPUT,
-                    pos=b.BlockPos(x=position[0], y=position[1], z=position[2]),
-                    face=face, slot=slot, hand=b.HandSlot.MAINHAND,
-                    item=self.world.inventory.item_or_empty(slot),
-                    from_pos=b.Vec3(x=eye[0], y=eye[1], z=eye[2]),
-                    click_pos=b.Vec3(x=click[0], y=click[1], z=click[2]),
-                    target_block_id=block.runtime_id,
-                    client_predicted_result=b.ItemUseInventoryTransaction.PredictedResult.SUCCESS,
-                    client_cooldown_state=b.ItemUseInventoryTransaction.ClientCooldownState.OFF,
-                )
-                return b.PackedItemUseLegacyInventoryTransaction(
-                    id=b.ItemStackLegacyRequestId(raw_id=0), slots=None, transaction=transaction,
+                return item_use_packet(
+                    b, "DESTROY", position=position, face=face, slot=slot,
+                    item=self.world.inventory.item_or_empty(slot), origin=eye, click=click,
+                    target=block.runtime_id, packed=True,
                 )
 
             def commit():

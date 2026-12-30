@@ -63,7 +63,7 @@ class OpeningCapture:
         if self.runtime_id is not None:
             self.controls.observe(raw, self.runtime_id, self.unique_id)
         changed=(b.ChangeDimensionPacket.ID,b.CorrectPlayerMovePredictionPacket.ID,
-                 b.ServerPlayerPostMovePositionPacket.ID,b.DeathInfoPacket.ID)
+                 b.packet_id("ServerPlayerPostMovePositionPacket"),b.DeathInfoPacket.ID)
         if raw.packet_id in changed:
             self.invalid=True
             return

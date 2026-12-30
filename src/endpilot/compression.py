@@ -1,4 +1,4 @@
-"""Bedrock post-NetworkSettings compression, batches and live packet dispatch."""
+"""Bedrock compression, batches and live packet dispatch."""
 
 import asyncio
 from collections import deque
@@ -147,8 +147,11 @@ class PacketConnection:
         self.transport = transport
         self._supplied = _supplied
         self.protocol = protocol
-        self.algorithm = int(settings.compression_algorithm)
-        self.threshold = int(settings.compression_threshold)
+        self.algorithm = 0 if settings is None else int(settings.compression_algorithm)
+        self.threshold = 0 if settings is None else int(settings.compression_threshold)
+        # Before 1.20.60 the negotiated compressor covers every batch and
+        # there is no per-batch compression selector.
+        self._batch_compression_header = protocol.number >= 649
         self._timeline = timeline
         self._clock = clock
         self._pending = deque()
@@ -243,15 +246,7 @@ class PacketConnection:
             # mark them as possibly sent. The selected guard ignores other traffic.
             navigation_guard(packet, raw, _input_owner, entering=False)
         data = write_batch([raw])
-        if self.algorithm != 65535:
-            if self.threshold > 0 and len(data) >= self.threshold:
-                if self.algorithm == 0:
-                    compressed = zlib.compress(data, level=7, wbits=-15)
-                else:
-                    compressed = snappy.compress_raw(data)
-                data = bytes([self.algorithm]) + compressed if len(compressed) < len(data) else b"\xff" + data
-            else:
-                data = b"\xff" + data
+        data = self._compress_batch(data)
         if _before_send is not None:
             _before_send()
         if movement and not self._owns_player_input(packet, raw, _input_owner):
@@ -275,6 +270,53 @@ class PacketConnection:
         self._notify(self._sent_subscribers, raw.packet_id)
         if acknowledgements or movement_inputs:
             self._notify_input_submission(raw, acknowledgements, movement_inputs)
+
+    def _compress_batch(self, data: bytes) -> bytes:
+        if self.algorithm == 65535:
+            return data
+        if self._batch_compression_header and (self.threshold <= 0 or len(data) < self.threshold):
+            return b"\xff" + data
+        if self.algorithm == 0:
+            compressed = zlib.compress(data, level=7, wbits=-15)
+        else:
+            compressed = snappy.compress_raw(data)
+        if not self._batch_compression_header:
+            return compressed
+        if len(compressed) < len(data):
+            return bytes([self.algorithm]) + compressed
+        return b"\xff" + data
+
+    def _decompress_batch(self, data: bytes) -> bytes:
+        algorithm = self.algorithm
+        if algorithm == 65535:
+            return data
+        if not data:
+            raise ConnectionError("empty compressed batch")
+        if self._batch_compression_header:
+            algorithm, data = data[0], data[1:]
+            if algorithm not in (self.algorithm, 255):
+                raise ValueError(f"unexpected compression header {algorithm}")
+        if algorithm == 0:
+            decoder = zlib.decompressobj(wbits=-15)
+            try:
+                data = decoder.decompress(data, MAX_DECOMPRESSED_BATCH_SIZE + 1)
+            except zlib.error as error:
+                raise ValueError("invalid compressed batch") from error
+            if (
+                len(data) > MAX_DECOMPRESSED_BATCH_SIZE
+                or not decoder.eof
+                or decoder.unused_data
+                or decoder.unconsumed_tail
+            ):
+                raise ValueError("invalid compressed batch")
+        elif algorithm == 1:
+            try:
+                if snappy.decompress_raw_len(data) > MAX_DECOMPRESSED_BATCH_SIZE:
+                    raise ValueError("invalid compressed batch")
+                data = snappy.decompress_raw(data)
+            except DecompressionError as error:
+                raise ValueError("invalid compressed batch") from error
+        return data
 
     def _notify_input_submission(
         self, raw: RawPacket,
@@ -329,33 +371,7 @@ class PacketConnection:
             if self._timeline is not None and self._clock is not None:
                 # Login can suspend between packets from this same wire batch.
                 self._pending_tick = self._clock.tick
-            if self.algorithm != 65535:
-                if not data:
-                    raise ConnectionError("empty compressed batch")
-                algorithm, data = data[0], data[1:]
-                if algorithm not in (self.algorithm, 255):
-                    raise ValueError(f"unexpected compression header {algorithm}")
-                if algorithm == 0:
-                    decoder = zlib.decompressobj(wbits=-15)
-                    try:
-                        data = decoder.decompress(data, MAX_DECOMPRESSED_BATCH_SIZE + 1)
-                    except zlib.error as error:
-                        raise ValueError("invalid compressed batch") from error
-                    if (
-                        len(data) > MAX_DECOMPRESSED_BATCH_SIZE
-                        or not decoder.eof
-                        or decoder.unused_data
-                        or decoder.unconsumed_tail
-                    ):
-                        raise ValueError("invalid compressed batch")
-                elif algorithm == 1:
-                    try:
-                        if snappy.decompress_raw_len(data) > MAX_DECOMPRESSED_BATCH_SIZE:
-                            raise ValueError("invalid compressed batch")
-                        data = snappy.decompress_raw(data)
-                    except DecompressionError as error:
-                        raise ValueError("invalid compressed batch") from error
-            self._pending.extend(read_batch(data))
+            self._pending.extend(read_batch(self._decompress_batch(data)))
         raw = self._pending.popleft()
         self._read_epoch = self._ingress_epoch
         if self._timeline is not None:

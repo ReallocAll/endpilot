@@ -4,14 +4,12 @@ import asyncio
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from functools import cache
-from importlib.resources import files
-import json
 from math import gcd
 from operator import index
 from typing import Literal, Protocol
 
-from .item_registry import vanilla_item_stack_limits
+from .item_registry import _item_recipe_tags, vanilla_item_stack_limits
+from ._item_stack_codec import _normalize_inventory_slot, _normalize_item_stack
 from .compression import PacketConnection
 from .inventory import (
     _PERSONAL_GRID_SLOTS, _WORKBENCH_GRID_SLOTS,
@@ -20,7 +18,8 @@ from .inventory import (
     _InventoryMoveNotSubmitted, _correct_observed_item, _exchange_receipt, _response_item, _single_cursor_receipt,
     _stack_snapshot, _valid_transfer_stack, _wire_exchange_slot,
 )
-from .protocol import RawPacket, _supports_feature
+from ._recipe_catalog_wire import ingredient_fields, recipe_entries
+from .protocol import RawPacket, _inventory_transaction_actions, _registry_protocol, _supports_feature
 
 from .containers import ContainerSlotChange
 
@@ -43,12 +42,8 @@ class RecipeCatalogHandler(Protocol):
 type RecipeCatalogFactory = Callable[[PacketConnection, tuple[RawPacket, ...]], RecipeCatalogHandler]
 
 
-@cache
 def _vanilla_recipe_tags(protocol: int = 2225) -> dict[str, frozenset[str]]:
-    if not _supports_feature(protocol, "ordinary_survival_actions"):
-        return {}
-    data = files("endpilot").joinpath("data", f"v{protocol}", "recipe-tags.json").read_text(encoding="utf-8")
-    return {tag: frozenset(items) for tag, items in json.loads(data).items()}
+    return _item_recipe_tags(_registry_protocol(protocol))
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +320,7 @@ class Recipes:
         self._unconfirmed_grid_slots.add(slot)
 
     def _observe_grid_slot(self, window, slot, item, *, omitted=False):
+        item = _normalize_item_stack(item)
         if slot in self._unconfirmed_grid_slots and not _valid_transfer_stack(item):
             self._set_grid_slot(slot, None, omitted=omitted)
             self._unconfirmed_grid_slots.add(slot)
@@ -373,9 +369,9 @@ class Recipes:
         b = self.packets.protocol.binding
         if self._observe_catalog and raw.packet_id == b.CraftingDataPacket.ID:
             self.load(self.packets.protocol.decode(raw))
-        elif self._observe_catalog and raw.packet_id == b.ItemRegistryPacket.ID:
+        elif self._observe_catalog and raw.packet_id == b.packet_id("ItemRegistryPacket"):
             self._refresh_result_names()
-        elif self._observe_catalog and raw.packet_id == b.UnlockedRecipesPacket.ID:
+        elif self._observe_catalog and raw.packet_id == b.packet_id("UnlockedRecipesPacket"):
             self._load_unlocked(self.packets.protocol.decode(raw))
         elif not self._observe_inventory:
             return
@@ -394,12 +390,11 @@ class Recipes:
             packet = self.packets.protocol.decode(raw)
             if int(packet.inventory_id) == 124 and 28 <= int(packet.slot) <= 40:
                 window = self._sync_grid_window()
-                self._observe_grid_slot(window, int(packet.slot), packet.item)
+                self._observe_grid_slot(window, int(packet.slot), _normalize_inventory_slot(packet))
                 self._notify_grid_observers()
         elif raw.packet_id == b.InventoryTransactionPacket.ID:
             packet = self.packets.protocol.decode(raw)
-            transaction = getattr(packet.variant_transaction, "transaction", None)
-            for action in getattr(transaction, "actions", ()):
+            for action in _inventory_transaction_actions(packet):
                 source = action.source
                 if (source.type.name == "CONTAINER_INVENTORY"
                         and source.container_id is not None
@@ -451,54 +446,49 @@ class Recipes:
         if packet.clear_recipes:
             self._by_id.clear()
             self._by_net_id.clear()
-        for kind in _RECIPE_KINDS:
-            for entry in getattr(packet, kind, ()) or ():
-                recipe_id, net_id = getattr(entry, "recipe_id", None), getattr(entry, "net_id", None)
-                if recipe_id is None or net_id is None:
-                    continue  # A multi-recipe has only a UUID and network ID.
-                ingredient_slots = []
-                source_ingredients = getattr(entry, "ingredients", None)
-                if source_ingredients is None and kind.startswith("smithing_"):
-                    source_ingredients = (
-                        entry.template_ingredient, entry.base_ingredient, entry.addition_ingredient
-                    )
-                for ingredient in source_ingredients or ():
-                    count = int(ingredient.stack_size)
-                    if count <= 0:
-                        ingredient_slots.append(None)
-                        continue
-                    descriptor = ingredient.descriptor or {}
-                    aux = (getattr(ingredient, "aux_value", None)
-                           if descriptor.keys() in ({"name"}, {"item_tag"}) else None)
-                    ingredient_slots.append(RecipeIngredient(
-                        descriptor.get("name"), descriptor.get("item_tag"), count, aux,
-                    ))
-                source_results = getattr(entry, "results", None)
-                if source_results is None and kind == "smithing_transform_recipes":
-                    source_results = (entry.result,)
-                results = tuple(
-                    RecipeResult(
-                        int(item.id), self.item_names.get(int(item.id)),
-                        int(item.stack_size), int(item.aux_value),
-                        int(item.block_runtime_id), bytes(item.user_data_buffer),
-                    )
-                    for item in source_results or ()
+        for kind, entry in recipe_entries(packet, _RECIPE_KINDS):
+            recipe_id, net_id = getattr(entry, "recipe_id", None), getattr(entry, "net_id", None)
+            if recipe_id is None or net_id is None:
+                continue  # A multi-recipe has only a UUID and network ID.
+            ingredient_slots = []
+            source_ingredients = getattr(entry, "ingredients", None)
+            if source_ingredients is None and kind.startswith("smithing_"):
+                source_ingredients = (entry.base_ingredient, entry.addition_ingredient)
+                if hasattr(entry, "template_ingredient"):
+                    source_ingredients = (entry.template_ingredient, *source_ingredients)
+            for ingredient in source_ingredients or ():
+                count = int(ingredient.stack_size)
+                if count <= 0:
+                    ingredient_slots.append(None)
+                    continue
+                item_name, item_tag, aux = ingredient_fields(ingredient, self.item_names)
+                ingredient_slots.append(RecipeIngredient(item_name, item_tag, count, aux))
+            source_results = getattr(entry, "results", None)
+            if source_results is None and kind == "smithing_transform_recipes":
+                source_results = (entry.result,)
+            results = tuple(
+                RecipeResult(
+                    int(item.id), self.item_names.get(int(item.id)),
+                    int(item.stack_size), int(item.aux_value),
+                    int(item.block_runtime_id), bytes(item.user_data_buffer),
                 )
-                width, height = getattr(entry, "width", None), getattr(entry, "height", None)
-                recipe = Recipe(
-                    str(recipe_id), int(net_id), kind, tuple(ing for ing in ingredient_slots if ing is not None),
-                    results, str(getattr(entry, "tag", "")), width, height,
-                    tuple(ingredient_slots) if width is not None and height is not None else None,
-                )
-                # An incremental update may replace either ID. Keep both indexes consistent.
-                old_id = self._by_id.get(recipe.recipe_id)
-                if old_id is not None:
-                    self._by_net_id.pop(old_id.net_id, None)
-                old_net = self._by_net_id.get(recipe.net_id)
-                if old_net is not None:
-                    self._by_id.pop(old_net.recipe_id, None)
-                self._by_id[recipe.recipe_id] = recipe
-                self._by_net_id[recipe.net_id] = recipe
+                for item in map(_normalize_item_stack, source_results or ())
+            )
+            width, height = getattr(entry, "width", None), getattr(entry, "height", None)
+            recipe = Recipe(
+                str(recipe_id), int(net_id), kind, tuple(ing for ing in ingredient_slots if ing is not None),
+                results, str(getattr(entry, "tag", "")), width, height,
+                tuple(ingredient_slots) if width is not None and height is not None else None,
+            )
+            # An incremental update may replace either ID. Keep both indexes consistent.
+            old_id = self._by_id.get(recipe.recipe_id)
+            if old_id is not None:
+                self._by_net_id.pop(old_id.net_id, None)
+            old_net = self._by_net_id.get(recipe.net_id)
+            if old_net is not None:
+                self._by_id.pop(old_net.recipe_id, None)
+            self._by_id[recipe.recipe_id] = recipe
+            self._by_net_id[recipe.net_id] = recipe
         self._loaded.set()
 
     def snapshot(self) -> tuple[Recipe, ...]:
@@ -949,7 +939,7 @@ class Recipes:
                     raise RuntimeError("the crafting window changed before submission")
 
         return await inventory._request_item_stack(
-            request, apply, timeout=timeout, before_send=before_send if planned_slots is not None else None,
+            request, apply, timeout=timeout, _legacy_craft_results=recipe.results[:len(output_descriptors)], _legacy_item_names=self.item_names, before_send=before_send if planned_slots is not None else None,
             _endpoints=endpoints, _at_write=at_write,
         )
 
@@ -1021,7 +1011,7 @@ class Recipes:
                 self._uncertain_empty_grid_slots.difference_update(_PERSONAL_GRID_SLOTS)
 
         return await inventory._request_item_stack(
-            request, apply, timeout=timeout, _endpoints=endpoints,
+            request, apply, timeout=timeout, _legacy_craft_results=recipe.results[:len(outputs)], _legacy_item_names=self.item_names, _endpoints=endpoints,
             _at_write=at_write, _exclusive_exchange=True, _on_unconfirmed=unconfirmed, _on_slot_observed=observe,
         )
 
@@ -1439,7 +1429,7 @@ class Recipes:
 
         if not multiple:
             return await inventory._request_item_stack(
-                request, apply, timeout=timeout,
+                request, apply, timeout=timeout, _legacy_craft_results=recipe.results[:len(output_descriptors)],
                 _endpoints=frozenset(player_endpoints | reserved_grid), _on_slot_observed=observe_destination,
                 _at_write=(check_workbench_grid_write if workbench
                            else check_personal_grid_write if personal else None),
@@ -1522,7 +1512,7 @@ class Recipes:
                 self._apply_multi_craft_result(index, destinations[index], output, row)
 
         return await inventory._request_item_stack(
-            request, apply_multiple, timeout=timeout,
+            request, apply_multiple, timeout=timeout, _legacy_craft_results=recipe.results[:len(output_descriptors)],
             _endpoints=frozenset(protected_endpoints | reserved_grid), _at_write=at_write,
         )
 
@@ -1698,7 +1688,7 @@ class Recipes:
                                           _response_item(b, cursor, output_descriptors[0], row))
 
         return await inventory._request_item_stack(
-            request, apply, timeout=timeout, _endpoints=endpoints, _at_write=at_write, _exclusive_exchange=True,
+            request, apply, timeout=timeout, _legacy_craft_results=recipe.results[:len(output_descriptors)], _endpoints=endpoints, _at_write=at_write, _exclusive_exchange=True,
             _on_slot_observed=observe, _on_failed_submission=retire_repeated,
         )
 

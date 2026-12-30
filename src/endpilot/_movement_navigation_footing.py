@@ -630,8 +630,8 @@ class NavigationFooting:
 
         observed = (
             b.CorrectPlayerMovePredictionPacket.ID, b.MovePlayerPacket.ID,
-            b.ServerPlayerPostMovePositionPacket.ID, b.UpdateBlockPacket.ID,
-            b.UpdateSubChunkBlocksPacket.ID, b.LevelChunkPacket.ID, b.SubChunkPacket.ID,
+            b.packet_id("ServerPlayerPostMovePositionPacket"), b.UpdateBlockPacket.ID,
+            b.packet_id("UpdateSubChunkBlocksPacket"), b.LevelChunkPacket.ID, b.packet_id("SubChunkPacket"),
             b.SetActorLinkPacket.ID, b.ChangeDimensionPacket.ID, b.RespawnPacket.ID, b.DisconnectPacket.ID,
         )
         while world_is_current():

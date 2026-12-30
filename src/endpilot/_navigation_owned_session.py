@@ -131,7 +131,7 @@ class OwnedDrySession:
         ))
         self._life_events = frozenset(kind.ID for kind in (
             b.ChangeDimensionPacket,b.DisconnectPacket,b.DeathInfoPacket,b.StartGamePacket))
-        self._correction_events = (b.CorrectPlayerMovePredictionPacket.ID,b.ServerPlayerPostMovePositionPacket.ID)
+        self._correction_events = (b.CorrectPlayerMovePredictionPacket.ID,b.packet_id("ServerPlayerPostMovePositionPacket"))
         self._pose_events = frozenset(kind.ID for kind in (
             b.RespawnPacket,b.MovePlayerPacket,b.MoveActorAbsolutePacket,b.MoveActorDeltaPacket,
             b.SetActorMotionPacket,b.SetPlayerGameTypePacket,b.UpdatePlayerGameTypePacket,

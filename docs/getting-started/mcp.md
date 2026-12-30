@@ -84,7 +84,9 @@ identify the transport. [Server addresses](../tutorials/login.md#choose-a-server
 
 `connect` defaults to the player name `EndPilot` and locale `en_US`. Omit
 `protocol` to discover it on each join. A missing or unusable advertisement
-falls back to 2259. An unsupported advertised number stops the join.
+starts negotiation at 2259. On an offline connection the SDK can try a
+different version before login when the server explicitly reports a version
+mismatch. An unsupported advertised number stops the join.
 `connect` and the connected `get_session_status` report the actual protocol.
 Pass an integer such as `{"protocol": 2225}` along with the URL to pin it. Gameplay support
 depends on the protocol. The SDK accepts Xbox login on protocols 2225 and 2259.

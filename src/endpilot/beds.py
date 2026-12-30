@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 from typing import Literal
 
+from ._item_use_wire import item_use_packet
 from .blocks import FACE_OFFSETS
 from .compression import PacketConnection
 
@@ -60,10 +61,11 @@ def _bed_state(blocks, position):
 
 def _bed_message(protocol, raw, keys: tuple[str, ...]) -> str | None:
     packet = protocol.decode(raw)
-    if packet.localize or packet.body.type != protocol.binding.TextPacketType.TEXT_OBJECT:
+    body = getattr(packet, "body", packet)
+    if packet.localize or body.type != protocol.binding.TextPacketType.TEXT_OBJECT:
         return None
     try:
-        message = json.loads(packet.body.message)
+        message = json.loads(body.message)
     except ValueError:
         return None
     return next((key for key in keys if message == _BED_MESSAGES[key]), None)
@@ -192,21 +194,9 @@ class Beds:
         x, y, z = self.movement.input_position
         dx, dy, dz = FACE_OFFSETS[face]
         slot = self.inventory.selected_slot
-        transaction = b.ItemUseInventoryTransaction(
-            transaction=b.InventoryTransaction(actions=[]),
-            action_type=b.ItemUseInventoryTransaction.ActionType.PLACE,
-            trigger_type=b.ItemUseInventoryTransaction.TriggerType.PLAYER_INPUT,
-            pos=b.BlockPos(x=px, y=py, z=pz), face=face,
-            slot=slot, hand=b.HandSlot.MAINHAND, item=self.inventory.item_or_empty(slot),
-            from_pos=b.Vec3(x=x, y=y, z=z),
-            click_pos=b.Vec3(x=0.5 + 0.5 * dx, y=0.28125 * (1 + dy), z=0.5 + 0.5 * dz),
-            target_block_id=block.runtime_id,
-            client_predicted_result=b.ItemUseInventoryTransaction.PredictedResult.SUCCESS,
-            client_cooldown_state=b.ItemUseInventoryTransaction.ClientCooldownState.OFF,
-        )
-        await self.packets.send(b.InventoryTransactionPacket(
-            legacy_request_id=b.ItemStackLegacyRequestId(raw_id=0),
-            legacy_set_item_slots=None, variant_transaction=transaction,
+        await self.packets.send(item_use_packet(
+            b, "PLACE", position=(px, py, pz), face=face, slot=slot, item=self.inventory.item_or_empty(slot),
+            origin=(x, y, z), click=(0.5 + 0.5 * dx, 0.28125 * (1 + dy), 0.5 + 0.5 * dz), target=block.runtime_id,
         ))
 
     async def stop_sleeping(self) -> None:

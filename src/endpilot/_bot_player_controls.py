@@ -568,7 +568,7 @@ class PlayerControls:
     def _ordinary_survival_actions_supported(self):
         number = self.protocol.number
         return (_supports_feature(number, "ordinary_survival_actions")
-                and (number != 2259 or self._live.blocks is not None
+                and (number == 2225 or self._live.blocks is not None
                      and self._live.blocks._verified_vanilla_palette_protocol == number
                      and self._live.blocks.hashed_runtime_ids and not self._live.blocks._custom_blocks))
 

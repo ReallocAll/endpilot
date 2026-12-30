@@ -1,9 +1,38 @@
 # Bedrock data tables
 
-The SDK bundles its runtime tables by protocol in
-[`data/v2225/`](../../src/endpilot/data/v2225) and
-[`data/v2193/`](../../src/endpilot/data/v2193). The source distribution also
-includes the [generator inputs](../../scripts/data/v2225).
+The SDK bundles [runtime tables by protocol](../../src/endpilot/data).
+Use the negotiated `client.protocol.number` for offline lookups. The default
+of the standalone catalog functions remains 2225.
+
+## Historical hashed registries
+
+[The generator](../../scripts/generate_block_families.py) pins 15 stable
+[EndstoneMC/bedrock-data](https://github.com/EndstoneMC/bedrock-data)
+commits and Git trees. For each input it checks the game build, palette type,
+tree and base digests. It stores changed and removed block rows, additional
+shapes, item IDs, stack limits, armor values and recipe-tag differences against
+the packaged 2259 export. A removed block stays unknown. A table row number
+has no meaning as a network ID.
+
+Run `python scripts/generate_block_families.py --check /path/to/export`
+with one or more clean source trees listed in `SOURCES`. Omit `--check`
+to regenerate those versions. The [coverage table](compatibility.md)
+identifies shared registries. At login a stock checksum and matching block
+declarations are required. For these historical exports the SDK also checks
+the complete set of item names before resolving name-based recipe tags.
+Numeric lookups require the matching ID map. Protocol 2225 retains its
+existing block tables and uses only the generated item delta. A custom pack,
+experimental feature or unknown item mapping can leave a recipe unresolved.
+
+## Plant selection on older worlds
+
+On 776 and 786 the placement of short grass, fern and dandelion depends
+on all three coordinates. The SDK translates the exported UI box at the
+observed position. A 776 dandelion is narrower than a 786 dandelion.
+From 800 onward the current offset rule is used for matching states.
+The origin outline in the export already includes an offset. Treating
+that outline as fixed can obscure a reachable block beside the plant.
+A missing or wet extra layer prevents this dry-plant inference.
 
 ## Look up vanilla block properties
 
@@ -77,28 +106,14 @@ python scripts/generate_biome_data.py ../bedrock-data
 Use `--check` on a generator command to compare the output to the
 packaged table without rewriting it.
 
-## Regenerate the protocol 2193 block identities
+## Protocol 2193 sequential block identities
 
-The session lookup table uses a native registry export from stock Windows
-BDS 1.26.52.3, build 51798905, with Endstone 0.11.14. Open `/devtools` and
-choose **File → Export All** to capture `block_palette.nbt` and
-`block_states.json`. The generator verifies the exported identities and the
-original 2225 base against their pinned digests. It writes sequential index
-ranges for identical states and the remaining 2193 identities. The SDK
-resolves those ranges against the bundled 2225 harvest table.
-[Endstone DevTools exporter](https://github.com/EndstoneMC/endstone/blob/v0.11.14/src/endstone/core/devtools/vanilla_data.cpp)
-
-From a full EndPilot checkout, extract the original base table from Git. The
-Python command preserves the bytes used for the digest. Use the resulting
-file with `--base` when running the generator from either the checkout or
-an unpacked source distribution.
-
-```sh
-python -c "import subprocess; from pathlib import Path; Path('harvest-base.json').write_bytes(subprocess.check_output(['git', 'cat-file', 'blob', '56f3b5ccbabd8ca915d41a6784ea5c1cc21f4ca5']))"
-python scripts/generate_block_states.py /path/to/bds/data --base /path/to/harvest-base.json --check
-```
-
-Omit `--check` to write the delta to `src/endpilot/data/v2193/block-states.json`.
+The family generator reconstructs the verified 1.26.52.3 order by sorting
+blocks by unsigned `name_hash` and preserving each block’s permutation
+order. It checks the digest of all 22,091 network hashes in sequence.
+Only the index translation uses ranges shared with 2225. Names and
+properties come from the 2193 registry. Other hashed exports do not
+implicitly gain sequential ID support.
 
 ## Protocol 2259 vanilla registry
 

@@ -8,12 +8,13 @@ from types import MappingProxyType
 from typing import Literal
 
 from .block_catalog import _check_protocol
+from .protocol import _supports_feature
 from .block_data import (
     BlockObservation, BlockCollisionBoxes, VanillaBlockState, _ORDINARY_FLUID_BLOCKS, _hashes_for_name,
-    _known_offset_plant_2259, _lookup_state_ids, _state_lookup, _vanilla_block_identity_2193,
+    _HASHED_REGISTRIES, _known_offset_plant, _legacy_plant_box, _lookup_state_ids, _state_lookup, _vanilla_block_identity_2193,
     _vanilla_state_light, _vanilla_state_properties, vanilla_block_state,
 )
-from .block_raycast import OutlineObservation, _UNIT_BOX, _plant_raycast_outline
+from .block_raycast import OutlineObservation, _UNIT_BOX, _legacy_plant_outline, _plant_raycast_outline
 
 
 # Stock full-block surfaces measured with the ordinary ground friction.
@@ -132,7 +133,7 @@ class BlockView(ABC):
         self, position: tuple[int, int, int], *, layer: int = 0,
     ) -> BlockStateObservation | None:
         """Read state for ordinary actions with a supported hashed registry."""
-        return self.observed_block_state(position, layer=layer) if self._protocol in (2225,2259) else None
+        return self.observed_block_state(position, layer=layer) if _supports_feature(self._protocol, "ordinary_survival_actions") else None
 
     def _observed_identity(self, position, layer):
         if layer < 0 or not self._can_read_block_state():
@@ -176,16 +177,16 @@ class BlockView(ABC):
         return BlockState(runtime_id, *state, light_emission=emission, light_filter=light_filter)
 
     def _state_light(self, runtime_id: int) -> tuple[int | None, int | None]:
-        if (self._protocol not in (2225,2259) or self._custom_blocks
-                or (self._protocol==2259 and not self._can_read_block_state())):
+        if ((self._protocol != 2225 and self._protocol not in _HASHED_REGISTRIES) or self._custom_blocks
+                or (self._protocol != 2225 and not self._can_read_block_state())):
             return None, None
         return _vanilla_state_light(runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
 
     def _block_state_details(self, runtime_id: int) -> tuple[str, dict[str, int | str]] | None:
         if not self._can_read_block_state():
             return None
-        if self._protocol == 2193:
-            return _vanilla_block_identity_2193(runtime_id, hashed=self.hashed_runtime_ids)
+        if self._protocol == 2193 and not self.hashed_runtime_ids:
+            return _vanilla_block_identity_2193(runtime_id)
         state = self._vanilla_state(runtime_id)
         if state is None:
             return None
@@ -195,8 +196,8 @@ class BlockView(ABC):
     def observed_block_collision_boxes(
         self, position: tuple[int, int, int], *, layer: int = 0,
     ) -> BlockCollisionBoxes | None:
-        if (self._protocol not in (2225,2259) or layer < 0
-                or (self._protocol==2259 and not self._can_read_block_state())):
+        if ((self._protocol != 2225 and self._protocol not in _HASHED_REGISTRIES) or layer < 0
+                or (self._protocol != 2225 and not self._can_read_block_state())):
             return None
         observation = self.observed_block(position, layer=layer)
         if observation is None:
@@ -231,9 +232,9 @@ class BlockView(ABC):
         return None if block is None else self._vanilla_state(block.runtime_id)
 
     def _vanilla_state(self, runtime_id: int | None) -> VanillaBlockState | None:
-        if (runtime_id is None or self._protocol not in (2225,2259)
+        if (runtime_id is None or (self._protocol != 2225 and self._protocol not in _HASHED_REGISTRIES)
                 or (self._custom_blocks and not self.hashed_runtime_ids)
-                or (self._protocol==2259 and not self._can_read_block_state())):
+                or (self._protocol != 2225 and not self._can_read_block_state())):
             return None
         return vanilla_block_state(runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
 
@@ -244,12 +245,18 @@ class BlockView(ABC):
         if observation.is_air:
             return (), False
         state = self._vanilla_state(observation.runtime_id)
-        if (self._protocol == 2259 and state is not None and state.outline is None
-                and state.dry_collision_boxes == ()
-                and _known_offset_plant_2259(observation.runtime_id)):
-            extra = self.observed_block(position, layer=1)
-            return _plant_raycast_outline(position, state.name, {}, protocol=2259,
-                                          empty_extra_layer=extra is not None and extra.is_air is True)
+        if (state is not None and state.outline is None and self.hashed_runtime_ids and not self._custom_blocks
+                and (self._protocol == 2225 or state.dry_collision_boxes == ())):
+            if self._protocol in (776, 786):
+                box = _legacy_plant_box(self._protocol, observation.runtime_id)
+                if box is not None:
+                    extra = self.observed_block(position, layer=1)
+                    if extra is not None and extra.is_air is True:
+                        return _legacy_plant_outline(position, state.name, box)
+            elif _known_offset_plant(observation.runtime_id, self._protocol):
+                extra = self.observed_block(position, layer=1)
+                return _plant_raycast_outline(position, state.name, {},
+                                              empty_extra_layer=extra is not None and extra.is_air is True)
         return (None, True) if state is None else (state.outline, state.unresolved_overhang)
 
     def _public_raycast_outline_at(
@@ -267,7 +274,8 @@ class BlockView(ABC):
                 return outline
             box = self._paired_wood_door_box(position, state.name, block.runtime_id, require_dry=True, selection=True)
             return outline if box is None else (box, False)
-        if include_plant_outlines and state.name in ("minecraft:bamboo", "minecraft:dandelion", "minecraft:poppy"):
+        if self._protocol == 2225 and include_plant_outlines and state.name in (
+                "minecraft:bamboo", "minecraft:dandelion", "minecraft:poppy"):
             properties = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids, protocol=self._protocol)
             extra = self.observed_block(position, layer=1)
             return _plant_raycast_outline(position, state.name, properties,
@@ -489,10 +497,10 @@ class BlockView(ABC):
         if floor is not None and floor.is_air is True:
             return False
         support = self._observed_vanilla(floor)
-        if support is None or (self._protocol==2259 and support.collision_boxes is None):
+        if support is None or (self._protocol in _HASHED_REGISTRIES and support.collision_boxes is None):
             return None
         if support.unit_cube:
-            if self._protocol == 2259 and support.dry_collision_boxes == (_UNIT_BOX,):
+            if self._protocol in _HASHED_REGISTRIES and support.dry_collision_boxes == (_UNIT_BOX,):
                 return self.air(position, layer=1)
             return not support.unsafe_support
         # A dry upper slab has the same standing plane as a full cube.
@@ -512,7 +520,7 @@ class BlockView(ABC):
         if (main is not None and main.is_air is True) or (extra is not None and extra.is_air is False):
             return False
         state = self._observed_vanilla(main)
-        if self._protocol==2259 and state is not None and state.collision_boxes is None:
+        if self._protocol in _HASHED_REGISTRIES and state is not None and state.collision_boxes is None:
             return None
         if state is not None and (not state.unit_cube or state.outline not in (None, _UNIT_BOX)):
             return False
@@ -521,12 +529,12 @@ class BlockView(ABC):
         return True
 
     def _navigation_support_state(self, name: str, *, ordinary_friction: bool = False) -> BlockState | None:
-        if self._protocol not in (2225,2259) or _is_falling_block(name):
+        if not _supports_feature(self._protocol, "ordinary_survival_actions") or _is_falling_block(name):
             return None
-        if self._protocol == 2259:
+        if self._protocol in _HASHED_REGISTRIES:
             if not self._can_read_block_state():
                 return None
-            ids = _hashes_for_name(name, protocol=2259)
+            ids = _hashes_for_name(name, protocol=self._protocol)
             if not ids:return None
         else:
             _, by_name, hashes, *_ = _state_lookup()

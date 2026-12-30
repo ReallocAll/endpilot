@@ -46,21 +46,15 @@ and can resolve IDs outside the current terrain cache. Hash mode accepts
 signed 32-bit and unsigned 32-bit IDs and returns the unsigned ID used on the
 wire. An unknown ID or an inactive session yields `None`.
 
-Both queries use the protocol 2225 palette. In that protocol, sequential IDs
-require a verified registry. They also resolve names and exact properties in
-protocol 2193 sessions when the server's registry checksum and block
-declarations match stock BDS 1.26.52.3. This requirement covers both hashed
-and sequential IDs on 2193. A nonmatching 2193 registry or an unsupported
-protocol yields `None`.
+The queries use the session's [versioned registry](compatibility.md).
+On 2193 and 2225, sequential IDs require a verified registry. Other
+supported exports use hashed IDs. A matching build string alone cannot
+establish a block identity.
 
-Both state snapshots include optional `light_emission` and `light_filter`.
-They give the exact state's emitted light level and its palette `light`
-value, respectively, as integers from `0` to `15` from the verified protocol
-2225 vanilla palette. A server-confirmed empty layer has `0` for both. An
-explicit ID on an unverified palette or a 2193 palette has `None` for both
-even when its name and properties are available. These are static state
-values. Ambient light, sky light and propagation through the current world
-are separate.
+Both snapshots include optional `light_emission` and `light_filter` for
+the exact state, in the range 0 to 15. A server-confirmed empty layer
+has zero for both. An unknown light value stays `None`, including on the
+sequential 2193 identity table. Sky light and propagation are separate.
 
 ## Resolve a vanilla block state offline
 
@@ -75,9 +69,8 @@ Supply a namespaced name and every property of the state. Byte properties
 accept booleans or their integer values `0` and `1`. Returned byte properties
 are integers. Int and String properties require Python `int` and `str`
 values. Unknown names, missing or extra keys, and invalid values return `None`.
-The offline lookup supports protocol 2225. An unsupported protocol raises
-`ValueError`. For protocol 2193, use the joined session's observed block
-queries with a matching registry. [Protocol 2193 block identities](block-data.md#regenerate-the-protocol-2193-block-identities)
+Specify `hashed=True` for a supported historical export. Sequential lookup
+is available offline on 2225 only. An unsupported protocol raises `ValueError`.
 
 ```python
 from endpilot import vanilla_block_state_from_properties

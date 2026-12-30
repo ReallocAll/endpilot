@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Self
 from urllib.parse import urlsplit
 
-from bedrock_protocol import InputMode
+from bedrock_protocol import InputMode, ProtocolVersion
 
 from .protocol import _supports_feature
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
@@ -76,6 +76,26 @@ def _public_key_b64(key: ec.EllipticCurvePublicKey) -> str:
     ))
 
 
+def _verify_handshake(token: str):
+    """The NetherNet transport is already encrypted; verify the server's signed handshake."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise ValueError("invalid server handshake token")
+    decode = lambda value: base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    header = json.loads(decode(parts[0]))
+    if header.get("alg") != "ES384":
+        raise ValueError("unexpected server handshake algorithm")
+    public = serialization.load_der_public_key(base64.b64decode(header["x5u"]))
+    if not isinstance(public, ec.EllipticCurvePublicKey):
+        raise ValueError("invalid server handshake key")
+    signature = decode(parts[2])
+    if len(signature) != 96:
+        raise ValueError("invalid handshake signature")
+    r, s = int.from_bytes(signature[:48], "big"), int.from_bytes(signature[48:], "big")
+    public.verify(encode_dss_signature(r, s), ".".join(parts[:2]).encode(), ec.ECDSA(hashes.SHA384()))
+    return public, base64.b64decode(json.loads(decode(parts[1]))["salt"])
+
+
 def _sign(claims: dict, key: ec.EllipticCurvePrivateKey) -> str:
     header = {"alg": "ES384", "typ": "JWT", "x5u": _public_key_b64(key.public_key())}
     body = _url64(json.dumps(header, separators=(",", ":")).encode()) + "." + _url64(
@@ -126,7 +146,7 @@ class _ClientIdentity:
             "CompatibleWithClientSideChunkGen": False,
             "CurrentInputMode": int(InputMode.TOUCH), "DefaultInputMode": int(InputMode.TOUCH),
             "DeviceId": self.self_signed_id.hex, "DeviceModel": "EndPilot",
-            "DeviceOS": 8, "GameVersion": {2259: "1.26.70", 2225: "1.26.66"}.get(protocol, "1.26.52"),
+            "DeviceOS": 8, "GameVersion": "1.26.66" if protocol == 2225 else ProtocolVersion.get(protocol).name,
             "GraphicsMode": 0, "GuiScale": 0, "IsEditorMode": False,
             "LanguageCode": locale, "MaxViewDistance": chunk_radius,
             "MemoryTier": 0, "OverrideSkin": False,
@@ -193,6 +213,16 @@ class OfflineIdentity(_ClientIdentity):
     ) -> bytes:
         _validate_locale(locale)
         now = int(time.time())
+        if protocol < 944:
+            certificate = _sign({
+                "extraData": {"displayName": self.name, "identity": str(self.uuid)},
+                "certificateAuthority": True, "identityPublicKey": _public_key_b64(self.key.public_key()),
+                "iat": now, "nbf": now - 60, "exp": now + 21600,
+            }, self.key)
+            auth = {"chain": [certificate]}
+            if protocol >= 818:
+                auth = {"AuthenticationType": 2, "Certificate": json.dumps(auth), "Token": ""}
+            return self._encode_login(auth, address, protocol=protocol, chunk_radius=chunk_radius, locale=locale)
         token = _sign({
             "cpk": _public_key_b64(self.key.public_key()), "xname": self.name, "leguuid": str(self.uuid),
             "iat": now, "nbf": now - 60, "exp": now + 21600,

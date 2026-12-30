@@ -8,7 +8,7 @@ from uuid import UUID
 from bedrock_protocol import (
     ActorSwingSource, DataItemBytePayload, DataItemCompoundTagPayload, DataItemFloatPayload,
     DataItemInt64Payload, DataItemIntPayload, DataItemPosPayload, DataItemShortPayload, DataItemStringPayload,
-    DataItemVec3Payload, GameType, HandSlot, nbt,
+    DataItemVec3Payload, GameType, HandSlot, nbt, v2168,
 )
 from .block_raycast import Point
 from .inventory import HeldItemStack
@@ -498,3 +498,21 @@ class VehicleLinkChange:
     before: VehicleLink | None
     after: VehicleLink | None
     reason: Literal["link", "unobserved"]
+
+def _actor_motion_data(packet):
+    """Restore omitted components before applying a pre-2168 absolute-axis delta."""
+    move = packet.move_data
+    if not hasattr(move, "header") or not hasattr(move, "new_position_x"):
+        return move
+    flags = move.header
+    return v2168.MoveActorDeltaData(
+        runtime_id=move.runtime_id,
+        new_position_x=move.new_position_x if flags & 1 else None,
+        new_position_y=move.new_position_y if flags & 2 else None,
+        new_position_z=move.new_position_z if flags & 4 else None,
+        rot_x=move.rot_x if flags & 8 else None,
+        rot_y=move.rot_y if flags & 16 else None,
+        rot_y_head=move.rot_y_head if flags & 32 else None,
+        is_on_ground=bool(flags & 64), force_move=bool(flags & 128),
+        force_move_local_entity=bool(flags & 256), force_completion=bool(flags & 512),
+    )

@@ -1,27 +1,27 @@
-"""Ordinary crafting-grid staging keeps server receipt ownership on both protocols."""
+"""Ordinary crafting-grid staging keeps server receipt ownership across supported protocols."""
 import asyncio
 from unittest import IsolatedAsyncioTestCase
 
 from endpilot.containers import Containers
 from endpilot.inventory import Inventory
 from endpilot.recipes import Recipes
-from test_ordinary_protocol_actions import Wire
+from test_ordinary_protocol_actions import ORDINARY_PROTOCOLS, Wire
 
 
 class OrdinaryRecipeProtocol(IsolatedAsyncioTestCase):
     async def test_first_empty_grid_and_matching_transfer_receipt(self):
-        for version in (2225, 2259):
+        for version in ORDINARY_PROTOCOLS:
             with self.subTest(version=version):
                 wire = Wire(version)
                 protocol = wire.protocol
                 b = protocol.binding
                 inventory = Inventory(wire, 17)
                 containers = Containers(wire, None, inventory)
-                empty = b.SerializedNetworkItemStackDescriptor()
-                item = b.SerializedNetworkItemStackDescriptor(id=1, stack_size=3, net_id_variant=12)
+                empty = wire.stack()
+                item = wire.stack(3, 12)
                 slots = [empty] * 36
                 slots[2] = item
-                slots[3] = b.SerializedNetworkItemStackDescriptor(id=1, stack_size=1, net_id_variant=14)
+                slots[3] = wire.stack(1, 14)
                 inventory._on_packet(protocol.encode(b.InventoryContentPacket(
                     inventory_id=b.ContainerID.INVENTORY, slots=slots)))
                 # Stock BDS can describe the empty personal grid before the first
@@ -31,21 +31,17 @@ class OrdinaryRecipeProtocol(IsolatedAsyncioTestCase):
                 recipes = Recipes(wire, {1: "minecraft:oak_log"}, inventory=inventory,
                                   containers=containers, initial_inventory_packets=(grid,), _observe_catalog=False)
                 opening = protocol.encode(b.ContainerOpenPacket(container_id=1,
-                    type=b.ContainerType.INVENTORY, pos=b.BlockPos(x=0, y=0, z=0), entity_unique_id=-1))
+                    type=b.ContainerType.INVENTORY, pos=type(b.ContainerOpenPacket().pos)(x=0, y=0, z=0), entity_unique_id=-1))
                 containers._on_packet(opening)
                 recipes._on_packet(opening)
                 self.assertEqual(set(recipes.crafting_slots), set(range(28, 32)))
                 self.assertEqual(recipes.crafting_slots[28].count, 0)
 
                 def group(name, slot, amount, net_id):
-                    return b.ItemStackResponseContainerInfo(full_container_name=b.FullContainerName(
-                        name=b.ContainerEnumName[name]), slots=[b.ItemStackResponseSlotInfo(
-                            requested_slot=slot, slot=slot, amount=amount, item_stack_net_id=b.ItemStackNetId(raw_id=net_id))])
+                    return wire.response_group(name, slot, amount, net_id)
 
                 def reply(request_id, groups):
-                    raw = protocol.encode(b.ItemStackResponsePacket(responses=[
-                        b.ItemStackResponseInfo(result=b.ItemStackNetResult.SUCCESS,
-                            client_request_id=b.ItemStackRequestId(raw_id=request_id), containers=groups)]))
+                    raw = protocol.encode(wire.response(request_id, groups))
                     inventory._on_packet(raw)
                     recipes._on_packet(raw)
 

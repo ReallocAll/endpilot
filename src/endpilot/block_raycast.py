@@ -86,7 +86,7 @@ def _offset_plant_outline(
     if not (a or b):
         a, b = _SEED_STEP, _SEED_SALT
     # The first three random outputs supply X, Y and Z. Flowers and
-    # the older bamboo calibration have no vertical offset. Stock 2259
+    # the older bamboo calibration have no vertical offset. Stock 2225 and 2259
     # short grass and fern additionally use 16 steps from -0.2 to zero.
     steps = []
     for _ in range(3):
@@ -114,20 +114,30 @@ def _offset_plant_outline(
     return (*low, *high), False
 
 
+def _legacy_plant_outline(position: Position, name: str, base: tuple[float, ...]) -> OutlineObservation:
+    """Translate the 776 and 786 UI box. The older placement varies with Y too."""
+    x, y, z = position
+    seed = (3129871 * x) ^ (116129781 * z) ^ y
+    steps = (seed * (42317861 * seed + 11)) >> 16
+    spans = (.35, .1, .35) if name == "minecraft:dandelion" else (.25, .35, .25)
+    offsets = tuple((((steps >> (4 * i)) & 15) / 15 - (1 if i == 1 else .5)) * span
+                    for i, span in enumerate(spans))
+    world = tuple(_float32(_float32(cell) + _float32(offset))
+                  for cell, offset in zip(position, offsets, strict=True))
+    bounds = tuple(_float32(start + _float32(bound)) - cell
+                   for cell, bound, start in zip(position * 2, base, world * 2, strict=True))
+    if any(low >= high for low, high in zip(bounds[:3], bounds[3:], strict=True)):
+        return None, True
+    return bounds, False
+
+
 def _plant_raycast_outline(
     position: Position, name: str, properties: Mapping[str, int | str], *,
-    empty_extra_layer: bool, protocol: int = 2225,
+    empty_extra_layer: bool,
 ) -> OutlineObservation:
     """Resolve a verified block permutation for the public selection ray."""
-    if protocol == 2259:
-        if empty_extra_layer and not properties:
-            if name in ("minecraft:short_grass", "minecraft:fern"):
-                return _offset_plant_outline(position, _GRASS_OUTLINE, vertical=True)
-            if name == "minecraft:dandelion":
-                return _offset_plant_outline(position, _FLOWER_OUTLINE)
-        return None, True
-    if protocol != 2225:
-        return None, True
+    if empty_extra_layer and not properties and name in ("minecraft:short_grass", "minecraft:fern"):
+        return _offset_plant_outline(position, _GRASS_OUTLINE, vertical=True)
     if name == "minecraft:bamboo" and properties.keys() == {"bamboo_stalk_thickness", "bamboo_leaf_size", "age_bit"}:
         thickness = properties["bamboo_stalk_thickness"]
         leaves = properties["bamboo_leaf_size"]

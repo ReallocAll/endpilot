@@ -10,6 +10,7 @@ from weakref import ref
 
 from bedrock_protocol import nbt
 
+from ._item_use_wire import item_use_packet
 from .data.v2225.stack_limits import STACK_LIMITS
 from .anvil import AnvilPreview, _anvil_catalogue, _custom_name, _estimate_anvil
 from .blocks import (
@@ -29,8 +30,9 @@ from .inventory import (
     _valid_transfer_stack,
 )
 from .item_user_data import read_item_user_data
+from ._item_stack_codec import _normalize_inventory_slot, _normalize_item_stack
 from .passages import _PassageClickUnavailable, _PassageObservation, _direct_passage_target
-from .protocol import _supports_feature
+from .protocol import _inventory_transaction_actions, _supports_feature
 
 
 @dataclass(frozen=True, slots=True)
@@ -682,7 +684,7 @@ class Containers:
         blocks = self._blocks
         dimension = blocks.dimension_id
         b = self.packets.protocol.binding
-        snapshots = (b.SubChunkPacket.ID, b.LevelChunkPacket.ID)
+        snapshots = (b.packet_id("SubChunkPacket"), b.LevelChunkPacket.ID)
 
         stop_updates = blocks.subscribe_block_changes(
             lambda change: observe(change.after),
@@ -927,7 +929,7 @@ class Containers:
                     or animal is not None and animal.actor_type in (*_PACK_ANIMALS, _LLAMA)):
                 return
             self._record_slot_before(index, before)
-            self._slots[index] = item
+            item = self._slots[index] = _normalize_item_stack(item)
             self._unconfirmed_transfer_slots.discard(index)
             self._observe_transfer_slot(index, item)
             self._slots_updated.set()
@@ -1047,7 +1049,7 @@ class Containers:
 
         def observe_world_packet(raw):
             # Blocks applies these roots before this watcher reads them.
-            if raw.packet_id in (b.BlockActorDataPacket.ID, b.SubChunkPacket.ID, b.LevelChunkPacket.ID):
+            if raw.packet_id in (b.BlockActorDataPacket.ID, b.packet_id("SubChunkPacket"), b.LevelChunkPacket.ID):
                 for position in halves:
                     observe(position)
 
@@ -1418,7 +1420,7 @@ class Containers:
                         self._storage_block_observation.layout_changed = True
                     self._layout_token = object()
                     self._window_slot_count = count
-                self._slots = dict(enumerate(packet.slots))
+                self._slots = dict(enumerate(map(_normalize_item_stack, packet.slots)))
                 self._unconfirmed_transfer_slots.difference_update(self._slots)
                 for index, item in self._slots.items():
                     self._observe_transfer_slot(index, item)
@@ -1443,7 +1445,7 @@ class Containers:
             packet = self.packets.protocol.decode(raw)
             window = self.window
             before = {} if self._slot_observers else None
-            self._observe_window_slot(packet.inventory_id, packet.slot, packet.item, before)
+            self._observe_window_slot(packet.inventory_id, packet.slot, _normalize_inventory_slot(packet), before)
             self._notify_slot_changes(window, before)
         elif raw.packet_id == b.InventoryTransactionPacket.ID:
             window = self.window
@@ -1451,8 +1453,7 @@ class Containers:
                 return
             packet = self.packets.protocol.decode(raw)
             before = {} if self._slot_observers else None
-            transaction = getattr(packet.variant_transaction, "transaction", None)
-            for action in getattr(transaction, "actions", ()):
+            for action in _inventory_transaction_actions(packet):
                 source = action.source
                 if source.type.name == "CONTAINER_INVENTORY" and source.container_id is not None:
                     self._observe_window_slot(source.container_id, action.slot, action.to_item_descriptor, before)
@@ -1562,22 +1563,9 @@ class Containers:
                 and not blocks.block_use_in_range(position, (px + cx, py + cy, pz + cz), eye=origin)):
             raise _BlockUseOutOfRange("block interaction is out of reach")
         slot = self.inventory.selected_slot
-        transaction = b.ItemUseInventoryTransaction(
-            transaction=b.InventoryTransaction(actions=[]),
-            action_type=b.ItemUseInventoryTransaction.ActionType.PLACE,
-            trigger_type=b.ItemUseInventoryTransaction.TriggerType.PLAYER_INPUT,
-            pos=b.BlockPos(x=px, y=py, z=pz),
-            face=face, slot=slot, hand=b.HandSlot.MAINHAND,
-            item=self.inventory.item_or_empty(slot),
-            from_pos=b.Vec3(x=x, y=y, z=z),
-            click_pos=b.Vec3(x=cx, y=cy, z=cz),
-            target_block_id=runtime_id,
-            client_predicted_result=b.ItemUseInventoryTransaction.PredictedResult.SUCCESS,
-            client_cooldown_state=b.ItemUseInventoryTransaction.ClientCooldownState.OFF,
-        )
-        return b.InventoryTransactionPacket(
-            legacy_request_id=b.ItemStackLegacyRequestId(raw_id=0),
-            legacy_set_item_slots=None, variant_transaction=transaction,
+        return item_use_packet(
+            b, "PLACE", position=position, face=face, slot=slot, item=self.inventory.item_or_empty(slot),
+            origin=origin, click=click_pos, target=runtime_id,
         )
 
     async def click_block(
@@ -1736,7 +1724,7 @@ class Containers:
                         or not same_column() or not unresolved(blocks.observed_block(position)))
 
             terrain_packets = (
-                b.SubChunkPacket.ID, b.LevelChunkPacket.ID, b.UpdateBlockPacket.ID, b.UpdateSubChunkBlocksPacket.ID,
+                b.packet_id("SubChunkPacket"), b.LevelChunkPacket.ID, b.UpdateBlockPacket.ID, b.packet_id("UpdateSubChunkBlocksPacket"),
                 b.NetworkChunkPublisherUpdatePacket.ID, b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID,
             )
             try:
@@ -2015,7 +2003,6 @@ class Containers:
                 await self.packets.send(b.InteractPacket(
                     action=b.InteractPacket.Action.OPEN_INVENTORY,
                     target_id=self.inventory.player_id,
-                    pos=None,
                 ), _before_send=before_write)
                 raw = await asyncio.shield(pending)
                 if raw.packet_id == b.DisconnectPacket.ID:
@@ -2030,14 +2017,18 @@ class Containers:
         workbench = crafting is not None and self._is_workbench_window(window)
         if (self.inventory is None or self._window_close_requested
                 or not (workbench or self._is_personal_inventory_window(window))):
-            raise RuntimeError("open a current protocol 2225 personal inventory window or workbench before refreshing")
+            raise RuntimeError("open a supported personal inventory window or workbench before refreshing")
+
+        def window_is_current():
+            return self.window is window and not self._window_close_requested
+
         if workbench:
             await self.inventory._refresh_personal_inventory(
-                window, timeout=timeout, grid_slots=_WORKBENCH_GRID_SLOTS,
+                window, timeout=timeout, window_is_current=window_is_current, grid_slots=_WORKBENCH_GRID_SLOTS,
                 read_grid_slot=lambda slot: crafting._known_grid_slot(window, slot),
             )
         else:
-            await self.inventory._refresh_personal_inventory(window, timeout=timeout)
+            await self.inventory._refresh_personal_inventory(window, timeout=timeout, window_is_current=window_is_current)
 
     async def wait_for_close(self, *, timeout: float = 15, _expected_window: ContainerWindow | None = None):
         """Await the active window's server close packet, without requesting a close.

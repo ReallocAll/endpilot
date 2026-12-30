@@ -60,7 +60,7 @@ class ServerMotion:
             self._end_session()
             return
         if packet_id in (b.MovePlayerPacket.ID, b.CorrectPlayerMovePredictionPacket.ID,
-                         b.ServerPlayerPostMovePositionPacket.ID):
+                         b.packet_id("ServerPlayerPostMovePositionPacket")):
             if packet_id != b.MovePlayerPacket.ID:
                 self._reports.travel_reports += 1
             if self._respawn_pending:

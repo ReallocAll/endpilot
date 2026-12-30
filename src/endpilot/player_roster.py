@@ -21,9 +21,17 @@ def _player_list_color(color) -> int:
     )), "little", signed=True)
 
 
-def player_change(entry) -> PlayerListChange:
-    if entry.action == PlayerListPacketType.REMOVE:
-        return PlayerListChange("remove", entry.uuid)
+def player_changes(packet) -> tuple[PlayerListChange, ...]:
+    if getattr(packet, "action", None) == PlayerListPacketType.REMOVE:
+        return tuple(PlayerListChange("remove", uuid) for uuid in packet.removed_entries)
+    return tuple(
+        PlayerListChange("remove", entry.uuid) if getattr(entry, "action", None) == PlayerListPacketType.REMOVE
+        else _player_added(entry)
+        for entry in packet.entries
+    )
+
+
+def _player_added(entry) -> PlayerListChange:
     return PlayerListChange("add", entry.uuid, PlayerListEntry(
         uuid=entry.uuid,
         name=entry.name,
@@ -34,8 +42,8 @@ def player_change(entry) -> PlayerListChange:
         build_platform=int(entry.build_platform),
         is_teacher=entry.is_teacher,
         is_host=entry.is_host,
-        is_sub_client=entry.is_sub_client,
-        color=_player_list_color(entry.color),
+        is_sub_client=getattr(entry, "is_sub_client", False),
+        color=_player_list_color(getattr(entry, "color", 0)),
         skin=_player_skin_snapshot(getattr(entry, "skin", None)),
     ))
 

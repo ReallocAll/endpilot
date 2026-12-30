@@ -6,6 +6,7 @@ from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
+from types import SimpleNamespace
 from ._route_contracts import _NavigationEditResources
 from ._route_motion import _block_column
 from ._parkour_motion import (
@@ -722,7 +723,7 @@ class _ParkourPlanningTerrain:
 
     def __init__(self, blocks):
         self._parkour_support = lru_cache(maxsize=4096)(blocks._parkour_support)
-        self.terrain.flight_clearance = lru_cache(maxsize=8192)(blocks.terrain.flight_clearance)
+        self.terrain = SimpleNamespace(flight_clearance=lru_cache(maxsize=8192)(blocks.terrain.flight_clearance))
 
         @lru_cache(maxsize=4096)
         def floor_is_air(cell):

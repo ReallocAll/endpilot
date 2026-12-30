@@ -66,22 +66,26 @@ await bot.join_address("raknet://127.0.0.1:19132")
 Automatic selection works with `join_address`, `join_raknet`, and
 `join_nethernet`. RakNet uses part of the candidate's timeout to check for a
 pong. NetherNet reads the optional `protocol` field from its existing signaling
-response. A candidate with no usable announcement uses 2259. If the server
-announces a protocol number missing from the installed codec, the join raises
-`ValueError` with that number. The SDK accepts Xbox login on protocols 2225
-and 2259 using the normal credential provider. For a known protocol when no
-usable server advertisement is returned, select it explicitly, for example
-`Client("Knight", protocol=2225)`. Protocol selection is based on the numeric wire
-protocol, not the reported game build string. Older bindings can support the
-opening exchange; gameplay coverage depends on the selected protocol.
+response. When there is no usable advertisement, negotiation starts at 2259.
+For offline connections only, a version rejection during network settings
+narrows the remaining protocol numbers. Each new attempt closes the rejected
+link first and uses the original deadline. EndPilot never repeats a player
+login as part of version discovery. A refusal after login, an unknown numeric
+advertisement, or a pinned protocol ends that search.
 
-Protocol 2259's bundled data is the pinned hashed registry described in
-[block data](block-data.md). The SDK verifies the actual registry checksum and
-declaration digest before enabling those vanilla terrain identities; it does not
-assume every server with the same protocol exposes identical terrain. Known
-ordinary movement and item transactions use the native versioned codec; the
-experimental dry-navigation and specialized 2225-only operations retain their
-existing limits. Protocol 2259 also supports
+Use `Client("Knight", protocol=2225)` to skip discovery. Servers before
+1.19.30 need a usable advertisement or an explicit protocol because they use
+RakNet revision 10 and start directly with login. Supplied transports use
+the caller's protocol or 2259. Xbox login remains limited to 2225 and 2259.
+
+Omit `chunk_radius` or pass `None` to request four chunks on protocols
+below 431 and eight on newer releases. An explicit integer overrides both
+defaults. Request a different radius after spawn with
+`await bot.request_chunk_radius(radius)`.
+
+See [version coverage](compatibility.md) for tested operations. Terrain
+identities depend on the [observed registry](block-data.md), and experimental
+dry navigation still requires a pinned 2225 session. Protocol 2259 also supports
 [script-owned virtual containers](items.md#use-a-virtual-container).
 Protocol selection does not by itself enable managed chat; see
 [public and managed chat](display.md#public-and-managed-chat) for negotiation
@@ -282,9 +286,18 @@ fixed messages for these failures and retains its server refusal messages.
 ## Check SDK features for a protocol
 
 `bot.protocol.supports_feature(name)` is a synchronous query for the selected
-protocol. It is available before joining and sends no packets. The names
-`"preview_anvil"` and `"xbox_login"` return `True` on protocol 2225 and
-`False` on other available protocols. Unknown names raise `KeyError`.
+protocol. It is available before joining and sends no packets. Unknown names raise `KeyError`.
+
+| Feature | Protocols |
+| --- | --- |
+| `preview_anvil` | 2225 |
+| `xbox_login` | 2225, 2259 |
+| `virtual_containers`, `armor_visibility_request` | 2259 |
+| `ordinary_survival_actions` | [Versions with ordinary action packets](compatibility.md) |
+
+A positive capability describes the packet implementation. In a joined
+session, game mode, registry checks and observed state still determine
+which actions are available.
 
 ```python
 from endpilot import Client

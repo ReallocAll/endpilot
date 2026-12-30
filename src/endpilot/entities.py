@@ -20,7 +20,7 @@ from .entity_state import (
     EntityHealthEvent, EntityHealthEventKind, EntityLifecycleEvent, EntityMetadataUpdate,
     EntityMovement, EntityMovementUpdate, EntitySpawn, EntityState, EntitySwing,
     EntityVisibleEffectUpdate, ItemPickup, PaintingSnapshot, PlayerEquipmentSnapshot, PlayerListEntry,
-    ShieldBlockEvent, VehicleLink, VehicleLinkChange, _EMPTY_METADATA, _merge_entity_metadata,
+    ShieldBlockEvent, VehicleLink, VehicleLinkChange, _EMPTY_METADATA, _merge_entity_metadata, _actor_motion_data,
 )
 from .entity_view import (
     _last_angle, ActorIndex, _ACTOR_SPAWN_FEET_TYPES, _ARMOR_STAND, _ActorInstance, _BLOCK_RIDER_CURSOR_TYPES,
@@ -31,7 +31,7 @@ from .entity_view import (
     _is_standing_villager_body, _player_flag, _unsupported_player_geometry, _unsupported_view_pose,
 )
 from .entity_events import _ActorEvents
-from .player_roster import PlayerRoster, player_change
+from .player_roster import PlayerRoster, player_changes
 
 
 def _decode_unknown_swing_source(protocol, raw: RawPacket):
@@ -668,7 +668,7 @@ class Entities:
                 modifiers=tuple(EntityAttributeModifier(
                     str(modifier.id), str(modifier.name), float(modifier.amount),
                     int(modifier.operation), int(modifier.operand), bool(modifier.serialize),
-                ) for modifier in attribute.modifiers),
+                ) for modifier in getattr(attribute, "modifiers", ())),
             )
         if updated:
             attributes = {attribute.name: attribute for attribute in state.attributes}
@@ -912,17 +912,17 @@ class Entities:
         return actor
 
     def _item_state(self, packet) -> EntityState:
-        item = packet.item
-        network_id = int(item.id)
+        item = _stack_snapshot(packet.item)
+        network_id = item.item_id
         return EntityState(
             int(packet.id), int(packet.runtime_id), "minecraft:item",
             (float(packet.pos.x), float(packet.pos.y), float(packet.pos.z)),
             self._item_names.get(network_id, f"#{network_id}"),
-            int(item.stack_size), network_id,
+            item.count, network_id,
             is_from_fishing=bool(getattr(packet, "is_from_fishing", False)),
             name_tag=_actor_name_tag(getattr(getattr(packet, "data", None), "data", ()), self.packets.protocol.binding),
             reported_velocity=_spawn_velocity(packet),
-            item_stack=_stack_snapshot(item),
+            item_stack=item,
         )
 
     def _apply_actor_metadata(self, raw, *, startup):
@@ -1064,7 +1064,7 @@ class Entities:
         packet = self.packets.protocol.decode(raw)
         roster = self.roster
         audience = roster.updates.audience()
-        changes = tuple(player_change(entry) for entry in packet.entries)
+        changes = player_changes(packet)
         for change in changes:
             if self.actors.closed:
                 return
@@ -1351,7 +1351,7 @@ class Entities:
 
     def _move_actor(self, raw):
         b = self.packets.protocol.binding
-        move = self.packets.protocol.decode(raw).move_data
+        move = _actor_motion_data(self.packets.protocol.decode(raw))
         runtime_id = int(move.runtime_id)
         if self.motion_reports:
             axes = ((move.new_position_x, move.new_position_y, move.new_position_z)
@@ -1482,7 +1482,7 @@ class Entities:
             self._observe_attribute_update(raw)
         elif packet_id == b.MobEffectPacket.ID:
             self._observe_effect_update(raw)
-        elif packet_id == b.ItemRegistryPacket.ID:
+        elif packet_id == b.packet_id("ItemRegistryPacket"):
             packet = self.packets.protocol.decode(raw)
             self._item_names = {int(item.id): str(item.name) for item in packet.items}
         elif packet_id == b.PlayerListPacket.ID:

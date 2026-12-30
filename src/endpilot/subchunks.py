@@ -29,6 +29,25 @@ from dataclasses import dataclass
 from bedrock_protocol import DecodeError
 
 
+def _section_entries(packet):
+    """Before 2168 the uncached payload has its own array on the wire."""
+    if not packet.cache_enabled and hasattr(packet, "uncached_sub_chunk_data"):
+        return packet.uncached_sub_chunk_data
+    return packet.sub_chunk_data
+
+
+def _request_limit(packet, protocol):
+    """Translate the legacy count sentinels, ignoring untransmitted default fields."""
+    limit = getattr(packet, "client_request_sub_chunk_limit", None)
+    if protocol >= 2168:
+        return limit
+    if packet.sub_chunks_count == 0xffffffff:
+        return -1
+    if packet.sub_chunks_count == 0xfffffffe:
+        return limit
+    return None
+
+
 def _decode_sub_chunk_actor(binding, data: bytes, offset: int):
     """Read one network compound with the v2225 block-actor codec."""
     decode, packet = binding.decode, binding.BlockActorDataPacket

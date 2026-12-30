@@ -8,6 +8,9 @@ and the MCP server. You can check the installation without a game server.
 Use standard CPython 3.12 or later. The [native codec](https://pypi.org/project/bedrock-protocol/0.5.2/#files)
 and [RakNet](https://pypi.org/project/raknet/0.4.0/#files) provide wheels for
 Windows x86-64 and Linux x86-64 with glibc 2.27 or later.
+The same installation includes [pyrak](https://pypi.org/project/pyrak/0.1.0/)
+for RakNet revision 10 servers before Bedrock 1.19.30. See the
+[protocol matrix](../reference/compatibility.md) for verified operations.
 
 On Windows, use CPython 3.15.2 for NetherNet if possible. CPython 3.12.13
 can [hang when closing UDP connections](https://github.com/python/cpython/issues/156920).

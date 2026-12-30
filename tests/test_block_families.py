@@ -1,0 +1,106 @@
+"""Static assertions against stock StartGame and observed terrain identities."""
+
+import unittest
+
+from endpilot.block_catalog import vanilla_blocks
+from endpilot.block_data import matches_vanilla_palette, vanilla_block_state
+from endpilot.entity_state import _actor_motion_data
+from endpilot.protocol import Protocol
+from endpilot.subchunks import _request_limit, _section_entries
+from native_ground import RegionNativeModel, put_block
+from endpilot._navigation_search import _parkour_candidate_search
+
+
+class BlockFamilies(unittest.TestCase):
+    def test_version_specific_hashes_do_not_guess_from_the_latest_catalog(self):
+        for number in (776, 786, 800, 818, 819, 827, 844, 859, 860, 898, 924, 944, 975, 1001, 2168, 2169, 2193, 2259):
+            with self.subTest(number=number):
+                grass = vanilla_block_state(3727763636, hashed=True, protocol=number)
+                self.assertEqual(grass.name, "minecraft:grass_block")
+                self.assertIsNone(vanilla_block_state(3727763636, hashed=False, protocol=number))
+        self.assertIsNone(vanilla_block_state(761630168, hashed=True, protocol=924))
+        self.assertNotIn("minecraft:sulfur", vanilla_blocks(924))
+        self.assertEqual(vanilla_block_state(761630168, hashed=True, protocol=2168).name, "minecraft:sulfur")
+
+    def test_859_requires_its_own_checksum_and_omits_changed_geometry(self):
+        self.assertFalse(matches_vanilla_palette(8540414686134888609, [], protocol=859))
+        self.assertTrue(matches_vanilla_palette(2897699860790752029, [], protocol=859))
+        self.assertFalse(matches_vanilla_palette(2897699860790752029, [object()], protocol=859))
+        self.assertIn("minecraft:stone", vanilla_blocks(859))
+        self.assertNotIn("minecraft:copper_golem_statue", vanilla_blocks(859))
+        self.assertIn("minecraft:copper_golem_statue", vanilla_blocks(860))
+        with self.assertRaises(ValueError):
+            vanilla_blocks(766)
+
+    def test_sequential_identity_uses_the_2193_order_and_properties(self):
+        from endpilot.block_data import _vanilla_block_identity_2193 as identity
+        self.assertEqual(identity(7453), ("minecraft:redstone_wire", {"redstone_signal": 0}))
+        self.assertEqual(identity(22090), ("minecraft:dandelion", {}))
+        self.assertIsNone(identity(-1))
+        self.assertIsNone(identity(22091))
+
+    def test_legacy_plants_use_height_and_the_selected_flower_width(self):
+        from endpilot.block_data import _hashes_for_name, _legacy_plant_box
+        from endpilot.block_raycast import _legacy_plant_outline
+        for protocol, width in ((776, .4), (786, .55)):
+            flower = "minecraft:dandelion"
+            box = _legacy_plant_box(protocol, _hashes_for_name(flower, protocol=protocol)[0])
+            low, _ = _legacy_plant_outline((0, 0, 0), flower, box)
+            self.assertAlmostEqual(low[3] - low[0], width)
+            grass = "minecraft:short_grass"
+            box = _legacy_plant_box(protocol, _hashes_for_name(grass, protocol=protocol)[0])
+            for y, expected in ((76, .141663), (100, .125)):
+                bounds, unknown = _legacy_plant_outline((-105, y, 280), grass, box)
+                self.assertFalse(unknown)
+                self.assertAlmostEqual(bounds[0], expected, places=5)
+
+    def test_dry_plant_near_a_log_does_not_hide_the_interaction_face(self):
+        from endpilot.block_data import _hashes_for_name
+        from endpilot.block_raycast import trace_blocks_towards
+        _, blocks = RegionNativeModel().fixture(protocol=2225)
+        target, plant = (0, 66, 0), (1, 66, 0)
+        put_block(blocks, (*target, 0), _hashes_for_name("minecraft:oak_log")[0])
+
+        def trace():
+            return trace_blocks_towards((.5, 67.62, -.5), (.5, 66.5, .5),
+                                        dimension_id=0, max_distance=4, outline_at=blocks._outline_at)
+
+        for name in ("minecraft:short_grass", "minecraft:fern", "minecraft:dandelion"):
+            put_block(blocks, (*plant, 0), _hashes_for_name(name)[0])
+            self.assertEqual(trace().status, "hit")
+            self.assertEqual(trace().position, target)
+        put_block(blocks, (*plant, 1), _hashes_for_name("minecraft:water")[0])
+        self.assertEqual(trace().status, "unknown")
+
+    def test_stock_checksum_does_not_authorize_custom_declarations(self):
+        checksum = 2895848103575852611
+        for number in (2168, 2169):
+            self.assertTrue(matches_vanilla_palette(checksum, [], protocol=number))
+            self.assertFalse(matches_vanilla_palette(checksum, [object()], protocol=number))
+        self.assertFalse(matches_vanilla_palette(checksum, [], protocol=1001))
+
+    def test_uncached_sections_and_empty_columns(self):
+        p = Protocol(924)
+        b = p.binding
+        packet = b.SubChunkPacket(cache_enabled=False, uncached_sub_chunk_data=[b.SubChunkPacket.UncachedSubChunkPacketData()])
+        self.assertEqual(len(_section_entries(p.decode(p.encode(packet)))), 1)
+        for count, expected in ((0, None), (0xffffffff, -1), (0xfffffffe, 7)):
+            packet = b.LevelChunkPacket(sub_chunks_count=count, client_request_sub_chunk_limit=7)
+            self.assertEqual(_request_limit(p.decode(p.encode(packet)), 924), expected)
+
+    def test_legacy_delta_preserves_omitted_position_components(self):
+        p = Protocol(924)
+        packet = p.binding.MoveActorDeltaPacket()
+        move = packet.move_data
+        move.header = 65
+        move.new_position_x = 8.5
+        packet.move_data = move
+        data = _actor_motion_data(p.decode(p.encode(packet)))
+        self.assertEqual((data.new_position_x, data.new_position_y, data.new_position_z), (8.5, None, None))
+        self.assertTrue(data.is_on_ground)
+
+    def test_parkour_search_checks_the_current_observed_pad(self):
+        _, blocks = RegionNativeModel().fixture(protocol=2225)
+        search = _parkour_candidate_search(blocks)
+        self.assertEqual(search(blocks, (0, 66, 0), lambda cell: cell == (1, 66, 0),
+                                lambda: False, False, (1, 66, 0)), {})

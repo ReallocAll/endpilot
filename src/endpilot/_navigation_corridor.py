@@ -3,11 +3,9 @@
 An opposed pair remains first. The in-line fallback admits one leaf or two
 separate equally aligned leaves sharing a proved continuous corridor.
 
-Geometry source for p2225: CloudburstMC/Data 0021592 (Apache-2.0),
-as indexed by LiteLDev/bedboo 1d8d2ae packages/bedrock-data/NOTICE.md.
-EndPilot's stock spruce calibration observed two opposed open leaves,
-including stale upper open bits. Cloudburst's p2225 state-keyed collision
-boxes for the listed stock wooden doors all match spruce.
+The r26_u6 Endstone export gives the same state layout and default
+panel for each wooden door. Stock spruce observations determine the
+effective open side when the upper open bit is stale.
 """
 from dataclasses import dataclass
 from itertools import islice
@@ -24,20 +22,14 @@ from ._navigation_waypoints import (
     _separate_halo_cell, compile_level_waypoints, waypoint_owners,
 )
 from .block_data import _lookup_state_ids, _vanilla_state_properties, vanilla_block_state
+from .block_view import _WOOD_DOOR_OUTLINE_NAMES, _WOOD_DOOR_PANEL_THICKNESS
 
-# Exact p2225 state hashes joined to CloudburstMC/Data 0021592 blocks.json:
-# each listed kind has the same 32 state-keyed panel boxes as spruce.
-_WOODEN_DOORS = frozenset({
-    "minecraft:acacia_door", "minecraft:bamboo_door", "minecraft:birch_door",
-    "minecraft:cherry_door", "minecraft:crimson_door", "minecraft:dark_oak_door",
-    "minecraft:jungle_door", "minecraft:mangrove_door", "minecraft:pale_oak_door",
-    "minecraft:poplar_door", "minecraft:spruce_door", "minecraft:warped_door", "minecraft:wooden_door",
-})
+
 _FACING = "minecraft:cardinal_direction"
 _BITS = ("open_bit", "upper_block_bit", "door_hinge_bit")
 # Independently bounded search for one stand-alone leaf or one existing opposed pair.
 _MAX_TRAVEL = 8
-_THICKNESS = 3 / 16
+_THICKNESS = _WOOD_DOOR_PANEL_THICKNESS + .005  # Round the swept panel outward.
 _SEPARATION = 1 / 64  # Added clearance after the existing 0.38 envelope.
 _CENTER_BAND = .25
 _MARGIN = _LANE_HALF_WIDTH + _LANE_MARGIN
@@ -97,7 +89,7 @@ def _door_state(row):
         return None
     runtime = row[0]
     state = vanilla_block_state(runtime, hashed=True)
-    if state is None or state.name not in _WOODEN_DOORS:
+    if state is None or state.name not in _WOOD_DOOR_OUTLINE_NAMES:
         return None
     properties = _vanilla_state_properties(state.name, runtime, hashed=True)
     if (set(properties) != {*_BITS, _FACING} or properties[_FACING] not in _OPEN_SIDE

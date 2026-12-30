@@ -8,11 +8,12 @@ from dataclasses import dataclass, field
 from itertools import count
 from types import MappingProxyType
 from typing import Literal, Protocol
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from bedrock_protocol import ChatPacket, TextPacketType
 
 from .authentication import _validate_locale
+from .commands import _command_request
 from .compression import PacketConnection
 from .protocol import RawPacket
 from .resource_packs import ResourcePackIndex
@@ -826,11 +827,19 @@ class IncomingChat:
         packet = self.packets.protocol.decode(raw)
         if self._managed is not None and raw.packet_id == self._managed.ID:
             return self._project_managed(packet)
-        body = packet.body
-        author = body.author if isinstance(body, self._text.AuthorAndMessage) else None
-        params = tuple(body.params) if isinstance(body, self._text.MessageAndParams) else None
-        return TextEvent(kind=body.type, message=body.message, localize=packet.localize, author=author, params=params,
-                         xuid=packet.xuid, platform_id=packet.platform_id, filtered_message=packet.filtered_message)
+        body = getattr(packet, "body", packet)
+        if body is packet:
+            author = body.author if body.type in (
+                TextPacketType.CHAT, TextPacketType.WHISPER, TextPacketType.ANNOUNCEMENT) else None
+            params = tuple(body.params) if body.type in (
+                TextPacketType.TRANSLATE, TextPacketType.POPUP, TextPacketType.JUKEBOX_POPUP) else None
+        else:
+            author = body.author if isinstance(body, self._text.AuthorAndMessage) else None
+            params = tuple(body.params) if isinstance(body, self._text.MessageAndParams) else None
+        return TextEvent(
+            kind=body.type, message=body.message, localize=packet.localize, author=author, params=params,
+            xuid=packet.xuid, platform_id=packet.platform_id, filtered_message=getattr(packet, "filtered_message", None),
+        )
 
     def _project_managed(self, packet: ChatPacket) -> TextEvent | None:
         signed = packet.signed_chat
@@ -1019,14 +1028,11 @@ class _ChatSender:
                 raise ManagedChatUnavailable("the managed chat signer did not return a complete envelope for this message")
             await self.packets.send(chat(signed_chat=signed))
             return
-        text = self.packets.protocol.binding.packets[9]
-        packet = text(
-            localize=False,
-            body=text.AuthorAndMessage(type=TextPacketType.CHAT, author=self.name, message=message),
-            xuid=self._xuid,
-            platform_id="",
-            filtered_message=None,
-        )
+        text = self.packets.protocol.binding.TextPacket
+        fields = dict(type=TextPacketType.CHAT, author=self.name, message=message)
+        if hasattr(text, "AuthorAndMessage"):
+            fields = dict(body=text.AuthorAndMessage(**fields), filtered_message=None)
+        packet = text(localize=False, xuid=self._xuid, platform_id="", **fields)
         await self.packets.send(packet)
 
     async def send_whisper(
@@ -1045,14 +1051,8 @@ class _ChatSender:
             raise ValueError("whisper text contains an unquoted Bedrock selector")
 
         target = json.dumps(recipient, ensure_ascii=False)
-        binding = self.packets.protocol.binding
-        origin = binding.CommandOriginData(
-            type=binding.CommandOriginType.PLAYER, uuid=player_uuid,
-            request_id=uuid4().hex, player_id=player_unique_id,
-        )
-        await self.packets.send(binding.CommandRequestPacket(
-            command=f"/tell {target} {message}", origin=origin,
-            internal_source=False, version=binding.CurrentCmdVersion.LATEST,
+        await self.packets.send(_command_request(
+            self.packets.protocol.binding, f"/tell {target} {message}", player_uuid, player_unique_id,
         ))
 
 

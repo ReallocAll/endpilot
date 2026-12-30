@@ -70,7 +70,7 @@ class _ConnectionAttempt:
 class SessionOwner:
     async def join_nethernet(
         self, url: str, *, timeout: float = 30, server_key_sha256: str | None = None,
-        timeline: PacketTimeline | None = None, chunk_radius: int = 8, locale: str = DEFAULT_LOCALE,
+        timeline: PacketTimeline | None = None, chunk_radius: int | None = None, locale: str = DEFAULT_LOCALE,
         load_screen: bool = True,
         retain_initial_chunks: bool = False, load_announced_terrain: bool = False,
         terrain_storage: TerrainStorage | None = None,
@@ -100,7 +100,7 @@ class SessionOwner:
     async def join_raknet(
         self, host: str, port: int = 19132, *, timeout: float = 30, timeline: PacketTimeline | None = None,
         raknet_connection_timeout_ms: int | None = None,
-        chunk_radius: int = 8, locale: str = DEFAULT_LOCALE, retain_initial_chunks: bool = False,
+        chunk_radius: int | None = None, locale: str = DEFAULT_LOCALE, retain_initial_chunks: bool = False,
         load_announced_terrain: bool = False,
         terrain_storage: TerrainStorage | None = None,
         on_resource_packs: PackDecisionHandler | None = None,
@@ -126,7 +126,7 @@ class SessionOwner:
     async def join_address(
         self, address: str, *, timeout: float = 30, server_key_sha256: str | None = None,
         raknet_connection_timeout_ms: int | None = None,
-        timeline: PacketTimeline | None = None, chunk_radius: int = 8, locale: str = DEFAULT_LOCALE,
+        timeline: PacketTimeline | None = None, chunk_radius: int | None = None, locale: str = DEFAULT_LOCALE,
         retain_initial_chunks: bool = False, load_announced_terrain: bool = False,
         terrain_storage: TerrainStorage | None = None,
         on_resource_packs: PackDecisionHandler | None = None,
@@ -160,7 +160,7 @@ class SessionOwner:
 
     async def join_transport(
         self, transport: MessageTransport, *, server_address: str, timeout: float = 30,
-        timeline: PacketTimeline | None = None, chunk_radius: int = 8, locale: str = DEFAULT_LOCALE,
+        timeline: PacketTimeline | None = None, chunk_radius: int | None = None, locale: str = DEFAULT_LOCALE,
         load_screen: bool = True, retain_initial_chunks: bool = False, load_announced_terrain: bool = False,
         terrain_storage: TerrainStorage | None = None, on_resource_packs: PackDecisionHandler | None = None,
         credential_provider: BedrockCredentialProvider | None = None,
@@ -205,7 +205,7 @@ class SessionOwner:
 
     async def _join_session(
         self, connect, *endpoint, timeout: float, credential_provider: BedrockCredentialProvider | None,
-        chunk_radius: int, locale: str, load_announced_terrain: bool = False,
+        chunk_radius: int | None, locale: str, load_announced_terrain: bool = False,
         terrain_storage: TerrainStorage | None = None,
         on_resource_packs: PackDecisionHandler | None = None,
         on_world_start: Callable[[WorldStart], bool | None] | None = None,
@@ -277,7 +277,7 @@ class SessionOwner:
                     raise ConnectionError("player closed while joining")
             if self._skin is not None:
                 identity = identity._with_skin(self._skin)
-            if protocol is not None and protocol.number in (2225, 2259):
+            if protocol is not None:
                 # Prepare local block state lookups before the session starts.
                 await _prepare_block_palette(protocol=protocol.number)
                 if self._attempt is not attempt:

@@ -1027,7 +1027,7 @@ def _score_chain_parameters(packet, params, hard_enums, soft_enum_count: int, in
 
 def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_number: int) -> _ChainedGroups:
     groups = {}
-    for index in dict.fromkeys(record.chained_subcommand_indexes):
+    for index in dict.fromkeys(getattr(record, "chained_subcommand_indexes", ())):
         if not 0 <= index < len(packet.chained_subcommands):
             continue
         group = packet.chained_subcommands[index]
@@ -1144,7 +1144,7 @@ def _command_advertisement(packet, protocol_number: int) -> _CommandAdvertisemen
         name_counts.update(names)
         # Protocol 2225's native tell uses this required first target parameter.
         if record.name == "tell" and any(
-            not overload.is_chaining and overload.params
+            not getattr(overload, "is_chaining", False) and overload.params
             and overload.params[0].parse_symbol == _SELECTION_SYMBOL and not overload.params[0].optional
             for overload in record.overloads
         ):
@@ -1152,7 +1152,7 @@ def _command_advertisement(packet, protocol_number: int) -> _CommandAdvertisemen
         prefixes = []
         scoreboard_targets = []
         for overload in record.overloads:
-            if overload.is_chaining:
+            if getattr(overload, "is_chaining", False):
                 continue
             params = overload.params
             prefix = _completion_prefix(
@@ -1181,6 +1181,15 @@ def _command_advertisement(packet, protocol_number: int) -> _CommandAdvertisemen
         {name for name, count in name_counts.items() if count == 1},
         frozenset(selector_types[0]) if len(selector_types) == 1 else frozenset(),
     )
+
+
+def _command_request(binding, command: str, player_uuid: uuid.UUID, player_id: int):
+    origin = binding.CommandOriginData(type=binding.CommandOriginType.PLAYER, uuid=player_uuid,
+                                       request_id=uuid.uuid4().hex, player_id=player_id)
+    packet = binding.CommandRequestPacket(command=command, origin=origin, internal_source=False)
+    if hasattr(packet, "version"):
+        packet.version = binding.CurrentCmdVersion.LATEST
+    return packet
 
 
 def _quote_player_name(name: str) -> str:
@@ -1405,17 +1414,8 @@ class Commands:
         )
 
     def _request(self, command: str, *, origin_uuid: uuid.UUID | None = None):
-        b = self.packets.protocol.binding
-        origin = b.CommandOriginData(
-            type=b.CommandOriginType.PLAYER,
-            uuid=self.player_uuid if origin_uuid is None else origin_uuid,
-            request_id=uuid.uuid4().hex,
-            player_id=self.player_unique_id,
-        )
-        return b.CommandRequestPacket(
-            command=command, origin=origin,
-            internal_source=False, version=b.CurrentCmdVersion.LATEST,
-        )
+        return _command_request(self.packets.protocol.binding, command,
+                                self.player_uuid if origin_uuid is None else origin_uuid, self.player_unique_id)
 
     async def send(self, command: str) -> None:
         if not command.startswith("/"):
@@ -1434,12 +1434,11 @@ class Commands:
         text = binding.TextPacket
 
         def matches(packet):
-            body = packet.body
-            return isinstance(body, text.MessageOnly) and body.type == TextPacketType.TEXT_OBJECT
+            body = getattr(packet, "body", packet)
+            return body.type == TextPacketType.TEXT_OBJECT and (body is packet or isinstance(body, text.MessageOnly))
 
-        packet = self._request(command)
         async with self._lock:
-            return await self._request_feedback(packet, text.ID, matches, timeout=timeout)
+            return await self._request_feedback(self._request(command), text.ID, matches, timeout=timeout)
 
     async def execute_output(self, command: str, *, timeout: float = 15):
         if not isfinite(timeout):
@@ -1615,7 +1614,7 @@ class Commands:
             received.set_result(update)
 
         terrain_packets = (
-            b.UpdateBlockPacket.ID, b.UpdateSubChunkBlocksPacket.ID, b.SubChunkPacket.ID,
+            b.UpdateBlockPacket.ID, b.packet_id("UpdateSubChunkBlocksPacket"), b.packet_id("SubChunkPacket"),
             b.LevelChunkPacket.ID, b.NetworkChunkPublisherUpdatePacket.ID,
         )
 

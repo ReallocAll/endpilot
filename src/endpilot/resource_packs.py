@@ -16,6 +16,8 @@ import zipfile
 from zipfile import BadZipFile, ZipFile
 from zlib import error as DeflateError
 
+from bedrock_protocol import ResourcePackResponse
+
 
 # The session retains the loaded resources in memory.
 _DEFAULT_ARCHIVE_BUDGET = 64 * 1024 * 1024
@@ -265,8 +267,21 @@ class ResourcePackExchange:
             b.ResourcePackStackPacket.ID,
         )
 
-    async def _response(self, variant):
-        await self._packets.send(self._binding.ResourcePackClientResponsePacket(response=variant))
+    async def _response(self, status: ResourcePackResponse):
+        packet = self._binding.ResourcePackClientResponsePacket
+        if not hasattr(packet, "Downloading"):
+            names = list(self._pending) if status == ResourcePackResponse.DOWNLOADING else []
+            await self._packets.send(packet(response=status, downloading_packs=names))
+            return
+        if status == ResourcePackResponse.DOWNLOADING:
+            variant = packet.Downloading(downloading_packs=list(self._pending))
+        elif status == ResourcePackResponse.DOWNLOADING_FINISHED:
+            variant = packet.DownloadingFinished()
+        elif status == ResourcePackResponse.CANCEL:
+            variant = packet.Cancel()
+        else:
+            variant = packet.ResourcePackStackFinished()
+        await self._packets.send(packet(response=variant))
 
     def close(self):
         if self._download is not None:
@@ -296,20 +311,20 @@ class ResourcePackExchange:
     async def _info(self, packet):
         if self._phase != "initial":
             raise ResourcePackError("server repeated the resource-pack offer")
-        response = self._binding.ResourcePackClientResponsePacket
         packs = packet.resource_packs
         self.plain_pack_info = not (
-            packet.has_addon_packs or packet.has_scripts or any(pack.is_addon_pack for pack in packs)
+            getattr(packet, "has_addon_packs", False) or packet.has_scripts
+            or any(getattr(pack, "is_addon_pack", False) for pack in packs)
         )
         self._required = bool(packet.resource_pack_required)
         if not packs:
             self._phase = "stack"
-            await self._response(response.DownloadingFinished())
+            await self._response(ResourcePackResponse.DOWNLOADING_FINISHED)
             return
         details = tuple(
             ResourcePackDetails(
                 item.pack_id_version.id, item.pack_id_version.version.version, int(item.pack_size),
-                item.subpack_name, bool(item.content_key), bool(item.has_scripts), bool(item.is_addon_pack),
+                item.subpack_name, bool(item.content_key), bool(item.has_scripts), bool(getattr(item, "is_addon_pack", False)),
             )
             for item in packs
         )
@@ -324,7 +339,7 @@ class ResourcePackExchange:
             raise TypeError("resource-pack decision must be a ResourcePackDecision or ResourcePackAcceptance")
         elif decision is not ResourcePackDecision.ACCEPT:
             self._phase = "refused"
-            await self._response(response.Cancel())
+            await self._response(ResourcePackResponse.CANCEL)
             if decision is ResourcePackDecision.CANCEL:
                 raise ResourcePackCancelled("resource-pack negotiation was cancelled")
             return
@@ -340,7 +355,7 @@ class ResourcePackExchange:
                 raise ResourcePackError("server repeated an identity in the resource-pack offer")
             self._pending[name] = item
         self._phase = "download"
-        await self._response(response.Downloading(downloading_packs=list(self._pending)))
+        await self._response(ResourcePackResponse.DOWNLOADING)
 
     async def _data_info(self, packet):
         if self._phase != "download":
@@ -416,7 +431,7 @@ class ResourcePackExchange:
             await self._request_chunk()
         elif not self._pending:
             self._phase = "stack"
-            await self._response(self._binding.ResourcePackClientResponsePacket.DownloadingFinished())
+            await self._response(ResourcePackResponse.DOWNLOADING_FINISHED)
 
     async def _stack(self, packet):
         stack = packet.texture_pack_ids_and_versions
@@ -466,7 +481,7 @@ class ResourcePackExchange:
             resources.update(files)
         self.index = ResourcePackIndex(tuple(downloaded), MappingProxyType(resources), tuple(builtin))
         self._phase = "complete"
-        await self._response(self._binding.ResourcePackClientResponsePacket.ResourcePackStackFinished())
+        await self._response(ResourcePackResponse.RESOURCE_PACK_STACK_FINISHED)
 
     def check_ready(self):
         if self._phase in ("download", "stack") or (self._phase == "refused" and self._required):

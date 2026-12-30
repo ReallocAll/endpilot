@@ -79,6 +79,95 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
     async def connect(self, bot, wire, **options):
         await bot.join_transport(wire, server_address="127.0.0.1:19132", timeout=1, **options)
 
+    async def test_command_feedback_requires_the_native_text_body(self):
+        bot = self.bot(protocol=2259)
+        wire = self.peer(bot)
+        b = bot.protocol.binding
+        await self.connect(bot, wire)
+
+        async def respond(packet):
+            if isinstance(packet, b.CommandRequestPacket):
+                wire.emit(
+                    b.TextPacket(body=b.TextPacket.AuthorAndMessage(
+                        type=b.TextPacketType.TEXT_OBJECT, author="Server", message="unrelated",
+                    )),
+                    b.TextPacket(body=b.TextPacket.MessageOnly(
+                        type=b.TextPacketType.TEXT_OBJECT, message="command feedback",
+                    )),
+                )
+
+        wire.on_send = respond
+        result = await bot.execute_command("/say hello", timeout=1)
+        self.assertEqual(result.body.message, "command feedback")
+
+    async def test_refresh_workbench_requires_fresh_complete_native_contents(self):
+        for number in (776, 1001, 2225):
+            with self.subTest(number=number):
+                bot = self.bot(protocol=number)
+                wire = self.peer(bot)
+                b = bot.protocol.binding
+                stack = b.NetworkItemStackDescriptor if number < 1001 else type(b.InventorySlotPacket().item)
+                main = b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY, slots=[stack()] * 36)
+                ui = b.InventoryContentPacket(inventory_id=b.ContainerID.PLAYER_ONLY_UI, slots=[stack()] * 54)
+                # Protocol 776 can send this snapshot before the observed opening.
+                wire.emit(main, ui, b.ContainerOpenPacket(
+                    container_id=3, type=b.ContainerType.WORKBENCH, entity_unique_id=-1,
+                    pos=type(b.ContainerOpenPacket().pos)(x=0, y=64, z=0),
+                ))
+                await self.connect(bot, wire)
+                async with asyncio.timeout(2):
+                    while bot.open_window is None:
+                        await asyncio.sleep(0)
+                self.assertIsNone(bot.crafting_slots)
+
+                refreshing = self.task(bot.refresh_personal_inventory(timeout=2))
+                request = await wire.writing(lambda packet: isinstance(packet, b.InventoryTransactionPacket))
+                variant = request.transaction if number < 1001 else request.variant_transaction
+                self.assertEqual(type(variant).__name__, "InventoryMismatchData")
+                self.assertEqual(variant.transaction.actions, [])
+                wire.emit(main, b.InventoryContentPacket(
+                    inventory_id=b.ContainerID.PLAYER_ONLY_UI, slots=[stack()] * 33,
+                ))
+                async with asyncio.timeout(2):
+                    while not bot.crafting_slots:
+                        await asyncio.sleep(0)
+                self.assertFalse(refreshing.done())
+                wire.emit(ui)
+                await refreshing
+                self.assertEqual(set(bot.crafting_slots), set(range(32, 41)))
+                self.assertTrue(all(slot.count == 0 for slot in bot.crafting_slots.values()))
+                await bot.close()
+
+    async def test_workbench_refresh_does_not_complete_after_local_close_handoff(self):
+        bot = self.bot(protocol=776)
+        wire = self.peer(bot)
+        b = bot.protocol.binding
+        wire.emit(b.ContainerOpenPacket(
+            container_id=3, type=b.ContainerType.WORKBENCH, entity_unique_id=-1,
+            pos=type(b.ContainerOpenPacket().pos)(x=0, y=64, z=0),
+        ))
+        await self.connect(bot, wire)
+        async with asyncio.timeout(2):
+            while bot.open_window is None:
+                await asyncio.sleep(0)
+        window = bot.open_window
+        refreshing = self.task(bot.refresh_personal_inventory(timeout=2))
+        await wire.writing(lambda packet: isinstance(packet, b.InventoryTransactionPacket))
+        closing = self.task(bot.close_container(timeout=2, expected_window=window))
+        await wire.writing(lambda packet: isinstance(packet, b.ContainerClosePacket))
+        self.assertIs(bot.open_window, window)
+        self.assertTrue(bot.container_close_requested(window))
+
+        empty = b.NetworkItemStackDescriptor()
+        wire.emit(
+            b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY, slots=[empty] * 36),
+            b.InventoryContentPacket(inventory_id=b.ContainerID.PLAYER_ONLY_UI, slots=[empty] * 54),
+        )
+        with self.assertRaisesRegex(RuntimeError, "window changed"):
+            await refreshing
+        wire.emit(b.ContainerClosePacket(container_id=3))
+        self.assertIs(await closing, window)
+
 
     def task(self, action):
         task = asyncio.create_task(action)

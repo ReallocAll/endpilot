@@ -129,7 +129,23 @@ def encode_player_input(
     if boat is not None:
         flags.append(input_data.IS_IN_CLIENT_PREDICTED_VEHICLE)
     delta_x, delta_y, delta_z = delta
-    packet = b.PlayerAuthInputPacket(
+    version = b.VERSION
+    if version < 2168:
+        # Legacy codecs represent the bitset as an integer, and only expose
+        # fields introduced by their schema version.
+        limits = ((766, 65), (748, 58), (729, 53), (685, 49),
+                  (662, 48), (649, 46), (622, 45), (618, 44),
+                  (594, 42), (575, 39), (567, 38), (428, 37))
+        limit = next((bit for since, bit in limits if version >= since), 25)
+        raw_only = {input_data.JUMP_RELEASED_RAW, input_data.JUMP_PRESSED_RAW,
+                    input_data.JUMP_CURRENT_RAW, input_data.SNEAK_RELEASED_RAW,
+                    input_data.SNEAK_PRESSED_RAW, input_data.SNEAK_CURRENT_RAW,
+                    input_data.VERTICAL_COLLISION, input_data.HANDLED_TELEPORT}
+        unsupported = [flag for flag in flags if int(flag) >= limit and flag not in raw_only]
+        if unsupported:
+            raise ValueError(f"input flags unavailable in protocol {version}: {unsupported}")
+        flags = sum(1 << int(flag) for flag in set(flags) if int(flag) < limit)
+    packet_fields = dict(
         rot=b.Vec2(x=pitch, y=yaw),
         pos=b.Vec3(x=next_pos[0], y=next_pos[1], z=next_pos[2]),
         move=movement,
@@ -137,8 +153,6 @@ def encode_player_input(
         input_data=flags,
         input_mode=b.InputMode.TOUCH,
         play_mode=b.ClientPlayMode.NORMAL,
-        new_interaction_model=b.NewInteractionModel.TOUCH,
-        interact_rotation=b.Vec2(x=pitch, y=yaw),
         client_tick=tick,
         pos_delta=b.Vec3(x=delta_x, y=delta_y, z=delta_z),
         item_use_transaction=item_use_transaction,
@@ -152,18 +166,30 @@ def encode_player_input(
             for action, pos, face in block_actions
         ]
         or None,
-        vehicle_rot=None
-        if boat is None
-        else b.Vec2(x=boat.boat_rotation[0], y=boat.boat_rotation[1]),
-        client_predicted_vehicle=None if boat is None else boat.entity_id,
-        analog_move_vector=movement,
-        camera_orientation=b.Vec3(
+    )
+    if version < 2168:
+        packet_fields = {k: v for k, v in packet_fields.items() if v is not None}
+    if version >= 527:
+        packet_fields["new_interaction_model"] = b.NewInteractionModel.TOUCH
+    if version >= 748:
+        packet_fields["interact_rotation"] = b.Vec2(x=pitch, y=yaw)
+        packet_fields["camera_orientation"] = b.Vec3(
             x=-math.sin(y_rad) * math.cos(p_rad),
             y=-math.sin(p_rad),
             z=math.cos(y_rad) * math.cos(p_rad),
-        ),
-        raw_move_vector=movement,
-    )
+        )
+    if version >= 575:
+        packet_fields["analog_move_vector"] = movement
+    if version >= 766:
+        packet_fields["raw_move_vector"] = movement
+    if version >= 649 and boat is not None:
+        packet_fields["client_predicted_vehicle"] = boat.entity_id
+        if version >= 662:
+            packet_fields["vehicle_rot"] = b.Vec2(x=boat.boat_rotation[0], y=boat.boat_rotation[1])
+    elif version >= 2168:
+        packet_fields["vehicle_rot"] = None
+        packet_fields["client_predicted_vehicle"] = None
+    packet = b.PlayerAuthInputPacket(**packet_fields)
     return packet, movement
 
 

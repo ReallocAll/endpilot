@@ -52,7 +52,9 @@ server. Their game actions require a live connection.
 Use a compatible Bedrock Dedicated Server (BDS) with `online-mode=false`.
 Network examples discover the advertised protocol by default. If an older
 server omits its protocol, pin it with `--protocol` where available or pass
-`protocol=2225` to the player constructor.
+`protocol=2225` to the player constructor. The [first bot](first_bot.py)
+prints the negotiated protocol and the build string separately.
+See [tested version coverage](../docs/reference/compatibility.md).
 
 | Transport | Endpoint |
 | --- | --- |

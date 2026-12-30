@@ -10,9 +10,9 @@ include scripts/bedrock_mining.py
 include scripts/data/v2225/*.json
 include scripts/generate_armor_data.py
 include scripts/generate_biome_data.py
-include scripts/generate_block_states.py
 include scripts/generate_harvest_data.py
 include scripts/generate_outline_data.py
 include scripts/generate_painting_motifs.py
 include tests/*.py
+include scripts/generate_block_families.py
 include scripts/generate_registry_2259.py

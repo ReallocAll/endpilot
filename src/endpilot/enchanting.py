@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from bedrock_protocol import GameType
 
 from .inventory import _correct_observed_item, _response_item, _wire_exchange_slot
+from .protocol import _inventory_transaction_actions
 
 
 ENCHANTING_SLOTS = {14: "ENCHANTING_INPUT_CONTAINER", 15: "ENCHANTING_MATERIAL_CONTAINER"}
@@ -182,8 +183,7 @@ class Enchanting:
                     self._record_slot(index, packet.slots[index] if index < len(packet.slots) else None)
         elif raw.packet_id == b.InventoryTransactionPacket.ID:
             packet = self.packets.protocol.decode(raw)
-            transaction = getattr(packet.variant_transaction, "transaction", None)
-            for action in getattr(transaction, "actions", ()):
+            for action in _inventory_transaction_actions(packet):
                 source = action.source
                 if (source.type.name == "CONTAINER_INVENTORY" and source.container_id is not None
                         and int(source.container_id) == _PLAYER_UI):

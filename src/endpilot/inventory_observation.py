@@ -3,6 +3,7 @@
 from collections import Counter
 
 from .inventory import Inventory, _MAIN_INVENTORY_SIZE
+from .protocol import _inventory_transaction_actions
 
 
 def _main_slots(inventory: Inventory) -> dict[int, tuple[int, int]]:
@@ -42,9 +43,8 @@ class _InventoryObservation:
             return
 
         packet = protocol.decode(raw)
-        transaction = getattr(packet.variant_transaction, "transaction", None)
         reported = Counter()
-        for action in getattr(transaction, "actions", ()):
+        for action in _inventory_transaction_actions(packet):
             source = action.source
             if (source.type != binding.InventorySourceType.CONTAINER_INVENTORY
                 or source.container_id != binding.ContainerID.INVENTORY

@@ -15,6 +15,7 @@ dependencies = [
     "cramjam>=2.9",
     "cryptography>=43",
     "raknet>=0.4.0",
+    "pyrak==0.1.0",
     "aiohttp>=3.9",
     "ifaddr>=0.2",
     "aiortc>=1.18.0",

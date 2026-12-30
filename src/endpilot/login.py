@@ -1,9 +1,7 @@
 """Network settings and the opening Bedrock player join exchange."""
 
 import asyncio
-import base64
 import hashlib
-import json
 from collections.abc import Awaitable, Coroutine, Mapping
 from dataclasses import dataclass
 from functools import partial
@@ -11,10 +9,9 @@ from typing import Any, Callable, Literal
 from uuid import UUID
 
 from bedrock_protocol import DecodeError, GameType
-from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
+from ._network_settings import LoginRefused, _NEGOTIABLE, _remaining_protocols, request_network_settings
 from ._join_address import _JoinAddress
 from ._join_failure import (
     JoinFailureDetails, _JoinProgress, _join_progress, _nethernet_transport, _note_join_cleanup_failure,
@@ -22,10 +19,11 @@ from ._join_failure import (
 )
 from .authentication import (
     DEFAULT_LOCALE, SubmittedClientSettings, _OnlineIdentity, _read_submitted_client_settings, _validate_locale,
+    _verify_handshake,
 )
 from .beds import invalidates_bed_respawn
 from .biome_data import BiomeDefinition, _read_biome_definitions
-from .block_data import _block_identities_2193, matches_vanilla_palette
+from .block_data import _HASHED_REGISTRIES, _block_identities_2193, _hashed_registry, matches_vanilla_palette
 from .blocks import _prepare_block_palette
 from .client_clock import ClientClock
 from .compression import PacketConnection, _SuppliedTransport
@@ -35,26 +33,11 @@ from .entity_registry import EntityRegistrySnapshot, _read_entity_registry
 from .forms import FORM_PACKET_IDS
 from .item_registry import ItemRegistrySnapshot
 from .player_state import VITAL_ATTRIBUTES, air_metadata, movement_speed_attribute, swimming_metadata
-from .protocol import DEFAULT_PROTOCOL, Protocol, RawPacket, _supports_feature, read_batch, write_batch
+from .protocol import DEFAULT_PROTOCOL, Protocol, RawPacket, _supports_feature
 from .qa import PacketTimeline
 from .resource_packs import PackDecisionHandler, ResourcePackExchange, ResourcePackIndex
 from .scoreboard import SCOREBOARD_PACKET_IDS
 from .world_environment import world_environment_packet_ids
-
-
-class LoginRefused(ConnectionError):
-    """The server explicitly rejected a player before spawn."""
-
-    reason_name: str | None = None
-    server_message: str | None = None
-
-    @classmethod
-    def _from_packet(cls, detail: str, packet) -> "LoginRefused":
-        error = cls(detail)
-        reason = getattr(packet, "reason", getattr(packet, "status", None))
-        error.reason_name = getattr(reason, "name", None)
-        error.server_message = getattr(getattr(packet, "messages", None), "message", None)
-        return error
 
 
 class WorldStartDeclined(RuntimeError):
@@ -156,23 +139,18 @@ def _validate_chunk_radius(radius: int) -> None:
         raise ValueError("chunk_radius must be in 1..96")
 
 
-def _validate_join(protocol: Protocol | None, chunk_radius: int, locale: str, timeout: float, *, online: bool) -> None:
+def _validate_join(protocol: Protocol | None, chunk_radius: int | None, locale: str, timeout: float, *, online: bool) -> None:
     if online and protocol is not None and not _supports_feature(protocol.number, "xbox_login"):
         raise ValueError("online login requires protocol 2225 or 2259")
-    _validate_chunk_radius(chunk_radius)
+    if chunk_radius is not None:
+        _validate_chunk_radius(chunk_radius)
     _validate_locale(locale)
     # Validate the existing timeout argument without starting its deadline.
     asyncio.timeout(timeout)
 
 
-# Beta APIs (gametest) alone preserves vanilla recipe tags on BDS 1.26.65
-# and 1.26.66; both announce protocol 2225 and item_tag ingredients that the
-# bundled v2225 tag table resolves.
-_VANILLA_RECIPE_TAG_VERSIONS = frozenset(("1.26.65", "1.26.66"))
-
-
 def _experiments_allow_vanilla_recipe_tags(experiments) -> bool:
-    return all(not toggle.enabled or toggle.name == "gametest" for toggle in experiments.toggles)
+    return all(not toggle.enabled or toggle.name == "gametest" for toggle in getattr(experiments, "toggles", experiments))
 
 
 def _record_candidate_failure(error: BaseException, transport: str | None, stage: str | None,
@@ -190,50 +168,6 @@ def _record_candidate_failure(error: BaseException, transport: str | None, stage
         _record_nethernet_failure(error, transport, stage)
     else:
         _record_connection_failure(error, transport, stage)
-
-
-async def request_network_settings(connection, protocol: Protocol, *, timeline: PacketTimeline | None = None,
-                                   clock: ClientClock | None = None):
-    """Exchange the first game message on a newly opened batch transport."""
-    request = protocol.binding.RequestNetworkSettingsPacket()
-    request.client_network_version = protocol.number
-    _set_join_stage("network_settings_send")
-    await connection.send(write_batch([protocol.encode(request)]))
-    if timeline is not None:
-        timeline._record_sent(type(request).__name__)
-
-    _set_join_stage("network_settings_wait")
-    while True:
-        batch = await connection.recv()
-        tick = clock.tick if timeline is not None and clock is not None else None
-        for raw in read_batch(batch):
-            if timeline is not None:
-                timeline._record(protocol, raw, tick=tick)
-            if raw.packet_id == protocol.binding.NetworkSettingsPacket.ID:
-                return protocol.decode(raw)
-            if raw.packet_id in (protocol.binding.DisconnectPacket.ID, protocol.binding.PlayStatusPacket.ID):
-                packet = protocol.decode(raw)
-                raise LoginRefused._from_packet(f"server refused network settings request: {packet!r}", packet)
-
-
-def _verify_handshake(token: str):
-    """The NetherNet transport is already encrypted; verify the server's signed handshake."""
-    parts = token.split(".")
-    if len(parts) != 3:
-        raise ValueError("invalid server handshake token")
-    decode = lambda value: base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-    header = json.loads(decode(parts[0]))
-    if header.get("alg") != "ES384":
-        raise ValueError("unexpected server handshake algorithm")
-    public = serialization.load_der_public_key(base64.b64decode(header["x5u"]))
-    if not isinstance(public, ec.EllipticCurvePublicKey):
-        raise ValueError("invalid server handshake key")
-    signature = decode(parts[2])
-    if len(signature) != 96:
-        raise ValueError("invalid handshake signature")
-    r, s = int.from_bytes(signature[:48], "big"), int.from_bytes(signature[48:], "big")
-    public.verify(encode_dss_signature(r, s), ".".join(parts[:2]).encode(), ec.ECDSA(hashes.SHA384()))
-    return public, base64.b64decode(json.loads(decode(parts[1]))["salt"])
 
 
 class JoinSession:
@@ -359,7 +293,7 @@ class JoinSession:
     async def connect_nethernet(
         cls, url: str, identity, protocol: Protocol | None, timeout: float = 30,
         *, server_key_sha256: str | None = None, timeline: PacketTimeline | None = None,
-        chunk_radius: int = 8, locale: str = DEFAULT_LOCALE, load_screen: bool = True,
+        chunk_radius: int | None = None, locale: str = DEFAULT_LOCALE, load_screen: bool = True,
         retain_initial_chunks: bool = False,
         clock: ClientClock | None = None,
         on_resource_packs: PackDecisionHandler | None = None,
@@ -373,7 +307,8 @@ class JoinSession:
 
         from .transport.nethernet import connect
 
-        _validate_chunk_radius(chunk_radius)
+        if chunk_radius is not None:
+            _validate_chunk_radius(chunk_radius)
         credentials = {}
         if isinstance(identity, _OnlineIdentity):
             credentials = {"multiplayer_token": identity.multiplayer_token, "issuer": identity.issuer}
@@ -394,7 +329,7 @@ class JoinSession:
         cls, host: str, port: int, identity, protocol: Protocol | None, timeout: float = 30,
         *, raknet_connection_timeout_ms: int | None = None, timeline: PacketTimeline | None = None,
         clock: ClientClock | None = None,
-        chunk_radius: int = 8, locale: str = DEFAULT_LOCALE, retain_initial_chunks: bool = False,
+        chunk_radius: int | None = None, locale: str = DEFAULT_LOCALE, retain_initial_chunks: bool = False,
         on_resource_packs: PackDecisionHandler | None = None,
         on_world_start: _WorldStartAdmission | None = None,
         _online_join: _PendingOnlineJoin | None = None,
@@ -404,16 +339,19 @@ class JoinSession:
     ):
         from .transport.raknet import advertised_protocol, connect
 
-        _validate_chunk_radius(chunk_radius)
+        if chunk_radius is not None:
+            _validate_chunk_radius(chunk_radius)
         if raknet_connection_timeout_ms is None:
             dial_peer = partial(connect, host, port)
         else:
             dial_peer = partial(connect, host, port, _connection_timeout_ms=raknet_connection_timeout_ms)
-        dial = dial_peer
+        dial = partial(dial_peer, _protocol=protocol.number) if protocol is not None and protocol.number < 554 else dial_peer
         if protocol is None:
             from raknet import RakNetError
 
-            async def discover_and_dial(*, _on_protocol):
+            async def discover_and_dial(*, _on_protocol=None):
+                if _on_protocol is None:
+                    return await dial_peer()
                 # Reserve part of this candidate's deadline for the connection and login.
                 ping_timeout = 5 if timeout is None else min(5, timeout / 2)
                 _set_join_stage("transport_discovery")
@@ -426,6 +364,8 @@ class JoinSession:
                     number = None
                 await _on_protocol(number)
                 _set_join_stage("transport_connect")
+                if number is not None and number < 554:
+                    return await dial_peer(_protocol=number)
                 return await dial_peer()
 
             dial = discover_and_dial
@@ -455,8 +395,12 @@ class JoinSession:
         transport = None
         deadline = asyncio.timeout(timeout)
 
+        candidates = ()
+
         async def select_protocol(number: int | None) -> None:
-            nonlocal protocol
+            nonlocal protocol, candidates
+            if number is None and _supplied is None and not isinstance(identity, _OnlineIdentity):
+                candidates = _NEGOTIABLE
             _set_join_stage("protocol_selection")
             number = DEFAULT_PROTOCOL if number is None else number
             try:
@@ -467,8 +411,28 @@ class JoinSession:
                 raise _AdvertisedProtocolError(f"server advertised unsupported Bedrock protocol {number}") from error
             if isinstance(identity, _OnlineIdentity) and not _supports_feature(number, "xbox_login"):
                 raise _AdvertisedProtocolError(f"online login requires protocol 2225 or 2259, server advertised {number}")
-            if number in (2225, 2259):
-                await _prepare_block_palette(protocol=number)
+            await _prepare_block_palette(protocol=number)
+
+        async def negotiate(active_clock):
+            nonlocal transport, candidates
+            while True:
+                link = transport if _supplied is None else _supplied
+                try:
+                    settings = await request_network_settings(link, protocol, timeline=timeline, clock=active_clock)
+                    return transport, protocol, settings
+                except LoginRefused as error:
+                    candidates = _remaining_protocols(candidates, protocol.number, error.reason_name)
+                    if not candidates or progress.cleanup_failed:
+                        raise
+                    previous, transport = transport, None
+                    progress.transport = None
+                    await previous.close()
+                # Prefer the recent releases, then bisect the older schema range.
+                number = candidates[-1] if candidates[-1] >= 2168 else candidates[len(candidates) // 2]
+                await select_protocol(number)
+                _set_join_stage("transport_connect")
+                transport = await dial()
+                progress.transport = transport
 
         progress = _JoinProgress()
         progress_token = _join_progress.set(progress)
@@ -484,7 +448,7 @@ class JoinSession:
                         _online_join.transport = transport
                 progress.transport = transport
                 session = await cls._join_connected(
-                    transport, identity, address, protocol, timeline, clock,
+                    negotiate, identity, address, timeline, clock,
                     _online_join=_online_join, _supplied=_supplied, **join_options,
                 )
                 session._transport_name = _candidate_transport
@@ -523,7 +487,7 @@ class JoinSession:
 
     @classmethod
     async def _join_connected(
-        cls, transport, identity, address, protocol, timeline, clock,
+        cls, negotiate, identity, address, timeline, clock,
         *, _online_join: _PendingOnlineJoin | None = None, _supplied: _SuppliedTransport | None = None, **join_options,
     ):
         if clock is None:
@@ -532,8 +496,7 @@ class JoinSession:
         try:
             if _online_join is not None:
                 clock.get_tick()
-            link = transport if _supplied is None else _supplied
-            settings = await request_network_settings(link, protocol, timeline=timeline, clock=clock)
+            transport, protocol, settings = await negotiate(clock)
             _set_join_stage("login")
             if _online_join is not None:
                 clock.get_tick()
@@ -564,13 +527,15 @@ class JoinSession:
             raise
 
     async def join(
-        self, *, chunk_radius: int = 8, locale: str = DEFAULT_LOCALE, load_screen: bool = True,
+        self, *, chunk_radius: int | None = None, locale: str = DEFAULT_LOCALE, load_screen: bool = True,
         retain_initial_chunks: bool = False, on_resource_packs: PackDecisionHandler | None = None,
         on_world_start: _WorldStartAdmission | None = None,
         _raw_boss_bars: bool = False,
         _retain_recipe_catalog: bool = True,
         experimental_dry_navigation: bool = False,
     ) -> None:
+        if chunk_radius is None:
+            chunk_radius = 4 if self.packets.protocol.number < 431 else 8
         if experimental_dry_navigation:
             from ._navigation_owned_session import DryJoinCapture
             self._owned_dry_capture = DryJoinCapture(self.packets)
@@ -635,30 +600,17 @@ class JoinSession:
                 status = packet.status
                 if int(status) == 3:
                     packs.check_ready()
-                    if load_screen:
-                        screen = binding.ServerboundLoadingScreenPacketType
-                        for phase in (screen.START_LOADING_SCREEN, screen.END_LOADING_SCREEN):
-                            await self.packets.send(binding.ServerboundLoadingScreenPacket(
-                                serverbound_loading_screen_packet_type=phase, loading_screen_id=None
-                            ))
-                    # Initialize after PLAYER_SPAWN and loading-screen end,
-                    # immediately before the first player input.
-                    initialized = binding.SetLocalPlayerAsInitializedPacket()
-                    initialized.player_id = self.player_id
-                    await self.packets.send(initialized)
-                    if capture is not None:
-                        capture.opening.initialized()
-                    self.spawned = True
+                    await self._initialize_player(binding, load_screen, capture)
                 elif int(status) != 0:
                     raise LoginRefused._from_packet(f"server refused login: {status}", packet)
             elif raw.packet_id in packs.packet_ids:
                 packet = protocol.decode(raw)
                 await packs.handle(packet)
-                if protocol.number in (2225, 2259) and raw.packet_id == binding.ResourcePackStackPacket.ID:
+                if _supports_feature(protocol.number, "ordinary_survival_actions") and raw.packet_id == binding.ResourcePackStackPacket.ID:
                     stack_allows_vanilla_recipe_tags = _experiments_allow_vanilla_recipe_tags(
                         packet.experiments,
                     )
-            elif raw.packet_id in (binding.CraftingDataPacket.ID, binding.UnlockedRecipesPacket.ID):
+            elif raw.packet_id in (binding.CraftingDataPacket.ID, binding.packet_id("UnlockedRecipesPacket")):
                 # Retain the recipe catalog and recipe-book updates in wire order.
                 if retain_recipe_catalog:
                     self.crafting_data_packets.append(raw)
@@ -674,7 +626,7 @@ class JoinSession:
                         self.entity_packets.append(raw)
             elif self.player_id is not None and raw.packet_id == binding.SetHealthPacket.ID:
                 self.player_state_packets.append(raw)
-            elif raw.packet_id == binding.UpdateAbilitiesPacket.ID:
+            elif raw.packet_id == binding.packet_id("UpdateAbilitiesPacket"):
                 # The target can only be checked once StartGame announces our unique ID.
                 self.player_state_packets.append(raw)
             elif raw.packet_id == binding.AvailableCommandsPacket.ID:
@@ -753,9 +705,9 @@ class JoinSession:
                 elif raw.packet_id == binding.MobEquipmentPacket.ID:
                     self.inventory_packets.append(raw)
             elif raw.packet_id in (
-                binding.DimensionDataPacket.ID, binding.LevelChunkPacket.ID, binding.SubChunkPacket.ID,
+                binding.packet_id("DimensionDataPacket"), binding.LevelChunkPacket.ID, binding.packet_id("SubChunkPacket"),
                 binding.NetworkChunkPublisherUpdatePacket.ID, binding.BlockActorDataPacket.ID,
-                binding.UpdateBlockPacket.ID, binding.UpdateSubChunkBlocksPacket.ID,
+                binding.UpdateBlockPacket.ID, binding.packet_id("UpdateSubChunkBlocksPacket"),
             ):
                 startup_chunks.append(raw)
             elif raw.packet_id in (
@@ -777,13 +729,13 @@ class JoinSession:
                     # Blocks starts in the final dimension. Keep this session's
                     # dimension definitions and discard the departed terrain.
                     startup_chunks[:] = [packet for packet in startup_chunks
-                                         if packet.packet_id == binding.DimensionDataPacket.ID]
+                                         if packet.packet_id == binding.packet_id("DimensionDataPacket")]
                 elif (startup_dimension_change and raw.packet_id == binding.MovePlayerPacket.ID
                       and int(protocol.decode(raw).player_id) == self.player_id):
                     self.movement_packets.append(raw)
-            elif startup_dimension_change and raw.packet_id == binding.ServerPlayerPostMovePositionPacket.ID:
+            elif startup_dimension_change and raw.packet_id == binding.packet_id("ServerPlayerPostMovePositionPacket"):
                 self.movement_packets.append(raw)
-            elif raw.packet_id == binding.ItemRegistryPacket.ID:
+            elif raw.packet_id == binding.packet_id("ItemRegistryPacket"):
                 self._replace_item_registry(protocol.decode(raw))
                 # Replay each registry at the point where startup drops saw it.
                 self.entity_packets.append(raw)
@@ -797,6 +749,8 @@ class JoinSession:
             elif raw.packet_id == binding.StartGamePacket.ID:
                 packs.check_ready()
                 game = self.packets.protocol.decode(raw)
+                if hasattr(game, "items"):
+                    self._replace_item_registry(game)
                 self.player_id = int(game.runtime_id)
                 self.player_unique_id = int(game.entity_id)
                 self._enchantment_seed_at_join = getattr(game, "enchantment_seed", None)
@@ -812,23 +766,25 @@ class JoinSession:
                                              if mode.name in ("DEFAULT", "UNDEFINED", "WORLD_DEFAULT")
                                              else mode.name)
                 self.dimension_id = int(game.settings.spawn_settings.dimension)
-                self.block_network_ids_are_hashes = bool(game.block_network_ids_are_hashes)
-                if protocol.number in (2193, 2225, 2259):
+                self.block_network_ids_are_hashes = getattr(game, "block_network_ids_are_hashes", False)
+                if protocol.number == 2225 or protocol.number in _HASHED_REGISTRIES:
                     # Vanilla announces data-driven blocks in both ID modes.
                     self.has_custom_blocks = (
-                        protocol.number == 2259 and not self.block_network_ids_are_hashes
+                        protocol.number not in (2193, 2225) and not self.block_network_ids_are_hashes
                         or not matches_vanilla_palette(
                             game.server_block_type_registry_checksum, game.block_properties, protocol=protocol.number,
                         )
                     )
                     self._verified_vanilla_palette_protocol = None if self.has_custom_blocks else protocol.number
-                    if self._verified_vanilla_palette_protocol == 2193:
+                    if self._verified_vanilla_palette_protocol in _HASHED_REGISTRIES and self.block_network_ids_are_hashes:
+                        await asyncio.to_thread(_hashed_registry, protocol.number)
+                    elif self._verified_vanilla_palette_protocol == 2193:
                         await asyncio.to_thread(_block_identities_2193)
                 else:
-                    self.has_custom_blocks = bool(game.block_properties)
+                    self.has_custom_blocks = not hasattr(game, "block_properties") or bool(game.block_properties)
                 self.vanilla_recipe_tags = (
-                    ((protocol.number == 2225 and self.reported_server_version in _VANILLA_RECIPE_TAG_VERSIONS)
-                     or self._verified_vanilla_palette_protocol == protocol.number == 2259)
+                    self._verified_vanilla_palette_protocol == protocol.number
+                    and (protocol.number == 2225 or self.block_network_ids_are_hashes)
                     and packs.plain_pack_info and stack_allows_vanilla_recipe_tags
                     and not packs.index.builtin_packs
                     and _experiments_allow_vanilla_recipe_tags(game.settings.experiments)
@@ -869,10 +825,26 @@ class JoinSession:
         if retain_initial_chunks and startup_chunks:
             self.packets._replay_before_receiving(startup_chunks)
             self.replayed_dimension_packets = [raw for raw in startup_chunks
-                                               if raw.packet_id == binding.DimensionDataPacket.ID]
+                                               if raw.packet_id == binding.packet_id("DimensionDataPacket")]
         else:
             self.terrain_packets = startup_chunks
         self.resource_pack_index = packs.index
+
+    async def _initialize_player(self, binding, load_screen, capture):
+        if load_screen and hasattr(binding, "ServerboundLoadingScreenPacket"):
+            screen = binding.ServerboundLoadingScreenPacketType
+            for phase in (screen.START_LOADING_SCREEN, screen.END_LOADING_SCREEN):
+                await self.packets.send(binding.ServerboundLoadingScreenPacket(
+                    serverbound_loading_screen_packet_type=phase, loading_screen_id=None
+                ))
+        # Initialize after PLAYER_SPAWN and loading-screen end,
+        # immediately before the first player input.
+        initialized = binding.SetLocalPlayerAsInitializedPacket()
+        initialized.player_id = self.player_id
+        await self.packets.send(initialized)
+        if capture is not None:
+            capture.opening.initialized()
+        self.spawned = True
 
     def _replace_item_registry(self, packet):
         snapshot = ItemRegistrySnapshot({int(item.id): str(item.name) for item in packet.items})
@@ -883,7 +855,7 @@ class JoinSession:
 
     def _on_item_registry(self, raw):
         protocol = self.packets.protocol
-        if raw.packet_id == protocol.binding.ItemRegistryPacket.ID:
+        if raw.packet_id == protocol.binding.packet_id("ItemRegistryPacket"):
             self._replace_item_registry(protocol.decode(raw))
         elif raw.packet_id == protocol.binding.DisconnectPacket.ID:
             self._clear_item_registry()
@@ -940,7 +912,10 @@ class JoinSession:
     async def request_chunk_radius(self, radius: int) -> None:
         _validate_chunk_radius(radius)
         b = self.packets.protocol.binding
-        await self.packets.send(b.RequestChunkRadiusPacket(chunk_radius=radius, max_chunk_radius=radius))
+        packet = b.RequestChunkRadiusPacket(chunk_radius=radius)
+        if hasattr(packet, "max_chunk_radius"):
+            packet.max_chunk_radius = radius
+        await self.packets.send(packet)
         self.requested_chunk_radius = radius
 
     async def wait_for_chunk_radius_update(self, timeout: float) -> int:

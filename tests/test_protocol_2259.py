@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, patch
 
-from endpilot import Client
+from endpilot import Client, LoginRefused
 from endpilot.authentication import OfflineIdentity
 from endpilot.login import JoinSession, _validate_join, request_network_settings
 from endpilot.protocol import DEFAULT_PROTOCOL, Protocol, read_batch, write_batch
@@ -86,12 +86,15 @@ class NetworkSettings2259Tests(IsolatedAsyncioTestCase):
     async def test_advertised_protocol_not_build_name(self):
         for version in ("1.26.70.1","1.26.71.1"):
             selected=[]
-            transport=SimpleNamespace()
+            transport=SimpleNamespace(send=AsyncMock(),recv=AsyncMock(return_value=write_batch([
+                Protocol().encode(Protocol().binding.NetworkSettingsPacket())
+            ])))
             async def dial(_on_protocol):
                 number=_protocol_number({"protocol":2259,"version":version})
                 await _on_protocol(number)
                 return transport
-            async def joined(link,identity,address,protocol,timeline,clock,**kwargs):
+            async def joined(negotiate,identity,address,timeline,clock,**kwargs):
+                link, protocol, _ = await negotiate(clock)
                 self.assertIs(link,transport)
                 selected.append(protocol.number)
                 return SimpleNamespace()
@@ -109,3 +112,56 @@ class NetworkSettings2259Tests(IsolatedAsyncioTestCase):
                     unknown,OfflineIdentity("LocalUser"),"localhost:19132",None,5,None,None,
                     _online_join=None,_candidate_transport=None)
             joined.assert_not_called()
+
+    async def test_network_settings_retry_requires_unadvertised_directional_refusal(self):
+        for advertised, pin, reason, expected in (
+            (None, None, "LOGIN_FAILED_SERVER_OLD", [2259, 2225, 2193]),
+            (2259, None, "LOGIN_FAILED_SERVER_OLD", [2259]),
+            (None, 2225, "LOGIN_FAILED_SERVER_OLD", [2225]),
+            (None, None, "LOGIN_FAILED_CLIENT_OLD", [2259]),
+            (None, None, "LOGIN_FAILED_SERVER_FULL_SUB_CLIENT", [2259]),
+        ):
+            with self.subTest(advertised=advertised, pin=pin, reason=reason):
+                attempts, closed = [], []
+
+                class Link:
+                    async def send(self, batch):
+                        raw, = read_batch(batch)
+                        number = Protocol().decode(raw).client_network_version
+                        attempts.append(number)
+                        self.protocol = Protocol(number)
+
+                    async def recv(self):
+                        b = self.protocol.binding
+                        reply = (b.NetworkSettingsPacket() if self.protocol.number == 2193 else
+                                 b.PlayStatusPacket(status=b.PlayStatus[reason]))
+                        return write_batch([self.protocol.encode(reply)])
+
+                    async def close(self):
+                        closed.append(self.protocol.number)
+
+                async def dial(_on_protocol=None):
+                    self.assertEqual(attempts, closed)
+                    if _on_protocol is not None:
+                        await _on_protocol(advertised)
+                    return Link()
+
+                async def joined(negotiate, identity, address, timeline, clock, **kwargs):
+                    _, protocol, _ = await negotiate(clock)
+                    self.assertEqual(protocol.number, 2193)
+                    return SimpleNamespace()
+
+                with patch.object(JoinSession, "_join_connected", side_effect=joined):
+                    session = JoinSession._connect_transport(
+                        dial, OfflineIdentity("LocalUser"), "localhost:19132",
+                        Protocol(pin) if pin else None, 5, None, None,
+                        _online_join=None, _candidate_transport=None,
+                    )
+                    if len(expected) == 1:
+                        with self.assertRaises(LoginRefused):
+                            await session
+                        self.assertEqual(closed, expected)
+                    else:
+                        await session
+                        self.assertEqual(closed, expected[:-1])
+                self.assertEqual(attempts, expected)

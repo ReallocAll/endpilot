@@ -9,6 +9,8 @@ from importlib.resources import files
 
 from bedrock_protocol import _core, nbt
 
+from .protocol import _registry_protocol
+
 # Network hash of minecraft:air.
 HASHED_AIR_RUNTIME_ID = 0xDBF44120
 # Reserved network ID for the minecraft:unknown placeholder.
@@ -38,12 +40,18 @@ _ORDINARY_FLUID_BLOCKS = frozenset({
 })
 
 
-# StartGame fingerprints from stock BDS 1.26.52.3 (51798905) and 1.26.66.1 (53696234).
+# Stock StartGame registry checksums. 1.26.44.3 and 1.26.45.1 share the same hashed registry.
 _VANILLA_REGISTRY_CHECKSUMS = {
+    776: 1310670510883424627, 786: 4094515733120133304, 800: 4094515733120133304,
+    818: 8672368227885332396, 819: 8672368227885332396, 827: 8672368227885332396,
+    844: 8540414686134888609, 859: 2897699860790752029, 860: 8540414686134888609, 898: 8540414686134888609,
+    924: 8540414686134888609, 944: 12362825084937591915, 975: 12362825084937591915,
+    1001: 17428865979533043624, 2168: 2895848103575852611, 2169: 2895848103575852611,
     2193: 0xE21C8F23F7AC6CD2, 2225: 0x449B4D8291A8C9A2,
     # Actual stock BDS 1.26.71.1 StartGame, protocol2259, hashed registry.
     2259: 637271386114107523,
 }
+_HASHED_REGISTRIES = frozenset(_VANILLA_REGISTRY_CHECKSUMS) - {2225}
 _VANILLA_BLOCK_PROPERTIES_SHA256 = "2e888799d080b9a4048b99c90601ea5e0e03b19959639dda940777f5f6afa31a"
 # Actual 125 stock block declarations sorted by name, protocol2259 DEFAULT encoding.
 _VANILLA_BLOCK_PROPERTIES_SHA256_2259 = "a756188012f4b49b07501e8ac1449e1d08691990ea5869db977d1a1c5f56686b"
@@ -64,6 +72,8 @@ def matches_vanilla_palette(registry_checksum: int, block_properties, *, protoco
     expected_checksum = _VANILLA_REGISTRY_CHECKSUMS.get(protocol)
     if expected_checksum is None or registry_checksum != expected_checksum:
         return False
+    if protocol < 2193:
+        return not block_properties
     declaration = hashlib.sha256()
     for entry in sorted(block_properties, key=lambda item: item.name):
         # StartGame block declarations use the structural codec.
@@ -193,6 +203,71 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
     return palette, by_hash
 
 
+def _index_block(by_name, by_hash, name, layout, entries):
+    first = {}
+    for ordinal, row in enumerate(entries):
+        offset = ordinal
+        properties = {}
+        for key, _, values in reversed(layout):
+            offset, index = divmod(offset, len(values))
+            properties[key] = values[index]
+        if offset or row[0] in by_hash:
+            raise ValueError("invalid hashed state table")
+        first[ordinal] = row[0]
+        by_hash[row[0]] = name, properties, row
+    if name in by_name:
+        raise ValueError("duplicate block")
+    by_name[name] = layout, tuple(first.values())
+
+
+@cache
+def _block_delta(protocol):
+    # Stock 818 shares the block checksum and declarations with 819, but differs in item IDs.
+    family = 819 if protocol == 818 else _registry_protocol(protocol)
+    path = files("endpilot").joinpath("data", f"v{family}", "hashed-blocks.json")
+    delta = json.loads(path.read_bytes())
+    base = json.loads(files("endpilot").joinpath("data", "v2259", "manifest.json").read_bytes())
+    if delta["upstream"]["game"]["protocol"] != family or delta["base_tree"] != base["source_tree"]:
+        raise ValueError("hashed registry source mismatch")
+    return delta
+
+
+@cache
+def _hashed_registry(protocol):
+    names, hashes = _registry_2259()
+    if protocol == 2259:
+        return names, hashes
+    if protocol == 859:
+        # No exact r21_u12 export for 1.21.120. Stock 859 has its own checksum.
+        # Keep only complete matching blocks, excluding the eight statue variants.
+        earlier, before = _hashed_registry(844)
+        later, after = _hashed_registry(860)
+        common = {name: layout for name, layout in later.items()
+                  if earlier.get(name) == layout and all(before[h] == after[h] for h in layout[1])}
+        return common, {h: row for h, row in after.items() if row[0] in common}
+    delta = _block_delta(protocol)
+    replaced = set(delta["removed"]) | {row[0] for row in delta["blocks"]}
+    by_name = {k: v for k, v in names.items() if k not in replaced}
+    by_hash = {k: v for k, v in hashes.items() if v[0] not in replaced}
+    for name, layout, entries in delta["blocks"]:
+        _index_block(by_name, by_hash, name, layout, entries)
+    counts = delta["counts"]
+    if len(by_name) != counts["blocks"] or len(by_hash) != counts["states"]:
+        raise ValueError("incomplete hashed block registry")
+    return by_name, by_hash
+
+
+@cache
+def _family_collisions(protocol):
+    base = _collision_shapes_2259()
+    if protocol == 2259:
+        return base
+    if protocol == 859:
+        return _family_collisions(860)
+    shapes = _block_delta(protocol)["shapes"]["collision"]
+    return base + tuple(tuple(tuple(box) for box in shape) for shape in shapes)
+
+
 @cache
 def _registry_2259():
     """Hashed upstream identity registry; generated order is not a runtime index."""
@@ -204,20 +279,7 @@ def _registry_2259():
         if hashlib.sha256(raw).hexdigest() != manifest["sha256"][filename]:
             raise ValueError(f"2259 registry digest mismatch: {filename}")
         for name, layout, entries in json.loads(raw):
-            first = {}
-            for ordinal, row in enumerate(entries):
-                offset = ordinal
-                properties = {}
-                for key, _, values in reversed(layout):
-                    offset, index = divmod(offset, len(values))
-                    properties[key] = values[index]
-                if offset or row[0] in by_hash:
-                    raise ValueError("invalid 2259 hashed state table")
-                first[ordinal] = row[0]
-                by_hash[row[0]] = name, properties, row
-            if name in by_name:
-                raise ValueError("duplicate 2259 block")
-            by_name[name] = layout, tuple(first.values())
+            _index_block(by_name, by_hash, name, layout, entries)
     if (len(by_name), len(by_hash)) != (1507, 25047):
         raise ValueError("incomplete 2259 hashed state table")
     return by_name, by_hash
@@ -250,11 +312,29 @@ _OFFSET_PLANT_ORIGIN_2259 = {
 
 
 @cache
-def _known_offset_plant_2259(runtime_id: int) -> bool:
+def _legacy_plant_box(protocol: int, runtime_id: int):
+    entry = _hashed_registry(protocol)[1].get(runtime_id)
+    if entry is None:
+        return None
+    name, properties, row = entry
+    box = _block_delta(protocol)["plant_boxes"].get(name)
+    if box is None or properties or _family_collisions(protocol)[row[3]]:
+        return None
+    return tuple(box)
+
+
+@cache
+def _known_offset_plant(runtime_id: int, protocol: int = 2259) -> bool:
     entry = _registry_2259()[1].get(runtime_id)
     if entry is None:
         return False
     name, properties, row = entry
+    if protocol == 2225:
+        # The family generator verifies the state-free shapes against r26_u6.
+        if _catalog()[1].get(runtime_id) != row[1]:
+            return False
+    elif protocol != 2259 and _hashed_registry(protocol)[1].get(runtime_id) != entry:
+        return False
     sample = _OFFSET_PLANT_ORIGIN_2259.get(name)
     return (sample is not None and not properties and row[1] >= 0
             and _collision_shapes_2259()[row[3]] == ()
@@ -277,7 +357,7 @@ _ORDINARY_STATE_FREE_DRY_VEGETATION = frozenset(
 )
 
 
-def _ordinary_dry_vegetation_2259(state: VanillaBlockState | None) -> bool:
+def _ordinary_dry_vegetation(state: VanillaBlockState | None) -> bool:
     """Reuse only the validated dry-empty ordinary plant classes."""
     return (state is not None
             and (state.name in _ORDINARY_STATE_FREE_DRY_VEGETATION or state.name == "minecraft:leaf_litter")
@@ -289,8 +369,8 @@ _UNIT_COLLISION = ((0, 0, 0, 1, 1, 1),)
 
 
 @cache
-def _state_2259(runtime_id: int) -> VanillaBlockState | None:
-    entry = _registry_2259()[1].get(runtime_id)
+def _hashed_state(protocol: int, runtime_id: int) -> VanillaBlockState | None:
+    entry = _hashed_registry(protocol)[1].get(runtime_id)
     if entry is None or entry[0] == "minecraft:unknown":
         return None
     name, properties, row = entry
@@ -318,7 +398,7 @@ def _state_2259(runtime_id: int) -> VanillaBlockState | None:
         and outline and old.outline == _UNIT_COLLISION[0]
         and old.collision_boxes in (None, _UNIT_COLLISION)
         and old.dry_collision_boxes in (None, _UNIT_COLLISION)
-        and _collision_shapes_2259()[collision_id] == _UNIT_COLLISION
+        and _family_collisions(protocol)[collision_id] == _UNIT_COLLISION
     )
     # Preserve existing calibrated leaf_litter behavior. Other newly
     # supported plants are state-free ordinary ground covers whose current
@@ -330,7 +410,7 @@ def _state_2259(runtime_id: int) -> VanillaBlockState | None:
         and old.dry_feet_collision_boxes in (None, ())
         and (not properties and name in _ORDINARY_STATE_FREE_DRY_VEGETATION
              or name == "minecraft:leaf_litter" and old.dry_collision_boxes == ())
-        and _collision_shapes_2259()[collision_id] == ()
+        and _family_collisions(protocol)[collision_id] == ()
     )
     boxes = (_UNIT_COLLISION if full_leaf else () if dry_empty
              else old.collision_boxes if collision else None)
@@ -346,8 +426,8 @@ def _state_2259(runtime_id: int) -> VanillaBlockState | None:
 
 
 def _hashes_for_name(name: str, *, protocol: int = 2225) -> tuple[int,...]:
-    if protocol == 2259:
-        entry = _registry_2259()[0].get(name)
+    if protocol in _HASHED_REGISTRIES:
+        entry = _hashed_registry(protocol)[0].get(name)
         return () if entry is None else entry[1]
     entry = _state_lookup()[1].get(name)
     if entry is None:return ()
@@ -358,8 +438,8 @@ def _hashes_for_name(name: str, *, protocol: int = 2225) -> tuple[int,...]:
 
 def vanilla_block_state(runtime_id: int, *, hashed: bool, protocol: int = 2225) -> VanillaBlockState | None:
     """Look up a vanilla block identity in the selected static registry."""
-    if protocol == 2259:
-        return _state_2259(runtime_id) if hashed else None
+    if protocol in _HASHED_REGISTRIES:
+        return _hashed_state(protocol, runtime_id) if hashed else None
     if protocol != 2225:
         return None
     palette, by_hash = _catalog()
@@ -388,8 +468,8 @@ def _state_lookup():
 
 def _vanilla_state_properties(name: str, runtime_id: int, *, hashed: bool, protocol: int = 2225) -> dict[str, int | str]:
     """Decode the property values of an already resolved vanilla state."""
-    if protocol == 2259:
-        entry = _registry_2259()[1].get(runtime_id) if hashed else None
+    if protocol in _HASHED_REGISTRIES:
+        entry = _hashed_registry(protocol)[1].get(runtime_id) if hashed else None
         return dict(entry[1]) if entry is not None and entry[0] == name else {}
     by_name = _state_lookup()[1]
     first, layout = by_name[name]
@@ -404,44 +484,30 @@ def _vanilla_state_properties(name: str, runtime_id: int, *, hashed: bool, proto
 
 @cache
 def _block_identities_2193():
-    table = files("endpilot").joinpath("data", "v2193", "block-states.json")
-    data = json.loads(table.read_bytes())
-    by_index, by_hash = {}, {}
-    for index, (name, properties, _, block_hash) in data["states"]:
-        state = name, {key: value for key, (_, value) in properties}
-        by_index[index] = by_hash[block_hash] = state
-    _catalog()
-    _state_lookup()
-    return data["ranges"], by_index, by_hash
+    order = _block_delta(2193)["sequential"]
+    base = _state_lookup()[2]
+    entries = _hashed_registry(2193)[1]
+    hashes = [None] * len(entries)
+    for dest, src, count in order["ranges"]:
+        hashes[dest:dest + count] = base[src:src + count]
+    for index, value in order["exceptions"]:
+        hashes[index] = value
+    if len(hashes) != len(entries) or set(hashes) != entries.keys():
+        raise ValueError("incomplete sequential block registry")
+    return tuple(hashes)
 
 
-def _vanilla_block_identity_2193(runtime_id: int, *, hashed: bool) -> tuple[str, dict[str, int | str]] | None:
-    ranges, by_index, by_hash = _block_identities_2193()
-    other_states = by_hash if hashed else by_index
-    if runtime_id in other_states:
-        return other_states[runtime_id]
-
-    palette, base_by_hash = _catalog()
-    if hashed:
-        index = base_by_hash.get(runtime_id, -1)
-        if not any(first <= index < first + count for _, first, count in ranges):
-            return None
-    else:
-        for target, first, count in ranges:
-            if target <= runtime_id < target + count:
-                index = first + runtime_id - target
-                break
-        else:
-            return None
-    state = palette[index]
-    if state is None:
+def _vanilla_block_identity_2193(index: int) -> tuple[str, dict[str, int | str]] | None:
+    hashes = _block_identities_2193()
+    if not 0 <= index < len(hashes):
         return None
-    return state.name, _vanilla_state_properties(state.name, index, hashed=False)
+    name, properties, _ = _hashed_registry(2193)[1][hashes[index]]
+    return name, dict(properties)
 
 
 def _vanilla_state_light(runtime_id: int, *, hashed: bool, protocol: int = 2225) -> tuple[int | None, int | None]:
-    if protocol == 2259:
-        entry = _registry_2259()[1].get(runtime_id) if hashed else None
+    if protocol in _HASHED_REGISTRIES:
+        entry = _hashed_registry(protocol)[1].get(runtime_id) if hashed else None
         return (entry[2][6],entry[2][7]) if entry is not None and entry[0] != "minecraft:unknown" else (None,None)
     index = _catalog()[1].get(runtime_id, -1) if hashed else runtime_id
     _, _, _, emissions, _, (filter_ends, filter_values) = _state_lookup()
@@ -452,10 +518,10 @@ def _vanilla_state_light(runtime_id: int, *, hashed: bool, protocol: int = 2225)
 
 
 def _vanilla_state_survival_break_observed(runtime_id: int, *, hashed: bool, protocol: int = 2225) -> bool:
-    if protocol == 2259:
+    if protocol in _HASHED_REGISTRIES:
         # Reuse only compatible older measured evidence; this does not claim
         # a fresh live observation on 2259.
-        entry = _registry_2259()[1].get(runtime_id) if hashed else None
+        entry = _hashed_registry(protocol)[1].get(runtime_id) if hashed else None
         return bool(entry is not None and entry[2][2]&4 and entry[2][1] in _state_lookup()[4])
     index = _catalog()[1].get(runtime_id, -1) if hashed else runtime_id
     return index in _state_lookup()[4]
@@ -463,8 +529,8 @@ def _vanilla_state_survival_break_observed(runtime_id: int, *, hashed: bool, pro
 
 def _lookup_state_ids(name: str, properties, *, tagged: bool = False,
                       protocol: int = 2225) -> tuple[int | None, int] | None:
-    if protocol == 2259:
-        block = _registry_2259()[0].get(name)
+    if protocol in _HASHED_REGISTRIES:
+        block = _hashed_registry(protocol)[0].get(name)
         if block is None or name == "minecraft:unknown":
             return None
         layout, hashes = block
@@ -496,7 +562,7 @@ def _lookup_state_ids(name: str, properties, *, tagged: bool = False,
             return None
         offset = offset * len(values) + ordinal
     index = first + offset
-    return (None if protocol == 2259 else index), hashes[index]
+    return (None if protocol in _HASHED_REGISTRIES else index), hashes[index]
 
 
 def lookup_vanilla_block_state(state: nbt.CompoundTag, *, protocol: int = 2225) -> tuple[int | None, int] | None:
@@ -506,7 +572,7 @@ def lookup_vanilla_block_state(state: nbt.CompoundTag, *, protocol: int = 2225) 
     name, properties, version = state["name"], state["states"], state["version"]
     if type(name) is not nbt.StringTag or type(properties) is not nbt.CompoundTag or type(version) is not nbt.IntTag:
         return None
-    expected = 18168865 if protocol == 2259 else _state_lookup()[0] if protocol == 2225 else None
+    expected = 18168865 if protocol in _HASHED_REGISTRIES else _state_lookup()[0] if protocol == 2225 else None
     if version.value != expected:
         return None
     return _lookup_state_ids(name.value, properties, tagged=True, protocol=protocol)

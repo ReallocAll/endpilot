@@ -23,6 +23,7 @@ For runnable scripts, browse the [example index](../examples/README.md).
 
 | Topic | Look up |
 | --- | --- |
+| [Version coverage](reference/compatibility.md) | Protocols, tested actions and known limits |
 | [Sessions](reference/session.md) | Protocol selection, joining, resource packs and disconnects |
 | [Players and entities](reference/players.md) | Movement, observations and entity tracking |
 | [Chat and display](reference/display.md) | Messages, titles and forms |

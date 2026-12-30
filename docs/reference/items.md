@@ -442,7 +442,7 @@ and local cancellation. Close with `await bot.close_container()` when done.
 In Python or an MCP script, open your personal inventory with
 `await bot.open_inventory_screen()`. The server can open it without describing
 the cursor. Call `await bot.refresh_personal_inventory(timeout=15)` in the
-open protocol 2225 personal inventory or workbench to request inventory
+open personal inventory or workbench on an [ordinary action protocol](compatibility.md) to request inventory
 content without moving items. It returns `None` after receiving all 36 main
 inventory slots and a complete cursor description after submission in that
 window. At a workbench, the UI report must also describe all nine input
@@ -867,7 +867,7 @@ The query uses confirmed main inventory stacks. After a drop-key prediction,
 the affected slot is skipped until the server describes it again. Other
 confirmed stacks remain available.
 
-For supported vanilla protocol 2225 recipe tags, automatic crafting
+For [verified vanilla recipe tags](block-data.md), automatic crafting
 can assign different matching materials to the same tag. For example,
 planks of multiple wood types can contribute to a crafting table.
 An unknown tag or an inventory that cannot supply the requested ingredients

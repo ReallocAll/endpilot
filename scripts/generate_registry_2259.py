@@ -133,9 +133,14 @@ def old_comparison(data):
     return old,a,c,o
 
 
-def registry(root,manifest,old_data):
+def registry(root,manifest,old_data, *, base_shapes=None):
     old,a,c,o=old_comparison(old_data)
     hashes=set(); names=set();blocks=[]; shapes=[];shape_ids={};outlines=[];outline_ids={}
+    if base_shapes is not None:
+        shapes = [tuple(tuple(box) for box in shape) for shape in base_shapes["collision"]]
+        outlines = [tuple(box) for box in base_shapes["outline"]]
+        shape_ids = {shape: i for i, shape in enumerate(shapes)}
+        outline_ids = {box: i for i, box in enumerate(outlines)}
     old_friction=dict(a["terrain"]["friction_overrides"])
     counts={"blocks":0,"states":0,"exact_identity":0,"collision_compatible":0,
             "outline_compatible":0,"mining_compatible":0}
@@ -199,7 +204,7 @@ def registry(root,manifest,old_data):
                             intern(ray,outlines,outline_ids),friction,emission,dampening,hardness])
         if by_identity:raise ValueError(f"extra state permutations {name}")
         blocks.append([name,layout,entries]);counts["blocks"]+=1;counts["states"]+=len(entries)
-    if (counts["blocks"],counts["states"])!=(1507,25047):
+    if manifest["game"]["protocol"] == PROTOCOL and (counts["blocks"],counts["states"])!=(1507,25047):
         raise ValueError(f"unexpected upstream block count {counts}")
     out={"shapes.json":encode({"collision":shapes,"outline":outlines})}
     # Keep individually reviewable deterministic shards; no fake runtime IDs.

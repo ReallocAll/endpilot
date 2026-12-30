@@ -7,8 +7,14 @@ from itertools import count
 from math import isfinite
 from typing import Literal
 
+from ._item_use_wire import item_use_packet
 from .data.v2225.armor_values import ARMOR_VALUES
-from .protocol import _supports_feature
+from ._item_stack_codec import (
+    _drop_item_packet, _inventory_mismatch_packet, _normalize_inventory_slot, _normalize_item_stack,
+    _stack_at_count, _stack_net_id, _wire_item_stack,
+)
+from ._item_request_wire import item_request_packet
+from .protocol import _inventory_transaction_actions, _supports_feature
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,9 +113,9 @@ def _publish_slot_diff(live, before, after, event, *, complete=False, window=Non
 
 
 def _stack_snapshot(item) -> HeldItemStack | None:
+    item = _normalize_item_stack(item)
     return None if item is None else HeldItemStack(
-        int(item.id), int(item.stack_size), int(item.aux_value),
-        None if item.net_id_variant is None else int(item.net_id_variant),
+        int(item.id), int(item.stack_size), int(item.aux_value), _stack_net_id(item),
         int(item.block_runtime_id), bytes(item.user_data_buffer),
     )
 
@@ -271,7 +277,7 @@ def _correct_observed_item(binding, item, response_slot):
 def _valid_transfer_stack(item) -> bool:
     if item is None:
         return False
-    net_id = int(item.net_id_variant or 0)
+    net_id = _stack_net_id(item) or 0
     if not item.id:
         return item.stack_size == net_id == 0
     return 0 < item.stack_size <= 255 and net_id > 0
@@ -359,12 +365,10 @@ def _confirmed_move_amount(source, destination, source_receipt, destination_rece
 def _same_stack(before, current):
     if before is current:
         return True
-    if before is None or current is None:
-        return False
-    return (before.id, before.aux_value, before.net_id_variant,
-            before.block_runtime_id, before.user_data_buffer) == (
-        current.id, current.aux_value, current.net_id_variant,
-        current.block_runtime_id, current.user_data_buffer,
+    return before is not None and current is not None and (
+        before.id, before.aux_value, _stack_net_id(before), before.block_runtime_id, before.user_data_buffer,
+    ) == (
+        current.id, current.aux_value, _stack_net_id(current), current.block_runtime_id, current.user_data_buffer,
     )
 
 
@@ -823,7 +827,8 @@ class Inventory:
         self._cursor_item = None
         self._window_armor_slots.clear()
 
-    async def _refresh_personal_inventory(self, window, *, timeout: float, grid_slots=(), read_grid_slot=None) -> None:
+    async def _refresh_personal_inventory(self, window, *, timeout: float, window_is_current,
+                                          grid_slots=(), read_grid_slot=None) -> None:
         _validate_inventory_timeout(timeout)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -831,7 +836,7 @@ class Inventory:
         def check_window():
             if self._request_stream_ended:
                 raise ConnectionError("connection ended during personal inventory refresh")
-            if self._cursor_window is not window:
+            if self._cursor_window is not window or not window_is_current():
                 raise RuntimeError("personal inventory window changed during refresh")
 
         check_window()
@@ -839,10 +844,7 @@ class Inventory:
             raise RuntimeError("personal inventory refresh already in progress")
 
         b = self.packets.protocol.binding
-        request = b.InventoryTransactionPacket(
-            legacy_request_id=b.ItemStackLegacyRequestId(raw_id=0),
-            variant_transaction=b.InventoryMismatchData(transaction=b.InventoryTransaction(actions=[])),
-        )
+        request = _inventory_mismatch_packet(b)
         updated = loop.create_future()
         self._personal_inventory_refresh = updated
         submitted = sent = main_complete = ui_complete = False
@@ -999,24 +1001,23 @@ class Inventory:
             packet = self.packets.protocol.decode(raw)
             inventory_id = int(packet.inventory_id)
             if inventory_id == int(b.ContainerID.PLAYER_ONLY_UI):
-                slots = packet.slots
-                self._observe_cursor_item("inventory_content", slots[0] if slots else None)
+                self._observe_cursor_item("inventory_content", _normalize_item_stack(packet.slots[0]) if packet.slots else None)
                 return
             if inventory_id == int(b.ContainerID.ARMOR):
-                self._armor_slots = dict(enumerate(packet.slots))
+                self._armor_slots = dict(enumerate(map(_normalize_item_stack, packet.slots)))
                 for endpoint in _DAMAGE_ARMOR_SLOTS:
                     self._observe_armor_slot(endpoint, self._armor_slots.get(endpoint[1]))
                 _publish_slot_changes(self._equipment_observers, *self._equipment_changes(range(len(_ARMOR_SLOT_NAMES))))
                 return
             if inventory_id == int(b.ContainerID.OFFHAND):
-                self._set_offhand_slot(packet.slots[0] if packet.slots else None, received=True)
+                self._set_offhand_slot(_normalize_item_stack(packet.slots[0]) if packet.slots else None, received=True)
                 _publish_slot_changes(self._equipment_observers, *self._equipment_changes((_OFFHAND_EQUIPMENT_INDEX,)))
                 return
             if inventory_id != int(b.ContainerID.INVENTORY):
                 return
             previous = self._slots
             before = previous if self._slot_observers else None
-            self._slots = dict(enumerate(packet.slots))
+            self._slots = dict(enumerate(map(_normalize_item_stack, packet.slots)))
             for slot in range(9):
                 self._record_damage_descriptor((None, slot), self._slots.get(slot), received=True)
             self._unconfirmed_transfer_slots.difference_update(self._slots)
@@ -1037,36 +1038,37 @@ class Inventory:
         elif raw.packet_id == b.InventorySlotPacket.ID:
             packet = self.packets.protocol.decode(raw)
             inventory_id = int(packet.inventory_id)
+            item = _normalize_inventory_slot(packet)
             if inventory_id == int(b.ContainerID.PLAYER_ONLY_UI) and int(packet.slot) == 0:
-                self._observe_cursor_item("inventory_slot", packet.item)
+                self._observe_cursor_item("inventory_slot", item)
             elif inventory_id == int(b.ContainerID.INVENTORY):
                 slot = int(packet.slot)
                 before = {slot: self._slots.get(slot)} if self._observes_inventory_slot(slot) else None
                 self._unconfirmed_transfer_slots.discard(slot)
                 try:
-                    self._set_slot(slot, packet.item, received=True)
+                    self._set_slot(slot, item, received=True)
                 except Exception:
                     self._count_observation_gaps.add(slot)
                     self._changed.set()
                     raise
-                self._observe_transfer_slot((None, slot), packet.item)
+                self._observe_transfer_slot((None, slot), item)
                 if slot == self._selected_slot:
                     self._notify_held_item()
                 self._notify_inventory_changes(before)
             elif inventory_id == int(b.ContainerID.ARMOR):
                 slot = int(packet.slot)
-                self._set_armor_slot(slot, packet.item, received=True)
+                self._set_armor_slot(slot, item, received=True)
                 if 0 <= slot < len(_ARMOR_SLOT_NAMES):
                     _publish_slot_changes(self._equipment_observers, *self._equipment_changes((slot,)))
             elif inventory_id == int(b.ContainerID.OFFHAND) and int(packet.slot) == 0:
-                self._set_offhand_slot(packet.item, received=True)
+                self._set_offhand_slot(item, received=True)
                 _publish_slot_changes(self._equipment_observers, *self._equipment_changes((_OFFHAND_EQUIPMENT_INDEX,)))
         elif raw.packet_id == b.MobEquipmentPacket.ID:
             packet = self.packets.protocol.decode(raw)
             if packet.runtime_id == self.player_id and int(packet.container_id) == int(b.ContainerID.INVENTORY):
                 selected = int(packet.selected_slot)
                 if 0 <= selected < 9:
-                    item = packet.item if int(packet.slot) == selected else None
+                    item = _normalize_item_stack(packet.item) if int(packet.slot) == selected else None
                     self._record_damage_descriptor((None, selected), item, received=True)
                     self._observe_selection(selected, equipment=_stack_snapshot(item))
         elif raw.packet_id == b.PlayerHotbarPacket.ID:
@@ -1078,25 +1080,25 @@ class Inventory:
             before = {} if self._slot_observers else None
             equipment_slots = set()
             # Apply server-initiated container slot changes, including automatic pickup.
-            transaction = getattr(packet.variant_transaction, "transaction", None)
-            for action in getattr(transaction, "actions", ()):
+            for action in _inventory_transaction_actions(packet):
                 source = action.source
                 if source.type.name != "CONTAINER_INVENTORY" or source.container_id is None:
                     continue
                 inventory_id = int(source.container_id)
+                item = _normalize_item_stack(action.to_item_descriptor)
                 if inventory_id == int(b.ContainerID.INVENTORY):
                     slot = int(action.slot)
                     self._record_slot_before(slot, before)
                     self._unconfirmed_transfer_slots.discard(slot)
-                    self._set_slot(slot, action.to_item_descriptor, received=True)
-                    self._observe_transfer_slot((None, slot), action.to_item_descriptor)
+                    self._set_slot(slot, item, received=True)
+                    self._observe_transfer_slot((None, slot), item)
                 elif inventory_id == int(b.ContainerID.ARMOR):
                     slot = int(action.slot)
-                    self._set_armor_slot(slot, action.to_item_descriptor, received=True)
+                    self._set_armor_slot(slot, item, received=True)
                     if 0 <= slot < len(_ARMOR_SLOT_NAMES):
                         equipment_slots.add(slot)
                 elif inventory_id == int(b.ContainerID.OFFHAND) and int(action.slot) == 0:
-                    self._set_offhand_slot(action.to_item_descriptor, received=True)
+                    self._set_offhand_slot(item, received=True)
                     equipment_slots.add(_OFFHAND_EQUIPMENT_INDEX)
             equipment = self._equipment_changes(equipment_slots)
             self._notify_held_item()
@@ -1388,7 +1390,8 @@ class Inventory:
                                   after_send=None, _endpoints=None, _range_step=False,
                                   _wait_for=(), _on_unconfirmed=None, _on_slot_observed=None,
                                   _at_write=None, _automatic_unequip=False, _exact_offhand_take=False,
-                                  _exclusive_exchange=False, _creative_armor=False, _on_failed_submission=None):
+                                  _exclusive_exchange=False, _creative_armor=False, _on_failed_submission=None,
+                                  _legacy_craft_results=None, _legacy_item_names=None):
         """Own pending replies for inventory, containers, trading, recipes, enchanting and creative actions.
 
         The operation owns its slot/window checks and supplies synchronous hooks.
@@ -1462,7 +1465,7 @@ class Inventory:
                     return
                 if before_send is not None:
                     before_send()
-                packet = b.ItemStackRequestPacket(requests=[request])
+                packet = item_request_packet(b, request, craft_results=_legacy_craft_results, item_names=_legacy_item_names)
                 if _at_write is None:
                     submit()
                     await self.packets.send(packet)
@@ -1583,20 +1586,8 @@ class Inventory:
         """
         item = self._slots.get(slot)
         if slot in self._drop_key_counts:
-            return self._stack_at_count(item, self._drop_key_counts[slot])
-        return item if item is not None else self._stack_at_count(None, 0)
-
-    def _stack_at_count(self, item, count: int):
-        b = self.packets.protocol.binding
-        if count == 0:
-            return b.SerializedNetworkItemStackDescriptor(
-                id=0, stack_size=0, aux_value=0, net_id_variant=None,
-                block_runtime_id=0, user_data_buffer=b"",
-            )
-        return b.SerializedNetworkItemStackDescriptor(
-            id=item.id, stack_size=count, aux_value=item.aux_value, net_id_variant=item.net_id_variant,
-            block_runtime_id=item.block_runtime_id, user_data_buffer=item.user_data_buffer,
-        )
+            return _stack_at_count(item, self._drop_key_counts[slot])
+        return item if item is not None else _stack_at_count(None, 0)
 
     async def wait_for_item(self, slot: int, timeout: float = 15):
         """Return the current server-reported nonempty inventory slot."""
@@ -1627,15 +1618,16 @@ class Inventory:
     async def announce_equipment(self, slot: int, item, *, _before_send: Callable[[], None] | None = None) -> None:
         """Carry the server-observed item descriptor for a use transaction."""
         b = self.packets.protocol.binding
+        equipment = _stack_snapshot(item)
+        if b.VERSION < 2168:
+            item = _wire_item_stack(item, type(b.MobEquipmentPacket().item))
         await self._send_selection(b.MobEquipmentPacket(
             runtime_id=self.player_id,
             item=item,
             slot=slot,
             selected_slot=slot,
             container_id=b.ContainerID.INVENTORY,
-        ), slot, equipment=_stack_snapshot(item), _before_send=_before_send)
-
-
+        ), slot, equipment=equipment, _before_send=_before_send)
 
     def _require_no_automatic_unequip(self, armor_slot: int, inventory_slot: int) -> None:
         endpoints = (("ARMOR_CONTAINER", armor_slot), (None, inventory_slot))
@@ -2859,26 +2851,7 @@ class Inventory:
         b = self.packets.protocol.binding
         count = int(source.stack_size)
         amount = count if whole_stack else 1
-        empty = self._stack_at_count(None, 0)
-        remaining = self._stack_at_count(source, count - amount)
-        await self.packets.send(b.InventoryTransactionPacket(
-            legacy_request_id=b.ItemStackLegacyRequestId(raw_id=0),
-            legacy_set_item_slots=None,
-            variant_transaction=b.NormalTransactionData(transaction=b.InventoryTransaction(actions=[
-                b.InventoryAction(
-                    source=b.InventorySource(type=b.InventorySourceType.WORLD_INTERACTION, container_id=None,
-                                             flags=b.InventorySource.InventorySourceFlags.NO_FLAG),
-                    slot=0, from_item_descriptor=empty,
-                    to_item_descriptor=self._stack_at_count(source, amount),
-                ),
-                b.InventoryAction(
-                    source=b.InventorySource(type=b.InventorySourceType.CONTAINER_INVENTORY,
-                                             container_id=b.ContainerID.INVENTORY, flags=None),
-                    slot=slot, from_item_descriptor=source,
-                    to_item_descriptor=remaining,
-                ),
-            ])),
-        ))
+        await self.packets.send(_drop_item_packet(b, slot, source, amount))
         # Accepted key drops may never produce an inventory-slot echo. A packet
         # received during submission already supersedes the local prediction.
         if self._slots.get(slot) is observed:
@@ -2890,26 +2863,9 @@ class Inventory:
         """Submit one use-in-air transaction; server effects are observed separately."""
         x, y, z = await movement.wait_for_position_sync()
         b = self.packets.protocol.binding
-        transaction = b.ItemUseInventoryTransaction(
-            transaction=b.InventoryTransaction(actions=[]),
-            action_type=b.ItemUseInventoryTransaction.ActionType.USE,
-            trigger_type=b.ItemUseInventoryTransaction.TriggerType.PLAYER_INPUT,
-            pos=b.BlockPos(x=0, y=0, z=0),
-            face=255,
-            slot=self.selected_slot,
-            hand=b.HandSlot.MAINHAND,
-            item=self.item_or_empty(self.selected_slot),
-            from_pos=b.Vec3(x=x, y=y, z=z),
-            click_pos=b.Vec3(x=0.0, y=0.0, z=0.0),
-            target_block_id=0,
-            client_predicted_result=b.ItemUseInventoryTransaction.PredictedResult.SUCCESS,
-            client_cooldown_state=b.ItemUseInventoryTransaction.ClientCooldownState.OFF,
-        )
-        # Send item use in air as a standalone InventoryTransactionPacket.
-        packet = b.InventoryTransactionPacket(
-            legacy_request_id=b.ItemStackLegacyRequestId(raw_id=0),
-            legacy_set_item_slots=None,
-            variant_transaction=transaction,
+        packet = item_use_packet(
+            b, "USE", position=(0, 0, 0), face=255, slot=self.selected_slot,
+            item=self.item_or_empty(self.selected_slot), origin=(x, y, z), click=(0., 0., 0.), target=0,
         )
         if before_send is None:
             await self.packets.send(packet)
