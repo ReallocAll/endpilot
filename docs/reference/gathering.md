@@ -658,6 +658,10 @@ when the server reports that this player took the bound actor. Check inventory
 income separately. For a grounded item one block above the player, the bot
 can wait beside the ledge when the standing space and the gap at item height
 are clear. It never walks into the ledge to force a pickup.
+A grounded item can overhang a block edge. With live dimensions and scale
+for a standard item, the bot checks for positive overlap with a known
+support at the exact resting height. This never establishes player footing
+or replaces the server pickup event.
 
 When a planned gap jump lacks live launch evidence, the
 next search can prefer an alternate approach. The bot remembers up to two

@@ -3,6 +3,8 @@ import asyncio
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+from bedrock_protocol import DataItemEntry, DataItemFloatPayload, DataItemInt64Payload
+
 from endpilot.block_data import _hashes_for_name
 from endpilot.entities import Entities
 from endpilot._drop_attempt import collect_observed_drop
@@ -112,3 +114,44 @@ class LedgePickup(IsolatedAsyncioTestCase):
                     self.assertIsNot(pickup.clearance(feet, ANCHOR, approach=True), True)
                 else:
                     self.assertIsNot(pickup.clearance(feet, ANCHOR), True)
+
+    def overhang(self, fault=None):
+        movement, blocks, entities = self.fixture()
+        p = movement.packets.protocol; b = p.binding
+        scale = 2. if fault == "scale" else 1.
+        width = .3 if fault == "size" else .25
+        data = b.SynchedActorData.CopyableDataList(data=[
+            DataItemEntry(id=k, payload=DataItemInt64Payload(value=0)) for k in (0, 92)
+        ] + [DataItemEntry(id=k, payload=DataItemFloatPayload(value=v))
+             for k, v in ((38, scale), (53, width), (54, .25))])
+        if fault != "no_metadata":
+            entities._on_packet(p.encode(b.SetActorDataPacket(id=RUNTIME, packed_items=data)))
+        anchor = (4.125 if fault == "no_overlap" else 4.0625, 67.125, .5)
+        entities._on_packet(p.encode(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+            runtime_id=RUNTIME, new_position_x=anchor[0], new_position_y=anchor[1],
+            new_position_z=anchor[2], is_on_ground=fault != "airborne"))))
+        if fault == "unknown_support":
+            forget_block(blocks, (3, 66, 0, 0))
+        target = PickupTarget(blocks, entities.actors, entities.get(RUNTIME), entities.get,
+                              (4, 66, 0), False, None)
+        return movement, blocks, entities, target, anchor
+
+    def test_overhang_requires_live_dimensions_ground_and_observed_support(self):
+        for fault in (None, "no_metadata", "scale", "size", "unknown_support", "no_overlap", "airborne"):
+            with self.subTest(fault=fault):
+                _, _, _, target, anchor = self.overhang(fault)
+                self.assertEqual(target.anchor(), anchor if fault is None else None)
+
+    async def test_overhang_plans_safe_stance_without_own_take(self):
+        movement, blocks, entities, target, _ = self.overhang()
+        eye = (4.5, 67.62, .5)
+        movement._positions.observe(eye, "Respawn"); movement._positions.set_origin(eye)
+        routes = []
+        async def send(packet, before_send=None):
+            if before_send: before_send()
+        with patch.object(movement, "_send_typed_input", side_effect=send):
+            await movement._approach_drop(blocks, entities, entities.get(RUNTIME), entities.get, ticks=80,
+                deadline=asyncio.get_running_loop().time()+3, on_route_result=lambda r, e: routes.append((r, e)))
+        self.assertTrue(routes)
+        self.assertEqual((routes[0][0].status, routes[0][0].stand_position), ("reached", (4, 66, 0)))
+        self.assertIsNotNone(entities.get(RUNTIME))

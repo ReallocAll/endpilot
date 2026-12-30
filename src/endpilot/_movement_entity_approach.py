@@ -58,6 +58,14 @@ class PickupTarget:
             x, y, z = map(math.floor, anchor)
             if self.blocks._stance_support((x, y - 1, z)) is True:
                 return anchor, grounded
+            body = self.actors.cursor_body_for(actor.runtime_id)
+            if (grounded is True and anchor[1] == y + _ITEM_HALF and body is not None
+                    and body.size == (2 * _ITEM_HALF, 2 * _ITEM_HALF) and body.scale == 1.0):
+                # A grounded item can overhang an adjacent full-height support.
+                for sx in range(math.floor(anchor[0] - _ITEM_HALF), math.ceil(anchor[0] + _ITEM_HALF)):
+                    for sz in range(math.floor(anchor[2] - _ITEM_HALF), math.ceil(anchor[2] + _ITEM_HALF)):
+                        if self.blocks._stance_support((sx, y - 1, sz)) is True:
+                            return anchor, grounded
         return None, False
 
     def anchor(self):
