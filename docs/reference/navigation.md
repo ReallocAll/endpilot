@@ -244,6 +244,20 @@ Use `bot.block_use_in_range(position, point, eye=eye)` to check distances
 for a world-space hit point. Check visibility separately. Generic rays
 and mining goals do not apply the integer-position check.
 
+For a full-cube workbench that you will open by clicking a side center,
+request the same cursor constraint when planning the approach.
+
+```python
+goal = BlockInteractionGoal(table, max_distance=bot.ordinary_block_use_selection_range,
+                            use_block=True, center_faces=(2, 3, 4, 5))
+result = await bot.navigate(goal)
+```
+
+`center_faces` restricts sampling to the centers of the specified outline
+faces (0 down, 1 up, 2 north, 3 south, 4 west, 5 east). By default all
+supported samples remain eligible. Check arrival, the live ray and the
+opened window before crafting. A plan only predicts a usable stance.
+
 Ordinary Survival entity attacks and interactions use a separate 6.5
 point budget measured on stock BDS. Cursor geometry and pursuit distances
 are independent. Out-of-range direct clicks and entity actions can raise

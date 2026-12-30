@@ -232,12 +232,18 @@ class BlockInteractionGoal:
     position: Cell
     max_distance: float = 5.0
     use_block: bool = False
+    center_faces: tuple[int, ...] | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         object.__setattr__(self, "position", _cell(self.position))
         distance = float(self.max_distance)
         _validate_distance(distance)
         object.__setattr__(self, "max_distance", distance)
+        if self.center_faces is not None:
+            faces = tuple(self.center_faces)
+            if not faces or any(type(face) is not int or not 0 <= face <= 5 for face in faces):
+                raise ValueError("expected one or more block faces from 0 to 5")
+            object.__setattr__(self, "center_faces", tuple(dict.fromkeys(faces)))
 
 
 @dataclass(frozen=True, slots=True)

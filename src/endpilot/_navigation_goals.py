@@ -386,12 +386,14 @@ def _tower_top_probe(blocks, source: Cell):
     return _interaction_face_probe(blocks, support, reach, blocks._outline_at, face=1, use_block=True)
 
 
-def _interaction_face_probe(blocks, position, max_distance, outline_at, *, face=None, track_terrain=False, use_block=False):
+def _interaction_face_probe(blocks, position, max_distance, outline_at, *, face=None, track_terrain=False,
+                            use_block=False, center_faces=None):
     def prepare():
         check_use = use_block and blocks._survival_touch
         limit = min(max_distance, blocks.ordinary_block_use_selection_range) if check_use else max_distance
         probe = _block_interaction_probe(position, dimension_id=blocks.dimension_id, max_distance=limit,
-                                         outline_at=outline_at, required_face=face, reject_pinched_edge=True)
+                                         outline_at=outline_at, required_face=face, reject_pinched_edge=True,
+                                         center_faces=center_faces)
         if not check_use:
             return probe
         miss = BlockRaycastResult("miss", blocks.dimension_id)
@@ -501,7 +503,7 @@ def _interaction_probe(goal: BlockInteractionGoal | BlockPlacementGoal, blocks, 
     if isinstance(goal, BlockPlacementGoal):
         return _block_placement_probe(goal, blocks, track_terrain=track_terrain)
     return _interaction_face_probe(blocks, goal.position, goal.max_distance, blocks._outline_at,
-                                   track_terrain=track_terrain, use_block=goal.use_block)
+                                   track_terrain=track_terrain, use_block=goal.use_block, center_faces=goal.center_faces)
 
 
 def _resolve_goal(

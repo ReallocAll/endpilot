@@ -344,12 +344,12 @@ def _outline_is_screened(eye, low, high, dimension_id, max_distance, outline_at)
 def _block_interaction_probe(
     position: Position, *, dimension_id: int, max_distance: float,
     outline_at: Callable[[Position], OutlineObservation], required_face: int | None = None,
-    reject_pinched_edge: bool = False,
+    reject_pinched_edge: bool = False, center_faces: tuple[int, ...] | None = None,
 ) -> Callable[[Point], BlockRaycastResult]:
     """Prepare a target's face samples for one synchronous goal evaluation."""
     probe = _target_face_probe(position, dimension_id=dimension_id, max_distance=max_distance,
                                outline_at=outline_at, prove_known_screen=False, required_face=required_face,
-                               reject_pinched_edge=reject_pinched_edge)
+                               reject_pinched_edge=reject_pinched_edge, center_faces=center_faces)
     miss = BlockRaycastResult("miss", dimension_id)
     unknown = BlockRaycastResult("unknown", dimension_id)
 
@@ -379,6 +379,7 @@ def _target_face_probe(
     outline_at: Callable[[Position], OutlineObservation], prove_known_screen: bool,
     check_sample: Callable[[BlockRaycastResult], Literal["hit", "miss", "unknown"]] | None = None,
     required_face: int | None = None, reject_pinched_edge: bool = False,
+    center_faces: tuple[int, ...] | None = None,
 ) -> Callable[[Point | None], tuple[MiningFaceStatus, BlockRaycastResult | None]]:
     outline, overhang = outline_at(position)
     if outline == ():
@@ -420,6 +421,10 @@ def _target_face_probe(
                 continue
             if required_face is not None and face != required_face:
                 continue
+            if center_faces is not None:
+                if face not in center_faces:
+                    continue
+                points = points[:1]  # _FACE_SAMPLES starts at the outline face center.
             for point in points:
                 # A point inside a facing face is the first possible target surface.
                 direction = tuple(value - start for value, start in zip(point, origin, strict=True))

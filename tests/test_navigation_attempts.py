@@ -46,6 +46,25 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         self.assertNotEqual(pinched.status, "found")
         self.assertFalse(pinched.matches)
 
+    async def test_center_click_requires_moving_past_an_obstructed_ray(self):
+        _, blocks, bot, rules, _ = self.fixture()
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        target = (2, 66, 2)
+        region.put_block(blocks, (*target, 0), stone)
+        region.put_block(blocks, (1, 66, 1, 0), stone)
+        goal = BlockInteractionGoal(target, max_distance=6.7, use_block=True)
+        offset = await bot.plan_navigation_async(goal, rules=rules)
+        self.assertEqual(offset.nodes, ((0, 66, 0),))
+        self.assertEqual(offset.matches[0].click_pos, (0., .75, .75))
+        centered = await bot.plan_navigation_async(replace(goal, center_faces=(4,)), rules=rules)
+        self.assertEqual(centered.status, "found")
+        self.assertGreater(len(centered.nodes), 1)
+        self.assertEqual(centered.matches[0].face, 4)
+        self.assertEqual(centered.matches[0].click_pos, (0., .5, .5))
+        for invalid in ((), (6,), (-1,), (True,)):
+            with self.assertRaises(ValueError):
+                replace(goal, center_faces=invalid)
+
     async def test_preserved_route_avoids_equal_cost_rise_and_drop(self):
         _, blocks, bot, rules, _ = self.fixture()
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
