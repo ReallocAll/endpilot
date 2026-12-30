@@ -490,6 +490,14 @@ and remaining budgets before entering. Parkour requires ordinary Adventure or
 Survival movement and sprinting permission. Setting `allow_parkour=False`
 preserves ordinary jumps.
 
+Protocol 2259 also supports straight crossings with a verified shallow
+exit. A grounded correction at the edge of the shallow block can start
+an approach jump. If the server reports a new landing against the bank,
+the bot waits for a settled shelf contact before jumping up. A stale
+contact or a position outside the lane cannot authorize that jump.
+Swimming can use a sprint input to enter the swim even when straight
+dry sprinting is disabled. Disable swimming to exclude these routes.
+
 Sprinting uses eligible straight, dry, full-height stretches in Survival.
 The bot can use ordinary walking when food is unknown or six or less, or when
 a turn or approach needs less speed. Ladder routes need observed rungs with

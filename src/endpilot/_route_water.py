@@ -565,6 +565,7 @@ class WadingCrossing:
         self.jump_sequence = None
         self.phase, self.held_sneak, self.held_sprint = "wade", False, False
         self.wet_ticks = self.settled = self.waiting_for_shelf = 0
+        self.approach_jump = False
 
         return await self.drive()
 
@@ -614,6 +615,21 @@ class WadingCrossing:
         return (
             abs(position[1] - (self.eye_y - 1)) <= 0.001
             and self.shelf_start - 0.5 + _PLAYER_HALF_WIDTH <= self.along(position) <= self.bed_face(self.span) + 0.001
+        )
+
+    def entering_shelf(self, ground):
+        # The center can already be over the last shallow block while the
+        # trailing edge still overhangs deeper water. Jump only from a fresh
+        # server contact, never from a projected coast to the wall.
+        tick, _, position, velocity = ground
+        return (
+            self.owner.world.blocks._protocol == 2259
+            and tick == self.owner.actor._tick - 1
+            and self.owner.actor.input_position is position
+            and self.owner.motion.velocity == velocity
+            and 0 < velocity[0] * self.dx + velocity[2] * self.dz < _PLAYER_HALF_WIDTH
+            and abs(position[1] - (self.eye_y - 1)) <= 0.001
+            and self.shelf_start - 0.5 <= self.along(position) < self.shelf_start - 0.5 + _PLAYER_HALF_WIDTH
         )
 
     def upper_footing(self, position):
@@ -688,12 +704,13 @@ class WadingCrossing:
                         and ground[0] >= self.swim_tick
                         and ground[1]
                         and self.owner.reports.observed_ground is True
-                        and self.on_wet_shelf(ground[2])
+                        and (self.on_wet_shelf(ground[2]) or self.entering_shelf(ground))
                     ):
+                        self.approach_jump = not self.on_wet_shelf(ground[2])
                         self.owner.actor.accept_shelf_report(ground)
                         self.jump_sequence = self.owner.actor._positions.sequence
                         self.owner.actor.steer_sprint(False)
-                        self.phase = "shelf_approach"
+                        self.phase = "jump" if self.approach_jump else "shelf_approach"
                     elif (
                         abs(self.owner.actor.input_position[1] - (self.eye_y - 1)) <= 0.05
                         and self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.001
@@ -724,15 +741,21 @@ class WadingCrossing:
                             return self.owner.abandon("unknown", "edge_unavailable")
                         self.phase = "jump"
                 if self.phase == "air" and self.owner.actor._positions.sequence != self.jump_sequence:
-                    if (
-                        not confirmed
-                        or not ground[1]
-                        or ground[0] < self.jump_tick
-                        or not self.upper_footing(self.owner.actor.input_position)
-                    ):
+                    if not confirmed or not ground[1] or ground[0] < self.jump_tick:
+                        return self.owner.abandon("unknown", "position_changed")
+                    if self.upper_footing(self.owner.actor.input_position):
+                        self.phase = "stop"
+                    elif (self.approach_jump and self.owner.reports.observed_ground is True
+                          and ground[2] is self.owner.actor.input_position
+                          and self.on_wet_shelf(ground[2]) and self.along(ground[2]) >= self.bed_face(self.span) - 0.10):
+                        # The approach landed against the lip. Require the
+                        # usual settled shelf launch from this new contact.
+                        self.owner.actor.accept_shelf_report(ground)
+                        self.approach_jump = False
+                        self.phase = "shelf"
+                    else:
                         return self.owner.abandon("unknown", "position_changed")
                     self.jump_sequence = self.owner.actor._positions.sequence
-                    self.phase = "stop"
                 if self.phase == "air" and self.owner.motion.jump.floor is None and self.upper_footing(self.owner.actor.input_position):
                     self.phase = "stop"
                 if self.phase == "stop":
