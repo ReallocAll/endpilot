@@ -245,7 +245,8 @@ class MovementState:
     Ground describes server observations, with an unknown state after an
     ungrounded teleport until the next travel observation. Corrections count
     every received local-player correction. Moving also covers a ground release
-    whose remaining motion cannot be predicted until the server reports a stop.
+    whose remaining motion cannot be predicted until the server reports a stop,
+    and a pending landing without a sufficiently recent ground correction.
     Sprint and sneak describe submitted inputs. Glide and crawl reflect
     local-player metadata, with None until observed. Predicted support contact
     is local evidence only and never changes ground.

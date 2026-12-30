@@ -10,6 +10,24 @@ from native_ground import RULES, RegionNativeModel, put_block
 
 
 class CorrectedDrop(IsolatedAsyncioTestCase):
+    def test_neutral_input_during_pending_drop_is_not_rest(self):
+        actor, blocks = RegionNativeModel().fixture(protocol=2193)
+        bot = Client("EndWright", protocol=2193)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        protocol = actor.packets.protocol
+        binding = protocol.binding
+        actor._tick = 43
+        actor._motion.pending_landing = (42, 65, frozenset({(1, 0)}))
+        self.assertTrue(bot.movement_state.on_ground)
+        self.assertTrue(bot.movement_state.moving)
+        for tick, moving in ((41, True), (42, False)):
+            packet = binding.CorrectPlayerMovePredictionPacket(
+                tick=tick, pos=binding.Vec3(x=1.5, y=66.62, z=.5),
+                pos_delta=binding.Vec3(x=0., y=0., z=0.), on_ground=True)
+            actor._on_packet(protocol.encode(packet))
+            self.assertEqual(bot.movement_state.moving, moving)
+            self.assertTrue(bot.movement_state.on_ground)
+
     async def test_release_after_supported_drop_correction(self):
         for correction in ("fresh", "stale", "removed_support", "none"):
             with self.subTest(correction=correction):

@@ -503,7 +503,10 @@ finally:
 The values report what the client submitted, including idle and teleport
 frames. They do not confirm server acceptance, foot position, or landing.
 Use `bot.movement_state.on_ground` for ground state from accepted server
-reports. It can be unknown or reflect an earlier report. The separate
+reports. It can be unknown or reflect an earlier report. For example,
+picking up an item can end a route during a drop. While landing is pending
+and the last ground correction predates the step, `movement_state.moving`
+stays true even at zero input velocity. The separate
 `predicted_support_contact` field is `True` only while the current client-local
 contact and live terrain still prove support at the current predicted
 position. `None` means that proof is not current or not applicable. A local
