@@ -866,10 +866,9 @@ class Terrain:
                 return n if surface is False else -1
         return -1
 
-    def wading_water_crossing(self, source, dx, dz, stride) -> _WadingShore | bool | None:
-        # 2259's verified stock palette reports the same source-water
-        # identity. Preserve every depth, dry support, headroom and auxiliary
-        # layer check below; other water traversal families remain separate.
+    def wading_water_crossing(
+        self, source, dx, dz, stride, *, stop_at_unknown_surface=False,
+    ) -> _WadingShore | bool | None:
         if (not self.world.hashed_runtime_ids or self.world._protocol not in (2225, 2259)
                 or self.world._protocol == 2259 and not self.world._can_read_block_state()):
             return False
@@ -883,19 +882,19 @@ class Terrain:
                     self.stance_clearance(at(n, y)), self.stance_clearance(at(n, y + 1)))
 
         first = self.still_water(at(1, y - 1))
-        if first is False:
+        entry = 2 if first is False else 1
+        if entry == 2:
             first = self.still_water(at(2, y - 1))
             if first is False:
                 return False
-            entry = 2
-        else:
-            entry = 1
-        checks = [first, *(ok for n in range(entry) for ok in dry(n))]
+        checks = [ok for n in range(entry) for ok in dry(n)]
         depths = [0] * entry
         for n in range(entry, stride):
-            surface = self.still_water(at(n, y - 1))
+            surface = first if n == entry else self.still_water(at(n, y - 1))
             if surface is False:
                 return False
+            if surface is None and stop_at_unknown_surface:
+                return None
             checks.append(surface)
             depth = 1
             for level in (y - 2, y - 3):
@@ -921,7 +920,8 @@ class Terrain:
                 or any(b < a for a, b in zip(depths[:deep], depths[1:deep]))
                 or any(a - b not in (0, 1) for a, b in zip(depths[shoal - 1:], depths[shoal:]))):
             return False
-        return _WadingShore(tuple(depths), deep, shoal)
+        # A flat wade before the lip has not supplied the required launch pose.
+        return None if depths[-2] == 1 else _WadingShore(tuple(depths), deep, shoal)
 
     def roofed_water_crossing(self, source, dx, dz, stride) -> _RoofedWaterShore | bool | None:
         if self.world._protocol != 2225 or not self.world.hashed_runtime_ids or stride != 4:

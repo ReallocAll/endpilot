@@ -338,10 +338,6 @@ class _StandingGraph(GraphEdits):
             if roofed is None and shore is False:
                 return None
         if isinstance(shore, _WadingShore):
-            # The last submerged rise must deliver contact at the lip. A
-            # flat wade before it has not supplied the required launch pose.
-            if shore.depths[-2] == 1:
-                return None
             return shore if not bounded or (self.in_bounds(landing)
                                              and self.in_bounds((x + dx, y, z + dz))) else False
         if not bounded or not isinstance(shore, tuple):

@@ -19,6 +19,7 @@ from .game_hp_estimate import (
 from .movement import (
     Movement,
 )
+from ._navigation_goals import _water_crossing_span
 from .signs import SignEditor, SignObservation, SignSide
 from .terrain_storage import TerrainColumnSnapshot, _validate_column
 
@@ -57,6 +58,28 @@ class TerrainAccess:
             blocks.terrain.level_walk_clearance(center, center),
         )
         return False if False in proofs else True if all(p is True for p in proofs) else None
+
+    def observed_wading_crossing(
+        self, source: tuple[int, int, int], landing: tuple[int, int, int],
+    ) -> bool | None:
+        """Check cached geometry for a same-height axial wading crossing.
+
+        True identifies the observed wading shape. False means invalid or
+        incompatible geometry or an unsupported palette. None means more
+        terrain evidence is needed or the terrain session is unavailable.
+        No packets are sent. This does not establish pose, air, or route budget.
+        """
+        source = _cell(source, label="source bank")
+        landing = _cell(landing, label="landing bank")
+        blocks = self._live.blocks
+        if blocks is None or self.session_end is not None or blocks.movement._changing_dimension:
+            return None
+        span = _water_crossing_span(source, landing)
+        if span is None:
+            return False
+        dx, dz = (landing[0] - source[0]) // span, (landing[2] - source[2]) // span
+        shore = blocks.terrain.wading_water_crossing(source, dx, dz, span, stop_at_unknown_surface=True)
+        return None if shore is None else shore is not False
 
     def observed_block_name(self, position: tuple[int,int,int], *, layer: int=0) -> str | None:
         """Observed vanilla name without creating a full state or lighting snapshot."""

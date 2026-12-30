@@ -490,6 +490,15 @@ and remaining budgets before entering. Parkour requires ordinary Adventure or
 Survival movement and sprinting permission. Setting `allow_parkour=False`
 preserves ordinary jumps.
 
+`bot.observed_wading_crossing(source, landing)` checks cached geometry for a
+straight, same-height wading edge on supported hashed palettes for protocols
+2225 and 2259. Each bank is an integer feet cell. The query checks the
+observed water depths, clearance, shelf and dry runout used by the planner.
+It returns `True` for a proved shape, `False` for incompatible geometry or
+an unsupported palette, and `None` when the terrain or shelf evidence is
+insufficient. It sends no packets. Navigation separately checks the current
+pose, air supply, search bounds and action budget.
+
 Protocol 2259 also supports straight crossings with a verified shallow
 exit. A grounded correction at the edge of the shallow block can start
 an approach jump. If the server reports a new landing against the bank,

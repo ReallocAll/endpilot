@@ -1,14 +1,51 @@
 """Native block facts are stable during a synchronous survey, not an action permit."""
 import unittest
 
-from native_ground import put_block
-from endpilot import Client
-from endpilot.block_data import _hashes_for_name
+from native_ground import forget_block, put_block
+from endpilot import Client, FootGoal, NavigationRules
+from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
 from endpilot.navigation_terrain_facts import TerrainFacts, dry_air, dry_cube, dry_stand, footprint_cells
 from native_ground import RegionNativeModel
 
 
 class TerrainFactContracts(unittest.TestCase):
+    def test_wading_crossing_matches_planner_and_rechecks_both_layers(self):
+        for protocol in (2225, 2259):
+            with self.subTest(protocol=protocol):
+                actor, blocks = RegionNativeModel().fixture(protocol=protocol)
+                actor._navigation_air_supply = lambda: 300
+                bot = Client("EndWright", protocol=protocol)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                air, = _hashes_for_name("minecraft:air", protocol=protocol)
+                stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+                depths = (0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 2, 1, 0, 0)
+                for x, depth in enumerate(depths):
+                    for y in range(62, 69):
+                        if y < 66 - depth:
+                            runtime = stone
+                        elif y < 66:
+                            runtime = _SOURCE_WATER_HASH
+                        else:
+                            runtime = air
+                        put_block(blocks, (x, y, 0, 0), runtime)
+                        put_block(blocks, (x, y, 0, 1), air)
+                source, far = (0, 66, 0), (13, 66, 0)
+                rules = NavigationRules(search_radius=15, vertical_radius=0, max_digs=0,
+                                        max_placements=0, allow_parkour=False, allow_sprinting=False)
+                plan = bot.plan_navigation(FootGoal(far), rules=rules)
+                self.assertEqual(plan.nodes, (source, far))
+                self.assertIs(bot.observed_wading_crossing(source, far), True)
+                self.assertIs(bot.observed_wading_crossing(source, (13, 66, 1)), False)
+                submerged = (4, 65, 0, 1)
+                forget_block(blocks, submerged)
+                self.assertIsNone(bot.observed_wading_crossing(source, far))
+                put_block(blocks, submerged, _SOURCE_WATER_HASH)
+                self.assertIs(bot.observed_wading_crossing(source, far), False)
+                put_block(blocks, submerged, air)
+                put_block(blocks, (10, 63, 0, 0), stone)
+                put_block(blocks, (11, 64, 0, 0), stone)
+                self.assertIsNone(bot.observed_wading_crossing(source, far))
+
     def test_name_projection_matches_actual_vanilla_snapshot_on_both_protocols(self):
         for protocol in (2225,2259):
             with self.subTest(protocol=protocol):
