@@ -357,7 +357,7 @@ _DRY_GROUND_COVER = frozenset(
 )
 
 
-_WALK_GROUND_COVER = _DRY_GROUND_COVER | {"minecraft:leaf_litter", "minecraft:pink_petals"}
+_WALK_GROUND_COVER = _DRY_GROUND_COVER | {"minecraft:deadbush", "minecraft:leaf_litter", "minecraft:pink_petals"}
 _ORDINARY_STATE_FREE_DRY_VEGETATION = _DRY_GROUND_COVER | {
     "minecraft:dandelion", "minecraft:fern", "minecraft:short_grass",
 }
