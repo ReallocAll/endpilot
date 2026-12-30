@@ -988,15 +988,7 @@ class Entities:
                         and not _is_standing_armor_stand(body, metadata_instance.metadata, b)):
                     metadata_instance.feet_known = False
                 if actor_type in _CURSOR_BODY_TYPES:
-                    if (not _cursor_pose(body, b, standing=True)
-                            or (self.packets.protocol.number == 2259 and actor_type in _CURSOR_2259_GROUND_TYPES
-                                and (body.size != _STANDING_CURSOR_SIZES[actor_type] or body.scale != 1.0))):
-                        if actor_type == _COW:
-                            instance.cow_view_feet_known = False
-                        else:
-                            instance.feet_known = False
-                    if actor_type == _PIG and not _cursor_pose(body, b, standing=True, allow_baby=True):
-                        instance.pig_spawn_feet_known = False
+                    self.actors.recheck_body_anchors(instance, body)
         view = self.actors.player_view(runtime_id)
         glide_started = False
         if view is not None:
@@ -1336,6 +1328,7 @@ class Entities:
                 if (state.actor_type in (_CHICKEN, _ARMOR_STAND) or state.actor_type in _HOSTILE_CURSOR_TYPES
                         or (self.packets.protocol.number == 2259 and state.actor_type in _CURSOR_2259_GROUND_TYPES)):
                     actor.feet_known = False
+                    actor.chicken_airborne_delta = False
                 elif state.actor_type == _PIG:
                     actor.pig_spawn_feet_known = False
                 elif state.actor_type == _VILLAGER:
@@ -1371,6 +1364,7 @@ class Entities:
             actor.envelope_at = None
             if instance is not None:
                 instance.feet_known = False
+                instance.chicken_airborne_delta = False
                 instance.cow_view_feet_known = False
                 instance.pig_spawn_feet_known = False
             if state.actor_type == "minecraft:item":
@@ -1394,7 +1388,7 @@ class Entities:
                 self.actors.set_cursor_body(runtime_id, None)
             if instance is not None and protocol_2225 and (spawn_only or state.actor_type == _CHICKEN):
                 instance.feet_known = self.actors._retain_spawn_feet(
-                    instance, axes, rotation_only=rotation_only, grounded_delta=on_ground and finite and not forced)
+                    instance, axes, rotation_only=rotation_only, ordinary=finite and not forced, on_ground=on_ground)
             elif instance is not None:
                 # A delta with omitted axes can only keep a previously verified feet position.
                 strict_feet = state.actor_type in _STRICT_CURSOR_FEET_TYPES

@@ -57,7 +57,6 @@ class GroundActorGeometry(IsolatedAsyncioTestCase):
             dict(new_position_x=4.125, new_position_z=3.25, is_on_ground=False),
             dict(new_position_x=4.125, new_position_y=65., new_position_z=3.25, is_on_ground=True),
             dict(new_position_x=4.125, new_position_z=3.25, is_on_ground=True, force_move=True),
-            dict(new_position_x=4.125, is_on_ground=True),
         ), 80):
             with self.subTest(fields=fields):
                 await self.applied(bot, wire, self.spawn(b, runtime_id),
@@ -68,6 +67,165 @@ class GroundActorGeometry(IsolatedAsyncioTestCase):
                 await self.applied(bot, wire, self.move(b, runtime_id, new_position_x=4.25,
                                                         new_position_z=3.5, is_on_ground=True))
                 self.assertIsNone(bot.observed_entity_geometry(runtime_id).bounding_box)
+
+    async def test_real_slab_transition_and_complete_landing(self):
+        bot = self.bot()
+        wire = self.peer(bot)
+        b = wire.protocol.binding
+        await self.connect(bot, wire)
+        points = (
+            (True, (0.4977456331253052, 64.5, 3.745026111602783)),
+            (False, (0.4997096359729767, 65.0, 3.843932628631592)),
+            (False, (0.5002108812332153, 64.0, 5.620052337646484)),
+            (False, (0.40048348903656006, 64.5, 5.127278804779053)),
+        )
+        for runtime_id, (prior_ground, (x, y, z)) in enumerate(points, 80):
+            await self.applied(
+                bot, wire, self.spawn(b, runtime_id), self.move(b, runtime_id, is_on_ground=True)
+            )
+            if not prior_ground:
+                # Sparse observation of the fall still leaves a current complete
+                # contact report. Do not infer any missing coordinate from the fall.
+                await self.applied(
+                    bot,
+                    wire,
+                    self.move(
+                        b,
+                        runtime_id,
+                        is_on_ground=False,
+                        new_position_x=x,
+                        new_position_y=y + 1.0,
+                        new_position_z=z - 0.2,
+                    ),
+                )
+                self.assertIsNone(bot.observed_entity_geometry(runtime_id).bounding_box)
+            await self.applied(
+                bot,
+                wire,
+                self.move(
+                    b, runtime_id, is_on_ground=True, new_position_x=x, new_position_y=y, new_position_z=z
+                ),
+            )
+            observed = bot.observed_entity_geometry(runtime_id)
+            self.assertIsNotNone(observed.bounding_box)
+            self.assertEqual(observed.feet_position, (x, y, z))
+            self.assertEqual(bot.observed_navigation_target(runtime_id).feet_position, (x, y, z))
+
+    async def test_apparent_contact_without_ordinary_airborne_history_is_unknown(self):
+        bot = self.bot()
+        wire = self.peer(bot)
+        b = wire.protocol.binding
+        await self.connect(bot, wire)
+        for runtime_id, (mode, scale) in enumerate(
+            (
+                ("forced_air", 1.0),
+                ("forced_ground", 1.0),
+                ("force_completion", 1.0),
+                ("force_move_local_entity", 1.0),
+                ("absolute_air", 1.0),
+                ("mount", 1.0),
+                ("resize", 1.0),
+                ("motion", 1.0),
+                ("missing_axis", 1.0),
+                ("rising", 1.0),
+                ("adult_size_invalid", 0.5),
+            ),
+            80,
+        ):
+            with self.subTest(mode=mode):
+                air = dict(is_on_ground=False, new_position_x=4.0, new_position_y=64.5, new_position_z=3.0)
+                if mode == "forced_air":
+                    air["force_move"] = True
+                if mode == "rising":
+                    air["new_position_y"] = 63.5
+                prior = self.move(b, runtime_id, **air)
+                if mode == "absolute_air":
+                    prior = b.MoveActorAbsolutePacket(
+                        move_data=b.MoveActorAbsoluteData(
+                            header=0, runtime_id=runtime_id, pos=b.Vec3(x=4.0, y=64.5, z=3.0)
+                        )
+                    )
+                await self.applied(bot, wire, self.spawn(b, runtime_id, scale=scale), prior)
+                if mode == "mount":
+                    for kind in (b.ActorLinkType.RIDING, b.ActorLinkType.NONE):
+                        await self.applied(
+                            bot, wire, b.SetActorLinkPacket(link=b.ActorLink(a=-70, b=-runtime_id, type=kind))
+                        )
+                if mode == "resize":
+                    for value in (.5, 1.):
+                        data = b.SynchedActorData.CopyableDataList(data=[
+                            DataItemEntry(id=38, payload=DataItemFloatPayload(value=value))
+                        ])
+                        await self.applied(bot, wire, b.SetActorDataPacket(id=runtime_id, packed_items=data))
+                if mode == "motion":
+                    await self.applied(
+                        bot, wire, b.SetActorMotionPacket(runtime_id=runtime_id, motion=b.Vec3(y=0.3))
+                    )
+                await self.applied(
+                    bot,
+                    wire,
+                    self.move(
+                        b,
+                        runtime_id,
+                        is_on_ground=True,
+                        new_position_x=None if mode == "missing_axis" else 4.1,
+                        new_position_y=64.0,
+                        new_position_z=3.1,
+                        force_move=mode == "forced_ground",
+                        force_completion=mode == "force_completion",
+                        force_move_local_entity=mode == "force_move_local_entity",
+                    ),
+                )
+                self.assertIsNone(bot.observed_entity_geometry(runtime_id).bounding_box)
+
+    async def test_single_axis_keeps_only_same_grounded_anchor(self):
+        bot = self.bot()
+        wire = self.peer(bot)
+        b = wire.protocol.binding
+        await self.connect(bot, wire)
+
+        def link(runtime, kind):
+            return b.SetActorLinkPacket(link=b.ActorLink(a=-70, b=-runtime, type=kind))
+
+        def absolute(runtime):
+            return b.MoveActorAbsolutePacket(
+                move_data=b.MoveActorAbsoluteData(
+                    runtime_id=runtime, header=1, pos=b.Vec3(x=4.0, y=64.0, z=3.0)
+                )
+            )
+
+        interruptions = (
+            lambda runtime: (),
+            lambda runtime: (self.move(b, runtime, force_move=True, new_position_x=5.0, is_on_ground=True),),
+            lambda runtime: (absolute(runtime),),
+            lambda runtime: (link(runtime, b.ActorLinkType.RIDING), link(runtime, b.ActorLinkType.NONE)),
+            lambda runtime: (b.SetActorMotionPacket(runtime_id=runtime, motion=b.Vec3(x=0.2, y=0.3, z=0.1)),),
+            lambda runtime: (b.RemoveActorPacket(entity_id=-runtime), self.spawn(b, runtime)),
+            lambda runtime: (
+                self.move(
+                    b, runtime, new_position_x=4.0, new_position_y=64.0, new_position_z=3.0, is_on_ground=True
+                ),
+            ),
+        )
+        for runtime, interrupt in enumerate(interruptions, 80):
+            with self.subTest(runtime=runtime):
+                await self.applied(
+                    bot,
+                    wire,
+                    self.spawn(b, runtime),
+                    self.move(b, runtime, is_on_ground=True),
+                    self.move(b, runtime, new_position_x=4.125, is_on_ground=True),
+                    self.move(b, runtime, new_position_z=3.25, is_on_ground=True),
+                )
+                self.assertEqual(bot.observed_entity_geometry(runtime).feet_position, (4.125, 64.0, 3.25))
+                await self.applied(
+                    bot,
+                    wire,
+                    *interrupt(runtime),
+                    self.move(b, runtime, new_position_z=3.5, is_on_ground=True),
+                )
+                result = bot.observed_entity_geometry(runtime)
+                self.assertEqual(result.feet_position, (4.125, 64.0, 3.5) if runtime == 80 else None)
 
     async def test_horizontal_delta_needs_prior_ground_and_adult_scale(self):
         bot = self.bot()

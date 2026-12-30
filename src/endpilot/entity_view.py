@@ -106,6 +106,7 @@ class _ActorInstance:
     # False: not qualified, including unknown spawn velocity.
     item_grounded: bool | None = False
     item_take: ItemPickup | None = None
+    chicken_airborne_delta: bool = False
 
     def update(self, **changes):
         """Publish one immutable snapshot while retaining this appearance."""
@@ -116,6 +117,7 @@ class _ActorInstance:
         self.feet_known = self.cow_view_feet_known = self.pig_spawn_feet_known = False
         self.player_feet = self.envelope_at = None
         self.item_grounded = False
+        self.chicken_airborne_delta = False
 
     def move(self, position, angles):
         state = self.state
@@ -307,19 +309,44 @@ class ActorIndex:
         actor = self.live.get(runtime_id)
         return actor.cursor_body if actor is not None else None
 
-    def _retain_spawn_feet(self, instance: _ActorInstance, axes, *, rotation_only, grounded_delta) -> bool:
-        if not instance.feet_known or rotation_only:
+    def recheck_body_anchors(self, instance: _ActorInstance, body: _CursorBody) -> None:
+        kind = instance.state.actor_type
+        binding = self.protocol.binding
+        strict = kind == _CHICKEN or (self.protocol.number == 2259 and kind in _CURSOR_2259_GROUND_TYPES)
+        if (not _cursor_pose(body, binding, standing=True)
+                or strict and (body.size != _STANDING_CURSOR_SIZES[kind] or body.scale != 1.0)):
+            if kind == _COW:
+                instance.cow_view_feet_known = False
+            else:
+                instance.feet_known = instance.chicken_airborne_delta = False
+        if kind == _PIG and not _cursor_pose(body, binding, standing=True, allow_baby=True):
+            instance.pig_spawn_feet_known = False
+
+    def _retain_spawn_feet(self, instance: _ActorInstance, axes, *, rotation_only, ordinary, on_ground) -> bool:
+        previous_airborne = instance.chicken_airborne_delta
+        instance.chicken_airborne_delta = False
+        if rotation_only:
             return instance.feet_known
-        # The stock adult chicken reports absolute X/Z and omits unchanged feet Y.
-        # A later grounded delta cannot establish a lost position reference.
         state = instance.state
         x, y, z = axes
         body = instance.cursor_body
-        return (state.actor_type == _CHICKEN and grounded_delta and y is None and x is not None and z is not None
-                and body is not None and body.on_ground is True
-                and body.size == _STANDING_CURSOR_SIZES[_CHICKEN] and body.scale == 1.0
-                and _cursor_pose(body, self.protocol.binding, standing=True)
-                and not instance.death_observed and state.entity_id not in self.rides)
+        if (state.actor_type != _CHICKEN or not ordinary or body is None
+                or body.size != _STANDING_CURSOR_SIZES[_CHICKEN] or body.scale != 1.0
+                or not _cursor_pose(body, self.protocol.binding, standing=True)
+                or not state.entity_id or self.runtime(state.entity_id) != state.runtime_id
+                or instance.death_observed or instance.riding_block or state.entity_id in self.rides):
+            return False
+        if not on_ground:
+            instance.chicken_airborne_delta = y is not None
+            return False
+        if body.on_ground is True and instance.feet_known:
+            # Horizontal deltas omit unchanged axes. Stock can also step
+            # onto a bottom slab without an intervening airborne report.
+            return y is None or (x is not None and z is not None and y - state.position[1] == .5)
+        # The complete ordinary contact report supplies the position reference;
+        # the previous report distinguishes physical descent from a reset.
+        return (body.on_ground is False and previous_airborne
+                and x is not None and z is not None and y is not None and y < state.position[1])
 
     def set_cursor_body(self, runtime_id: int, body: _CursorBody | None):
         if runtime_id == self.own_runtime_id:
