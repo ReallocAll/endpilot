@@ -280,9 +280,12 @@ class StandingSearch:
         self.stance = self.start_stance()
         if self.stance is False:
             return NavigationPlan(*self.args, "unreachable")
-        self.terrain_goal = self.goal.terrain_goal() if self.accept_terrain is not None else None
-        if self.terrain_goal is None:
-            self.accept_terrain = None
+        # Expanding terrain cannot recover an unobserved actor position.
+        # A disjunction may still have a fully observed alternative.
+        available = self.goal.terrain_goal()
+        if available is None:
+            return NavigationPlan(*self.args, "unknown")
+        self.terrain_goal = available if self.accept_terrain is not None else None
 
         if (self.stance is None and self.terrain_goal is not None and self.window.window_origins is not None
                 and self.graph.rules.search_radius and self.graph._window_metric(self.terrain_goal, start=self.start) is not None):
