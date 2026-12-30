@@ -134,3 +134,28 @@ class GroundActorGeometry(IsolatedAsyncioTestCase):
             creeper.pos = b.Vec3(x=4., y=64., z=2.)
             await self.applied(bot, wire, creeper)
             self.assertEqual(bot.entity_at_cursor(source="input").status, "unknown")
+
+    async def test_attack_guard_sees_motion_received_while_waiting_for_position(self):
+        import asyncio
+        bot = self.bot()
+        wire = self.peer(bot)
+        b = wire.protocol.binding
+        await self.connect(bot, wire)
+        await self.applied(bot, wire, self.spawn(b, 80, kind="pig", size=(.9, .9)),
+                           self.move(b, 80, is_on_ground=True))
+        def grounded():
+            return bot.observed_navigation_target(80) is not None
+
+        self.assertTrue(grounded())
+        attempt = asyncio.create_task(bot.attack_entity(80, attack_guard=grounded))
+        await asyncio.sleep(0)
+        self.assertFalse(attempt.done())
+        await self.applied(bot, wire, self.move(b, 80, is_on_ground=False, new_position_y=64.25),
+                           b.MovePlayerPacket(player_id=core.PLAYER, pos=b.Vec3(x=4., y=65.62, z=2.),
+                                              rot=b.Vec2(), on_ground=True, reset_position=0))
+        with self.assertRaisesRegex(RuntimeError, "attack guard refused"):
+            await asyncio.wait_for(attempt, 1.)
+        self.assertFalse(any(isinstance(p, b.InventoryTransactionPacket) for p in wire.sent))
+        await self.applied(bot, wire, self.move(b, 80, is_on_ground=True, new_position_y=64.))
+        await bot.attack_entity(80, attack_guard=grounded)
+        self.assertEqual(sum(isinstance(p, b.InventoryTransactionPacket) for p in wire.sent), 1)

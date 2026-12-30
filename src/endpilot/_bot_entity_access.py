@@ -331,12 +331,21 @@ class EntityAccess:
         """Dropped items visible on this player stream, not all world drops."""
         return joined(self._live.entities).drops()
 
-    async def attack_entity(self, runtime_id: int, *, hit_height: float = 0.5) -> None:
+    async def attack_entity(
+        self, runtime_id: int, *, hit_height: float = 0.5, attack_guard: Callable[[], bool] | None = None,
+    ) -> None:
         """Submit a held-item attack; server damage or removal must be observed separately."""
         self._require_inventory_enabled()
         joined(self._live.entities, self._live.movement, self._live.inventory)
+        if attack_guard is not None and not callable(attack_guard):
+            raise TypeError("attack_guard must be callable")
+
+        def admit(slot, item):
+            if attack_guard() is not True:
+                raise RuntimeError("attack guard refused submission")
+
         await self._live.entities.attack(self._live.movement, self._live.inventory, runtime_id,
-                                    hit_height=hit_height)
+                                         hit_height=hit_height, _before_send=admit if attack_guard is not None else None)
 
     async def swing(self, source: str = "NONE", *, hand: Literal["mainhand", "offhand"] = "mainhand") -> None:
         """Submit a swing animation for the selected hand, then return None.

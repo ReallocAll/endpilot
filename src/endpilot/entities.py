@@ -1627,10 +1627,10 @@ class Entities:
                 audience=firework_observers)
 
     async def attack(self, movement, inventory, runtime_id: int, *,
-                     hit_height: float = 0.5) -> None:
+                     hit_height: float = 0.5, _before_send: Callable[[int, object], None] | None = None) -> None:
         """Submit an attack transaction; server damage is observed separately."""
         await self._use_actor(movement, inventory, runtime_id,
-                              hit_height=hit_height, interact=False)
+                              hit_height=hit_height, interact=False, _before_send=_before_send)
 
     async def interact(self, movement, inventory, runtime_id: int, *,
                        hit_height: float = 0.5, _before_send: Callable[[int, object], None] | None = None) -> None:

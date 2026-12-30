@@ -836,6 +836,21 @@ first if you want to turn toward the point.
 `attack_entity`, `interact_entity`, and `interact_entity_at` return after
 submitting input. Observe server events to confirm the effect.
 
+Use `await bot.attack_entity(runtime_id, attack_guard=still_safe)` to
+check changing observations at submission, after position synchronization.
+Supply a synchronous, read-only function of no arguments. It must return
+`True` to allow the attack. Any other return value raises `RuntimeError`
+before submission. For example, check whether the input cursor still
+identifies the same observed actor.
+
+```python
+def still_safe():
+    cursor = bot.entity_at_cursor(source="input", max_distance=3)
+    return cursor.status == "hit" and target.same_actor(cursor.entity)
+
+await bot.attack_entity(target.runtime_id, attack_guard=still_safe)
+```
+
 ## Observe shield blocks
 
 `bot.subscribe_shield_blocks(callback, runtime_id=...)` calls a synchronous
