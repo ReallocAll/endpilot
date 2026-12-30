@@ -643,12 +643,15 @@ class BlockActions:
 
     async def collect_target_at_stance(
         self, target: MiningTarget, *, stand_position: tuple[int, int, int],
-        expected_item_id: int, timeout: float = 15,
+        expected_item_id: int, timeout: float = 15, pickup_wait_timeout: float | None = None,
         route_guard: Callable[[NavigationRouteView], bool] | None = None,
     ) -> BlockCollection:
         """Try one fixed-face break and passive pickup from a dry standing cell.
 
-        Queue, equipment, break and pickup share one timeout. The current
+        Queue, equipment, break and pickup share one timeout. An optional
+        pickup_wait_timeout limits passive waiting after the matching drop is observed,
+        without extending the overall timeout. A timed-out live matching drop
+        retains its pending pickup observer. The current
         stance and optional route_guard(view) are rechecked at mining START.
         This call does not approach the block or follow the drop. A collected
         result requires one identified drop of the registered expected item,
@@ -667,7 +670,7 @@ class BlockActions:
             raise ValueError("expected_item_id must be a registered nonzero network item ID")
         return await self._live.block_collector.collect_target_at_stance(
             target, stand_position=stand_position, expected_item_id=expected_item_id, timeout=timeout,
-            route_guard=route_guard,
+            route_guard=route_guard, pickup_wait_timeout=pickup_wait_timeout,
         )
 
     async def collect_targets(

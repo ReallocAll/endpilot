@@ -107,7 +107,8 @@ class _BlockAttempt:
 
     def __init__(self, session, position, before, dimension, epoch, *, timeout, ticks=0, search_radius=0,
                  progress=None, supply=_CollectionSupply(), bot=None, requested_drop_id=None,
-                 cutoffs=_CollectionCutoffs(), fixed=None, prefer_current=False, route_guard=None):
+                 cutoffs=_CollectionCutoffs(), fixed=None, prefer_current=False, route_guard=None,
+                 pickup_wait_timeout=None):
         self.session = session
         self.blocks = session.blocks
         self.movement = session.movement
@@ -123,6 +124,7 @@ class _BlockAttempt:
         self.ticks = ticks
         self.search_radius = search_radius
         self.cutoffs = cutoffs
+        self.pickup_wait_timeout = pickup_wait_timeout
         self.fixed = fixed
         self.prefer_current = prefer_current
         self.route_guard = route_guard
@@ -634,11 +636,11 @@ class _BlockAttempt:
         allowed = self.allowed
         route_guard = self.route_guard
 
-        async def wait_for_pickup_change() -> bool:
+        async def wait_for_pickup_change(until) -> bool:
             observation.changed.clear()
             loop = asyncio.get_running_loop()
             while allowed():
-                remaining = None if cutoffs.pickup is None else cutoffs.pickup - loop.time()
+                remaining = None if until is None else until - loop.time()
                 if remaining is not None and remaining <= 0:
                     return False
                 wait = remaining
@@ -698,6 +700,7 @@ class _BlockAttempt:
             )
 
         async def mine_and_wait():
+            pickup_deadline = cutoffs.pickup
             blocks.require_life(epoch)
             try:
                 await blocks.mining.mine_block(
@@ -721,7 +724,7 @@ class _BlockAttempt:
                 remaining_follow_ticks = 0 if spent is None else min(120, max(0, int(self.ticks) - spent))
             while True:
                 if observation.batch_pending:
-                    if not await wait_for_pickup_change():
+                    if not await wait_for_pickup_change(pickup_deadline):
                         return pickup_cutoff_result()
                     continue
                 result = observation.result()
@@ -730,6 +733,11 @@ class _BlockAttempt:
                 if not allowed():
                     return pickup_cutoff_result()
                 candidates = observation.pickup_candidates()
+                if result.status == "inventory_unconfirmed":
+                    pickup_deadline = cutoffs.pickup
+                elif (self.pickup_wait_timeout is not None and pickup_deadline is None
+                        and len(candidates) == 1 and observation.live_drop(candidates[0]) is not None):
+                    pickup_deadline = asyncio.get_running_loop().time() + self.pickup_wait_timeout
                 if (self.supply.storage is not None and observation.storage_attempt is None and len(candidates) == 1
                         and result.status == "pickup_unconfirmed"):
                     drop, = candidates
@@ -767,7 +775,7 @@ class _BlockAttempt:
                         if progress is not None:
                             progress.mark_pickup(pickup_moved)
                         continue
-                if not await wait_for_pickup_change():
+                if not await wait_for_pickup_change(pickup_deadline):
                     return pickup_cutoff_result()
 
         with observation.watch() as watcher:

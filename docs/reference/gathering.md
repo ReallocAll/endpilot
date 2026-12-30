@@ -217,6 +217,13 @@ for the interrupted single acquisition when available.
 
 ## Break one block without leaving your stance
 
+Set `pickup_wait_timeout=0.75` to wait up to 750 ms after mining once a
+single matching live drop is visible. The default uses the full action
+timeout. A late spawn or an inventory update after your own take still has
+the original deadline. If passive waiting expires, check for a
+`pickup_unconfirmed` result with a `pending_pickup` before deciding whether
+to follow the actor. The shorter window never extends the action timeout.
+
 `await bot.collect_target_at_stance(target, stand_position=cell,
 expected_item_id=item_id)` uses a `MiningTarget` with an explicit position and
 face. Pass the current dry grounded foot cell in Survival and the registered

@@ -198,10 +198,15 @@ class _BlockCollector:
 
     async def collect_target_at_stance(
         self, target: MiningTarget, *, stand_position: tuple[int, int, int], expected_item_id: int,
-        timeout: float, route_guard=None,
+        timeout: float, route_guard=None, pickup_wait_timeout: float | None = None,
     ) -> BlockCollection:
+        if (pickup_wait_timeout is not None and
+                (isinstance(pickup_wait_timeout, bool) or not math.isfinite(pickup_wait_timeout)
+                 or pickup_wait_timeout < 0)):
+            raise ValueError("pickup_wait_timeout must be finite and nonnegative")
         return await self._collect_single(_cell(target.position), timeout, route_guard,
-                                          fixed=(_cell(stand_position), target.face), requested_drop_id=expected_item_id)
+                                          fixed=(_cell(stand_position), target.face), requested_drop_id=expected_item_id,
+                                          pickup_wait_timeout=pickup_wait_timeout)
 
     async def _collect_single(self, position, timeout, route_guard, *, fixed=None, **ordinary):
         """Own the target snapshot, queue, absolute deadline and cancellation through START."""

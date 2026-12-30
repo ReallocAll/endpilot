@@ -18,6 +18,60 @@ class Round5CollectionReceipts(IsolatedAsyncioTestCase):
         core.CoreContracts.drop,core.CoreContracts.start_break)
     make_current=round4.Round4Peer.make_current
 
+    async def test_fixed_pickup_phase_rejects_invalid_and_obeys_action_deadline(self):
+        bot,wire,p=await self.make_current()
+        args=dict(stand_position=(-3,100,3),expected_item_id=21)
+        target=MiningTarget(p,bot.mining_face(p).face)
+        for invalid in (-1,float('inf'),float('nan'),True):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    await bot.collect_target_at_stance(target,**args,pickup_wait_timeout=invalid)
+        action=self.task(bot.collect_target_at_stance(target,**args,timeout=.6,pickup_wait_timeout=5))
+        await self.start_break(wire,p)
+        drop=self.drop(position=(-1.5,100.125,4.5))
+        drop.item=self.b.SerializedNetworkItemStackDescriptor(id=21,stack_size=1)
+        await self.applied(bot,wire,self.block(p,HASHED_AIR_RUNTIME_ID),drop)
+        result=await asyncio.wait_for(action,1.5)
+        self.assertEqual(result.status,'pickup_unconfirmed')
+        self.assertTrue(result.timed_out)
+        self.assertIsNotNone(result.pending_pickup)
+
+    async def test_fixed_pickup_phase_preserves_break_and_late_actor(self):
+        for early in (False, True):
+            with self.subTest(early=early):
+                bot,wire,p=await self.make_current()
+                b=self.b
+                action=self.task(bot.collect_target_at_stance(
+                    MiningTarget(p,bot.mining_face(p).face),stand_position=(-3,100,3),
+                    expected_item_id=21,timeout=2,pickup_wait_timeout=.12))
+                await self.start_break(wire,p)
+                await asyncio.sleep(.18)  # The pickup limit must not expire during mining.
+                self.assertFalse(action.done())
+                drop=self.drop(position=(-1.5,100.125,4.5))
+                drop.item=b.SerializedNetworkItemStackDescriptor(id=21,stack_size=1)
+                await self.applied(bot,wire,self.block(p,HASHED_AIR_RUNTIME_ID))
+                await asyncio.sleep(.18)  # A late drop still gets the original action deadline.
+                self.assertFalse(action.done())
+                await self.applied(bot,wire,drop)
+                if early:
+                    await asyncio.sleep(.03)
+                    await self.applied(bot,wire,b.TakeItemActorPacket(item_id=drop.runtime_id,actor_id=core.PLAYER))
+                    await asyncio.sleep(.18)  # Own take ends passive waiting, even with inventory lag.
+                    await self.applied(bot,wire,self.slot(21,1))
+                result=await asyncio.wait_for(action,1)
+                self.assertTrue(result.block_after.is_air)
+                self.assertFalse(result.mining_release_unconfirmed)
+                if early:
+                    self.assertEqual(result.status,"collected")
+                    self.assertTrue(result.pickup_confirmed)
+                else:
+                    self.assertEqual(result.status,"pickup_unconfirmed")
+                    self.assertTrue(result.timed_out)
+                    self.assertIsNotNone(result.pending_pickup)
+                    await self.applied(bot,wire,b.TakeItemActorPacket(item_id=drop.runtime_id,actor_id=core.PLAYER),
+                                       self.slot(21,1))
+                    self.assertEqual(result.pending_pickup.own_take.item_runtime_id,drop.runtime_id)
+
     def collect(self,bot,target,kind):
         if kind=="fixed":
             return bot.collect_target_at_stance(MiningTarget(target,bot.mining_face(target).face),
