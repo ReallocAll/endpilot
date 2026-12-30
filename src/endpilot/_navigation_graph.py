@@ -181,7 +181,7 @@ class _StandingGraph(GraphEdits):
     def traversal_cell(self, cell: Cell) -> bool:
         return (self._traversal_shape_cell(cell) and self.tread_kind(cell) is None
                 and not (self.carpet_walking and self.blocks.terrain.walking_carpet(cell))
-                and self._level_stance(cell) is not True)
+                and self._departure_stance(cell) is not True)
 
     def traversal_pose(self, cell: Cell, feet: Point) -> bool:
         if self.traversal_cell(cell):
@@ -226,7 +226,17 @@ class _StandingGraph(GraphEdits):
         if self.traversal_cell(cell):
             level = Surface.TRAVERSAL.stance(self.blocks, cell)
             return None if level is None else level is not False
-        return self._level_stance(cell)
+        return self._departure_stance(cell)
+
+    def _departure_stance(self, cell: Cell) -> bool | None:
+        stance = self._level_stance(cell)
+        if cell == self.origin and stance is not True:
+            x, y, z = cell
+            if any((state := self.blocks._observed_vanilla(self.blocks.observed_block((x, h, z)))) is not None
+                   and state.name == "minecraft:vine" for h in (y, y + 1)):
+                feet = x + .5, y, z + .5
+                return self.blocks.terrain.level_walk_clearance(feet, feet)
+        return stance
 
     def _level_stance(self, cell: Cell) -> bool | None:
         stance = self.blocks.terrain.flat_stance(cell, allow_vegetation=True)

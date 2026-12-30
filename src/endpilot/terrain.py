@@ -7,7 +7,7 @@ from typing import Literal
 
 from .navigation_terrain_facts import footprint_cells
 from .block_data import BlockCollisionBoxes, VanillaBlockState, _SOURCE_WATER_HASH, _ORDINARY_FLUID_BLOCKS, _vanilla_state_properties
-from .block_data import _HASHED_REGISTRIES, _ordinary_dry_vegetation
+from .block_data import _HASHED_REGISTRIES, _WALK_GROUND_COVER, _ordinary_dry_vegetation
 from .block_view import BlockView, _is_falling_block, _terrain_verdict, _WOOD_DOOR_OUTLINE_NAMES
 from .block_raycast import _UNIT_BOX
 from .simulation import (
@@ -188,21 +188,9 @@ class Terrain:
                 body = state.name in (
                     "minecraft:dandelion", "minecraft:fern", "minecraft:short_grass", "minecraft:wildflowers",
                 )
-                # A button or open gate with empty collision shares its dry supporting surface.
-                if state.collision_boxes == () and state.name.endswith(("_button", "fence_gate")):
-                    x, y, z = position
-                    body = self.world.air((x, y - 1, z), layer=1)
-                # Stock walking crossed these ground covers without stepping up.
-                if state.name in (
-                    "minecraft:allium", "minecraft:azure_bluet", "minecraft:blue_orchid",
-                    "minecraft:brown_mushroom", "minecraft:bush", "minecraft:cornflower",
-                    "minecraft:crimson_fungus", "minecraft:crimson_roots", "minecraft:deadbush",
-                    "minecraft:firefly_bush", "minecraft:leaf_litter", "minecraft:lily_of_the_valley",
-                    "minecraft:nether_sprouts", "minecraft:oxeye_daisy", "minecraft:pink_petals",
-                    "minecraft:poppy", "minecraft:red_mushroom", "minecraft:red_tulip",
-                    "minecraft:short_dry_grass", "minecraft:torchflower", "minecraft:warped_fungus",
-                    "minecraft:warped_roots",
-                ):
+                # Stock walking crossed these covers on dry supporting surfaces.
+                if (state.name in _WALK_GROUND_COVER
+                        or state.collision_boxes == () and state.name.endswith(("_button", "fence_gate"))):
                     x, y, z = position
                     body = self.world.air((x, y - 1, z), layer=1)
         extra = self.world.air(position, layer=1)
@@ -372,6 +360,7 @@ class Terrain:
         unknown = False
         for x, z in product(columns, rows):
             enter, leave = footprint(x, 0, 1, z, 0, 1)
+            at_start = enter < 0 < leave
             # An axis leg can reach columns outside the straight-line sweep.
             if not diagonal and max(enter, 0) >= min(leave, 1):
                 continue
@@ -395,6 +384,13 @@ class Terrain:
                         water.append((x, x + 1, z, z + 1))
                         continue
                     return False
+                # A dry vine already touching the player permits grounded level departure only.
+                if (state.name == "minecraft:vine" and at_start and not (shore or diagonal)
+                        and extra is True and not self.world._custom_blocks and self.world._protocol in (2225, 2259)
+                        and abs(feet_y - round(feet_y)) <= _POSE_TOLERANCE and end[1] == feet_y
+                        and y in (round(feet_y), round(feet_y) + 1)
+                        and self.world._dry_full_support((x, round(feet_y) - 1, z), ordinary_friction=True) is True):
+                    continue
                 boxes = self.world._collision_boxes(block, state, dry=extra is True)
                 if boxes is None and state.unit_cube and not state.unresolved_overhang:
                     boxes = (_UNIT_BOX,)

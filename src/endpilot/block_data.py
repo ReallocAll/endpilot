@@ -346,15 +346,21 @@ def _known_offset_plant(runtime_id: int, protocol: int = 2259) -> bool:
 # collision, is_solid=false, friction=0.6, connections_from=0 and no
 # permutation shape overrides for these names. This excludes conditional
 # collision, fluids, hazards and multi-state thin covers.
-_ORDINARY_STATE_FREE_DRY_VEGETATION = frozenset(
+_DRY_GROUND_COVER = frozenset(
     "minecraft:" + name for name in (
         "allium", "azure_bluet", "blue_orchid", "brown_mushroom", "bush",
-        "cornflower", "crimson_fungus", "crimson_roots", "dandelion", "fern",
+        "cornflower", "crimson_fungus", "crimson_roots",
         "firefly_bush", "lily_of_the_valley", "nether_sprouts", "oxeye_daisy",
-        "poppy", "red_mushroom", "red_tulip", "short_dry_grass", "short_grass",
+        "poppy", "red_mushroom", "red_tulip", "short_dry_grass",
         "torchflower", "warped_fungus", "warped_roots",
     )
 )
+
+
+_WALK_GROUND_COVER = _DRY_GROUND_COVER | {"minecraft:leaf_litter", "minecraft:pink_petals"}
+_ORDINARY_STATE_FREE_DRY_VEGETATION = _DRY_GROUND_COVER | {
+    "minecraft:dandelion", "minecraft:fern", "minecraft:short_grass",
+}
 
 
 def _ordinary_dry_vegetation(state: VanillaBlockState | None) -> bool:
