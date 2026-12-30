@@ -1,9 +1,10 @@
-"""A settled transition may retain an ordinary suffix to a still-current near goal."""
+"""A settled transition may retain an ordinary suffix to a still-current goal."""
 from types import SimpleNamespace as NS
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from endpilot import EntityNearGoal, NearGoal
+from endpilot import (AllGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal,
+                      BlockInteractionMatch, EntityNearGoal, FootGoal, NearGoal)
 from endpilot.movement import Movement
 from endpilot._route_arrival import retain_ordinary_transition_arrival
 
@@ -18,7 +19,8 @@ class Active(list):
 
 
 class NearTransitionSuffix(IsolatedAsyncioTestCase):
-    def owner(self, goal, *, target=None, current=None, matched=True, edge=True,
+    @staticmethod
+    def owner(goal, *, target=None, current=None, matched=True, edge=True,
               point=(1., 65., 0.), partial=False, advances=True):
         route = Active(goal)
         if partial:
@@ -71,3 +73,79 @@ class NearTransitionSuffix(IsolatedAsyncioTestCase):
         self.assertFalse(await self.retain(self.owner(goal, target=actor, current=None)))
         self.assertFalse(await self.retain(self.owner(goal, target=actor, current=actor, matched=False)))
         self.assertFalse(await self.retain(self.owner(goal, target=None, current=actor)))
+
+
+class FaceInteractionTransitionSuffix(IsolatedAsyncioTestCase):
+    async def try_retain(self, goal, *, match_change=None, release_change=None, edge=True):
+        position=(2,65,0)
+        matches=(BlockFaceMatch(position,4),BlockInteractionMatch(position,4,(0.,.5,.5)))
+        owner=NearTransitionSuffix.owner(goal, edge=edge)
+        route=owner.cursor.route
+        if isinstance(goal.goals[0], BlockInteractionGoal):
+            matches = tuple(reversed(matches))
+        route.suffix.plan.matches=matches
+        route.suffix.plan.endpoint=route.suffix.endpoint
+        route.suffix.matches=lambda active: active is route
+        block=NS(is_air=False,runtime_id=1)
+        terrain_current=True
+        settled=release_change is None
+
+        def observed_block(cell):
+            self.assertEqual(cell,position)
+            return block
+
+        owner.world.blocks=NS(observed_block=observed_block)
+        owner.world.graph.check_goal=lambda *a:(True,matches if match_change is None else match_change)
+        owner.actor._stop_requested=False
+        owner.expired=lambda:False
+        owner.motion=NS(unconfirmed_ground_release_tick=None)
+        owner.controls=NS(release_input=True)
+        owner.surfaces=NS(horizontal_speed=lambda:0.)
+        owner.budget=NS(remaining=10)
+        owner.planner.edit_resources=None
+        stamp=NS(changed_reason=lambda _:None,same_report_and_terrain=lambda _:terrain_current)
+
+        async def release(*_a,**kwargs):
+            nonlocal block,terrain_current,settled
+            self.assertTrue(kwargs["guard"]())
+            if release_change=="target":
+                block=NS(is_air=False,runtime_id=2)
+            else:
+                terrain_current=False
+            settled=True
+            return True
+
+        with (patch("endpilot._route_arrival.transition_completion_stamp",return_value=stamp),
+              patch("endpilot._route_arrival.ordinary_transition_arrival_proven",
+                    side_effect=lambda *_a,**kw:settled or kw.get("settling",False)),
+              patch("endpilot._route_arrival.can_release_input",return_value=True),
+              patch("endpilot._route_arrival.release_route_input",AsyncMock(side_effect=release)),
+              patch("endpilot._route_arrival.anchor_transition_suffix") as anchor):
+            result=await retain_ordinary_transition_arrival(owner,(0,66,0),(0,65,0),completion_stamp=stamp)
+        self.assertEqual(anchor.called,result)
+        return result
+
+    async def test_same_block_conjunction_retains_only_an_unchanged_proved_suffix(self):
+        position=(2,65,0)
+        face=BlockFaceGoal(position)
+        click=BlockInteractionGoal(position)
+        for goal in (AllGoal((face,click)),AllGoal((click,face))):
+            with self.subTest(goal=goal):
+                self.assertTrue(await self.try_retain(goal))
+        goal=AllGoal((face,click))
+        for changed_click in (BlockInteractionMatch(position,5,(0.,.5,.5)),
+                              BlockInteractionMatch(position,4,(0.,.6,.5))):
+            with self.subTest(changed_click=changed_click):
+                self.assertFalse(await self.try_retain(goal,match_change=(BlockFaceMatch(position,4),changed_click)))
+        self.assertFalse(await self.try_retain(goal,match_change=()))
+        self.assertFalse(await self.try_retain(goal,match_change=(BlockFaceMatch(position,5),
+            BlockInteractionMatch(position,4,(0.,.5,.5)))))
+        self.assertFalse(await self.try_retain(goal,release_change="target"))
+        self.assertFalse(await self.try_retain(goal,release_change="terrain"))
+        self.assertFalse(await self.try_retain(goal,edge=False))
+
+    async def test_different_block_and_extra_predicates_do_not_enter_the_suffix_path(self):
+        click=BlockInteractionGoal((2,65,0))
+        face=BlockFaceGoal(click.position)
+        self.assertFalse(await self.try_retain(AllGoal((BlockFaceGoal((3,65,0)),click))))
+        self.assertFalse(await self.try_retain(AllGoal((face,click,FootGoal((1,65,0))))))

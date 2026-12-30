@@ -223,6 +223,11 @@ unknown, the planner can return `unknown` without expanding terrain.
 An `AnyGoal` can still reach an independently verified alternative.
 A nearby stance alone does not establish a clear shot.
 
+For a dry approach that requires both standing beside a block and reaching
+the same block with a click, a proved one-block transition can retain the
+remaining route. Retention rechecks the target, the original face and click
+point, the terrain, and the next live edge. A changed match needs a new plan.
+
 For dry routes without terrain edits, the planner can use the horizontal
 extent of a `NearGoal` or `EntityNearGoal` to prioritize search. With
 ordinary steps, the estimate accounts for travel on both horizontal axes

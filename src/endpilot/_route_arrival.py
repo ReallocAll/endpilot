@@ -88,15 +88,18 @@ def anchor_transition_suffix(owner, landing):
     owner.controls.path_frames = ()
 
 def _interaction_target(goal):
-    """A static click, optionally constrained to one exact standing cell."""
+    """A static click, optionally constrained to exact feet or its own block face."""
     if isinstance(goal, BlockInteractionGoal):
         return goal
     if isinstance(goal, AllGoal) and len(goal.goals) == 2:
-        first, second = goal.goals
-        if isinstance(first, FootGoal) and isinstance(second, BlockInteractionGoal):
-            return second
-        if isinstance(second, FootGoal) and isinstance(first, BlockInteractionGoal):
-            return first
+        constraint, interaction = goal.goals
+        if isinstance(constraint, BlockInteractionGoal):
+            interaction, constraint = constraint, interaction
+        if isinstance(interaction, BlockInteractionGoal) and (
+            isinstance(constraint, FootGoal)
+            or (isinstance(constraint, BlockFaceGoal) and constraint.position == interaction.position)
+        ):
+            return interaction
 
 
 async def retain_ordinary_transition_arrival(owner, source, landing, *, completion_stamp):
