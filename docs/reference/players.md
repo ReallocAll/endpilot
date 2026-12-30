@@ -819,6 +819,16 @@ upright adult must remain observed. Forced moves, riding and non-idle
 velocity interrupt this sequence. An incomplete landing cannot restore
 missing feet.
 
+On protocol 2259, an ordinary adult sheep needs the same confirmed ground
+feedback, standing pose, identity, and default width, height and scale.
+With that reference, a grounded horizontal update may carry X, Z or both.
+An ordinary airborne update with an explicit Y can establish the preceding
+pose for a complete descending grounded contact. The landing must carry
+all three axes. Forced moves, riding, incompatible poses, and unresolved
+motion invalidate the applicable proof. A sheep in the air or swimming
+without valid contact has no selectable ground box. The adult sheep rule
+is specific to 2259. It adds no other supported actor or protocol.
+
 The query checks the bounding box of the full view segment at the integer part
 of `max_distance` against each actor's observed box. The returned distance is
 the ray's first entry into the box extended by 0.10 blocks on every side, subject

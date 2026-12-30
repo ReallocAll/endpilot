@@ -24,7 +24,7 @@ from .entity_state import (
 from .entity_view import (
     _last_angle, ActorIndex, _ACTOR_SPAWN_FEET_TYPES, _ARMOR_STAND, _ActorInstance, _BLOCK_RIDER_CURSOR_TYPES,
     _CHICKEN, _CLIMATE_VARIANT_TYPES, _COW, _CURSOR_2259_GROUND_TYPES, _CURSOR_BODY_TYPES, _CursorBody,
-    _EXPLICIT_GAME_MODES, _FIREWORK, _HOSTILE_CURSOR_TYPES, _LLAMA, _LlamaInventory, _PIG, _PLAYER, _PlayerFeet,
+    _EXPLICIT_GAME_MODES, _FIREWORK, _HOSTILE_CURSOR_TYPES, _LLAMA, _LlamaInventory, _PIG, _PLAYER, _PlayerFeet, _SHEEP,
     _PlayerFlagWords, _PlayerRotation, _PlayerView, _Ride, _STANDING_CURSOR_SIZES, _STRICT_CURSOR_FEET_TYPES,
     _VILLAGER, _WOLF, _cursor_pose, _idle_ground_cursor_velocity, _is_standing_armor_stand,
     _is_standing_villager_body, _player_flag, _unsupported_player_geometry, _unsupported_view_pose,
@@ -1328,7 +1328,7 @@ class Entities:
                 if (state.actor_type in (_CHICKEN, _ARMOR_STAND) or state.actor_type in _HOSTILE_CURSOR_TYPES
                         or (self.packets.protocol.number == 2259 and state.actor_type in _CURSOR_2259_GROUND_TYPES)):
                     actor.feet_known = False
-                    actor.chicken_airborne_delta = False
+                    actor.livestock_airborne_delta = False
                 elif state.actor_type == _PIG:
                     actor.pig_spawn_feet_known = False
                 elif state.actor_type == _VILLAGER:
@@ -1364,7 +1364,7 @@ class Entities:
             actor.envelope_at = None
             if instance is not None:
                 instance.feet_known = False
-                instance.chicken_airborne_delta = False
+                instance.livestock_airborne_delta = False
                 instance.cow_view_feet_known = False
                 instance.pig_spawn_feet_known = False
             if state.actor_type == "minecraft:item":
@@ -1386,7 +1386,9 @@ class Entities:
                     actor.envelope_moving = position != state.position or not on_ground
             if item and protocol == 2259 and forced:
                 self.actors.set_cursor_body(runtime_id, None)
-            if instance is not None and protocol_2225 and (spawn_only or state.actor_type == _CHICKEN):
+            observed_ground_reference = (protocol_2225 and (spawn_only or state.actor_type == _CHICKEN)
+                                         or protocol == 2259 and state.actor_type == _SHEEP)
+            if instance is not None and observed_ground_reference:
                 instance.feet_known = self.actors._retain_spawn_feet(
                     instance, axes, rotation_only=rotation_only, ordinary=finite and not forced, on_ground=on_ground)
             elif instance is not None:

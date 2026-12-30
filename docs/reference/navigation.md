@@ -212,8 +212,13 @@ observation to verify an actual arrival in a test. The ordinary
 Entity goals use the same verified feet as `bot.observed_navigation_target(runtime_id)`.
 Alongside remote players and ordinary villagers, protocol 2225 supports adult
 cows, sheep, pigs, mooshrooms and chickens with a known feet reference, a
-ground report and ordinary body dimensions. Recheck after a jump, lost sight
-or a change of pose. If every option requires an actor whose feet are
+ground report and ordinary body dimensions. Protocol 2259 also admits the
+verified feet of upright adult sheep for
+`EntityNearGoal(..., expected_actor_type="minecraft:sheep")`. The explicit
+type is required on 2259. This capability covers feet observation and typed
+near goals for sheep. The moving goal stays bound to the
+current appearance and cannot continue against a replacement after death
+or removal. Recheck after a jump, lost sight or a change of pose. If every option requires an actor whose feet are
 unknown, the planner can return `unknown` without expanding terrain.
 An `AnyGoal` can still reach an independently verified alternative.
 A nearby stance alone does not establish a clear shot.

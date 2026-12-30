@@ -516,3 +516,23 @@ Use a server that sends the player a form through a plugin. Wait for
 `bot.get_pending_form()`, then answer or close the pending form. Check the
 server's form callback to confirm it handled the response.
 [Form reference](display.md#answer-player-forms) · [Action-form MCP extension](../../examples/form_extension/README.md)
+
+
+### Stock 2259 adult sheep controls
+
+An independent stock 1.26.71.1 Survival fixture confirmed the typed near goal
+using the same coordinates as the observed adult sheep box. A dry approach
+started six blocks away and stopped about one block from the sheep. On the
+unmodified control, the body was observed but the near search returned
+`unknown` without expansions. Swimming movement and removal made the
+candidate's feet unavailable as well.
+
+In a separate controlled hunt with explicit caller opt-in, complete ordinary
+XYZ contacts restored the same adult's feet after knockback. Retaining
+confirmed grounded feet through an X-only or Z-only horizontal update kept
+subsequent approaches available. An incomplete landing withheld geometry.
+The caller repeated its existing identity, cursor, range and block-ray
+checks before each strike. Eight server confirmations ended in death and an
+own pickup of two raw mutton, verified by a fresh server-side inventory
+query. The default caller, a partially observed landing, and an
+uncontrolled fall did not count as a completed hunt.

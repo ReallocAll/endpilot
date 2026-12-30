@@ -328,6 +328,149 @@ class GroundActorGeometry(IsolatedAsyncioTestCase):
                         self.assertEqual(bot.entity_at_cursor(source="input").status,"unknown")
                 await self.applied(bot, wire, b.RemoveActorPacket(entity_id=-runtime))
 
+    async def test_2259_typed_sheep_goal_uses_only_current_adult_grounded_geometry(self):
+        from endpilot import EntityNearGoal, NavigationRules
+        bot=self.bot(protocol=2259)
+        wire=self.peer(bot)
+        b=wire.protocol.binding
+        with patch("endpilot.login.matches_vanilla_palette",return_value=True):
+            await self.connect(bot,wire)
+        for rid,kind,scale,size in ((80,"sheep",1.,(.9,1.3)),(81,"sheep",.5,(.9,1.3)),
+                                    (82,"sheep",1.,(.9,1.2)),(83,"zombie",1.,(.6,1.9))):
+            await self.applied(bot,wire,self.spawn(b,rid,kind=kind,scale=scale,size=size))
+            self.assertIsNone(bot.observed_navigation_target(rid))
+            await self.applied(bot,wire,self.move(b,rid,is_on_ground=True))
+            target=bot.observed_navigation_target(rid)
+            if rid != 80:
+                self.assertIsNone(target)
+                continue
+            self.assertEqual(target.feet_position,(4.,64.,3.))
+            self.assertEqual(target.feet_position,bot.observed_entity_geometry(rid).feet_position)
+            await self.applied(bot,wire,self.move(b,rid,is_on_ground=True,new_position_x=4.2,new_position_z=3.4))
+            self.assertEqual(bot.observed_navigation_target(rid).feet_position,
+                             bot.observed_entity_geometry(rid).feet_position)
+            rules=NavigationRules(search_radius=4,max_expansions=20)
+            for goal in (EntityNearGoal(-rid,1.5),EntityNearGoal(-rid,1.5,expected_actor_type="minecraft:pig")):
+                plan=await bot.plan_navigation_async(goal,rules=rules,timeout=1.)
+                self.assertEqual((plan.status,plan.expanded),("unknown",0))
+            await self.applied(bot,wire,self.move(b,rid,is_on_ground=False,new_position_y=64.25))
+            self.assertIsNone(bot.observed_navigation_target(rid))
+            goal=EntityNearGoal(-rid,1.5,expected_actor_type="minecraft:sheep")
+            plan=await bot.plan_navigation_async(goal,rules=rules,timeout=1.)
+            self.assertEqual((plan.status,plan.expanded),("unknown",0))
+            await self.applied(bot,wire,b.RemoveActorPacket(entity_id=-rid))
+            self.assertIsNone(bot.observed_navigation_target(rid))
+        await self.applied(bot,wire,self.spawn(b,84,kind="sheep",size=(.9,1.3)),
+                           self.move(b,84,is_on_ground=True))
+        self.assertIsNotNone(bot.observed_navigation_target(84))
+        for flags in (1 << int(b.ActorFlags.SWIMMING),0):
+            metadata=b.SynchedActorData.CopyableDataList(data=[
+                DataItemEntry(id=0,payload=DataItemInt64Payload(value=flags))])
+            await self.applied(bot,wire,b.SetActorDataPacket(id=84,packed_items=metadata))
+            self.assertIsNone(bot.observed_navigation_target(84))
+
+
+    async def test_2259_adult_sheep_axis_omission_only_retains_an_existing_anchor(self):
+        bot=self.bot(protocol=2259)
+        wire=self.peer(bot)
+        b=wire.protocol.binding
+        with patch("endpilot.login.matches_vanilla_palette",return_value=True):
+            await self.connect(bot,wire)
+        await self.applied(bot,wire,self.spawn(b,80,kind="sheep",size=(.9,1.3)),
+                           self.move(b,80,is_on_ground=True),
+                           self.move(b,80,is_on_ground=True,new_position_z=3.25),
+                           self.move(b,80,is_on_ground=True,new_position_x=4.125))
+        target=bot.observed_navigation_target(80)
+        self.assertEqual(target.feet_position,(4.125,64.,3.25))
+        await self.applied(bot,wire,self.move(b,80,is_on_ground=False,new_position_y=64.4),
+                           self.move(b,80,is_on_ground=True,new_position_z=3.5,new_position_y=64.),
+                           self.move(b,80,is_on_ground=True,new_position_x=4.25))
+        self.assertIsNone(bot.observed_navigation_target(80))
+        for rid in (81,82):
+            await self.applied(bot,wire,self.spawn(b,rid,kind="sheep",size=(.9,1.3)),
+                               self.move(b,rid,is_on_ground=True))
+            self.assertIsNotNone(bot.observed_navigation_target(rid))
+            if rid==81:
+                await self.applied(bot,wire,self.move(b,rid,is_on_ground=True,
+                    force_move=True,new_position_z=3.75))
+            else:
+                for kind in (b.ActorLinkType.RIDING,b.ActorLinkType.NONE):
+                    await self.applied(bot,wire,b.SetActorLinkPacket(link=b.ActorLink(a=-70,b=-rid,type=kind)))
+                await self.applied(bot,wire,self.move(b,rid,is_on_ground=True,new_position_z=3.75))
+            self.assertIsNone(bot.observed_navigation_target(rid))
+
+    async def test_2259_sheep_contact_recovery_requires_explicit_xyz_after_air(self):
+        bot=self.bot(protocol=2259)
+        wire=self.peer(bot)
+        b=wire.protocol.binding
+        with patch("endpilot.login.matches_vanilla_palette",return_value=True):
+            await self.connect(bot,wire)
+        controls=(
+            (True, False, True, True),
+            (False, False, True, False),
+            (True, True, True, False),
+            (True, False, False, False),
+        )
+        for rid,(complete,forced,air,recovered) in enumerate(controls,80):
+            with self.subTest(rid=rid):
+                await self.applied(bot,wire,self.spawn(b,rid,kind="sheep",size=(.9,1.3)),
+                                   self.move(b,rid,is_on_ground=True))
+                self.assertIsNotNone(bot.observed_navigation_target(rid))
+                if air:
+                    # Direct pre-contact and contact coordinates observed from
+                    # the same adult in the angled stock 2259 experiment.
+                    await self.applied(bot,wire,self.move(b,rid,is_on_ground=False,
+                        new_position_x=-.2331986427307129,new_position_y=64.31227111816406,
+                        new_position_z=8.227191925048828))
+                    self.assertIsNone(bot.observed_navigation_target(rid))
+                await self.applied(bot,wire,self.move(b,rid,is_on_ground=True,force_move=forced,
+                    new_position_x=-.2574073076248169 if complete else None,new_position_y=64.,
+                    new_position_z=8.317461967468262))
+                target=bot.observed_navigation_target(rid)
+                self.assertEqual(target is not None,recovered)
+                self.assertEqual(bot.observed_entity_geometry(rid).bounding_box is not None,recovered)
+
+    async def test_2259_sheep_death_does_not_rebind_an_existing_near_goal(self):
+        from endpilot import EntityNearGoal
+        bot=self.bot(protocol=2259)
+        wire=self.peer(bot)
+        b=wire.protocol.binding
+        with patch("endpilot.login.matches_vanilla_palette",return_value=True):
+            await self.connect(bot,wire)
+        rid=80
+        goal=EntityNearGoal(-rid,1.25,expected_actor_type="minecraft:sheep")
+        await self.applied(bot,wire,self.spawn(b,rid,kind="sheep",size=(.9,1.3)),
+                           self.move(b,rid,is_on_ground=True))
+        prior=bot.observed_navigation_target(rid)
+        self.assertIsNotNone(prior)
+        movement=bot._live.movement
+        bound=movement._navigation_instances(goal)
+        self.assertEqual(movement._navigation_entity_feet(goal,bound),prior.feet_position)
+        await self.applied(bot,wire,b.ActorEventPacket(runtime_id=rid,event_id=b.ActorEvent.DEATH))
+        self.assertIsNone(bot.observed_navigation_target(rid))
+        self.assertIsNone(movement._navigation_entity_feet(goal,bound))
+        await self.applied(bot,wire,b.RemoveActorPacket(entity_id=-rid),
+                           self.spawn(b,rid,kind="sheep",size=(.9,1.3)),self.move(b,rid,is_on_ground=True))
+        current=bot.observed_navigation_target(rid)
+        self.assertIsNotNone(current)
+        self.assertFalse(prior.entity.same_actor(current.entity))
+        self.assertIsNone(movement._navigation_entity_feet(goal,bound))
+        self.assertEqual(movement._navigation_entity_feet(goal,movement._navigation_instances(goal)),
+                         current.feet_position)
+
+    async def test_2259_single_axis_extension_does_not_extend_zombie_geometry(self):
+        bot=self.bot(protocol=2259)
+        wire=self.peer(bot)
+        b=wire.protocol.binding
+        with patch("endpilot.login.matches_vanilla_palette",return_value=True):
+            await self.connect(bot,wire)
+        await self.applied(bot,wire,self.spawn(b,80,kind="zombie",size=(.6,1.9)),
+                           self.move(b,80,is_on_ground=True))
+        self.assertIsNotNone(bot.observed_entity_geometry(80).bounding_box)
+        await self.applied(bot,wire,self.move(b,80,is_on_ground=True,new_position_z=3.25))
+        self.assertIsNone(bot.observed_entity_geometry(80).bounding_box)
+        self.assertIsNone(bot.observed_navigation_target(80))
+
     async def test_attack_guard_sees_motion_received_while_waiting_for_position(self):
         import asyncio
         bot = self.bot()

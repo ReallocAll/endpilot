@@ -106,7 +106,7 @@ class _ActorInstance:
     # False: not qualified, including unknown spawn velocity.
     item_grounded: bool | None = False
     item_take: ItemPickup | None = None
-    chicken_airborne_delta: bool = False
+    livestock_airborne_delta: bool = False
 
     def update(self, **changes):
         """Publish one immutable snapshot while retaining this appearance."""
@@ -117,7 +117,7 @@ class _ActorInstance:
         self.feet_known = self.cow_view_feet_known = self.pig_spawn_feet_known = False
         self.player_feet = self.envelope_at = None
         self.item_grounded = False
-        self.chicken_airborne_delta = False
+        self.livestock_airborne_delta = False
 
     def move(self, position, angles):
         state = self.state
@@ -318,28 +318,33 @@ class ActorIndex:
             if kind == _COW:
                 instance.cow_view_feet_known = False
             else:
-                instance.feet_known = instance.chicken_airborne_delta = False
+                instance.feet_known = instance.livestock_airborne_delta = False
         if kind == _PIG and not _cursor_pose(body, binding, standing=True, allow_baby=True):
             instance.pig_spawn_feet_known = False
 
     def _retain_spawn_feet(self, instance: _ActorInstance, axes, *, rotation_only, ordinary, on_ground) -> bool:
-        previous_airborne = instance.chicken_airborne_delta
-        instance.chicken_airborne_delta = False
+        previous_airborne = instance.livestock_airborne_delta
+        instance.livestock_airborne_delta = False
         if rotation_only:
             return instance.feet_known
         state = instance.state
         x, y, z = axes
         body = instance.cursor_body
-        if (state.actor_type != _CHICKEN or not ordinary or body is None
-                or body.size != _STANDING_CURSOR_SIZES[_CHICKEN] or body.scale != 1.0
+        kind = state.actor_type
+        supported = (kind == _CHICKEN and self.protocol.number == 2225
+                     or kind == _SHEEP and self.protocol.number == 2259)
+        if (not supported or not ordinary or body is None
+                or body.size != _STANDING_CURSOR_SIZES[kind] or body.scale != 1.0
                 or not _cursor_pose(body, self.protocol.binding, standing=True)
                 or not state.entity_id or self.runtime(state.entity_id) != state.runtime_id
                 or instance.death_observed or instance.riding_block or state.entity_id in self.rides):
             return False
         if not on_ground:
-            instance.chicken_airborne_delta = y is not None
+            instance.livestock_airborne_delta = y is not None
             return False
         if body.on_ground is True and instance.feet_known:
+            if kind == _SHEEP:
+                return y is None
             # Horizontal deltas omit unchanged axes. Stock can also step
             # onto a bottom slab without an intervening airborne report.
             return y is None or (x is not None and z is not None and y - state.position[1] == .5)
@@ -459,8 +464,10 @@ class ActorIndex:
             return instance, feet.position if all(map(math.isfinite, feet.position)) else None
         if state.actor_type == _VILLAGER:
             return instance, self._non_player_feet(state)
-        if (self.protocol.number == 2225 and state.actor_type in {_PIG, _COW, _SHEEP, _MOOSHROOM, _CHICKEN}
-                and not instance.death_observed and not instance.riding_block):
+        number = self.protocol.number
+        livestock = (number == 2225 and state.actor_type in {_PIG, _COW, _SHEEP, _MOOSHROOM, _CHICKEN}
+                     or number == 2259 and state.actor_type == expected_actor_type == _SHEEP)
+        if livestock and not instance.death_observed and not instance.riding_block:
             body = instance.cursor_body
             if (body is not None and body.on_ground is True and body.scale == 1.0
                     and body.size == _STANDING_CURSOR_SIZES[state.actor_type]):
@@ -476,7 +483,7 @@ class ActorIndex:
             return None
         if self.get_by_unique_id(state.entity_id) is not state:
             return None
-        target = self._navigation_target(state.entity_id, exclude_dead=True)
+        target = self._navigation_target(state.entity_id, exclude_dead=True, expected_actor_type=state.actor_type)
         if target is None or target[1] is None:
             return None
         uuid = self._navigation_player_uuid(state)
