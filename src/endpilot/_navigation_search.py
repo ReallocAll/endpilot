@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
     NavigationPassage, NavigationPlan, NearGoal, NearXZGoal, Point, XZGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _LADDER_STRIDE,
-    _LOWER_SLAB_STRIDES, _PARKOUR_VERTICAL_COST, _WATER_SPANS, _singleton_goal,
+    _LOWER_SLAB_STRIDES, _PARKOUR_VERTICAL_COST, _WATER_SPANS, _constrained_click, _singleton_goal,
 )
 from ._navigation_expansion import (
     SearchPass,
@@ -115,8 +115,8 @@ class _OrdinaryPlanEdgeMemo:
 class _GoalBounds:
     """Separate window admission from admissible search hints.
 
-    A unique foot constraint in a composite goal can tighten cost estimates
-    without excluding a window or committing to an interaction face.
+    A required foot or face constraint can tighten cost estimates without
+    excluding a window or committing to an interaction face.
     """
 
     goal_xz: tuple[int, int] | None
@@ -124,6 +124,7 @@ class _GoalBounds:
     face_cells: tuple[Cell, ...]
     near_bound: NearXZGoal | None
     composite_feet: tuple[tuple[int, int], ...]
+    required_face_cells: tuple[Cell, ...] = ()
 
     @classmethod
     def resolve(cls, graph, destination, point):
@@ -170,11 +171,16 @@ class _GoalBounds:
                                  for child in alternative.goals))
             if len(feet) == len(destination.goals) and all(len(f) == 1 for f in feet):
                 composite_feet = tuple(dict.fromkeys((f[0][0], f[0][2]) for f in feet))
-        return cls(goal_xz, heuristic_xz, face_cells, near_bound, composite_feet)
+        # A matching click conjunction still has to stand at a face. Keep
+        # those columns out of the bare-face window admission check.
+        constraint, _ = _constrained_click(destination)
+        required_face_cells = (tuple(_block_face_cells(constraint.position))
+                               if isinstance(constraint, BlockFaceGoal) else ())
+        return cls(goal_xz, heuristic_xz, face_cells, near_bound, composite_feet, required_face_cells)
 
     def estimate_for(self, graph, search_graph, moves, up, down, walk, *, has_entry):
         heuristic_xz, composite_feet = self.heuristic_xz, self.composite_feet
-        near_bound, face_cells = self.near_bound, self.face_cells
+        near_bound, face_cells = self.near_bound, self.face_cells or self.required_face_cells
         # Bound horizontal travel with the cheapest cost per block in this search.
         cost_per_block = min(cost / stride for _, stride, cost in moves) if heuristic_xz is not None or composite_feet else 0
         if search_graph.allow_parkour:

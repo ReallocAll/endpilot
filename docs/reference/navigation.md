@@ -223,6 +223,11 @@ unknown, the planner can return `unknown` without expanding terrain.
 An `AnyGoal` can still reach an independently verified alternative.
 A nearby stance alone does not establish a clear shot.
 
+When an `AllGoal` pairs a block face with a click on that same block,
+the search estimates the remaining cost using all four adjacent columns.
+A forbidden or obstructed side can still require a detour. The planner
+checks both predicates before accepting the endpoint.
+
 For a dry approach that requires both standing beside a block and reaching
 the same block with a click, a proved one-block transition can retain the
 remaining route. Retention rechecks the target, the original face and click

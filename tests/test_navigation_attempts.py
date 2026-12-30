@@ -6,7 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot._movement_intent import FrameIntent
-from endpilot import AllGoal, AnyGoal, BlockInteractionGoal, Client, FootGoal, EntityNearGoal, NearGoal, NavigationCosts, NavigationRegion
+from endpilot import AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, Client, FootGoal, EntityNearGoal, NearGoal, NavigationCosts, NavigationRegion
 from endpilot.entities import Entities
 from endpilot.block_data import _hashes_for_name
 import native_ground as region
@@ -356,6 +356,25 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
             self.assertEqual((plan.status, plan.expanded), ("unknown", 0))
         plan = await bot.plan_navigation_async(AnyGoal((missing, alternative)), rules=rules)
         self.assertEqual((plan.status, plan.endpoint), ("found", alternative.position))
+
+    async def test_face_and_click_find_the_same_legal_side_within_a_small_budget(self):
+        _, blocks, bot, rules, _ = self.fixture(max_expansions=32)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        target = (7, 66, 0)
+        region.put_block(blocks, (*target, 0), stone)
+        face, click = BlockFaceGoal(target), BlockInteractionGoal(target)
+        # The near side is forbidden, so the shortest valid route approaches from a flank.
+        forbidden = NavigationRegion((6.5, 66., .5), .2, forbidden=True)
+        rules = replace(rules, step_regions=(forbidden,))
+        for goals in ((face, click), (click, face)):
+            with self.subTest(goals=goals):
+                plan = await bot.plan_navigation_async(AllGoal(goals), rules=rules)
+                self.assertEqual((plan.status, plan.cost), ("found", 8))
+                self.assertIn(plan.endpoint, ((7, 66, -1), (7, 66, 1)))
+                self.assertNotIn((6, 66, 0), plan.nodes)
+                self.assertEqual(tuple(match.position for match in plan.matches), (target, target))
+        alternative = await bot.plan_navigation_async(AnyGoal((face, FootGoal((0, 66, 0)))), rules=rules)
+        self.assertEqual((alternative.status, alternative.cost), ("found", 0))
 
     async def test_ordinary_near_search_prices_both_axes_before_the_budget_runs_out(self):
         _, _, bot, rules, _ = self.fixture(max_expansions=72)

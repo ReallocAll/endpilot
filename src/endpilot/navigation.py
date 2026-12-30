@@ -351,6 +351,22 @@ def _singleton_goal(goal: NavigationGoal) -> NavigationGoal:
     return goal
 
 
+def _constrained_click(goal: NavigationGoal) -> tuple[FootGoal | BlockFaceGoal | None, BlockInteractionGoal | None]:
+    """A static click, optionally constrained to exact feet or its own block face."""
+    if isinstance(goal, BlockInteractionGoal):
+        return None, goal
+    if isinstance(goal, AllGoal) and len(goal.goals) == 2:
+        constraint, interaction = goal.goals
+        if isinstance(constraint, BlockInteractionGoal):
+            interaction, constraint = constraint, interaction
+        if isinstance(interaction, BlockInteractionGoal) and (
+            isinstance(constraint, FootGoal)
+            or (isinstance(constraint, BlockFaceGoal) and constraint.position == interaction.position)
+        ):
+            return constraint, interaction
+    return None, None
+
+
 def _require_goal(goal) -> None:
     if not isinstance(goal, NavigationGoal.__value__):
         raise TypeError("expected a navigation goal")

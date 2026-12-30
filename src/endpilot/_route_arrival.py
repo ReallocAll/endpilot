@@ -10,7 +10,8 @@ from ._route_motion import _OrdinaryAscentLanding
 from ._route_input import can_release_input, release as release_route_input
 
 from .navigation import (
-    AllGoal, BlockFaceGoal, BlockInteractionGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, NearXZGoal,
+    BlockFaceGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, NearXZGoal,
+    _constrained_click,
 )
 from .simulation import _REST_SPEED
 
@@ -87,26 +88,12 @@ def anchor_transition_suffix(owner, landing):
     owner.controls.bind_contact(None)
     owner.controls.path_frames = ()
 
-def _interaction_target(goal):
-    """A static click, optionally constrained to exact feet or its own block face."""
-    if isinstance(goal, BlockInteractionGoal):
-        return goal
-    if isinstance(goal, AllGoal) and len(goal.goals) == 2:
-        constraint, interaction = goal.goals
-        if isinstance(constraint, BlockInteractionGoal):
-            interaction, constraint = constraint, interaction
-        if isinstance(interaction, BlockInteractionGoal) and (
-            isinstance(constraint, FootGoal)
-            or (isinstance(constraint, BlockFaceGoal) and constraint.position == interaction.position)
-        ):
-            return interaction
-
 
 async def retain_ordinary_transition_arrival(owner, source, landing, *, completion_stamp):
     if await retain_transition_window_arrival(owner,landing):
         return True
     block_face = isinstance(owner.cursor.goal, BlockFaceGoal)
-    interaction = _interaction_target(owner.cursor.goal)
+    _, interaction = _constrained_click(owner.cursor.goal)
     active = owner.cursor.route
     suffix = active.remaining_suffix(landing) if active is not None else None
     if (
