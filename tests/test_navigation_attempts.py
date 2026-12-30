@@ -5,7 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot._movement_intent import FrameIntent
-from endpilot import Client, FootGoal, EntityNearGoal, NavigationCosts
+from endpilot import AllGoal, BlockInteractionGoal, Client, FootGoal, EntityNearGoal, NavigationCosts
 from endpilot.entities import Entities
 from endpilot.block_data import _hashes_for_name
 import native_ground as region
@@ -19,6 +19,18 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         rules = replace(region.RULES, preserve_ordinary_route=True, max_expansions=max_expansions)
         return actor, blocks, bot, rules, bot.navigation_attempt(rules=rules, ticks=120, timeout=timeout)
 
+
+    async def test_interaction_stand_needs_more_than_a_shared_solid_edge(self):
+        _, blocks, bot, rules, _ = self.fixture()
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        goal = AllGoal((FootGoal((2, 66, 2)), BlockInteractionGoal((3, 65, 3))))
+        region.put_block(blocks, (2, 66, 3, 0), stone)
+        open_side = await bot.plan_navigation_async(goal, rules=rules)
+        self.assertEqual(open_side.status, "found")
+        region.put_block(blocks, (3, 66, 2, 0), stone)
+        pinched = await bot.plan_navigation_async(goal, rules=rules)
+        self.assertNotEqual(pinched.status, "found")
+        self.assertFalse(pinched.matches)
 
     async def test_preserved_route_avoids_equal_cost_rise_and_drop(self):
         _, blocks, bot, rules, _ = self.fixture()

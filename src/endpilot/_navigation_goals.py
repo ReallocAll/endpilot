@@ -391,7 +391,7 @@ def _interaction_face_probe(blocks, position, max_distance, outline_at, *, face=
         check_use = use_block and blocks._survival_touch
         limit = min(max_distance, blocks.ordinary_block_use_selection_range) if check_use else max_distance
         probe = _block_interaction_probe(position, dimension_id=blocks.dimension_id, max_distance=limit,
-                                         outline_at=outline_at, required_face=face)
+                                         outline_at=outline_at, required_face=face, reject_pinched_edge=True)
         if not check_use:
             return probe
         miss = BlockRaycastResult("miss", blocks.dimension_id)

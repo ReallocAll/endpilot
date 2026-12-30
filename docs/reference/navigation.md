@@ -201,6 +201,11 @@ observation to verify an actual arrival in a test. The ordinary
 | `EntityVisibilityGoal(entity_id, *, aim_offset, max_distance)` | A stance with a clear block ray to a world-axis offset from the observed entity's latest verified feet. |
 | `AnyGoal(goals)`, `AllGoal(goals)` | One stance that satisfies any or all children in a nonempty goal sequence. Matching block faces follow child order. |
 
+Interaction and placement goals skip rays that pass exactly through the
+shared vertical edge of two full cubes. Even a small offset from the
+planned cell center can put either cube in the way. Check the actual
+cursor again after moving and before acting.
+
 Use `BlockInteractionGoal(position, max_distance=bot.ordinary_block_use_selection_range,
 use_block=True)` for an ordinary use-on stance. In Survival on 2225 and 2259
 the input eye must be within 6.7 blocks of the selected face and within

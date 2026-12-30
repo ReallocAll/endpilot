@@ -344,10 +344,12 @@ def _outline_is_screened(eye, low, high, dimension_id, max_distance, outline_at)
 def _block_interaction_probe(
     position: Position, *, dimension_id: int, max_distance: float,
     outline_at: Callable[[Position], OutlineObservation], required_face: int | None = None,
+    reject_pinched_edge: bool = False,
 ) -> Callable[[Point], BlockRaycastResult]:
     """Prepare a target's face samples for one synchronous goal evaluation."""
     probe = _target_face_probe(position, dimension_id=dimension_id, max_distance=max_distance,
-                               outline_at=outline_at, prove_known_screen=False, required_face=required_face)
+                               outline_at=outline_at, prove_known_screen=False, required_face=required_face,
+                               reject_pinched_edge=reject_pinched_edge)
     miss = BlockRaycastResult("miss", dimension_id)
     unknown = BlockRaycastResult("unknown", dimension_id)
 
@@ -376,7 +378,7 @@ def _target_face_probe(
     position: Position, *, dimension_id: int, max_distance: float,
     outline_at: Callable[[Position], OutlineObservation], prove_known_screen: bool,
     check_sample: Callable[[BlockRaycastResult], Literal["hit", "miss", "unknown"]] | None = None,
-    required_face: int | None = None,
+    required_face: int | None = None, reject_pinched_edge: bool = False,
 ) -> Callable[[Point | None], tuple[MiningFaceStatus, BlockRaycastResult | None]]:
     outline, overhang = outline_at(position)
     if outline == ():
@@ -425,7 +427,8 @@ def _target_face_probe(
                 if length_squared > reach_squared:
                     continue
                 hit = _trace_blocks(origin, direction, dimension_id, max_distance, outline_at,
-                                    direction_length_squared=length_squared, stop_at_point=True)
+                                    direction_length_squared=length_squared, stop_at_point=True,
+                                    reject_pinched_edge=reject_pinched_edge)
                 if (hit.status == "hit" and hit.position == position
                         and (required_face is None or hit.face == required_face)):
                     status = "hit" if check_sample is None else check_sample(hit)
@@ -458,7 +461,7 @@ def _trace_blocks(
     eye: _Vector, direction: _Vector, dimension_id: int, max_distance: float,
     outline_at: Callable[[Position], OutlineObservation], *, direction_length_squared: Fraction | None = None,
     stop_at_point: bool = False, any_known_hit: bool = False, visit_cell: Callable[[], None] | None = None,
-    visibility_end: _Scalar | None = None,
+    visibility_end: _Scalar | None = None, reject_pinched_edge: bool = False,
 ) -> BlockRaycastResult:
     coordinate = float if direction_length_squared is None else Fraction
     # Compare against the exact world range without rounding the direction or plane parameter.
@@ -534,6 +537,13 @@ def _trace_blocks(
         if not crossing_in_range or (visibility_end is not None and unresolved is not None):
             if unresolved is not None:
                 return BlockRaycastResult("unknown", dimension_id, unresolved)
+            return BlockRaycastResult("miss", dimension_id)
+        # A cell-center interaction plan cannot rely on threading a vertical
+        # edge between two full cubes. Any lateral deviation hits one of them.
+        # Keep exact cursor queries and point visibility independent of stance.
+        if (reject_pinched_edge and crossings[0] == crossing == crossings[2] < crossings[1]
+                and observe((cells[0] + steps[0], cells[1], cells[2]))[0] == _UNIT_BOX
+                and observe((cells[0], cells[1], cells[2] + steps[2]))[0] == _UNIT_BOX):
             return BlockRaycastResult("miss", dimension_id)
         entry = crossing
         # Move across coincident planes together at a voxel edge or corner.
