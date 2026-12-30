@@ -220,7 +220,10 @@ extent of a `NearGoal` or `EntityNearGoal` to prioritize search. Arrival
 still requires the full three-dimensional distance check. After a verified
 one-block transition, a dry route may continue along its remaining steps
 when the landing, next edge and current goal still allow it. Moving targets
-require a bound identity for this optimization.
+require a bound identity for this optimization. If a moving target leaves
+the planned endpoint out of range during an ordinary dry walk, the bot can
+release movement along the old route before choosing a new direction.
+The replacement route must pass the guard again.
 
 ```python
 target = bot.observed_navigation_target(runtime_id)

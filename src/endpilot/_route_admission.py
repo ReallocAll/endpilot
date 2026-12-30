@@ -6,7 +6,7 @@ from ._route_arrival import cross
 from ._route_direct import walk_direct
 from ._route_edits import EditAttempt
 from ._route_follow import park_outside, resume as resume_follow
-from ._route_input import advance_edge_entry, brake_sprint, can_release_input, release_sprint
+from ._route_input import advance_edge_entry, brake_sprint, can_release_input, release, release_sprint
 from ._route_ordinary import OrdinaryCrossing
 from ._route_passages import (
     execute_passage,
@@ -508,6 +508,23 @@ async def revalidate(run: NavigationRun, step: RouteStep):
                 run.invalidate("goal_unmatched")
         elif (run.cursor.action is None and not run.cursor.passage_pause
               and run.world.graph.check_goal(run.cursor.current_goal, run.cursor.route[-1])[0] is not True):
+            sweep = run.controls.geometry.sweep
+            if (run.bound_target is not None and run.goal_spec.follow_wake is None
+                    and run.controls.release_input and run.unassisted_route and not run.has_passage_permissions
+                    and run.controls.geometry.height is None and not run.controls.geometry.ice
+                    and isinstance(sweep, GroundSweep) and sweep.kind == "cruise"):
+                if await run.travel.pacing.finish():
+                    return RECHECK
+                # Only neutral cleanup may use the departing route's sweep.
+                # Re-enter admission from the new settled pose before adopting.
+                released = await release(run,budgeted=True,planning=True,settle_cruise=True)
+                if (result := run.interrupted()) is not None:
+                    return result
+                if not released or run.surfaces.horizontal_speed() >= _REST_SPEED:
+                    return run.abandon("unknown", "edge_unavailable")
+                run.travel.rolling = False
+                run.invalidate("goal_unmatched")
+                return RECHECK
             run.invalidate("goal_unmatched")
 
 

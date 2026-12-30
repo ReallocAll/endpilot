@@ -556,10 +556,10 @@ def can_release_input(owner) -> bool:
     )
 
 async def release(
-    owner, *, budgeted=False, sneak_changed=False, guard=None, planning=False, follow_budget_exit=False
+    owner, *, budgeted=False, sneak_changed=False, guard=None, planning=False, follow_budget_exit=False, settle_cruise=False
 ) -> bool:
     attempt = GroundRelease(
-        owner, planning=planning, sneak_changed=sneak_changed, follow_budget_exit=follow_budget_exit,
+        owner, planning=planning, sneak_changed=sneak_changed, follow_budget_exit=follow_budget_exit, settle_cruise=settle_cruise,
     )
     released = await attempt.run(budgeted=budgeted, guard=guard)
     if released:
@@ -577,12 +577,13 @@ async def brake_sprint(owner):
 class GroundRelease:
     """One neutralization attempt, retaining the exact pre-release contact and generation."""
 
-    def __init__(self,owner,*,planning,sneak_changed,follow_budget_exit):
+    def __init__(self,owner,*,planning,sneak_changed,follow_budget_exit,settle_cruise=False):
         self.owner=owner
         self.send = self.owner.release_frame
         self.planning = planning
         self.sneak_changed = sneak_changed
         self.follow_budget_exit = follow_budget_exit
+        self.settle_cruise = settle_cruise
         self.active_sprint, self.checked_strip = self.owner.travel.sprint_start, self.owner.travel.sprint_corridor
         self.contact_cruise = (
             self.owner.controls.geometry.sweep
@@ -713,7 +714,7 @@ class GroundRelease:
 
     def coasting(self):
         return (
-            self.owner.controls.geometry.direct
+            (self.owner.controls.geometry.direct or self.settle_cruise)
             and not self.sneak_changed
             and self.neutral is not None
             and self.owner.motion.unconfirmed_ground_release_tick is None
@@ -750,8 +751,7 @@ class GroundRelease:
                 coast_check = check_pressure_release
             recheck_cruise = (
                 self.planning
-                and self.owner.goal_spec.follow_wake is not None
-
+                and (self.owner.goal_spec.follow_wake is not None or self.settle_cruise)
                 and isinstance(validate, GroundSweep)
                 and validate.kind == "cruise"
             )
