@@ -3,7 +3,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 
-from endpilot import Bot, FootGoal
+from endpilot import Client, FootGoal
 from endpilot._navigation_motion import DryFrame
 from endpilot._navigation_owned_session import OwnedDrySession
 from endpilot._navigation_program import DryProgram, Leg
@@ -71,7 +71,7 @@ class Session(OwnedDrySession):
 
 class DryStop(IsolatedAsyncioTestCase):
     async def run_action(self, boundary):
-        bot = Bot("DryStop", protocol=2225)
+        bot = Client("DryStop", protocol=2225)
         session = Session(bot, boundary)
         bot._live.owned_dry_session = session
         return await bot.navigate(FootGoal((0, 1, 1)), ticks=6, timeout=2)

@@ -20,7 +20,7 @@ from .harvest import HarvestToolChest, HarvestTools
 from .movement import Movement
 
 if TYPE_CHECKING:
-    from .bot import Bot
+    from .client import Client
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +241,7 @@ class _BlockCollector:
         return await self._run(collect_owned())
 
     async def collect_targets(
-        self, bot: "Bot", positions: Iterable[tuple[int, int, int]], *, count: int | None = None,
+        self, bot: "Client", positions: Iterable[tuple[int, int, int]], *, count: int | None = None,
         ticks: int = 160, search_radius: int = 8, timeout: float = 15, tool_chest: HarvestToolChest | None = None,
         tool_chests: Sequence[HarvestToolChest] | None = None, storage: CollectionStorage | None = None,
         requested_drop_id: int | None = None, additions: CollectionTargetQueue | None = None,
@@ -339,7 +339,7 @@ class _BlockCollector:
         return progress.snapshot()
 
     async def collect_by_count(
-        self, bot: "Bot", names: str | int | Iterable[str] | Iterable[int], *, item_id: int, count: int,
+        self, bot: "Client", names: str | int | Iterable[str] | Iterable[int], *, item_id: int, count: int,
         radius: int = 16, refresh_candidates: bool = False, ticks: int = 160, search_radius: int = 8, timeout: float = 15,
         tool_chest: HarvestToolChest | None = None, tool_chests: Sequence[HarvestToolChest] | None = None,
         storage: CollectionStorage | None = None,
@@ -361,7 +361,7 @@ class _BlockCollector:
         )
 
     async def collect_vein_by_count(
-        self, bot: "Bot", seed: tuple[int, int, int], *, item_id: int, count: int,
+        self, bot: "Client", seed: tuple[int, int, int], *, item_id: int, count: int,
         max_blocks: int, max_distance: int, flood_radius: int, ticks: int, search_radius: int, timeout: float,
         tool_chest: HarvestToolChest | None = None, tool_chests: Sequence[HarvestToolChest] | None = None,
         storage: CollectionStorage | None = None,
@@ -374,7 +374,7 @@ class _BlockCollector:
         )
 
     async def _collect_counted(
-        self, bot: "Bot", find_candidates: Callable[[], BlockSearchResult], *, item_id: int, count: int,
+        self, bot: "Client", find_candidates: Callable[[], BlockSearchResult], *, item_id: int, count: int,
         ticks: int, search_radius: int, timeout: float, tool_chest: HarvestToolChest | None,
         tool_chests: Sequence[HarvestToolChest] | None, storage: CollectionStorage | None,
         report_completeness: bool = False, refresh_candidates: bool = False,
@@ -492,7 +492,7 @@ class _BlockCollector:
             await asyncio.gather(action, watcher, return_exceptions=True)
 
     async def _collect_batch(
-        self, bot: "Bot | None", progress: _BatchProgress,
+        self, bot: "Client | None", progress: _BatchProgress,
         targets: Iterable[tuple[_Target, BlockObservation | None]], epoch: int, *,
         ticks: int, search_radius: int, timeout: float, supply: _CollectionSupply = _CollectionSupply(),
         requested_drop_id: int | None = None, cutoffs: _CollectionCutoffs = _CollectionCutoffs(), selected=None,

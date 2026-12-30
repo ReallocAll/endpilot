@@ -59,7 +59,7 @@ class TitleEvent:
 
 
 class TitlesHandler(Protocol):
-    """Title observations for one Bot connection."""
+    """Title observations for one Client connection."""
 
     async def wait_for_event(self, *, kind: TitleKind | None, timeout: float) -> TitleEvent: ...
     def subscribe(self, callback: Callable[[TitleEvent], None], *, kind: TitleKind | None) -> Callable[[], None]: ...

@@ -5,11 +5,11 @@ import asyncio
 import json
 from dataclasses import asdict
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def run(url: str, *, two_input: bool = False, return_input: bool = False) -> None:
-    bot = Bot("Knight")
+    bot = Client("Knight")
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")

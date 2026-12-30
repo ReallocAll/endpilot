@@ -1,14 +1,14 @@
 # Start EndPilot over MCP
 
 Use this server to reproduce a plugin bug, inspect a block or test an action
-on a connected player. Start with `session_status`, then connect, inspect
+on a connected player. Start with `get_session_status`, then connect, inspect
 the world and disconnect. A caller chooses the next action and checks its
 effect. Keep resource goals, retries and survival strategy in the application.
 
 Only grant this server to a trusted client. It includes account management
 and `run_script`, which can execute Python with the server user's permissions.
 For an agent that only needs a predefined task, expose the task in a separate
-process with its own Bot and a limited tool list. Never give both processes
+process with its own Client and a limited tool list. Never give both processes
 control of the same player at the same time.
 
 [Install EndPilot](install.md) in the environment your MCP client will use.
@@ -24,14 +24,31 @@ python -m endpilot.mcp_server
 
 You can initialize the MCP connection and list tools before starting BDS.
 
-## Script Bot API
+## Inspect a connected player
+
+1. Call `get_session_status`, then `connect` with the server address.
+2. Inspect `get_player_state`, `get_inventory` and `get_entities`. Missing
+   observations are unknown. `equip_item` submits a hotbar slot selection.
+3. Call `find_blocks` with `{"name":"minecraft:grass_block","radius":4}`.
+   Check `complete`. Read a cached cell with `get_block`. To capture a future
+   update, arm `watch_block_update` before the change and consume it once
+   with `wait_for_block_update` using the same coordinates and layer.
+4. Call `navigate_to` with a nearby feet cell such as `{"x":8,"y":65,"z":12}`.
+   Poll `get_walk_status` until terminal or call `stop_walk`. Save the terminal
+   result because reading it frees the movement slot. Only `status="reached"`
+   indicates arrival. Check `input_release_unconfirmed` before another action.
+5. `mine_block` returns a block update. Check pickup separately.
+   `open_container` returns the observed window. Use `close_container` to
+   close the current one. Finish with `disconnect`.
+
+## Script Client API
 
 `run_script(code=None, path=None, mode="asyncio", args=None)` starts an
 `async def main(bot, ...)` task. Provide exactly one of `code` or `path`; `path`
 must resolve to a file under the server's working directory. A list passes
 positional arguments and a mapping passes keyword arguments. The default
-`mode="asyncio"` is native: the script runs as a task on the Bot/MCP event loop
-with the actual `Bot`, so public members, private attributes, native handles and
+`mode="asyncio"` is native: the script runs as a task on the Client/MCP event loop
+with the actual `Client`, so public members, private attributes, native handles and
 synchronous callbacks are directly available. Treat native code as trusted
 local code that can modify the server process.
 
@@ -45,8 +62,8 @@ workspace or script directory to `sys.path`. Relative filesystem paths use the
 server CWD; use `Path(__file__).parent` for script-adjacent files. Worker scripts
 run with the server workspace as their working directory and add the workspace
 and script directory to `sys.path`, so sibling imports work there. Both modes
-capture stdout, stderr and logging output for `observe_script`, and the terminal
-result must be JSON-serializable. Native subscriptions use the actual Bot and
+capture stdout, stderr and logging output for `get_script_status`, and the terminal
+result must be JSON-serializable. Native subscriptions use the actual Client and
 are automatically unsubscribed when the run settles.
 
 ## Connect and disconnect a player
@@ -55,7 +72,7 @@ are automatically unsubscribed when the run settles.
    `connect` with `{"url": "raknet://127.0.0.1:19132"}`. Use your server's
    actual host and port. The tool returns after spawn and reports the
    transport and runtime player ID.
-2. Call `session_status` and look for `state="connected"`. The status includes
+2. Call `get_session_status` and look for `state="connected"`. The status includes
    the selected protocol and server authority.
 3. Call `disconnect` with no arguments to leave the player session. The
    stdio server stays available for the next connection.
@@ -81,7 +98,7 @@ declarations, not credentials or secrets, so do not use them for
 authentication.
 
 If a join fails, inspect the tool error and
-`session_status.last_join_failure.diagnostic` for the known transport, stage
+`get_session_status.last_join_failure.diagnostic` for the known transport, stage
 and machine codes when available. Refusal messages are omitted for URLs that
 contain user information, a non-root path, a query or a fragment.
 
@@ -111,8 +128,8 @@ message. A Python MCP host with an authorized adapter can supply it to
 ## Observe chat in a script
 
 With the player connected, pass this Python snippet as the `code` argument to
-`run_script`. The default native mode runs it on the Bot's event loop, so
-`subscribe_chat` uses the actual Bot.
+`run_script`. The default native mode runs it on the Client's event loop, so
+`subscribe_chat` uses the actual Client.
 
 ```python
 import asyncio
@@ -130,7 +147,7 @@ async def main(bot):
         unsubscribe()
 ```
 
-Call `observe_script` with the returned `run_id`. After the readiness line
+Call `get_script_status` with the returned `run_id`. After the readiness line
 appears, send a chat message from another player on the server. Pass the
 returned `cursor` to the next observation to read just the new output. The default
 `wait_seconds=0` returns the current snapshot immediately. A value from 0 to

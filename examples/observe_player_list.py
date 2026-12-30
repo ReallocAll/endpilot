@@ -6,7 +6,7 @@ from dataclasses import asdict
 import json
 from uuid import UUID
 
-from endpilot import Bot
+from endpilot import Client
 
 
 def _player_list_json(entries):
@@ -17,7 +17,7 @@ def _player_list_json(entries):
 
 
 async def main(url, name, action, player_uuid, timeout):
-    bot = Bot(name)
+    bot = Client(name)
     try:
         if url.startswith("raknet://"):
             address = url.removeprefix("raknet://")

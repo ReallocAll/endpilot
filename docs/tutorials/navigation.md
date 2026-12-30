@@ -63,13 +63,13 @@ provides its server-reported contents.
 import argparse
 import asyncio
 
-from endpilot import BlockInteractionGoal, Bot, NavigationRules, Skin
+from endpilot import BlockInteractionGoal, Client, NavigationRules, Skin
 
 TARGET = (9, 221, 8)
 
 
 async def main(skin: Skin | None = None) -> None:
-    bot = Bot("Knight", protocol=2225, skin=skin)
+    bot = Client("Knight", protocol=2225, skin=skin)
     try:
         await bot.join_raknet("127.0.0.1", 19132)
         await asyncio.to_thread(

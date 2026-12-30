@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, patch
 
-from endpilot import Bot
+from endpilot import Client
 from endpilot.authentication import OfflineIdentity
 from endpilot.login import JoinSession, _validate_join, request_network_settings
 from endpilot.protocol import DEFAULT_PROTOCOL, Protocol, read_batch, write_batch
@@ -17,9 +17,9 @@ class Protocol2259Tests(TestCase):
     def test_versioned_packet_families_and_helpers(self):
         self.assertEqual(DEFAULT_PROTOCOL, 2259)
         self.assertEqual(Protocol().number, 2259)
-        self.assertEqual(Bot().protocol.number, 2259)
-        self.assertEqual(Bot(protocol=2225).protocol.number, 2225)
-        self.assertEqual(Bot(protocol=None).protocol.number, 2259)
+        self.assertEqual(Client().protocol.number, 2259)
+        self.assertEqual(Client(protocol=2225).protocol.number, 2225)
+        self.assertEqual(Client(protocol=None).protocol.number, 2259)
         self.assertFalse(Protocol(2193).supports_feature("xbox_login"))
         for number in (2193, 2225, 2259):
             with self.subTest(number=number):

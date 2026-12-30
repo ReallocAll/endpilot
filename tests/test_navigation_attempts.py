@@ -5,7 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot._movement_intent import FrameIntent
-from endpilot import Bot, FootGoal, EntityNearGoal
+from endpilot import Client, FootGoal, EntityNearGoal
 from endpilot.entities import Entities
 from endpilot.block_data import _hashes_for_name
 import native_ground as region
@@ -14,7 +14,7 @@ import native_ground as region
 class NavigationAttemptContracts(IsolatedAsyncioTestCase):
     def fixture(self, *, max_expansions=128, timeout=12):
         actor, blocks = region.RegionNativeModel().fixture()
-        bot = Bot("Attempt", protocol=2259)
+        bot = Client("Attempt", protocol=2259)
         bot._live.movement, bot._live.blocks = actor, blocks
         rules = replace(region.RULES, preserve_ordinary_route=True, max_expansions=max_expansions)
         return actor, blocks, bot, rules, bot.navigation_attempt(rules=rules, ticks=120, timeout=timeout)

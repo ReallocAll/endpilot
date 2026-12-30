@@ -6,11 +6,11 @@ from dataclasses import asdict
 import json
 import sys
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def main(url: str, name: str) -> None:
-    bot = Bot(name)
+    bot = Client(name)
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")

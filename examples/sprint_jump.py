@@ -1,13 +1,13 @@
-"""Compare normal forward jump with a held-sprint forward jump on the same Bot."""
+"""Compare normal forward jump with a held-sprint forward jump on the same Client."""
 
 import asyncio
 import sys
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def run(url: str) -> None:
-    bot = Bot("Knight")
+    bot = Client("Knight")
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")

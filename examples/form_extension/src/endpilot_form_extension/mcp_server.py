@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Coroutine
 from typing import TYPE_CHECKING
 
-from endpilot import Bot
+from endpilot import Client
 from endpilot.mcp_server import MCPPlayer
 from endpilot.protocol import RawPacket
 
@@ -19,11 +19,11 @@ class _FormTools:
         self._sending: set[asyncio.Task[None]] = set()
         player.add_connection_cleanup(self._clear_forms)
 
-    def _check_owner(self, bot: Bot) -> None:
+    def _check_owner(self, bot: Client) -> None:
         if self._player.connected_bot() is not bot:
             raise RuntimeError("player connection changed")
 
-    async def _wait_owned[T](self, bot: Bot, task: asyncio.Task[T]) -> T:
+    async def _wait_owned[T](self, bot: Client, task: asyncio.Task[T]) -> T:
         try:
             result = await task
         except asyncio.CancelledError:
@@ -34,7 +34,7 @@ class _FormTools:
         self._check_owner(bot)
         return result
 
-    async def _send(self, bot: Bot, action: Coroutine[None, None, None]) -> None:
+    async def _send(self, bot: Client, action: Coroutine[None, None, None]) -> None:
         task = asyncio.create_task(action)
         self._sending.add(task)
         try:
@@ -131,11 +131,11 @@ class FormPlayer(_FormTools):
         super().__init__(MCPPlayer())
 
     @property
-    def bot(self) -> Bot | None:
+    def bot(self) -> Client | None:
         return self._player.bot
 
     @bot.setter
-    def bot(self, bot: Bot | None) -> None:
+    def bot(self, bot: Client | None) -> None:
         self._player.bot = bot
 
     async def connect(self, url: str, name: str = "Knight") -> dict:

@@ -455,7 +455,7 @@ class BlockEvent:
 
 
 class WorldFeedbackHandler(Protocol):
-    """Sound, particle, and block feedback observations for one Bot connection."""
+    """Sound, particle, and block feedback observations for one Client connection."""
 
     async def wait_for_sound(self, name: str | None, kind: SoundKind | None, timeout: float) -> SoundEvent: ...
     def subscribe_sound(

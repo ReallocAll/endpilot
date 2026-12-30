@@ -1,4 +1,4 @@
-"""Watch for a server action form and answer it through the Bot API.
+"""Watch for a server action form and answer it through the Client API.
 
 Once the watcher is ready, use a server feature that sends the form to your
 player. If that feature responds to chat, pass its message with --message.
@@ -8,10 +8,10 @@ import argparse
 import asyncio
 import json
 
-from endpilot import Bot
+from endpilot import Client
 
 
-async def answer_next_action_form(bot: Bot, button_index: int, *, timeout: float = 15) -> dict:
+async def answer_next_action_form(bot: Client, button_index: int, *, timeout: float = 15) -> dict:
     """Wait for the next action form and submit one button choice.
 
     Returning confirms submission of the response packet. Observe the server
@@ -36,7 +36,7 @@ async def run(
     url: str, button_index: int = 1, *, name: str = "EndPilot",
     message: str | None = None, timeout: float = 15,
 ) -> None:
-    bot = Bot(name)
+    bot = Client(name)
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")

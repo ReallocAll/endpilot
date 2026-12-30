@@ -4,7 +4,7 @@ import argparse
 import asyncio
 import json
 
-from endpilot import Bot
+from endpilot import Client
 
 
 def report_move(action: str, response) -> None:
@@ -22,7 +22,7 @@ async def run(
     split_slot: int | None = None, swap_slot: int | None = None, drop_count: int = 0,
     equip_armor_slot: int | None = None, unequip_after_equip: bool = False,
 ) -> None:
-    bot = Bot(name)
+    bot = Client(name)
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")

@@ -5,13 +5,13 @@ import json
 import sys
 from dataclasses import asdict
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def run(
     url: str, position: tuple[int, int, int], face: int, *, equip: bool = False, protocol: int | None = None,
 ):
-    bot = Bot("Knight") if protocol is None else Bot("Knight", protocol=protocol)
+    bot = Client("Knight") if protocol is None else Client("Knight", protocol=protocol)
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")

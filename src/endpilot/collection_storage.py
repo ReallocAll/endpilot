@@ -17,7 +17,7 @@ from .range_transfer import (
 )
 
 if TYPE_CHECKING:
-    from .bot import Bot
+    from .client import Client
     from .containers import ContainerWindow
 
 
@@ -104,7 +104,7 @@ async def _close_owned_window(containers, window, timeout, failure):
 
 
 async def _store_at_chest(
-    bot: Bot, chest: tuple[int, int, int], count: int, *,
+    bot: Client, chest: tuple[int, int, int], count: int, *,
     containers, blocks, registry, item_id: int, item_name: str, epoch: int,
     inventory_slots: range, chest_slots: range | None, ticks: int, search_radius: int, timeout: float,
     update=None, dimension_id: int | None = None, authorize: Callable[[int | None], None] | None = None,
@@ -417,7 +417,7 @@ async def _put_whole_source(bot, item, count, source_slots, destination_slots, t
 
 
 async def _store_for_collection(
-    bot: Bot, storage: CollectionStorage, *, items: dict[int, str], item_id: int,
+    bot: Client, storage: CollectionStorage, *, items: dict[int, str], item_id: int,
     source_slot: int, count: int, dimension_id: int, epoch: int,
     ticks: int, search_radius: int, timeout: float, authorize: Callable[[int | None], None],
     record: Callable[[tuple[int, int, int] | None, CollectionStorageResult], None], whole_source: bool = False,

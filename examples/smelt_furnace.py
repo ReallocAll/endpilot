@@ -7,7 +7,7 @@ import argparse
 import asyncio
 import json
 
-from endpilot import Bot
+from endpilot import Client
 
 
 def report(marker, **values):
@@ -15,7 +15,7 @@ def report(marker, **values):
 
 
 async def run(url: str, target: tuple[int, int, int] = (1, 100, 0), *, store: bool = False):
-    bot = Bot("Knight")
+    bot = Client("Knight")
     coordinates = " ".join(str(value) for value in target)
     try:
         if url.startswith("raknet://"):

@@ -15,6 +15,7 @@ from .blocks import (
 )
 from .books import BookSnapshot
 from .boss_bars import BossBar, BossBarEvent, BossBarEventKind
+from .client import Client
 from .bot import Bot
 from .chat import (
     ChatMatch, ChatMessage, DisplayMatch, IncomingChat, IncomingChatFactory, ManagedChatMetadata, ManagedChatSigner,
@@ -126,6 +127,7 @@ __all__ = [
     "BossBarEvent",
     "BossBarEventKind",
     "Bot",
+    "Client",
     "BuiltinResourcePack",
     "BrewingProgress",
     "ChatMatch",

@@ -32,16 +32,16 @@ To join as `Knight` from Python, save this as `offline_join.py`. Run
 `python offline_join.py` from the directory where you saved it. The
 script uses NetherNet HTTP. Omitting the credential provider selects
 offline login.
-If you call `Bot()` without a name, it uses `EndPilot` for offline login.
+If you call `Client()` without a name, it uses `EndPilot` for offline login.
 
 ```python
 import asyncio
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def main():
-    bot = Bot("Knight")
+    bot = Client("Knight")
     try:
         await bot.join_nethernet("http://127.0.0.1:19132")
         print(f"Spawned with runtime ID {bot.player_id}")
@@ -53,18 +53,18 @@ async def main():
 asyncio.run(main())
 ```
 
-`Bot.join_address(address)` accepts the same addresses as the CLI. To choose
+`Client.join_address(address)` accepts the same addresses as the CLI. To choose
 the transport directly in Python, pass the full signaling URL to
-`Bot.join_nethernet(url)` or the host and integer port to
-`Bot.join_raknet(host, port)`.
+`Client.join_nethernet(url)` or the host and integer port to
+`Client.join_raknet(host, port)`.
 
 To keep an offline player UUID and self-signed device ID stable across new
-`Bot` objects, pass both `offline_uuid` and `offline_self_signed_id`. Each is a
+`Client` objects, pass both `offline_uuid` and `offline_self_signed_id`. Each is a
 canonical nonzero UUID; supply both or neither. The private key and
 `ClientRandomId` stay fresh and are not derived from the name or persisted.
 
 ```python
-bot = Bot(
+bot = Client(
     "Knight",
     offline_uuid="11111111-1111-4111-8111-111111111111",
     offline_self_signed_id="22222222-2222-4222-8222-222222222222",
@@ -182,7 +182,7 @@ default application.
 ```python
 import asyncio
 
-from endpilot import Bot
+from endpilot import Client
 from endpilot.xbox import XboxCredentialProvider
 
 
@@ -192,7 +192,7 @@ def show_device_code(address, code):
 
 async def main():
     provider = XboxCredentialProvider(on_device_code=show_device_code)
-    bot = Bot("EndPilot")
+    bot = Client("EndPilot")
     try:
         await bot.join_raknet("bedrock.example", 19132, credential_provider=provider)
         print(f"Spawned with runtime ID {bot.player_id}")

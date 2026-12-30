@@ -109,7 +109,7 @@ class ScoreboardSnapshot:
 
 
 class ScoreboardHandler(Protocol):
-    """Synchronous scoreboard handler for one Bot connection."""
+    """Synchronous scoreboard handler for one Client connection."""
 
     def snapshot(self) -> ScoreboardSnapshot: ...
 

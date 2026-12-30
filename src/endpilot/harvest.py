@@ -26,7 +26,7 @@ from .range_transfer import (
 )
 
 if TYPE_CHECKING:
-    from .bot import Bot
+    from .client import Client
 
 
 _WEB_DROP_TOOLS = {
@@ -170,7 +170,7 @@ class _HarvestEquipUnavailable(RuntimeError):
 
 
 async def equip_harvest_tool_from_chest(
-    bot: Bot, position: tuple[int, int, int], *, chest: tuple[int, int, int], chest_slots: range,
+    bot: Client, position: tuple[int, int, int], *, chest: tuple[int, int, int], chest_slots: range,
     inventory_slots: range = range(36), face: int = 1, timeout: float = 15, max_tools: int = 1,
 ) -> HarvestToolAcquisition:
     """Equip for an observed block, taking up to max_tools from a reachable chest if needed.
@@ -217,7 +217,7 @@ async def equip_harvest_tool_from_chest(
 
 
 async def equip_harvest_tool_from_chests(
-    bot: Bot, position: tuple[int, int, int], *, chests: Sequence[HarvestToolChest],
+    bot: Client, position: tuple[int, int, int], *, chests: Sequence[HarvestToolChest],
     face: int = 1, timeout: float = 15, max_tools: int = 1,
 ) -> HarvestToolSupply:
     """Equip from the main inventory or the first usable chest in caller order.
@@ -706,7 +706,7 @@ class HarvestTools:
             return "busy"
         return "window_busy" if containers.opening == "block" else None
 
-    def _check_session(self, bot: Bot) -> None:
+    def _check_session(self, bot: Client) -> None:
         if bot._live.harvest_tools is not self or self._inventory._request_stream_ended:
             raise ConnectionError("harvest tool session ended")
 
@@ -808,7 +808,7 @@ class HarvestTools:
             raise
 
     async def _equip_from_chest(
-        self, bot: Bot, position: tuple[int, int, int], *, chest: tuple[int, int, int] | None, chest_slots: range,
+        self, bot: Client, position: tuple[int, int, int], *, chest: tuple[int, int, int] | None, chest_slots: range,
         inventory_slots: range, face: int, timeout: float, expected_target: BlockObservation | None = None,
         expected_chest: BlockObservation | None = None, expected_epoch: int | None = None,
         click_pos: tuple[float, float, float] | None = None,

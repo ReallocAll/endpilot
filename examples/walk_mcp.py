@@ -29,7 +29,7 @@ async def main(url: str):
                 )
                 await call("start_walk", ticks=160)
                 await asyncio.sleep(0.1)
-                status = await call("observe_walk")
+                status = await call("get_walk_status")
                 print("mcp_walk_status=" + json.dumps(status), flush=True)
                 if status["state"] == "running":
                     await asyncio.to_thread(input, "Press Enter to stop the walk early. ")
@@ -38,7 +38,7 @@ async def main(url: str):
                 await asyncio.to_thread(input, "Press Enter to start a short walk with the same connection. ")
                 await call("start_walk", ticks=12)
                 while True:
-                    resumed = await call("observe_walk")
+                    resumed = await call("get_walk_status")
                     if resumed["state"] == "finished":
                         break
                     await asyncio.sleep(0.05)

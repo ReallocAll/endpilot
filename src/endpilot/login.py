@@ -968,7 +968,7 @@ class JoinSession:
             unsubscribe()
 
     def _set_session_end_observer(self, callback: Callable[[SessionEnd], None]) -> None:
-        # The Bot hands off the observer only after it publishes the joined session.
+        # The Client hands off the observer only after it publishes the joined session.
         result = self._end_state.result
         if result is None:
             self._end_observer = callback

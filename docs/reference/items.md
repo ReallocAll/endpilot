@@ -42,7 +42,7 @@ In worker mode, `user_data_buffer` and `user_data_hex` both expose the same
 lowercase hex string. The read-only `user_data_bytes` decodes it locally as
 Python `bytes`, so `b"\xff" in item.user_data_bytes` works. An observed empty
 buffer yields `""` or `b""`. An unobserved item has no snapshot.
-`observe_script` results are JSON in both modes. To return bytes from a
+`get_script_status` results are JSON in both modes. To return bytes from a
 script, encode them as hex: native code can use `item.user_data_buffer.hex()`,
 and worker code can use `item.user_data_hex` or
 `item.user_data_bytes.hex()`.
@@ -50,7 +50,7 @@ and worker code can use `item.user_data_hex` or
 The built-in JSON `place_block` tool continues to report its inventory
 change with `user_data_hex` on each observed stack.
 
-The script Bot supports `quick_move_window_slot`, `swap_window_slot_with_hotbar`,
+The script Client supports `quick_move_window_slot`, `swap_window_slot_with_hotbar`,
 `distribute_cursor`, and `collect_to_cursor` as described in
 [Organize window slots](#organize-window-slots). Quick move, distribution,
 and collection expose `confirmed_count`, ordered `steps` and `stop_reason`;
@@ -154,7 +154,7 @@ move items across multiple stacks. Check `confirmed_count` and
 ### Move ranges from MCP scripts
 
 In a script started with `run_script`, call these methods on `bot`. Native
-mode passes the actual Bot; worker mode projects the result.
+mode passes the actual Client; worker mode projects the result.
 
 ```python
 async def main(bot):
@@ -200,7 +200,7 @@ supplies progress on a timeout or local cancellation, the script can read
 `error.transfer_progress`. If the host's result has already arrived when
 the script cancels the call, the cancellation carries that result. An uncaught
 error reports the snapshot under
-`error.attributes.transfer_progress` in `observe_script`. Use `stop_script`
+`error.attributes.transfer_progress` in `get_script_status`. Use `stop_script`
 to settle the run. Native stop is cooperative; worker stop force-kills the
 process.
 
@@ -268,7 +268,7 @@ before submission. A `not_sent` step was blocked before sending, while an
 for observed stock.
 When the SDK attaches progress to a timeout or local cancellation, read
 `error.trade_progress`. If uncaught, it is reported in
-`observe_script.error.attributes.trade_progress`. Close the window with
+`get_script_status.error.attributes.trade_progress`. Close the window with
 `await bot.close_container()`.
 
 ## Choose ranges and interpret partial results
@@ -428,7 +428,7 @@ connection and can still show a previously confirmed quantity.
 
 In MCP scripts, open the crafting table or chest with `await bot.open_container(position)`.
 For a chest, use `await bot.wait_for_container_slots()` to read its slot snapshot.
-The script Bot exposes the cursor actions above for the main inventory and chest,
+The script Client exposes the cursor actions above for the main inventory and chest,
 including `destination_area="container"` on `place_one_from_cursor`. Read
 `bot.inventory_slots`, `bot.container_slots`, and the read-only
 `bot.last_cursor_observation`. Check each action's `confirmed_count`
@@ -818,7 +818,7 @@ that uses either of its slots raises `RuntimeError` before sending.
 
 ## Configure the recipe catalog
 
-Use `Bot(builtin_handlers={"recipe_catalog": True})` to read the server's
+Use `Client(builtin_handlers={"recipe_catalog": True})` to read the server's
 recipe catalog, including with `inventory_enabled=False`. The catalog is
 enabled by default. Set `recipe_catalog` to `False` or `None` to disable it.
 
@@ -827,7 +827,7 @@ callback. `startup` is a tuple of raw `CraftingDataPacket` and
 `UnlockedRecipesPacket` announcements in their received order. The factory
 can consume the tuple and subscribe on the borrowed `PacketConnection` for
 later announcements. It returns a fresh `RecipeCatalogHandler` with a
-synchronous `close()` that releases its own subscriptions. Bot closes the
+synchronous `close()` that releases its own subscriptions. Client closes the
 returned handler during session teardown. The protocol and `RecipeCatalogFactory`
 type are available in `endpilot.recipes`.
 
@@ -1045,7 +1045,7 @@ still applies its matching verdict. Armor trim recipes are available in the
 recipe catalog.
 
 Scripts started with `run_script` can look up the recipe, stage the inputs
-and call `apply_smithing` on `bot`. Native mode passes the actual Bot; worker
+and call `apply_smithing` on `bot`. Native mode passes the actual Client; worker
 mode projects the returned verdict. Read `reply.result.name`
 and `reply.client_request_id.raw_id` for the verdict, then
 `bot.inventory_slots[destination]` for the item observation.

@@ -20,7 +20,7 @@ from .skin import _SkinModel
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
 
-    from .bot import Bot
+    from .client import Client
     from .xbox._cache import AccountRecord, SkinBinding
 
 
@@ -233,9 +233,9 @@ class MCPAccounts:
             return {"xuid": selected.xuid, "gamertag": selected.gamertag}
 
     def credential_provider(
-        self, bot: "Bot", *, xuid: str | None = None, gamertag: str | None = None,
+        self, bot: "Client", *, xuid: str | None = None, gamertag: str | None = None,
     ) -> BedrockCredentialProvider:
-        """Bind a verified saved account to a fresh Bot's SDK join."""
+        """Bind a verified saved account to a fresh Client's SDK join."""
 
         async def credentials(public_key: str):
             with _account_errors():

@@ -1,4 +1,4 @@
-"""Submit one attack on a server-spawned cow through Bot.attack_entity.
+"""Submit one attack on a server-spawned cow through Client.attack_entity.
 
 Summon a cow nearby after the watcher is ready. Check damage separately
 from the submitted attack.
@@ -8,11 +8,11 @@ import asyncio
 import json
 import sys
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def run(url: str) -> None:
-    bot = Bot("Knight")
+    bot = Client("Knight")
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")

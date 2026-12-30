@@ -3,7 +3,7 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from endpilot import Bot, FootGoal
+from endpilot import Client, FootGoal
 from endpilot.block_data import _hashes_for_name
 import native_ground as region
 
@@ -15,7 +15,7 @@ def directional(packet):
 class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
     def fixture(self):
         actor, blocks = region.RegionNativeModel().fixture()
-        bot=Bot("GuardCursor", protocol=2259)
+        bot=Client("GuardCursor", protocol=2259)
         bot._live.movement, bot._live.blocks=actor,blocks
         rules=replace(region.RULES,preserve_ordinary_route=True,max_expansions=128)
         return actor,blocks,bot,rules

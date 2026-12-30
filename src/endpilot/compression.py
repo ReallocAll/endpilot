@@ -20,7 +20,7 @@ from .qa import PacketTimeline
 from .transport import MessageTransport
 
 if TYPE_CHECKING:
-    from .bot import Bot
+    from .client import Client
 
 
 MAX_DECOMPRESSED_BATCH_SIZE = 64 * 1024 * 1024
@@ -63,7 +63,7 @@ class _SuppliedCallback:
 _supplied_callback: ContextVar[_SuppliedCallback | None] = ContextVar("supplied_transport_callback", default=None)
 
 
-def _current_supplied_callback(bot: "Bot") -> _SuppliedCallback | None:
+def _current_supplied_callback(bot: "Client") -> _SuppliedCallback | None:
     activity = _supplied_callback.get()
     while activity is not None and activity.bot() is not bot:
         activity = activity.parent
@@ -73,7 +73,7 @@ def _current_supplied_callback(bot: "Bot") -> _SuppliedCallback | None:
 class _SuppliedTransport:
     """Own one adopted link and the I/O already admitted on that link."""
 
-    def __init__(self, bot: "Bot", transport: MessageTransport):
+    def __init__(self, bot: "Client", transport: MessageTransport):
         self.bot = ref(bot)
         self.transport = transport
         self.completion: asyncio.Future[None] | None = None
@@ -179,7 +179,7 @@ class PacketConnection:
         return self.transport if self._supplied is None else self._supplied
 
     def _claim_player_input(self) -> object:
-        """Reserve Bot input once, before the play reader. Revocation is terminal."""
+        """Reserve Client input once, before the play reader. Revocation is terminal."""
         if self._managed_player_input or self._reader_task is not None:
             raise RuntimeError("player input owner must be installed once before the play reader")
         self._managed_player_input = True

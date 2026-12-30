@@ -1,7 +1,7 @@
 # Action-form MCP extension
 
 This directory is a separately installable package. It watches the public
-packet stream and uses `Bot.get_pending_form()` and `Bot.answer_form()` for the
+packet stream and uses `Client.get_pending_form()` and `Client.answer_form()` for the
 observed request.
 
 The commands below use a RakNet listener.

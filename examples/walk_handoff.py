@@ -1,7 +1,7 @@
 """Hand a live player from an MCP controller to direct Python SDK control.
 
 The controller and script share one process, so the script receives the
-live Bot and continues walking on the existing connection.
+live Client and continues walking on the existing connection.
 """
 import argparse
 import asyncio
@@ -21,7 +21,7 @@ async def main(url: str):
         )
         await controller.start_walk(ticks=160)
         await asyncio.sleep(0.1)
-        status = await controller.observe_walk()
+        status = await controller.get_walk_status()
         print("mcp_walk_status=" + json.dumps(status), flush=True)
         if status["state"] == "running":
             await asyncio.to_thread(input, "Press Enter to stop the walk early. ")

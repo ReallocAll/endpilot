@@ -46,17 +46,17 @@ from endpilot import Bot
 
 
 async def main():
-    bot = Bot("Knight")
-    try:
-        await bot.join_address("127.0.0.1:19132")
+    async with Bot("Knight") as bot:
+        await bot.join("127.0.0.1:19132")
         print(f"Spawned with runtime ID {bot.player_id}")
         await asyncio.sleep(10)
-    finally:
-        await bot.close()
 
 
 asyncio.run(main())
 ```
+
+Use [Bot](docs/reference/bot.md) for common actions. Its `bot.client` provides
+the full `Client` API for plugins, protocol extensions and detailed receipts.
 
 ## Next steps
 

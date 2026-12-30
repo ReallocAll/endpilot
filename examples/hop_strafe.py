@@ -3,13 +3,13 @@
 import asyncio
 import sys
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def run(url: str, direction: str) -> None:
     if direction not in ("left", "right"):
         raise ValueError("direction must be left or right")
-    bot = Bot("Knight")
+    bot = Client("Knight")
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")

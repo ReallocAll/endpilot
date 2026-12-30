@@ -81,7 +81,7 @@ and action bar updates are outside this stream. A death announcement comes
 from a received chat text packet.
 
 Translation entries preserve `translation_key` and `params`. Load local
-base language bytes using `Bot(chat_languages={"en_US": lang_bytes})`. The bot
+base language bytes using `Client(chat_languages={"en_US": lang_bytes})`. The bot
 selects the locale of each login and applies the effective `.lang` file from
 that connection's resource pack stack. When a translation cannot be resolved,
 the callback still receives the entry with `message=None`. Compound rawtext
@@ -104,8 +104,8 @@ footer. Native command output carries `successful` even when a translation is
 unavailable. Unsuccessful rendered output uses the red `§c` formatting prefix.
 Events without a native result flag have `successful=None`.
 
-MCP scripts can subscribe through the actual Bot in native mode or through
-the worker's Bot proxy in worker mode. [Observe chat in a script](../getting-started/mcp.md#observe-chat-in-a-script)
+MCP scripts can subscribe through the actual Client in native mode or through
+the worker's Client proxy in worker mode. [Observe chat in a script](../getting-started/mcp.md#observe-chat-in-a-script)
 
 ## Match display text
 
@@ -209,7 +209,7 @@ observe the server's text-object echo separately.
 
 ## Configure incoming chat
 
-Set `chat` in `Bot(builtin_handlers=...)` to configure incoming player chat,
+Set `chat` in `Client(builtin_handlers=...)` to configure incoming player chat,
 display text, command display entries, and chat and display patterns. Omit
 the key or use `True` for the built-in handler. With `False` or `None`, the
 incoming observation methods raise `RuntimeError` after joining. Sending chat
@@ -221,7 +221,7 @@ A synchronous factory borrows `packets` and receives the keyword arguments
 fresh `IncomingChat` from `endpilot` or an instance of a subclass. Pass those
 arguments to its constructor to retain the built-in translation behavior.
 The two context values can be `None`. The bot owns the selected handler
-and calls its `close()` when `Bot.close()` tears down the session or when
+and calls its `close()` when `Client.close()` tears down the session or when
 a join fails after the bot adopts the handler. A server disconnect or
 reader exit ends subscriptions. Direct text and chat waits can still
 match a packet after a disconnect in the same batch. The bot owns reading
@@ -231,7 +231,7 @@ in `close()` and call `super().close()`.
 ```python
 from dataclasses import replace
 
-from endpilot import Bot, IncomingChat, TextPacketType
+from endpilot import Client, IncomingChat, TextPacketType
 
 
 class ChatView(IncomingChat):
@@ -247,7 +247,7 @@ class ChatView(IncomingChat):
         return entry
 
 
-bot = Bot(builtin_handlers={"chat": ChatView})
+bot = Client(builtin_handlers={"chat": ChatView})
 ```
 
 `project_text(raw)` returns a `TextEvent` or `None` to omit the packet from
@@ -346,10 +346,10 @@ A subscription ends when the bot closes.
 
 ## Configure display handlers
 
-Pass `builtin_handlers` to `Bot` to configure `scoreboard`, `boss_bars`, and `titles`
+Pass `builtin_handlers` to `Client` to configure `scoreboard`, `boss_bars`, and `titles`
 independently. `True` selects the built-in handler, and `False` or `None`
 disables one. Omit a key to use its default. For example,
-`Bot(builtin_handlers={"titles": False})` disables `wait_for_title()` and `subscribe_titles()`.
+`Client(builtin_handlers={"titles": False})` disables `wait_for_title()` and `subscribe_titles()`.
 Accessing a disabled display after joining raises `RuntimeError`. Raw packet
 subscriptions can still observe subsequent packets of that display. The same
 mapping accepts world feedback and incoming chat.
@@ -374,8 +374,8 @@ returns an idempotent unsubscribe function. The handler protocols are
 `endpilot.scoreboard.ScoreboardHandler`, `endpilot.boss_bars.BossBarsHandler`,
 and `endpilot.titles.TitlesHandler`.
 
-Bot owns reading and closing the connection. Each handler owns its subscriptions
-and releases them in `close()`. Bot calls `close()` once for each handler when
+Client owns reading and closing the connection. Each handler owns its subscriptions
+and releases them in `close()`. Client calls `close()` once for each handler when
 the session is closed or the join fails. A handler with missing or
 non-callable methods raises `TypeError` before the initial spawn callback.
 A factory that raises is responsible for cleaning up resources it acquired

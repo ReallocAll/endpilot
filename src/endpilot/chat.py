@@ -986,7 +986,7 @@ class IncomingChat:
 
 
 class IncomingChatFactory(Protocol):
-    """Build a fresh incoming chat handler for a Bot connection."""
+    """Build a fresh incoming chat handler for a Client connection."""
 
     def __call__(
         self, packets: PacketConnection, /, *, resource_pack_index: ResourcePackIndex | None,

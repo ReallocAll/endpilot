@@ -31,14 +31,14 @@ async def run(url: str, name: str, support: tuple[int, int, int]) -> None:
                     f"Put stone in the bot's first hotbar slot and move it within reach of {support}. "
                     f"Clear {support} and {target}, then press Enter. ",
                 )
-                await call("watch_block", x=x, y=y, z=z, timeout=60)
+                await call("watch_block_update", x=x, y=y, z=z, timeout=60)
                 print(f"Place stone at {support} now. The bot will place another stone block on top.", flush=True)
-                against = await call("read_block", x=x, y=y, z=z)
+                against = await call("wait_for_block_update", x=x, y=y, z=z)
 
-                await call("watch_block", x=x, y=y + 1, z=z)
+                await call("watch_block_update", x=x, y=y + 1, z=z)
                 submission = await call("place_against", x=x, y=y, z=z, face=1, slot=0)
                 print(f"Placement input submitted at tick {submission['submitted_tick']}.", flush=True)
-                update = await call("read_block", x=x, y=y + 1, z=z)
+                update = await call("wait_for_block_update", x=x, y=y + 1, z=z)
                 print(json.dumps(update), flush=True)
                 if update["runtime_id"] != against["runtime_id"]:
                     raise RuntimeError(f"The target at {target} did not receive the stone block.")

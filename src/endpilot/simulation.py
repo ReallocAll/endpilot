@@ -276,7 +276,7 @@ def _clip_ladder_step(terrain: _Terrain, feet: tuple[float, float, float],
 
 @dataclass(frozen=True, slots=True)
 class PlayerSimulationState:
-    """A forkable dry movement snapshot from Bot.capture_simulation_state.
+    """A forkable dry movement snapshot from Client.capture_simulation_state.
 
     Feet position is in blocks. Velocity is the carried motion for the next
     step in blocks per tick. Yaw is in Bedrock degrees.

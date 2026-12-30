@@ -7,9 +7,9 @@ the server observations for a subsequent click.
 ## Plan and execute a route
 
 ```text
-Bot.plan_navigation(goal, *, rules=NavigationRules()) -> NavigationPlan
-Bot.plan_navigation_async(goal, *, rules=NavigationRules(), timeout=None) -> NavigationPlan
-Bot.navigate(
+Client.plan_navigation(goal, *, rules=NavigationRules()) -> NavigationPlan
+Client.plan_navigation_async(goal, *, rules=NavigationRules(), timeout=None) -> NavigationPlan
+Client.navigate(
     goal, *, rules=NavigationRules(), ticks=160, timeout=15,
     follow=False, on_plan=None, on_event=None,
 ) -> NavigationResult
@@ -50,7 +50,7 @@ matched stance and face on predicted arrival. Its status is `reached`,
 
 ## Choose the execution path
 
-Use `Bot.navigate()` on a normally joined bot for application routes.
+Use `Client.navigate()` on a normally joined bot for application routes.
 The ordinary, continuously replanned executor is also called the legacy
 executor; it is the default, not a separate opt-in mode. The
 [furnace tutorial](../tutorials/navigation.md),
@@ -61,8 +61,8 @@ policies within that executor, not another input owner.
 
 Only an explicitly enabled experimental dry session
 (`experimental_dry_navigation=True`) uses the
-experimental input owner for `Bot.navigate()` or
-`Bot.navigate_dry_waypoints()`. Use it for the bounded offline protocol 2225
+experimental input owner for `Client.navigate()` or
+`Client.navigate_dry_waypoints()`. Use it for the bounded offline protocol 2225
 tests described below, not as a fallback for ordinary application routes.
 Both paths have a per-call time and frame budget; ordinary execution also
 shares search work across replans. Read the [results](#read-the-result),
@@ -111,12 +111,12 @@ protocol 2225.
 ```python
 import asyncio
 
-from endpilot import Bot, NearXZGoal
+from endpilot import Client, NearXZGoal
 from endpilot.transport.raknet import connect
 
 
 async def main():
-    bot = Bot("Test", protocol=2225)
+    bot = Client("Test", protocol=2225)
     link = await connect("127.0.0.1", 19132)
     try:
         await bot.join_transport(
@@ -132,7 +132,7 @@ async def main():
 asyncio.run(main())
 ```
 
-The default is off. Regular `Bot.join()`, CLI and MCP navigation are
+The default is off. Regular `Client.join()`, CLI and MCP navigation are
 unchanged.
 
 This is a single-use original-opening experiment, not the legacy
@@ -170,7 +170,7 @@ opening. Cancellation still propagates to the navigation caller.
 
 ## Submit ordered experimental dry waypoints
 
-`Bot.navigate_dry_waypoints((first, second, ...), *, ticks=160, timeout=15)`
+`Client.navigate_dry_waypoints((first, second, ...), *, ticks=160, timeout=15)`
 is an explicit option for joined experimental dry sessions. Each waypoint is
 a `NearXZGoal`. The sequence shares one original terrain observation, one
 same-height planning window, one input owner and one frame/time budget. It
@@ -184,7 +184,7 @@ A complete submission remains `unknown/effect_unobserved`. Its
 empty for inconsistent or incomplete submissions. The field does not certify
 arrival, grounding, or control after the action. Use independent
 observation to verify an actual arrival in a test. The ordinary
-`Bot.navigate()` API is unchanged.
+`Client.navigate()` API is unchanged.
 
 ## Choose a goal
 
@@ -423,7 +423,7 @@ tutorial's furnace, pass these tool arguments.
 }
 ```
 
-Read the movement outcome with `observe_walk` after
+Read the movement outcome with `get_walk_status` after
 `start_block_interaction`. Use the final match for a separate interaction.
 
 ### Clear an obstacle and bridge a missing block
@@ -666,7 +666,7 @@ await asyncio.gather(follow, return_exceptions=True)
 [Start the MCP server and connect a player](testing.md#run-the-mcp-server).
 Use the checkout as the MCP server's working directory and call
 `run_script` with these arguments. Omitting `mode` selects native execution on
-the Bot's event loop.
+the Client's event loop.
 
 ```json
 {
@@ -679,6 +679,6 @@ To choose a named player, use `"args": {"player": "Runner"}`. Native scripts
 resolve relative paths from the server's working directory but do not change
 the working directory or add the script directory to `sys.path`; use
 `Path(__file__).parent` for adjacent files. Pass `"mode": "worker"` when the
-script needs sibling imports. Pass the returned `run_id` to `observe_script`
+script needs sibling imports. Pass the returned `run_id` to `get_script_status`
 to read output or `stop_script` to cancel. Use the same connection for
 subsequent actions.

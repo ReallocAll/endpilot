@@ -1,5 +1,7 @@
 # EndPilot examples
 
+Start with [first_bot.py](first_bot.py). Run `python examples/first_bot.py 127.0.0.1:19132` or add `--goto 8 65 12` for a nearby feet cell. Other examples use the full `Client`.
+
 [Install EndPilot](../docs/getting-started/install.md) and run these commands
 from the repository root with the same Python interpreter.
 
@@ -24,7 +26,7 @@ intent after a completed gesture; it does not connect to a game server.
 python examples/pointer_walk.py
 ```
 
-For an application with a connected `Bot`, pass events in order to
+For an application with a connected `Client`, pass events in order to
 `await submit_event(bot, gesture, kind, pointer_id, direction)`, using one
 `ForwardGesture` per input surface. The UI maps its own pointer movements
 to `"forward"` or `None`. Duplicate movement events do not send extra
@@ -33,7 +35,7 @@ release sends no action. Only one active pointer is recognized at a time.
 
 This example submits a fixed 20-frame walk on release, using the normal
 SDK API. It does not implement hold-to-walk or cancel an action that was
-already submitted; the app must serialize ordinary Bot actions. An app
+already submitted; the app must serialize ordinary Client actions. An app
 that implements ongoing movement can use the public `await bot.stop_moving()`
 when a release or cancellation ends that movement. This requests normal
 movement release, not instantaneous physical stillness. Returned walk

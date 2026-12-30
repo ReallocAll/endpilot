@@ -313,11 +313,11 @@ and give the bot a suitable tool in its main inventory.
 ```python
 import asyncio
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def main():
-    bot = Bot("Knight")
+    bot = Client("Knight")
     positions = [(2, 64, 1), (3, 64, 1)]
     try:
         await bot.join_nethernet("http://127.0.0.1:19132", load_announced_terrain=True)
@@ -470,14 +470,14 @@ setblock 12 220 8 minecraft:diamond_ore
 ```python
 import asyncio
 
-from endpilot import Bot
+from endpilot import Client
 from endpilot.harvest import equip_harvest_tool_from_chest
 
 
 async def main() -> None:
     chest = (9, 220, 8)
     ore = (12, 220, 8)
-    bot = Bot("Knight")
+    bot = Client("Knight")
     try:
         await bot.join_nethernet("http://127.0.0.1:19132")
         await asyncio.to_thread(input, "Prepare the tool chest and ore, then press Enter. ")
@@ -630,7 +630,7 @@ Native mode returns the SDK records. Worker mode returns snapshots of
 `storage_attempts` pairs. Read `attempt.transfer.confirmed_count` when a
 transfer exists. A pending step retains its request ID with an unknown
 confirmation. If an interruption with `collection_progress` goes uncaught,
-`observe_script` includes it under `error.attributes.collection_progress`.
+`get_script_status` includes it under `error.attributes.collection_progress`.
 
 ## Collect an observed drop
 
@@ -691,7 +691,7 @@ or an interrupted reel. `reel_rod(timeout=...)` bounds the observation window.
 
 ### Configure the fishing handler
 
-Use `Bot(builtin_handlers={"fishing": False})` to disable fishing, or pass
+Use `Client(builtin_handlers={"fishing": False})` to disable fishing, or pass
 `None` for the same behavior. Omit the key or use `True` to use the default
 handler. Once joined, the disabled fishing actions, bite wait, and
 `fishing_hook` raise `RuntimeError("fishing is disabled")`. Raw packet
@@ -707,10 +707,10 @@ available in `endpilot.fishing`. A replacement provides a synchronous `hook`
 property and `close()` along with the five asynchronous fishing methods. It can
 delegate to the default to reuse hook ownership and pickup confirmation.
 
-Bot owns the handlers and the connection. The replacement borrows the default
+Client owns the handlers and the connection. The replacement borrows the default
 and packet connection for that join and releases its own subscriptions in
-`close()`. Bot closes the replacement, the default, and then the connection
-when it tears down the session. If the factory returns the default, Bot closes
+`close()`. Client closes the replacement, the default, and then the connection
+when it tears down the session. If the factory returns the default, Client closes
 it once. If the factory raises before returning, it cleans up resources it
 acquired itself.
 
@@ -724,12 +724,12 @@ approaches the chest and stores the confirmed diamond pickups in slot 0.
 ```python
 import asyncio
 
-from endpilot import Bot
+from endpilot import Client
 from endpilot.collect_and_store import collect_and_store
 
 
 async def main():
-    bot = Bot("Knight")
+    bot = Client("Knight")
     positions = [(12, 220, 7), (13, 220, 9)]
     chest = (3, 220, 12)
     try:
@@ -763,7 +763,7 @@ python -m examples.collect_and_store_mcp
 
 Call `connect` once with the server URL and player name. If terrain is
 missing, use `request_sub_chunk` to request the sections along the route
-and `observed_block` to check the chest. To discover nearby ore without its
+and `get_block` to check the chest. To discover nearby ore without its
 coordinates, call `find_observed_blocks` with `{"name": "diamond_ore"}`. It
 returns up to 16 positions within 16 blocks and only searches the cache by
 default. Set `"load_nearby": true` to request up to three nearby,

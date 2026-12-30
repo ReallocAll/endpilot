@@ -21,7 +21,7 @@ from ._mcp_script_protocol import (
     _read, _tuples,
 )
 from .blocks import Blocks, MiningAborted
-from .bot import Bot
+from .client import Client
 from .collection_storage import CollectionStorage
 from .simulation import PlayerSimulationState, _Terrain
 
@@ -83,8 +83,8 @@ def _argument(value):
     if kind in (SimpleNamespace, _Snapshot, _ItemSnapshot):
         return {"$endpilot": "record", "fields": vars(value)}
     if callable(value):
-        raise TypeError("this Bot argument does not accept Python callbacks in MCP scripts")
-    raise TypeError(f"{kind.__name__} cannot cross the MCP script Bot connection")
+        raise TypeError("this Client argument does not accept Python callbacks in MCP scripts")
+    raise TypeError(f"{kind.__name__} cannot cross the MCP script Client connection")
 
 
 def _terrain_columns(columns):
@@ -188,7 +188,7 @@ class _Channel:
                 self.closed = True
                 pending, self.pending = self.pending, {}
             for future in pending.values():
-                future.set_exception(ConnectionError("MCP script Bot connection closed"))
+                future.set_exception(ConnectionError("MCP script Client connection closed"))
             try:
                 self.loop.call_soon_threadsafe(self.owner.cancel)
             except RuntimeError:
@@ -206,7 +206,7 @@ class _Channel:
         future = Future()
         with self.pending_lock:
             if self.closed:
-                raise ConnectionError("MCP script Bot connection closed")
+                raise ConnectionError("MCP script Client connection closed")
             request_id = next(self.ids)
             self.pending[request_id] = future
             if callback is not None:
@@ -240,7 +240,7 @@ class _Channel:
 
     def filter(self, name, args, kwargs):
         parameter = _FILTER_PARAMETERS[name]
-        bound = inspect.signature(getattr(Bot, name)).bind(None, *args, **kwargs)
+        bound = inspect.signature(getattr(Client, name)).bind(None, *args, **kwargs)
         callback = bound.arguments.pop(parameter, None)
         if callback is None:
             return self.request("call", name, args, kwargs)
@@ -279,7 +279,7 @@ class _Channel:
 
     async def call(self, name, args, kwargs):
         if name == "wait_for_terrain_coverage":
-            bound = inspect.signature(Bot.wait_for_terrain_coverage).bind(None, *args, **kwargs)
+            bound = inspect.signature(Client.wait_for_terrain_coverage).bind(None, *args, **kwargs)
             bound.arguments["columns"] = _terrain_columns(bound.arguments["columns"])
             args, kwargs = bound.args[1:], bound.kwargs
         request_id, future = self.start("call", name, args, kwargs)
@@ -313,12 +313,12 @@ class _Channel:
         return self.reply(frame, name)
 
     def subscribe(self, name, args, kwargs):
-        signature = inspect.signature(getattr(Bot, name))
+        signature = inspect.signature(getattr(Client, name))
         arguments = signature.bind(None, *args, **kwargs).arguments
         arguments.pop("self")
         callback = arguments.pop("callback")
         if not callable(callback) or inspect.iscoroutinefunction(callback):
-            raise TypeError("Bot subscriptions require a synchronous callback")
+            raise TypeError("Client subscriptions require a synchronous callback")
         if name == "subscribe_player_list_updates" and isinstance(arguments.get("player_uuid"), UUID):
             arguments["player_uuid"] = str(arguments["player_uuid"])
         sub_id, future = self.start("subscribe", name, (), arguments, callback=callback)
@@ -342,7 +342,7 @@ class _BotProxy:
         self._channel = channel
 
     def __getattr__(self, name):
-        kind = _member_kind(Bot, name)
+        kind = _member_kind(Client, name)
         if kind == "property":
             return self._channel.request("get", name)
         if kind == "sync":
@@ -356,7 +356,7 @@ class _BotProxy:
             return call
         if kind == "subscribe":
             return lambda *args, **kwargs: self._channel.subscribe(name, args, kwargs)
-        raise AttributeError(f"Bot has no public member {name!r}")
+        raise AttributeError(f"Client has no public member {name!r}")
 
 
 class _OutputStream(TextIOBase):

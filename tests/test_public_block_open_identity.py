@@ -3,7 +3,7 @@ import asyncio
 import unittest
 from unittest.mock import patch
 
-from endpilot import Bot
+from endpilot import Client
 from endpilot.block_data import _lookup_state_ids
 from endpilot.protocol import read_batch, write_batch
 
@@ -57,7 +57,7 @@ class PublicBlockWindowIdentityTests(unittest.IsolatedAsyncioTestCase):
             unsubscribe()
 
     async def fixture(self, version, block_name):
-        bot = Bot("PublicBlockIdentity", protocol=version)
+        bot = Client("PublicBlockIdentity", protocol=version)
         self.addAsyncCleanup(bot.close)
         wire = Wire(bot.protocol)
         b = wire.protocol.binding

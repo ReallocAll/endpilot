@@ -14,7 +14,7 @@ from .explosion_damage import _COLLISION_LIMITS, _estimate_game_base_damage, _fl
 from .item_user_data import read_item_user_data
 
 if TYPE_CHECKING:
-    from .bot import Bot
+    from .client import Client
 
 
 # The standing position on the wire includes the player Y reference and its epsilon.
@@ -227,7 +227,7 @@ def _remote_player_tnt_base_damage(bot, session, state, center):
 
 
 def _estimate_tnt_base_damage(
-    bot: "Bot", tnt_runtime_id: int, *, target_runtime_id: int | None = None,
+    bot: "Client", tnt_runtime_id: int, *, target_runtime_id: int | None = None,
 ) -> TntDamageEstimate | None:
     if type(tnt_runtime_id) is not int or (target_runtime_id is not None and type(target_runtime_id) is not int):
         return None
@@ -255,7 +255,7 @@ def _estimate_tnt_base_damage(
     return None if damage is None else TntDamageEstimate(center, damage)
 
 
-def _mitigate_local_explosion_damage(bot: "Bot", damage: float, *, enchantment_type=None) -> float | None:
+def _mitigate_local_explosion_damage(bot: "Client", damage: float, *, enchantment_type=None) -> float | None:
     state, binding = bot._live.player_state, bot.protocol.binding
     if (bot.game_mode != binding.GameType.SURVIVAL or state.health is None
             or not isfinite(state.health) or state.health <= 0
@@ -268,7 +268,7 @@ def _mitigate_local_explosion_damage(bot: "Bot", damage: float, *, enchantment_t
     return damage_after_armor(damage, armor_points, toughness) * multiplier
 
 
-def _estimate_tnt_damage(bot: "Bot", tnt_runtime_id: int) -> float | None:
+def _estimate_tnt_damage(bot: "Client", tnt_runtime_id: int) -> float | None:
     estimate = _estimate_tnt_base_damage(bot, tnt_runtime_id)
     if estimate is None:
         return None
@@ -280,7 +280,7 @@ def _estimate_tnt_damage(bot: "Bot", tnt_runtime_id: int) -> float | None:
 
 
 def _estimate_sourceless_explosion_damage(
-    bot: "Bot", center: tuple[float, float, float], radius: float, *,
+    bot: "Client", center: tuple[float, float, float], radius: float, *,
     target_runtime_id: int | None, raw: bool,
 ) -> float | None:
     if target_runtime_id is not None and type(target_runtime_id) is not int:

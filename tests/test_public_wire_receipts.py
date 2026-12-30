@@ -1,4 +1,4 @@
-"""SDK contracts exercised through public Bot calls and a local message peer."""
+"""SDK contracts exercised through public Client calls and a local message peer."""
 
 import asyncio
 import base64
@@ -8,7 +8,7 @@ import struct
 import unittest
 from unittest.mock import patch
 
-from endpilot import Bot, MiningAborted, MiningTarget
+from endpilot import Client, MiningAborted, MiningTarget
 from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID
 from endpilot.authentication import OfflineIdentity
 from endpilot.protocol import Protocol, RawPacket, read_batch, write_batch
@@ -26,7 +26,7 @@ def block_changes(packet):
 
 
 class Wire:
-    """Encode peer messages and decode Bot writes; no mocked SDK internals."""
+    """Encode peer messages and decode Client writes; no mocked SDK internals."""
 
     def __init__(self, protocol):
         self.protocol = protocol
@@ -62,7 +62,7 @@ class Wire:
 
 class CoreContracts(unittest.IsolatedAsyncioTestCase):
     def bot(self, name="ContractBot", *, protocol=2225):
-        bot = Bot(name, protocol=protocol)
+        bot = Client(name, protocol=protocol)
         self.addAsyncCleanup(bot.close)
         return bot
 

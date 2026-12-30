@@ -25,7 +25,7 @@ from .inventory import (
 from .item_user_data import _read_name_only_item_data
 
 if TYPE_CHECKING:
-    from .bot import Bot
+    from .client import Client
 
 
 _SINGLE_CONTAINER_SIZE = 27
@@ -227,7 +227,7 @@ def _same_occupied_stack_net_id(first, second):
     return first.id != 0 and second.id != 0 and first.net_id_variant == second.net_id_variant
 
 
-def _registered_stack_limit(bot: Bot, item_id: int) -> int | None:
+def _registered_stack_limit(bot: Client, item_id: int) -> int | None:
     registry = bot.item_registry
     if registry is None:
         return None
@@ -240,7 +240,7 @@ def _registered_stack_limit(bot: Bot, item_id: int) -> int | None:
     return STACK_LIMITS.get(registry.name_for_id(item_id))
 
 
-def _brewing_material_guard(bot: Bot, cursor, expected_name: str) -> Callable[[], None]:
+def _brewing_material_guard(bot: Client, cursor, expected_name: str) -> Callable[[], None]:
     def matches():
         registry = bot.item_registry
         return (registry is not None and registry.name_for_id(cursor.id) == expected_name
@@ -330,7 +330,7 @@ def _receipt_stack(stack: HeldItemStack, slot) -> HeldItemStack:
     return replace(stack, count=int(slot.amount), net_id=stack.net_id if net_id is None else int(net_id.raw_id))
 
 
-async def _drop_cursor_item(bot: Bot, *, whole_stack: bool, timeout: float):
+async def _drop_cursor_item(bot: Client, *, whole_stack: bool, timeout: float):
     if type(whole_stack) is not bool:
         raise ValueError("whole_stack must be a boolean")
     _validate_inventory_timeout(timeout)
@@ -354,14 +354,14 @@ async def _drop_cursor_item(bot: Bot, *, whole_stack: bool, timeout: float):
     )
 
 
-def _is_survival_cursor_workstation(bot: Bot, window) -> bool:
+def _is_survival_cursor_workstation(bot: Client, window) -> bool:
     inventory, containers = bot._live.inventory, bot._live.containers
     return (inventory is not None and containers is not None and window is not None
             and bot.protocol.number == 2225 and bot.game_mode == GameType.SURVIVAL
             and inventory._cursor_window is window and containers._cursor_workstation_is_current(window))
 
 
-async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, timeout: float):
+async def _click_window_slot(bot: Client, slot: int, *, area: str, button: str, timeout: float):
     if area not in ("inventory", "container", "crafting", "armor", "offhand"):
         raise ValueError("area must be 'inventory', 'container', 'crafting', 'armor' or 'offhand'")
     if button not in ("left", "right"):
@@ -593,7 +593,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     )
 
 
-def _organization_window(bot: Bot, timeout: float, *, cursor: bool = False, personal_2259: bool = False):
+def _organization_window(bot: Client, timeout: float, *, cursor: bool = False, personal_2259: bool = False):
     _validate_inventory_timeout(timeout)
     inventory, containers, window = bot._live.inventory, bot._live.containers, bot.open_window
     if (inventory is None or containers is None or window is None
@@ -644,7 +644,7 @@ def _organization_slots(area: str, width: int | None) -> range:
     return range(width)
 
 
-async def _quick_move_window_slot(bot: Bot, slot: int, *, area: str, timeout: float) -> RangeTransferResult:
+async def _quick_move_window_slot(bot: Client, slot: int, *, area: str, timeout: float) -> RangeTransferResult:
     inventory, containers, _, width, current = _organization_window(
         bot, timeout, personal_2259=area == "inventory")
     if type(slot) is not int or slot not in _organization_slots(area, width):
@@ -675,7 +675,7 @@ async def _quick_move_window_slot(bot: Bot, slot: int, *, area: str, timeout: fl
     )
 
 
-async def _swap_window_slot_with_hotbar(bot: Bot, slot: int, hotbar_slot: int, *, area: str, timeout: float):
+async def _swap_window_slot_with_hotbar(bot: Client, slot: int, hotbar_slot: int, *, area: str, timeout: float):
     if type(hotbar_slot) is not int or not 0 <= hotbar_slot < _HOTBAR_SIZE:
         raise ValueError("hotbar_slot must be within 0..8")
     inventory, containers, _, width, current = _organization_window(bot, timeout)
@@ -715,7 +715,7 @@ async def _swap_window_slot_with_hotbar(bot: Bot, slot: int, hotbar_slot: int, *
 
 
 async def _organize_cursor(
-    bot: Bot, slots: Sequence[int], *, area: str, mode: Literal["one", "even", "collect"], timeout: float,
+    bot: Client, slots: Sequence[int], *, area: str, mode: Literal["one", "even", "collect"], timeout: float,
 ) -> RangeTransferResult:
     inventory, containers, window, width, current = _organization_window(bot, timeout, cursor=True)
     bounds = _organization_slots(area, width)
@@ -809,7 +809,7 @@ async def _organize_cursor(
 
 
 async def _transfer_cursor(
-    bot: Bot, slots: int | range, *, mode: Literal["take", "take_half", "place_one", "return"],
+    bot: Client, slots: int | range, *, mode: Literal["take", "take_half", "place_one", "return"],
     area: Literal["inventory", "container"] = "inventory", timeout: float,
 ) -> RangeTransferResult:
     _validate_inventory_timeout(timeout)
@@ -970,7 +970,7 @@ async def _transfer_cursor(
 
 
 async def transfer_range(
-    bot: Bot,
+    bot: Client,
     *,
     direction: Literal["take", "put"],
     item: str,
@@ -1009,7 +1009,7 @@ async def transfer_range(
 
 
 async def transfer_item(
-    bot: Bot,
+    bot: Client,
     *,
     direction: Literal["take", "put"],
     item: str,
@@ -1032,7 +1032,7 @@ async def transfer_item(
 
 
 async def _transfer_range(
-    bot: Bot, *, direction: Literal["take", "put"], item: str, count: int,
+    bot: Client, *, direction: Literal["take", "put"], item: str, count: int,
     source_slots: range | None = None, destination_slots: range | None = None,
     match: Callable[[HeldItemStack], bool] | None, timeout: float,
     whole_window: bool = False,
@@ -1275,7 +1275,7 @@ async def _transfer_range(
 
 
 async def transfer_inventory_range(
-    bot: Bot,
+    bot: Client,
     *,
     item: str,
     count: int,
@@ -1304,7 +1304,7 @@ async def transfer_inventory_range(
 
 
 async def transfer_container_range(
-    bot: Bot,
+    bot: Client,
     *,
     item: str,
     count: int,

@@ -1,4 +1,4 @@
-"""Joined Bot through each real transport; the peer is an isolated localhost fixture."""
+"""Joined Client through each real transport; the peer is an isolated localhost fixture."""
 
 import asyncio
 from hashlib import sha256
@@ -10,7 +10,7 @@ import raknet.asyncio
 from aiortc import RTCIceGatherer
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from endpilot import Bot
+from endpilot import Client
 from endpilot.protocol import Protocol, read_batch, write_batch
 
 
@@ -52,7 +52,7 @@ class TransportSmoke(IsolatedAsyncioTestCase):
             closed.set()
 
     async def check_join(self, join, checked, number=2225):
-        bot = Bot("TransportSmoke", protocol=number)
+        bot = Client("TransportSmoke", protocol=number)
         try:
             await join(bot)
             await checked.wait()

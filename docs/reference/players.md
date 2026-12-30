@@ -38,7 +38,7 @@ owns movement.
 
 ## Pause local movement prediction
 
-Create `Bot(movement_prediction_enabled=False)` for stationary input from the
+Create `Client(movement_prediction_enabled=False)` for stationary input from the
 first frame of every join. The normal input clock still sends neutral frames,
 submits facing changes and acknowledges server teleports. Incoming reports
 continue to update the player's position.
@@ -132,12 +132,12 @@ Register a synchronous callback with `bot.subscribe_spawns(callback)` before
 joining to receive `"initial"` once the session is ready. The callback receives
 `"respawn"` on the first server-confirmed live spawn after a local death. Keep
 the returned unsubscribe function to remove this registration. The subscription
-follows the same `Bot` across joins.
+follows the same `Client` across joins.
 
 Load a reusable observer with `bot.load_plugin(plugin)` or pass several to
 `bot.load_plugins(plugins)`. Each plugin is a synchronous callable that receives
-the `Bot` immediately, so it can register with `subscribe_spawns` before the
-first join. Each Bot retains the exact callable across reconnects.
+the `Client` immediately, so it can register with `subscribe_spawns` before the
+first join. Each Client retains the exact callable across reconnects.
 `bot.has_plugin(plugin)` is true during installation and after success, so
 plugins can load each other without installing twice. A batch validates its
 members before installing them in order. If a plugin raises or returns an
@@ -763,8 +763,8 @@ filters the candidates, and ties use the smaller `entity_id`. The query returns
 
 In native `run_script` mode, both `bot.nearest_entity()` and
 `bot.nearest_player()` accept the SDK's synchronous `match` callback on the
-actual Bot. In worker mode, the callback receives a detached snapshot and
-can call other synchronous Bot reads. The live query rechecks each match
+actual Client. In worker mode, the callback receives a detached snapshot and
+can call other synchronous Client reads. The live query rechecks each match
 after its callback and picks the nearest remaining match when the scan
 finishes. A dimension change ends the scan. The worker proxy bounds the
 number of observed entities retained by each scan.

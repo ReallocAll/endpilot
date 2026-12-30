@@ -3,7 +3,7 @@ import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
-from endpilot import Bot,FootGoal
+from endpilot import Client,FootGoal
 from endpilot.block_data import _hashes_for_name
 from endpilot._movement_intent import FrameIntent
 from native_ground import RegionNativeModel,RULES
@@ -17,7 +17,7 @@ def directional(packet):
 class NavigationInputReceipts(IsolatedAsyncioTestCase):
     def fixture(self):
         actor,blocks=RegionNativeModel().fixture()
-        bot=Bot("NativeHandoff",protocol=2259)
+        bot=Client("NativeHandoff",protocol=2259)
         bot._live.movement,bot._live.blocks=actor,blocks
         return actor,blocks,bot,replace(RULES,preserve_ordinary_route=True)
 

@@ -14,7 +14,7 @@ from .collection_storage import _registered_storage_item, _store_at_chest, _targ
 from .range_transfer import RangeTransferResult, _check_range, _DOUBLE_CHEST_SIZE, _PLAYER_SIZE
 
 if TYPE_CHECKING:
-    from .bot import Bot
+    from .client import Client
     from .movement import BlockApproach
 
 
@@ -41,7 +41,7 @@ def _matching_pickups(batch: BlockCollectionBatch, item_id: int, item_name: str)
 
 
 async def collect_and_store(
-    bot: Bot, positions: Iterable[tuple[int, int, int]], *, item: int | str,
+    bot: Client, positions: Iterable[tuple[int, int, int]], *, item: int | str,
     chest: tuple[int, int, int], chest_slots: range | None = None,
     inventory_slots: range = range(_PLAYER_SIZE),
     ticks: int = 160, search_radius: int = 8, timeout: float = 15,

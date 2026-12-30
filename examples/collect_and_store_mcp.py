@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 from anyio import CancelScope
 from mcp.server.mcpserver.exceptions import ToolError
 
-from endpilot import Bot
+from endpilot import Client
 from endpilot.collect_and_store import CollectAndStoreResult, collect_and_store
 from endpilot.mcp_server import MCPPlayer, create_server
 from endpilot.range_transfer import RangeTransferResult
@@ -85,7 +85,7 @@ class _CollectAndStoreTools:
         self._run: _CollectionRun | None = None
         player.add_connection_cleanup(self._drain)
 
-    def _connected_bot(self) -> Bot:
+    def _connected_bot(self) -> Client:
         try:
             return self._player.connected_bot()
         except RuntimeError as error:
@@ -108,7 +108,7 @@ class _CollectAndStoreTools:
 
     @staticmethod
     async def _read_nearby_sections(
-        bot: Bot, center: tuple[int, int, int], dimension_id: int,
+        bot: Client, center: tuple[int, int, int], dimension_id: int,
     ) -> bool:
         x, y, z = center
         section = y // 16

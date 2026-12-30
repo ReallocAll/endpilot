@@ -37,7 +37,7 @@ class FishingResult:
 
 
 class FishingHandler(Protocol):
-    """The fishing actions and observations a Bot uses for one session."""
+    """The fishing actions and observations a Client uses for one session."""
 
     @property
     def hook(self) -> EntityState | None: ...

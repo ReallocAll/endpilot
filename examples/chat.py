@@ -5,7 +5,7 @@ import asyncio
 import json
 import sys
 
-from endpilot import Bot
+from endpilot import Client
 
 SENDER_NAME = "Knight"
 
@@ -21,10 +21,10 @@ async def join(bot, url):
 
 
 async def run(url, message, *, name=SENDER_NAME):
-    sender = Bot(name)
-    observer = Bot()
+    sender = Client(name)
+    observer = Client()
     if observer.identity.name.casefold() == sender.identity.name.casefold():
-        observer = Bot(SENDER_NAME)
+        observer = Client(SENDER_NAME)
     try:
         await join(sender, url)
         await join(observer, url)

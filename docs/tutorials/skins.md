@@ -19,7 +19,7 @@ from tempfile import TemporaryDirectory
 
 from PIL import Image
 
-from endpilot import Bot, Skin
+from endpilot import Client, Skin
 
 
 async def main():
@@ -27,7 +27,7 @@ async def main():
         path = Path(directory) / "demo.png"
         Image.new("RGBA", (64, 64), (40, 110, 220, 255)).save(path)
         original = Skin.from_png(path)
-        bot = Bot("Knight", skin=original)
+        bot = Client("Knight", skin=original)
         try:
             await bot.join_nethernet("http://127.0.0.1:19132")
             print(f"Spawned with runtime ID {bot.player_id}")

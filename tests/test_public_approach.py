@@ -2,7 +2,7 @@
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 from native_ground import put_block, forget_block
-from endpilot import Bot
+from endpilot import Client
 from endpilot.block_data import _hashes_for_name
 from native_ground import RegionNativeModel
 
@@ -13,7 +13,7 @@ class PublicApproach(IsolatedAsyncioTestCase):
             for known in (True, False):
                 with self.subTest(version=version, known=known):
                     actor, blocks = RegionNativeModel().fixture(version)
-                    bot = Bot("Approach", protocol=version)
+                    bot = Client("Approach", protocol=version)
                     bot._live.movement, bot._live.blocks = actor, blocks
                     target = (4, 66, 0)
                     p = actor.packets.protocol

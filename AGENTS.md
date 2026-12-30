@@ -17,7 +17,7 @@ Keep the default suite small and offline: only user-visible contracts and regres
 
 ## Change discipline
 
-- Read [ARCHITECTURE.md](ARCHITECTURE.md) and trace the public Bot action to its completion evidence. Keep the SDK independent of caller policy and test environments.
+- Read [ARCHITECTURE.md](ARCHITECTURE.md) and trace the public Client action to its completion evidence. Keep the SDK independent of caller policy and test environments.
 - Extend the owner of a fact. Move its callers and delete the superseded path in the same change. When changing unpublished APIs, migrate examples and known consumers together.
 - For each new rejection, retry or fallback, show a reachable failure, the evidence available at decision time and a nearby valid case that must still work. Remove guards that duplicate an earlier guarantee without a possible intervening change. Recheck facts that can change across a handoff. Never report an unknown effect as success.
 - Use Python and upstream packet types by default. Move measured hotspots to C++ only after accounting for copies, binding calls and event-loop time. Preserve typed and raw extension access and optional identity pinning.

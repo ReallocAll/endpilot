@@ -2,7 +2,7 @@
 import unittest
 
 from native_ground import put_block
-from endpilot import Bot
+from endpilot import Client
 from endpilot.block_data import _hashes_for_name
 from endpilot.navigation_terrain_facts import TerrainFacts, dry_air, dry_cube, dry_stand, footprint_cells
 from native_ground import RegionNativeModel
@@ -13,7 +13,7 @@ class TerrainFactContracts(unittest.TestCase):
         for protocol in (2225,2259):
             with self.subTest(protocol=protocol):
                 actor,blocks=RegionNativeModel().fixture(protocol=protocol)
-                bot=Bot("TerrainFacts",protocol=protocol)
+                bot=Client("TerrainFacts",protocol=protocol)
                 bot._live.movement,bot._live.blocks=actor,blocks
                 cells=((0,65,0),(0,66,0),(256,70,256))
                 for cell in cells:
@@ -31,7 +31,7 @@ class TerrainFactContracts(unittest.TestCase):
 
     def test_a_later_read_revalidates_original_material_and_clearance(self):
         actor,blocks=RegionNativeModel().fixture()
-        bot=Bot("FreshGeometry",protocol=2259)
+        bot=Client("FreshGeometry",protocol=2259)
         bot._live.movement,bot._live.blocks=actor,blocks
         original=(1,66,0)
         terrain=TerrainFacts(bot)

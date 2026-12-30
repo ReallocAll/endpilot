@@ -198,14 +198,14 @@ def _parser() -> argparse.ArgumentParser:
 
 
 async def _join(args, authorize_account=None, *, selected_account=None) -> None:
-    from . import Bot, ResourcePackDecision
+    from . import Client, ResourcePackDecision
 
     if args.skin is None:
-        bot = Bot("EndPilot")
+        bot = Client("EndPilot")
     else:
         skin = _load_skin_source(args.skin, args.skin_model, entry=args.skin_entry,
                                  preserve_geometry_version=args.preserve_geometry_version)
-        bot = Bot("EndPilot", skin=skin)
+        bot = Client("EndPilot", skin=skin)
 
     hold_failure = None
     try:

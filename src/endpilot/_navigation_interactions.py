@@ -30,7 +30,7 @@ from .placement import (
 )
 
 if TYPE_CHECKING:
-    from .bot import Bot
+    from .client import Client
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +42,7 @@ class NavigationInteractions:
     checks that the effect matches the route edit before it can be resumed.
     """
 
-    bot: Bot
+    bot: Client
 
     @property
     def passage_permission(self):

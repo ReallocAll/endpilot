@@ -49,14 +49,14 @@ own inventory.
 import argparse
 import asyncio
 
-from endpilot import Bot, transfer_inventory_range, transfer_range
+from endpilot import Client, transfer_inventory_range, transfer_range
 
 
 CHEST = (9, 220, 8)
 
 
 async def run(minecart: bool) -> None:
-    bot = Bot("Knight", protocol=2225)
+    bot = Client("Knight", protocol=2225)
     try:
         await bot.join_nethernet("http://127.0.0.1:19132")
         await asyncio.to_thread(

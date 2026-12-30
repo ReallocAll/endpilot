@@ -1,4 +1,4 @@
-"""Submit one right-click on a server-spawned cow through Bot.interact_entity.
+"""Submit one right-click on a server-spawned cow through Client.interact_entity.
 
 Summon a cow nearby after the watcher is ready. Check server-side interaction separately
 from the submitted interaction.
@@ -8,11 +8,11 @@ import asyncio
 import json
 import sys
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def run(url: str) -> None:
-    bot = Bot("Knight")
+    bot = Client("Knight")
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")

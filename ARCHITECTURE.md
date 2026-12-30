@@ -1,6 +1,6 @@
 # EndPilot ownership map
 
-Follow a public action from a script or MCP through Bot to its owner. The transport carries messages, protocol decodes packets and login establishes the session. Client reports, predictions and observed effects have distinct lifetimes. A caller decides what to do next.
+Follow a public action from a script or MCP through Client to its owner. The transport carries messages, protocol decodes packets and login establishes the session. Client reports, predictions and observed effects have distinct lifetimes. A caller decides what to do next.
 
 | Fact | Write or invalidate here | Consumers |
 | --- | --- | --- |
@@ -8,12 +8,19 @@ Follow a public action from a script or MCP through Bot to its owner. The transp
 | Pose | `_movement_position` distinguishes accepted reports from predicted input origins. Equal coordinates may have a newer sequence. | `_movement_idle` and `_movement_stationary_input` evaluate support under the footprint and operation-specific readiness. Unknown support cannot establish readiness. |
 | Terrain | `blocks` applies observations. Terrain readers derive geometry from the observed cells. | Invalidate a route on relevant changes. An unrelated update alone must not spend another search budget. |
 | Route | `_navigation_attempt` associates proposals with one attempt. `_movement_route_admission` controls entry. `_route_execution` tracks the adopted route and suffix. | Search charges expansions. Recheck relevant pose, terrain, cancellation and deadline through the first input. Replacing a cursor preserves the action budget. |
-| Actor and pickup | `entities` tracks instances. Pickup evidence follows the original item and collector through Take and inventory observations. | `Bot.collect_drop` returns ItemPickup. Inspect PickupProgress on exceptional exit. Runtime IDs can be reused. |
+| Actor and pickup | `entities` tracks instances. Pickup evidence follows the original item and collector through Take and inventory observations. | `Client.collect_drop` returns ItemPickup. Inspect PickupProgress on exceptional exit. Runtime IDs can be reused. |
 | Item request | Inventory owns pending requests and ordinary within-inventory or within-container two-slot settlement. Containers owns the current window instance. | Range transfers and recipes use the applicable slot layout. A window ID alone cannot identify a reopened window. |
 
 ## SDK and application boundaries
 
-Python and MCP share the same Bot. Keep route search, input release and effect
+`Bot` binds its domain handles to one `Client`. A handle may outlive a
+connection, so read live slots, position and actors at access time. Keep
+transport hooks and action evidence on Client. The MCP lifecycle owns that
+same type of client. PlayerActions shares the movement slot across walks,
+feet goals and interaction goals. The terminal poll consumes the slot.
+
+
+Python and MCP share the same Client. Keep route search, input release and effect
 correlation here. For example, `collect_and_store` tracks supplied targets,
 pickups and storage receipts. Choosing which resources to gather, deciding
 when to retreat and continuing a saved objective belong to the caller.

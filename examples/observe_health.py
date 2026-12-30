@@ -3,11 +3,11 @@
 import argparse
 import asyncio
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def main(url: str):
-    bot = Bot("Knight")
+    bot = Client("Knight")
     try:
         if url.startswith("raknet://"):
             address = url.removeprefix("raknet://")

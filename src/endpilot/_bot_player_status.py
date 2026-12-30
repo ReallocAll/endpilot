@@ -90,7 +90,7 @@ class PlayerStatus:
 
     @_scope_subscription
     def subscribe_spawns(self, callback: Callable[[Literal["initial", "respawn"]], None]) -> Callable[[], None]:
-        """Observe future local spawns synchronously, including across joins on this Bot.
+        """Observe future local spawns synchronously, including across joins on this Client.
 
         Register before joining to receive "initial" after the session is ready.
         "respawn" follows the server's first spawn-alive event after a local death.

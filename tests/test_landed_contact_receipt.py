@@ -6,7 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from native_ground import RegionNativeModel, put_block
-from endpilot import Bot,FootGoal,NavigationRules
+from endpilot import Client,FootGoal,NavigationRules
 from endpilot._navigation_attempt import NavigationBudget
 from endpilot.movement import Movement
 from endpilot.blocks import Blocks
@@ -20,7 +20,7 @@ class LandedContactReceipt(IsolatedAsyncioTestCase):
     def test_stopped_input_uses_all_overlapping_columns(self):
         for version in (2225, 2259):
             movement, blocks = RegionNativeModel().fixture(version)
-            bot = Bot("Footprint", protocol=version)
+            bot = Client("Footprint", protocol=version)
             bot._live.movement, bot._live.blocks = movement, blocks
             p = movement.packets.protocol
             b = p.binding
@@ -51,7 +51,7 @@ class LandedContactReceipt(IsolatedAsyncioTestCase):
         m._on_packet(p.encode(b.CorrectPlayerMovePredictionPacket(tick=6,
             pos=b.Vec3(x=.5,y=-57.52509307861328,z=.5),
             pos_delta=b.Vec3(x=0.,y=-.4474978744983673,z=0.),on_ground=False)))
-        bot=Bot("ContactModel",protocol=2259);bot._live.movement=m;bot._live.blocks=blocks
+        bot=Client("ContactModel",protocol=2259);bot._live.movement=m;bot._live.blocks=blocks
         packets=[]
         async def send(q,before_send=None):
             if before_send:before_send()

@@ -4,12 +4,12 @@ import argparse
 import asyncio
 import json
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def main(url: str, *, stop: bool = False, switch: bool = False,
                close_active: bool = False) -> None:
-    bot = Bot("Knight")
+    bot = Client("Knight")
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")
@@ -61,6 +61,6 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--stop", action="store_true", help="stop active following on Enter")
     modes.add_argument("--switch", action="store_true", help="switch to a newly spawned cow, then stop on Enter")
-    modes.add_argument("--close-active", action="store_true", help="close the Bot during a follow")
+    modes.add_argument("--close-active", action="store_true", help="close the Client during a follow")
     args = parser.parse_args()
     asyncio.run(main(args.url, stop=args.stop, switch=args.switch, close_active=args.close_active))

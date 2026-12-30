@@ -5,7 +5,7 @@ import asyncio
 import json
 import math
 
-from endpilot import Bot
+from endpilot import Client
 
 MOVER_NAME = "Knight"
 
@@ -38,10 +38,10 @@ async def until_player(bot, name, *, present, timeout=15):
 
 
 async def run(url, *, name=MOVER_NAME):
-    observer = Bot()
-    mover = Bot(name)
+    observer = Client()
+    mover = Client(name)
     if observer.identity.name.casefold() == mover.identity.name.casefold():
-        observer = Bot(MOVER_NAME)
+        observer = Client(MOVER_NAME)
     try:
         await join(observer, url)
         await join(mover, url)

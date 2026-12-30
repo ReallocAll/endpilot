@@ -169,7 +169,7 @@ class SessionOwner:
     ) -> None:
         """Join on one already-connected message transport and own it through teardown.
 
-        Transfer ownership when this coroutine starts on an idle Bot and its
+        Transfer ownership when this coroutine starts on an idle Client and its
         synchronous validation succeeds. Keep the transport at the point before
         the first Bedrock message. The logical address is used verbatim in login.
         Credential acquisition precedes the game handshake deadline.
@@ -408,7 +408,7 @@ class SessionOwner:
         borrowed_default: WorldFeedback | Fishing | None = None,
     ) -> Handler:
         attempt = self._attempt
-        # A factory can close the Bot reentrantly and then return a detached handler.
+        # A factory can close the Client reentrantly and then return a detached handler.
         owned = (self._live.scoreboard, self._live.boss_bars, self._live.titles)
         other_owned = (self._live.feedback, self._live.default_feedback, self._live.chat, self._live.fishing, self._live.default_fishing,
                        self._live.recipe_catalog_handler)
@@ -507,7 +507,7 @@ class SessionOwner:
     def subscribe_error(self, callback: Callable[[RecoverableError], None]) -> Callable[[], None]:
         """Observe future recoverable inbound parse errors synchronously.
 
-        Register before or after joining. The subscription follows this Bot across joins.
+        Register before or after joining. The subscription follows this Client across joins.
         The returned function unsubscribes. Use subscribe_session_end for reader termination.
         """
         token = object()
@@ -713,7 +713,7 @@ class SessionOwner:
     def packets(self):
         """Expose typed and raw packet I/O for external extensions.
 
-        Observe player input here, but use Bot actions to send it.
+        Observe player input here, but use Client actions to send it.
         """
         session = self._session
         if session is None or (self._auto_protocol and self._session_end_state is not session._end_state):

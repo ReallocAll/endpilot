@@ -440,9 +440,9 @@ coverage rules. Both methods return a `BlockSearchResult` and send no packets.
 
 In native `run_script` mode, `bot.find_blocks()` and `bot.find_block()`
 accept the same synchronous `predicate=` argument as the SDK. In worker mode,
-the resident Bot captures eligible blocks from its cache in one synchronous
+the resident Client captures eligible blocks from its cache in one synchronous
 scan, and the worker evaluates detached snapshots of those candidates. The
-callback can call other synchronous Bot reads while filtering. Both modes
+callback can call other synchronous Client reads while filtering. Both modes
 evaluate every candidate, even with `limit=0`. The worker proxy bounds
 retained candidates per run and applies its usual reply size limit to the
 final result.
@@ -491,10 +491,10 @@ to record the block layers the bot receives in each dimension. Choose a stable
 `world_key` for the world and a new key when the world is replaced.
 
 ```python
-from endpilot import Bot, TerrainStorage
+from endpilot import Client, TerrainStorage
 
 storage = TerrainStorage.sqlite("terrain.sqlite", world_key="survival")
-bot = Bot("Surveyor")
+bot = Client("Surveyor")
 await bot.join_raknet("127.0.0.1", terrain_storage=storage, load_announced_terrain=True)
 try:
     column = await bot.terrain_column((0, 0))
@@ -754,7 +754,7 @@ packets can update rain and thunder separately.
 
 ## Observe sounds, particles and block feedback
 
-`Bot(builtin_handlers={"world_feedback": False})` disables the waits and
+`Client(builtin_handlers={"world_feedback": False})` disables the waits and
 subscriptions in this section. [Configure world feedback](#configure-world-feedback)
 
 `await bot.wait_for_sound("random.pop", kind="play")` waits for a future sound
@@ -903,7 +903,7 @@ Read block updates to confirm where the blocks finish.
 
 ## Configure world feedback
 
-Set `world_feedback` in `Bot(builtin_handlers=...)` independently of the
+Set `world_feedback` in `Client(builtin_handlers=...)` independently of the
 display settings. Omit the key or use `True` for the built-in handler.
 `False` and `None` disable all six feedback methods, which then raise
 `RuntimeError` after joining. Terrain observations and raw packet subscriptions
@@ -919,8 +919,8 @@ filters, and terrain observations.
 
 The replacement provides synchronous subscriptions with idempotent unsubscribe
 functions and a synchronous `close()` to release its own subscriptions.
-Bot closes the replacement before the borrowed default, then closes the
-connection. When the factory returns the default, Bot closes it once. A
+Client closes the replacement before the borrowed default, then closes the
+connection. When the factory returns the default, Client closes it once. A
 factory that raises cleans up resources it acquired before returning.
 
 ## Read and edit signs

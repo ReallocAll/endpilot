@@ -6,7 +6,7 @@ import json
 from contextlib import ExitStack
 from math import dist, floor, hypot, isfinite
 
-from endpilot import Bot, EntityNearGoal, NavigationCosts, NavigationRules
+from endpilot import Client, EntityNearGoal, NavigationCosts, NavigationRules
 
 _PLAYER = "minecraft:player"
 _VILLAGER = "minecraft:villager_v2"
@@ -339,7 +339,7 @@ async def main(bot, *, player=None, entity_type=None, radius=2.0,
 
 
 async def _run_local(args):
-    bot = Bot(args.name)
+    bot = Client(args.name)
     try:
         await bot.join_raknet(args.host, args.port)
         await bot.wait_for_position_sync()

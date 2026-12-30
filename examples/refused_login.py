@@ -3,11 +3,11 @@
 import argparse
 import asyncio
 
-from endpilot import Bot, LoginRefused
+from endpilot import Client, LoginRefused
 
 
 async def run(url: str, name: str) -> None:
-    bot = Bot(name)
+    bot = Client(name)
     try:
         try:
             if url.startswith("raknet://"):

@@ -35,7 +35,7 @@ _ANY_AUX_VALUE = 32767
 
 
 class RecipeCatalogHandler(Protocol):
-    """A factory-owned recipe catalog listener for one Bot session."""
+    """A factory-owned recipe catalog listener for one Client session."""
 
     def close(self) -> None: ...
 

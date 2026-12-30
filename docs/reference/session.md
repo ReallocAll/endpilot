@@ -11,10 +11,10 @@ Each send or receive carries one complete ordered Bedrock message. The
 transport starts before the first game handshake message and has no other
 reader. The SDK uses `server_address` verbatim in the login data.
 
-The caller owns the link until the coroutine runs on an idle Bot and its
-initial validation succeeds. The Bot then owns the link, including during
+The caller owns the link until the coroutine runs on an idle Client and its
+initial validation succeeds. The Client then owns the link, including during
 credential acquisition and if joining fails or is cancelled. After adopting
-it, the Bot owns reads and closes the link at teardown.
+it, the Client owns reads and closes the link at teardown.
 
 Outside a callback, `await bot.close()` closes the link and waits for session
 cleanup. The SDK starts the link's physical close before waiting for pending
@@ -40,14 +40,14 @@ deadline at this entry point as well.
 
 ## Keep an offline identity stable
 
-`Bot("Knight", offline_uuid=..., offline_self_signed_id=...)` keeps the
+`Client("Knight", offline_uuid=..., offline_self_signed_id=...)` keeps the
 self-signed player UUID and device ID stable for offline logins. Supply both
 values as canonical nonzero UUIDs (or UUID objects), or omit both for fresh
 random values. Supplying exactly one raises `ValueError`; zero UUIDs are
 rejected. The same pair is available through
 `endpilot.authentication.OfflineIdentity(name, *, player_uuid=None, self_signed_id=None)`.
 Each identity still receives a fresh P-384 private key,
-and each Bot receives a random `ClientRandomId`; neither value is persisted or
+and each Client receives a random `ClientRandomId`; neither value is persisted or
 derived from the player name. A configured online credential provider overrides
 the offline identity at join. These UUIDs are client identity declarations, not
 credentials or secrets, and must not be used as authentication for an offline
@@ -55,11 +55,11 @@ server.
 
 ## Select a protocol for one server
 
-`Bot()` uses protocol 2259. Pass an integer to select a fixed protocol, or pass
+`Client()` uses protocol 2259. Pass an integer to select a fixed protocol, or pass
 `None` to select from the target's advertisement on each join.
 
 ```python
-bot = Bot("Knight", protocol=None)
+bot = Client("Knight", protocol=None)
 await bot.join_address("raknet://127.0.0.1:19132")
 ```
 
@@ -71,7 +71,7 @@ announces a protocol number missing from the installed codec, the join raises
 `ValueError` with that number. The SDK accepts Xbox login on protocols 2225
 and 2259 using the normal credential provider. For a known protocol when no
 usable server advertisement is returned, select it explicitly, for example
-`Bot("Knight", protocol=2225)`. Protocol selection is based on the numeric wire
+`Client("Knight", protocol=2225)`. Protocol selection is based on the numeric wire
 protocol, not the reported game build string. Older bindings can support the
 opening exchange; gameplay coverage depends on the selected protocol.
 
@@ -96,7 +96,7 @@ before a cancelled or timed-out join returns.
 
 ## Select built-in handlers
 
-`Bot(load_builtin_handlers=False, builtin_handlers={"chat": True})` enables
+`Client(load_builtin_handlers=False, builtin_handlers={"chat": True})` enables
 incoming chat and defaults the other named handlers to disabled. Omit
 `load_builtin_handlers` or pass `True` to enable unspecified handlers. The
 option accepts a `bool`. Explicit `builtin_handlers`, `display_handlers`, and
@@ -106,9 +106,9 @@ independently. [Recipe catalog configuration](items.md#configure-the-recipe-cata
 
 ## Join without a personal inventory
 
-Use `Bot("ChatObserver", inventory_enabled=False)` for a bot that uses chat,
+Use `Client("ChatObserver", inventory_enabled=False)` for a bot that uses chat,
 plugins, or world observations without personal inventory actions. The option
-applies to every connection of that Bot. Personal inventory is enabled by
+applies to every connection of that Client. Personal inventory is enabled by
 default.
 
 With inventory disabled, inventory counts, equipment queries, and item
@@ -123,8 +123,8 @@ session-scoped subscriptions again after each join.
 
 ## Configure RakNet connection loss detection
 
-Pass `raknet_connection_timeout_ms` to `Bot.join_raknet` or
-`Bot.join_address` to set the native loss-detection threshold for the
+Pass `raknet_connection_timeout_ms` to `Client.join_raknet` or
+`Client.join_address` to set the native loss-detection threshold for the
 connected RakNet peer. The value is an integer from 1 to 4,294,967,295
 milliseconds. Omitting it or passing `None` uses the native default.
 
@@ -138,7 +138,7 @@ a lost connection. Detection timing depends on RakNet's reliable traffic.
 
 Use `query_server_status(host, port, *, timeout=5)`
 from `endpilot.transport.raknet`. The query sends an unconnected RakNet ping to
-the specified endpoint and requires no `Bot` or login.
+the specified endpoint and requires no `Client` or login.
 
 ```python
 from endpilot.transport.raknet import query_server_status
@@ -183,7 +183,7 @@ unmatched replies are ignored.
 
 The window returns the replies it collected, including an empty tuple if
 none matched. Cancellation releases the discovery socket. Local bind or
-send errors propagate to the caller. Discovery requires no `Bot` or login.
+send errors propagate to the caller. Discovery requires no `Client` or login.
 
 ## Inspect the world before spawn
 
@@ -196,14 +196,14 @@ An explicitly default player mode uses the world mode. An undefined mode
 yields `None`.
 
 ```python
-from endpilot import Bot, WorldStart, WorldStartDeclined
+from endpilot import Client, WorldStart, WorldStartDeclined
 
 
 def admit(world: WorldStart) -> bool:
     return world.world_difficulty <= 1
 
 
-bot = Bot()
+bot = Client()
 try:
     await bot.join_address(address, on_world_start=admit)
 except WorldStartDeclined:
@@ -222,7 +222,7 @@ To pin a server, ask the operator for the lowercase SHA-256 hex digest of
 the server public key in DER SubjectPublicKeyInfo (SPKI) form. Obtain the
 digest through a trusted channel. Pass its 64 hex characters as
 `--server-key-sha256 HEX` to `join`. In Python, pass the digest as
-`server_key_sha256` to `Bot.join_address()` or `Bot.join_nethernet()`.
+`server_key_sha256` to `Client.join_address()` or `Client.join_nethernet()`.
 For a bare address, pinning limits transport selection to NetherNet.
 
 EndPilot verifies the identity assertion in each NetherNet HTTP answer.
@@ -287,9 +287,9 @@ protocol. It is available before joining and sends no packets. The names
 `False` on other available protocols. Unknown names raise `KeyError`.
 
 ```python
-from endpilot import Bot
+from endpilot import Client
 
-bot = Bot(protocol=2225)
+bot = Client(protocol=2225)
 can_preview = bot.protocol.supports_feature("preview_anvil")
 can_sign_in = bot.protocol.supports_feature("xbox_login")
 ```
@@ -317,7 +317,7 @@ observations.
 
 ## Accept server resource packs
 
-Each Bot join method accepts an `on_resource_packs` callback. For a nonempty
+Each Client join method accepts an `on_resource_packs` callback. For a nonempty
 offer, the callback receives the required flag and each pack's UUID, version,
 advertised size, server-selected `subpack_name`, and `encrypted`, `has_scripts`,
 and `is_addon` flags. It can return directly or await a decision.
@@ -325,10 +325,10 @@ and `is_addon` flags. It can return directly or await a decision.
 Set `bot.default_resource_pack_handler` to a callback to reuse it across
 reconnects. A synchronous plugin can set this attribute when installed with
 `bot.load_plugin()`. Each join uses its explicit `on_resource_packs` when
-provided with a non-`None` value. Otherwise it uses the Bot's default when
+provided with a non-`None` value. Otherwise it uses the Client's default when
 the join coroutine begins. The selected callback applies to every transport
 candidate in that join. Later assignments apply to subsequent joins. The
-default is per Bot. Assign `None` to restore the standard behavior. Assigning
+default is per Client. Assign `None` to restore the standard behavior. Assigning
 a non-callable value other than `None` raises `TypeError` and keeps the prior
 setting.
 
@@ -337,7 +337,7 @@ In this example, the server offers a pack containing `texts/en_US.lang`.
 ```python
 import asyncio
 
-from endpilot import Bot, ResourcePackDecision
+from endpilot import Client, ResourcePackDecision
 
 
 def decide(offer):
@@ -348,7 +348,7 @@ def decide(offer):
 
 
 async def main():
-    bot = Bot("Knight")
+    bot = Client("Knight")
     try:
         await bot.join_nethernet("http://127.0.0.1:19132", on_resource_packs=decide)
         print(bot.resource_pack_index.read("texts/en_US.lang").decode("utf-8"))
@@ -572,7 +572,7 @@ In a script started with `run_script`, capture the state from `bot` and
 import `PlayerSimulationControls` and `simulate_player_step` inside the script.
 Native mode passes the actual `PlayerSimulationState`. Worker mode gets a
 projected state with its own terrain copy; step it inside the worker and
-return the fields you want to read with `observe_script`.
+return the fields you want to read with `get_script_status`.
 
 The model clips movement against observed full blocks and the slab and stair
 geometry listed above. It can step up half a block from the ground when there
@@ -613,8 +613,8 @@ the outcome of an online jump.
 
 After joining, `bot.packets` supports typed and raw packet observation and
 sending non-player-input packets. To move or interact, call the corresponding
-Bot action. The Bot's input driver owns outbound `PlayerAuthInput`; sending
-that packet directly through a Bot-managed connection raises `PermissionError`
+Client action. The Client's input driver owns outbound `PlayerAuthInput`; sending
+that packet directly through a Client-managed connection raises `PermissionError`
 for both typed and raw packets. This does not change input observation or the
 packet codec.
 

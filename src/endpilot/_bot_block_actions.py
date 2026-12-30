@@ -237,7 +237,7 @@ class BlockActions:
 
     @_scope_subscription
     def subscribe_placement_completions(self, callback: Callable[[PlacementResult], None]) -> Callable[[], None]:
-        """Observe future complete results from this Bot's ``place_block`` in the joined session.
+        """Observe future complete results from this Client's ``place_block`` in the joined session.
 
         The synchronous callback receives the same immutable result just before
         the action returns, once the target change and the selected stack's
@@ -374,7 +374,7 @@ class BlockActions:
     def subscribe_entity_placement_completions(
         self, callback: Callable[[EntityPlacementResult], None], *, include_creative: bool = False,
     ) -> Callable[[], None]:
-        """Observe complete results from this Bot's entity placements in the joined session.
+        """Observe complete results from this Client's entity placements in the joined session.
 
         The synchronous callback receives the same immutable result once before
         a successful Survival ``place_entity`` or ``place_oak_boat`` call returns

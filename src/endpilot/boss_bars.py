@@ -34,7 +34,7 @@ class BossBarEvent:
 
 
 class BossBarsHandler(Protocol):
-    """Boss bar observations for one Bot connection."""
+    """Boss bar observations for one Client connection."""
 
     def snapshot(self) -> tuple[BossBar, ...]: ...
     async def wait_for_event(

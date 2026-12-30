@@ -4,11 +4,11 @@ import argparse
 import asyncio
 import json
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def main(url: str, name: str, hold: float):
-    bot = Bot(name)
+    bot = Client(name)
     try:
         await bot.join_nethernet(url)
         print(f"spawned {name} runtime_id={bot.player_id}", flush=True)

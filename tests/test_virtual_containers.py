@@ -2,7 +2,7 @@
 import asyncio
 from unittest import IsolatedAsyncioTestCase
 
-from endpilot import Bot
+from endpilot import Client
 from endpilot._mcp_scripts import _snapshot
 from endpilot.containers import Containers
 from endpilot.inventory import Inventory
@@ -57,7 +57,7 @@ class VirtualContainers(IsolatedAsyncioTestCase):
         self.b = self.wire.protocol.binding
         self.inventory = Inventory(self.wire, 17)
         self.containers = Containers(self.wire, None, self.inventory)
-        self.bot = Bot(protocol=version)
+        self.bot = Client(protocol=version)
         self.bot._live.containers = self.containers
         self.bot._live.inventory = self.inventory
         self.empty = self.b.SerializedNetworkItemStackDescriptor()

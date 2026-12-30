@@ -6,11 +6,11 @@ from dataclasses import asdict
 import json
 import math
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def run(url: str, target: tuple[int, int, int], protocol: int, radius: int) -> None:
-    bot = Bot("Knight", protocol=protocol)
+    bot = Client("Knight", protocol=protocol)
     try:
         await bot.join_nethernet(url)
         print(f"spawned Knight runtime_id={bot.player_id}", flush=True)

@@ -60,7 +60,6 @@
     "endpilot.inventory.Inventory._move_cursor_step": 213,
     "src/endpilot/login.py": 1045,
     "endpilot.login.JoinSession._join": 291,
-    "src/endpilot/mcp_server.py": 1113,
     "src/endpilot/placement.py": 1071,
     "endpilot.placement.observe_entity_placement": 282,
     "src/endpilot/range_transfer.py": 1538,

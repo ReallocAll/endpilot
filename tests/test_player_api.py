@@ -1,0 +1,52 @@
+"""Public player shortcuts and MCP share the same client and movement evidence."""
+import asyncio
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+from endpilot import Bot, Client, FootGoal
+from endpilot.mcp_server import create_server
+from endpilot.navigation import NavigationResult
+
+
+class PlayerApi(IsolatedAsyncioTestCase):
+    async def test_single_owner_and_edit_permissions(self):
+        receipt = NavigationResult("unknown", 2, input_release_unconfirmed=True)
+        with patch.object(Client, "close", new_callable=AsyncMock) as close, \
+             patch.object(Client, "navigate", return_value=receipt) as navigate:
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                async with Bot() as bot:
+                    self.assertIs(bot.world.find_blocks.__self__, bot.client)
+                    self.assertIs(bot.inventory.select_hotbar.__self__, bot.client)
+                    self.assertIs(await bot.goto(1, 2, 3), receipt)
+                    self.assertEqual(navigate.await_args.args, (FootGoal((1, 2, 3)),))
+                    rules = navigate.await_args.kwargs["rules"]
+                    self.assertEqual((rules.max_digs, rules.max_placements), (0, 0))
+                    await bot.goto(1, 2, 3, allow_dig=True)
+                    self.assertIsNone(navigate.await_args.kwargs["rules"].max_digs)
+                    self.assertEqual(navigate.await_args.kwargs["rules"].max_placements, 0)
+                    raise RuntimeError("interrupted")
+            close.assert_awaited_once()
+
+    async def test_mcp_reports_terminal_evidence_and_rejects_misspelled_permissions(self):
+        from mcp.server.mcpserver.exceptions import ToolError
+        players = []
+        server = create_server(lambda server, player: players.append(player))
+        tools = {t.name: t for t in await server.list_tools()}
+        self.assertTrue(all(t.output_schema for t in tools.values()))
+        self.assertTrue({"get_script_status", "get_block", "watch_block_update",
+                         "wait_for_block_update", "get_inventory", "get_entities"} <= tools.keys())
+        player = players[0]
+        bot = Client()
+        result = NavigationResult("stopped", 1, input_release_unconfirmed=True)
+        with patch.object(player, "connected_bot", return_value=bot), \
+             patch.object(Client, "position", (1., 2., 3.)), \
+             patch.object(bot, "navigate", return_value=result) as navigate:
+            point = {"x": 1, "y": 2, "z": 3}
+            with self.assertRaises(ToolError):
+                await server.call_tool("navigate_to", dict(point, allow_digs=True))
+            navigate.assert_not_called()
+            await server.call_tool("navigate_to", point)
+            await asyncio.sleep(0)
+            status = (await server.call_tool("get_walk_status", {})).structured_content
+            self.assertEqual(status["status"], "stopped")
+            self.assertTrue(status["input_release_unconfirmed"])

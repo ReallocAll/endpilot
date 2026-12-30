@@ -17,12 +17,11 @@ from ._join_failure import JoinFailureDetails, _join_failure_code, _symbol_code
 from ._mcp_accounts import AccountError, MCPAccounts
 from ._skin_source import _SkinSourceError, _load_skin_source
 from .authentication import DEFAULT_LOCALE, _identity_uuid, _validate_locale
-from .blocks import BlockChange, BlockUpdate
-from .bot import Bot
+from .blocks import BlockUpdate
+from ._mcp_actions import PlayerActions, _MovementAction
+from .client import Client
 from .chat import ManagedChatSigner, ManagedChatVerifier
-from .inventory import HeldItemStack
 from .login import LoginRefused, SessionEnd
-from .navigation import BlockInteractionGoal, BlockInteractionMatch, BlockRef, NavigationResult, NavigationRules
 from .protocol import DEFAULT_PROTOCOL, _supports_feature
 from .resource_packs import ResourcePackDecision, ResourcePackError
 from .skin import Skin
@@ -100,54 +99,6 @@ class _JoinFailure(TypedDict):
     message: str | None
     diagnostic: str
     attempts: NotRequired[list[_JoinAttempt]]
-
-
-class _NavigationBlockRef(TypedDict):
-    __pydantic_config__ = {"strict": True, "extra": "forbid"}
-
-    dimension: int | str
-    pos: list[int]
-
-
-_NavigationPosition = list[int] | _NavigationBlockRef
-
-
-class _NavigationOptions(TypedDict, total=False):
-    __pydantic_config__ = {"strict": True, "extra": "forbid"}
-
-    all_actions: bool
-    allow_swimming: bool
-    allow_sprinting: bool
-    allow_parkour: bool
-    allow_open_doors: bool
-    max_digs: int | None
-    max_placements: int | None
-    dig_blocks: list[str] | None
-    support_block: str | None
-    open_passages: list[_NavigationPosition]
-    excluded_passages: list[_NavigationPosition]
-    pressure_passages: list[list[_NavigationPosition]]
-    protected_digs: list[_NavigationPosition]
-
-
-def _navigation_position(value: _NavigationPosition) -> tuple[int, ...] | BlockRef:
-    if isinstance(value, dict):
-        return BlockRef(dimension=value["dimension"], pos=tuple(value["pos"]))
-    return tuple(value)
-
-
-def _interaction_rules(search_radius: int, vertical_radius: int, max_expansions: int,
-                       options: _NavigationOptions | None) -> NavigationRules:
-    changes = dict(options or {})
-    make_rules = NavigationRules.all_actions if changes.pop("all_actions", False) else NavigationRules
-    for name in ("open_passages", "excluded_passages", "protected_digs"):
-        if name in changes:
-            changes[name] = tuple(map(_navigation_position, changes[name]))
-    if "pressure_passages" in changes:
-        changes["pressure_passages"] = tuple(tuple(map(_navigation_position, pair))
-                                             for pair in changes["pressure_passages"])
-    return make_rules(search_radius=search_radius, vertical_radius=vertical_radius,
-                      max_expansions=max_expansions, **changes)
 
 
 class _JoinError(RuntimeError):
@@ -239,86 +190,37 @@ class _SessionStatus(TypedDict):
     last_join_failure: _JoinFailure | None
 
 
-class _BlockSnapshot(TypedDict):
-    position: tuple[int, int, int]
-    layer: int
-    observed: bool
-    runtime_id: int | None
-    is_air: bool | None
+class _Chat(TypedDict):
+    author: str | None
+    message: str | None
+    kind: str
+    translation_key: str | None
+    params: tuple[str, ...] | None
+    raw_message: str | None
+    successful: bool | None
+    managed_chat: dict[str, str | None] | None
 
 
-class _StackSnapshot(TypedDict):
-    item_id: int
-    count: int
-    aux_value: int
-    net_id: int | None
-    block_runtime_id: int
-    user_data_hex: str
+class _Joined(TypedDict):
+    name: str
+    player_id: int
+    transport: str
 
 
-class _InventoryChange(TypedDict):
-    before: _StackSnapshot
-    after: _StackSnapshot
+class _Submitted(TypedDict):
+    submitted: bool
 
 
-class _PlacementReport(TypedDict):
-    dimension_id: int
-    target: tuple[int, int, int]
-    slot: int
-    submitted: bool | None
-    reason: str
-    world_change: BlockChange | None
-    inventory_change: _InventoryChange | None
+class _Disconnected(TypedDict):
+    disconnected: bool
 
 
-class _PlanCost(TypedDict):
-    numerator: int
-    denominator: int
-
-
-class _InteractionPlan(TypedDict):
-    target: tuple[int, int, int]
-    dimension_id: int
-    start: tuple[int, int, int] | None
-    status: str
-    nodes: tuple[tuple[int, int, int], ...]
-    endpoint: tuple[int, int, int] | None
-    matches: tuple[BlockInteractionMatch, ...]
-    cost: _PlanCost | None
-    expanded: int
-
-
-class _InteractionStart(TypedDict):
-    started: bool
-    action: str
-    target: tuple[int, int, int]
-    requested_frames: int
-
-
-class _SectionRequest(TypedDict):
-    requested: bool
-    position: tuple[int, int, int]
-
-
-@dataclass(slots=True)
-class _MovementAction:
-    owner: Bot
-    task: asyncio.Task[int | NavigationResult]
-    goal: BlockInteractionGoal | None = None
-
-
-def _stack_snapshot(stack: HeldItemStack) -> _StackSnapshot:
-    return {"item_id": stack.item_id, "count": stack.count, "aux_value": stack.aux_value,
-            "net_id": stack.net_id, "block_runtime_id": stack.block_runtime_id,
-            "user_data_hex": stack.user_data_buffer.hex()}
-
-
-class MCPPlayer:
+class MCPPlayer(PlayerActions):
     def __init__(
         self, *, chat_languages: Mapping[str, bytes] | None = None,
         managed_chat_signer: ManagedChatSigner | None = None, managed_chat_verifier: ManagedChatVerifier | None = None,
     ):
-        self.bot: Bot | None = None
+        self.bot: Client | None = None
         self._bot_loop: asyncio.AbstractEventLoop | None = None
         self._chat_languages = dict(chat_languages or {})
         self._managed_chat_signer = managed_chat_signer
@@ -339,8 +241,8 @@ class MCPPlayer:
         self._connection_cleanups: list[Callable[[], Awaitable[None]]] = []
         self._accounts = MCPAccounts()
 
-    def connected_bot(self) -> Bot:
-        """Borrow the current Bot for a tool call without taking ownership."""
+    def connected_bot(self) -> Client:
+        """Borrow the current Client for a tool call without taking ownership."""
         if self.bot is None or self._transferring or self.bot.session_end is not None:
             raise RuntimeError("connect a player first")
         return self.bot
@@ -357,13 +259,13 @@ class MCPPlayer:
             pending.remove(settled)
             settled.set_result(None)
 
-    async def send_chat(self, message: str) -> dict:
+    async def send_chat(self, message: str) -> _Submitted:
         """Submit public player chat. Success does not confirm server delivery."""
         with self._connection_action() as bot:
             await bot.send_chat(message)
         return {"submitted": True}
 
-    async def wait_for_chat(self, author: str | None = None, timeout: float = 15) -> dict:
+    async def wait_for_chat(self, author: str | None = None, timeout: float = 15) -> _Chat:
         """Wait for the next public player chat, with managed room and trust metadata when present."""
         if not 0 < timeout <= 60:
             raise ValueError("timeout must be greater than 0 and at most 60 seconds")
@@ -371,7 +273,7 @@ class MCPPlayer:
         return asdict(await bot.wait_for_chat(author=author, timeout=timeout))
 
     def add_connection_cleanup(self, cleanup: Callable[[], Awaitable[None]]) -> None:
-        """Register cleanup to run before the current Bot is closed or handed off."""
+        """Register cleanup to run before the current Client is closed or handed off."""
         self._connection_cleanups.append(cleanup)
 
     @asynccontextmanager
@@ -388,7 +290,7 @@ class MCPPlayer:
                 finally:
                     await account_close
 
-    async def session_status(self) -> _SessionStatus:
+    async def get_session_status(self) -> _SessionStatus:
         """Observe the current connection and the latest end or join failure."""
         bot, target = self.bot, self._target
         end = None if bot is None else bot.session_end
@@ -423,7 +325,7 @@ class MCPPlayer:
     async def connect(self, url: str, name: str = "EndPilot", xuid: str | None = None, *,
                       accept_resource_packs: bool = False, locale: str = DEFAULT_LOCALE,
                       protocol: int = DEFAULT_PROTOCOL, skin_path: str | None = None,
-                      offline_uuid: str | None = None, offline_self_signed_id: str | None = None) -> dict:
+                      offline_uuid: str | None = None, offline_self_signed_id: str | None = None) -> _Joined:
         """Join a server by address with a fixed Bedrock protocol."""
         if type(accept_resource_packs) is not bool:
             raise TypeError("accept_resource_packs must be a boolean")
@@ -441,12 +343,12 @@ class MCPPlayer:
             )
             return await self._replace_connection(target)
 
-    async def reconnect(self) -> dict:
+    async def reconnect(self) -> _Joined:
         """Open a fresh connection using the last server, identity, protocol and offline skin path."""
         async with self._admit_target() as target:
             return await self._replace_connection(target)
 
-    async def switch_account(self, xuid: str | None = None, name: str | None = None) -> dict:
+    async def switch_account(self, xuid: str | None = None, name: str | None = None) -> _Joined:
         """Join the last server as a remembered Xbox account or as an offline name."""
         if xuid is None and name is None:
             raise ValueError("select a remembered Xbox XUID or provide an offline name")
@@ -521,8 +423,8 @@ class MCPPlayer:
                 if target.offline_uuid is not None:
                     bot_options["offline_uuid"] = target.offline_uuid
                     bot_options["offline_self_signed_id"] = target.offline_self_signed_id
-                bot = Bot(target.name, **bot_options)
-                options = {}
+                bot = Client(target.name, **bot_options)
+                options = {"load_announced_terrain": True}
                 if target.locale != DEFAULT_LOCALE:
                     options["locale"] = target.locale
                 if target.xuid is not None:
@@ -592,7 +494,7 @@ class MCPPlayer:
         finally:
             self._joining = False
 
-    async def _watch_session_end(self, bot: Bot) -> None:
+    async def _watch_session_end(self, bot: Client) -> None:
         try:
             await bot.wait_for_session_end(timeout=None)
             async with self._lifecycle:
@@ -601,221 +503,7 @@ class MCPPlayer:
         except Exception as error:
             _LOGGER.error("Player session cleanup failed (%s)", type(error).__name__)
 
-    async def set_armor_hidden(self, hidden: bool) -> dict:
-        """Submit an armor visibility preference on protocol 2259; acceptance is not confirmed."""
-        with self._connection_action() as bot:
-            await bot.set_armor_hidden(hidden)
-            return {"submitted": True, "requested_hidden": hidden,
-                    "invisible_armor_enabled": bot.invisible_armor_enabled,
-                    "observed_armor_hidden": bot.armor_hidden}
-
-    async def watch_block(self, x: int, y: int, z: int, layer: int = 0, timeout: float = 15) -> dict:
-        """Arm a server UpdateBlock watcher before causing a world change."""
-        bot = self.connected_bot()
-        position = (x, y, z)
-        key = (position, layer)
-        previous = self._pending.get(key)
-        if previous is not None:
-            # Preserve unread updates, but allow retry once a watcher has failed.
-            if not previous.done() or (not previous.cancelled() and previous.exception() is None):
-                raise RuntimeError("this block is already being watched; read its update first")
-        task = asyncio.create_task(bot.wait_for_block_update(position, layer=layer, timeout=timeout))
-        self._pending[key] = task
-        # The SDK subscribes before the server may publish an UpdateBlock.
-        await asyncio.sleep(0)
-        return {"watching": list(position), "layer": layer}
-
-    async def read_block(self, x: int, y: int, z: int, layer: int = 0) -> dict:
-        """Read a new server update from a previously armed watcher."""
-        self.connected_bot()
-        key = ((x, y, z), layer)
-        task = self._pending.pop(key, None)
-        if task is None:
-            raise RuntimeError("watch_block must be called before read_block")
-        reader = asyncio.current_task()
-        self._reading.add(reader)
-        try:
-            update = await task
-            self._observed[key] = update
-            return {"position": list(update.position), "runtime_id": update.runtime_id, "layer": update.layer}
-        finally:
-            self._reading.discard(reader)
-
-    async def place_against(self, x: int, y: int, z: int, face: int = 1, slot: int = 0) -> dict:
-        """Submit an item-use frame against a server-observed support; not placement acceptance."""
-        with self._connection_action() as bot:
-            against = self._observed.get(((x, y, z), 0))
-            if against is None:
-                raise RuntimeError("read a server update for the support block first")
-            tick = await bot.place_against(against, face=face, slot=slot)
-        return {"submitted_tick": tick, "against": list(against.position)}
-
-    async def observed_block(self, x: int, y: int, z: int, layer: int = 0) -> _BlockSnapshot:
-        """Read the latest block snapshot in the current dimension without sending a packet."""
-        position = (x, y, z)
-        block = self.connected_bot().observed_block(position, layer=layer)
-        return {"position": position, "layer": layer, "observed": block is not None,
-                "runtime_id": None if block is None else block.runtime_id,
-                "is_air": None if block is None else block.is_air}
-
-    async def place_block(
-        self, x: int, y: int, z: int, expected_runtime_id: int, face: int = 1,
-        click_pos: tuple[float, float, float] | None = None, timeout: float = 15,
-    ) -> _PlacementReport:
-        """Use the selected survival item and report independent world and slot observations."""
-        with self._connection_action() as bot:
-            try:
-                result = await bot.place_block((x, y, z), face=face, expected_runtime_id=expected_runtime_id,
-                                               click_pos=click_pos, timeout=timeout)
-            except asyncio.CancelledError as error:
-                result = getattr(error, "placement_progress", None)
-                if result is None:
-                    raise
-        change = result.inventory_change
-        return {"dimension_id": result.dimension_id, "target": result.target, "slot": result.slot,
-                "submitted": result.submitted, "reason": result.reason, "world_change": result.world_change,
-                "inventory_change": None if change is None else {
-                    "before": _stack_snapshot(change.before), "after": _stack_snapshot(change.after),
-                }}
-
-    async def start_walk(self, ticks: int = 160) -> dict:
-        """Start a bounded walk without blocking the MCP client."""
-        bot = self.connected_bot()
-        self._check_movement_slot()
-        self._movement = _MovementAction(bot, asyncio.create_task(bot.walk_forward(ticks)))
-        await asyncio.sleep(0)
-        return {"started": True, "requested_frames": ticks}
-
-    async def plan_block_interaction(
-        self, x: int, y: int, z: int, max_distance: float = 5.0, search_radius: int = 8,
-        vertical_radius: int = 4, max_expansions: int = 16384, *, rules: _NavigationOptions | None = None,
-    ) -> _InteractionPlan:
-        """Plan a standing position with a clear hit on the target using observed terrain.
-
-        The optional rules object overrides SDK action defaults. Set all_actions to
-        true to start with every SDK action permitted, then set any exceptions.
-        Null dig or placement limits mean unlimited. Null dig_blocks means any
-        diggable material, an empty array permits none, and null support_block
-        selects material from inventory. Coordinate lists accept [x, y, z] for the
-        starting dimension or {"dimension": ..., "pos": [x, y, z]} for a fixed one.
-        Each pressure_passages entry contains a plate coordinate followed by its door.
-        Excluded passages cannot be opened by the bot. Protected digs mark cells
-        that cannot be mined during navigation.
-        """
-        goal = BlockInteractionGoal((x, y, z), max_distance)
-        rules = _interaction_rules(search_radius, vertical_radius, max_expansions, rules)
-        plan = self.connected_bot().plan_navigation(goal, rules=rules)
-        cost = None if plan.cost is None else {"numerator": plan.cost.numerator,
-                                               "denominator": plan.cost.denominator}
-        return {"target": goal.position, "dimension_id": plan.dimension_id, "start": plan.start,
-                "status": plan.status, "nodes": plan.nodes, "endpoint": plan.endpoint,
-                "matches": plan.matches, "cost": cost, "expanded": plan.expanded}
-
-    async def start_block_interaction(
-        self, x: int, y: int, z: int, max_distance: float = 5.0, search_radius: int = 8,
-        vertical_radius: int = 4, max_expansions: int = 16384, ticks: int = 160, timeout: float = 15, *,
-        rules: _NavigationOptions | None = None,
-    ) -> _InteractionStart:
-        """Start bounded navigation to a block hit. Read its outcome with observe_walk.
-
-        The optional rules object has the same action permissions as plan_block_interaction.
-        """
-        bot = self.connected_bot()
-        self._check_movement_slot()
-        goal = BlockInteractionGoal((x, y, z), max_distance)
-        rules = _interaction_rules(search_radius, vertical_radius, max_expansions, rules)
-        task = asyncio.create_task(bot.navigate(goal, rules=rules, ticks=ticks, timeout=timeout))
-        self._movement = _MovementAction(bot, task, goal)
-        await asyncio.sleep(0)
-        return {"started": True, "action": "block_interaction", "target": goal.position, "requested_frames": ticks}
-
-    async def request_sub_chunk(self, x: int, y: int, z: int) -> _SectionRequest:
-        """Request the section containing these world block coordinates."""
-        position = (x, y, z)
-        with self._connection_action() as bot:
-            await bot.request_sub_chunk(position)
-        return {"requested": True, "position": position}
-
-    def _check_movement_slot(self) -> None:
-        if self._movement is not None or self._lifecycle.locked():
-            raise RuntimeError("observe or stop the previous walk first")
-
-    def _current_movement(self) -> _MovementAction:
-        self.connected_bot()
-        if self._movement is None:
-            raise RuntimeError("start_walk must be called first")
-        return self._movement
-
-    @staticmethod
-    def _movement_outcome(action: _MovementAction, stopped: bool | None = None) -> dict:
-        position = action.owner.position
-        if action.goal is None:
-            if action.task.cancelled() and stopped is not None:
-                return {"state": "cancelled", "submitted_frames": None, "server_position": position}
-            return {"state": "stopped" if stopped else "finished", "submitted_frames": action.task.result(),
-                    "server_position": position}
-        result = None if action.task.cancelled() else action.task.result()
-        state = "cancelled" if result is None else "stopped" if result.status == "stopped" else "finished"
-        return {"state": state, "action": "block_interaction", "target": action.goal.position,
-                "status": None if result is None else result.status,
-                "reason": None if result is None else result.reason,
-                "input_release_unconfirmed": None if result is None else result.input_release_unconfirmed,
-                "submitted_frames": None if result is None else result.frames,
-                "expanded": None if result is None else result.expanded,
-                "stand_position": None if result is None else result.stand_position,
-                "matches": [] if result is None else [asdict(match) for match in result.matches],
-                "server_position": position}
-
-    async def observe_walk(self) -> dict:
-        """Report progress and the last server-reported position."""
-        action = self._current_movement()
-        stopping = self._lifecycle.locked()
-        if not action.task.done() or stopping:
-            result = {"state": "running", "server_position": action.owner.position}
-            if action.goal is not None:
-                result.update(state="stopping" if stopping else "running", action="block_interaction",
-                              target=action.goal.position)
-            return result
-        self._movement = None
-        return self._movement_outcome(action)
-
-    async def stop_walk(self) -> dict:
-        """Stop a running walk and wait for release of the movement input."""
-        action = self._current_movement()
-        if self._lifecycle.locked():
-            raise RuntimeError("movement is already stopping")
-        async with self._lifecycle:
-            return await self._stop_movement(action)
-
-    async def _stop_movement(self, action: _MovementAction) -> dict:
-        if self._movement is not action or self.bot is not action.owner:
-            raise RuntimeError("movement changed before it could be stopped")
-        task = action.task
-        was_running = not task.done()
-        if was_running:
-            await action.owner.stop_moving()
-            if not task.done():
-                task.cancel()
-                await asyncio.wait((task,))
-        self._movement = None
-        return self._movement_outcome(action, stopped=was_running)
-
-    async def _cancel_block_watchers(self) -> None:
-        tasks = [*self._pending.values(), *self._reading]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._pending.clear()
-        self._reading.clear()
-        self._observed.clear()
-
-    async def _cancel_movement(self, action: _MovementAction) -> None:
-        action.task.cancel()
-        await asyncio.gather(action.task, return_exceptions=True)
-        self._movement = None
-
-    async def _close_bot(self, bot: Bot) -> None:
+    async def _close_bot(self, bot: Client) -> None:
         self.bot = None
         self._bot_loop = None
         try:
@@ -823,7 +511,7 @@ class MCPPlayer:
         finally:
             self._last_end = bot.session_end
 
-    async def _drain_connection(self, bot: Bot, *, disconnect: bool) -> None:
+    async def _drain_connection(self, bot: Client, *, disconnect: bool) -> None:
         async with AsyncExitStack() as stack:
             if disconnect:
                 stack.push_async_callback(self._close_bot, bot)
@@ -859,7 +547,7 @@ class MCPPlayer:
         if watcher is not None and watcher is not asyncio.current_task():
             watcher.cancel()
 
-    async def _disconnect_owned(self, bot: Bot) -> None:
+    async def _disconnect_owned(self, bot: Client) -> None:
         self._transferring = True
         self._stop_session_watch()
         try:
@@ -867,12 +555,12 @@ class MCPPlayer:
         finally:
             self._transferring = False
 
-    async def handoff(self) -> Bot:
-        """Return the live Bot to Python code in this process, without reconnecting.
+    async def handoff(self) -> Client:
+        """Return the live Client to Python code in this process, without reconnecting.
 
-        This is a Python ownership transfer, not an MCP stdio tool: Bot objects
+        This is a Python ownership transfer, not an MCP stdio tool: Client objects
         cannot be serialized into a different process. Admitted built-in writes
-        finish before transfer. Cancelling the wait leaves the Bot with MCP.
+        finish before transfer. Cancelling the wait leaves the Client with MCP.
         """
         bot = self.bot
         if bot is None:
@@ -895,7 +583,7 @@ class MCPPlayer:
             finally:
                 self._transferring = False
 
-    async def disconnect(self) -> dict:
+    async def disconnect(self) -> _Disconnected:
         """Leave the current player session and keep the stdio server available."""
         bot = self.bot
         async with self._lifecycle:
@@ -927,7 +615,8 @@ def create_server(
     scripts = MCPScripts(player)
     player.add_connection_cleanup(scripts.close)
     navigation_tools = []
-    for action in (player.plan_block_interaction, player.start_block_interaction):
+    for action in (player.plan_block_interaction, player.start_block_interaction, player.navigate_to,
+                   player.mine_block, player.equip_item, player.open_container, player.close_container):
         tool = Tool.from_function(action)
         # A misplaced permission must be rejected before MCP drops extra arguments.
         model = tool.fn_metadata.arg_model
@@ -941,7 +630,7 @@ def create_server(
                       accept_resource_packs: StrictBool = False, locale: str = DEFAULT_LOCALE,
                       protocol: StrictInt = DEFAULT_PROTOCOL, skin_path: str | None = None,
                       offline_uuid: StrictStr | None = None,
-                      offline_self_signed_id: StrictStr | None = None) -> dict:
+                      offline_self_signed_id: StrictStr | None = None) -> _Joined:
         """Join a Bedrock server. Use xuid for a remembered Xbox account.
 
         Use host:port (or [IPv6]:port) to try NetherNet HTTPS, NetherNet HTTP,
@@ -985,20 +674,24 @@ def create_server(
         server.tool()(report_failure)
 
     register_join(connect)
-    server.tool()(player.session_status)
+    server.tool()(player.get_session_status)
+    server.tool()(player.get_player_state)
+    server.tool()(player.get_inventory)
+    server.tool()(player.get_entities)
+    server.tool()(player.find_blocks)
     server.tool()(player.send_chat)
     server.tool()(player.wait_for_chat)
     register_join(player.reconnect)
     register_join(player.switch_account)
     server.tool()(player.set_armor_hidden)
-    server.tool()(player.watch_block)
-    server.tool()(player.read_block)
+    server.tool()(player.watch_block_update)
+    server.tool()(player.wait_for_block_update)
     server.tool()(player.place_against)
     server.tool()(player.start_walk)
-    server.tool()(player.observe_walk)
+    server.tool()(player.get_walk_status)
     server.tool()(player.stop_walk)
     server.tool()(player.disconnect)
-    server.tool()(player.observed_block)
+    server.tool()(player.get_block)
     server.tool()(player.place_block)
     server.tool()(player.request_sub_chunk)
     player._accounts.register(server)

@@ -3,11 +3,11 @@
 import argparse
 import asyncio
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def main(url: str, name: str, hold: float, server_key_sha256: str | None = None) -> None:
-    bot = Bot(name)
+    bot = Client(name)
     try:
         await bot.join_nethernet(url, server_key_sha256=server_key_sha256)
         print(f"spawned {name} runtime_id={bot.player_id}", flush=True)

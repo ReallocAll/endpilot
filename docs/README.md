@@ -1,5 +1,7 @@
 # EndPilot documentation
 
+Start with [Bot and its domain handles](reference/bot.md). Detailed reference examples use the full `Client`.
+
 ## Getting started
 
 1. [Install EndPilot](getting-started/install.md) and check your Python environment.

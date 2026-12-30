@@ -32,8 +32,8 @@ _WINDOW_TRANSFERS = ("quick_move_window_slot", "distribute_cursor", "collect_to_
 _COLLECTION_STORAGE_CALLS = frozenset({"collect_targets", "collect_by_count", "collect_vein_by_count"})
 _SPECIAL_MEMBERS = dict.fromkeys(("equip_creative_armor_by_name", "equip_creative_offhand_by_name"), "async")
 
-# All public Bot members are exposed to scripts. The worker and host inspect
-# the Bot class for the member kind, so no hard-coded capability list is needed.
+# All public Client members are exposed to scripts. The worker and host inspect
+# the Client class for the member kind, so no hard-coded capability list is needed.
 def _member_kind(owner, name):
     if not isinstance(name, str) or name.startswith("_"):
         return None

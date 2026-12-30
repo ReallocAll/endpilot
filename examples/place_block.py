@@ -4,13 +4,13 @@ import argparse
 import asyncio
 import json
 
-from endpilot import Bot
+from endpilot import Client
 
 
 async def run(url: str, name: str, support: tuple[int, int, int]) -> None:
     x, y, z = support
     target = (x, y + 1, z)
-    bot = Bot(name)
+    bot = Client(name)
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")

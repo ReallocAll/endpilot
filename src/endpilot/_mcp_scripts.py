@@ -1,4 +1,4 @@
-"""Run local MCP scripts in workers that borrow the resident Bot's gameplay API."""
+"""Run local MCP scripts in workers that borrow the resident Client's gameplay API."""
 
 import asyncio
 from collections import deque
@@ -41,13 +41,13 @@ from .world_feedback import BlockEvent, ParticleEvent, SoundEvent
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
 
-    from .bot import Bot
+    from .client import Client
     from .mcp_server import MCPPlayer
 
 
 _MAX_RUNS = 32
 _MAX_SOURCE = 1024 * 1024
-_REPLY_FRAME_ERROR = "MCP script Bot reply exceeds the frame limit or contains unsupported data"
+_REPLY_FRAME_ERROR = "MCP script Client reply exceeds the frame limit or contains unsupported data"
 _MAX_PENDING = 64
 _MAX_FILTER_SCANS = 8
 _MAX_BLOCK_FILTER_CANDIDATES = 256 * 1024  # Shared across one run's active block scans.
@@ -103,12 +103,12 @@ class _Observation(_Status):
     stop_reason: _StopReason | None
 
 
-async def _equip_creative_offhand_by_name(bot: "Bot", name: str, amount: int = 1, *, timeout: float = 15):
+async def _equip_creative_offhand_by_name(bot: "Client", name: str, amount: int = 1, *, timeout: float = 15):
     entry = bot._require_creative_inventory()._offhand_entry_by_name(name)
     return await bot.equip_creative_offhand(entry, amount, timeout=timeout)
 
 
-def _creative_armor_entry_by_name(bot: "Bot", name: str):
+def _creative_armor_entry_by_name(bot: "Client", name: str):
     if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_.-]+:[a-z0-9_./-]+", name):
         raise ValueError("name must be an exact namespaced item name")
     catalog = bot.creative_catalog
@@ -122,7 +122,7 @@ def _creative_armor_entry_by_name(bot: "Bot", name: str):
     return matches[0]
 
 
-async def _equip_creative_armor_by_name(bot: "Bot", name: str, armor_slot: int, *,
+async def _equip_creative_armor_by_name(bot: "Client", name: str, armor_slot: int, *,
                                        replace: bool = False, timeout: float | None = 15):
     if timeout is not None:
         if type(timeout) not in (int, float):
@@ -232,7 +232,7 @@ def _project(value, registry=None):
         elif isinstance(value, (SoundEvent, ParticleEvent, BlockEvent)):
             output.update(_feedback_fields(value, registry))
         return _record(output, item_buffer=item_buffer)
-    raise TypeError(f"{kind.__name__} cannot cross the MCP script Bot connection")
+    raise TypeError(f"{kind.__name__} cannot cross the MCP script Client connection")
 
 
 def _snapshot(name, value, registry):
@@ -328,7 +328,7 @@ def _bind(member, args, kwargs, *, allow_storage=False, allow_terrain_columns=Fa
     bound = inspect.signature(member).bind(*args, **kwargs)
     for name, value in bound.arguments.items():
         if name in _UNSUPPORTED_PARAMETERS and value is not None:
-            raise TypeError(f"{name} is unavailable through the MCP script Bot")
+            raise TypeError(f"{name} is unavailable through the MCP script Client")
         if name in {"goal", "rules"}:
             value = _input_record(value)
         elif name == "player_uuid" and value is not None:
@@ -345,7 +345,7 @@ def _bind(member, args, kwargs, *, allow_storage=False, allow_terrain_columns=Fa
             value = _input_terrain_columns(value)
         elif name == "storage" and value is not None:
             if not allow_storage:
-                raise TypeError("storage is unavailable through the MCP script Bot")
+                raise TypeError("storage is unavailable through the MCP script Client")
             value = _collection_storage(value)
         elif name == "against" and isinstance(value, dict):
             if value.get("$endpilot") != "record" or not isinstance(value.get("fields"), dict):
@@ -586,11 +586,11 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class _Run:
-    def __init__(self, bot: "Bot", *, mode: _ScriptMode, source: str | bytes, filename: str,
+    def __init__(self, bot: "Client", *, mode: _ScriptMode, source: str | bytes, filename: str,
                  arguments, workspace: Path):
         self.id = uuid4().hex
         self.mode = mode
-        self.bot: Bot | None = bot
+        self.bot: Client | None = bot
         self.source = source
         self.filename = filename
         self.arguments = arguments
@@ -817,7 +817,7 @@ class _Run:
         if not inspect.iscoroutinefunction(main):
             raise TypeError("script must define async main(bot, ...)")
         if self.bot is None:
-            raise RuntimeError("the script Bot is no longer available")
+            raise RuntimeError("the script Client is no longer available")
         if self.arguments is None:
             result = await main(self.bot)
         elif isinstance(self.arguments, list):
@@ -879,7 +879,7 @@ class _Run:
                 "type": "ValueError", "message": _REPLY_FRAME_ERROR,
             }})
         if self._outgoing.full() or self._outgoing_bytes + len(data) > _MAX_FRAME:
-            self._fail(RuntimeError("MCP script worker is not consuming Bot replies or notifications"))
+            self._fail(RuntimeError("MCP script worker is not consuming Client replies or notifications"))
             return
         self._outgoing.put_nowait(data)
         self._outgoing_bytes += len(data)
@@ -949,7 +949,7 @@ class _Run:
         op, name = frame["op"], frame.get("name", "")
         args, kwargs = frame.get("args", []), frame.get("kwargs", {})
         if not isinstance(args, list) or not isinstance(kwargs, dict) or not isinstance(name, str):
-            raise TypeError("invalid Bot request arguments")
+            raise TypeError("invalid Client request arguments")
         if op == "unsubscribe":
             if len(args) != 1 or type(args[0]) is not int or kwargs:
                 raise TypeError("unsubscribe needs a subscription ID")
@@ -976,9 +976,9 @@ class _Run:
         kind = _member_kind(self.bot, name)
         if not ((op == "get" and kind == "property") or (op == "call" and kind in {"sync", "async"})
                 or (op == "subscribe" and kind == "subscribe") or (op == "filter_start" and name in _FILTER_PARAMETERS)):
-            raise AttributeError(f"{name!r} is unavailable through the MCP script Bot")
+            raise AttributeError(f"{name!r} is unavailable through the MCP script Client")
         if op == "get" and (args or kwargs):
-            raise TypeError("Bot properties take no arguments")
+            raise TypeError("Client properties take no arguments")
         transfer = _RANGE_TRANSFERS.get(name)
         if name == "equip_creative_offhand_by_name":
             member = partial(_equip_creative_offhand_by_name, self.bot)
@@ -1153,15 +1153,15 @@ class MCPScripts:
     def register(self, server: "MCPServer") -> None:
         from pydantic import Field
 
-        async def observe_script(
+        async def get_script_status(
             run_id: str,
             cursor: int = 0,
             wait_seconds: Annotated[float, Field(strict=True, ge=0, le=_MAX_OBSERVE_WAIT)] = 0,
         ) -> _Observation:
-            return await self.observe_script(run_id, cursor, wait_seconds)
+            return await self.get_script_status(run_id, cursor, wait_seconds)
 
         server.tool()(self.run_script)
-        server.tool(description=self.observe_script.__doc__)(observe_script)
+        server.tool(description=self.get_script_status.__doc__)(get_script_status)
         server.tool()(self.stop_script)
 
     async def run_script(
@@ -1175,8 +1175,8 @@ class MCPScripts:
 
         Provide code or a Python path under the server's working directory.
         A list passes positional arguments and a mapping passes keyword arguments.
-        Native mode passes the actual Bot and arguments directly. Worker mode uses
-        an isolated process, a Bot proxy and a JSON boundary for arguments/results.
+        Native mode passes the actual Client and arguments directly. Worker mode uses
+        an isolated process, a Client proxy and a JSON boundary for arguments/results.
         Private members, credentials, native handles and values that cannot be
         serialized are unavailable in worker mode.
         """
@@ -1208,7 +1208,7 @@ class MCPScripts:
         if mode == "asyncio":
             bot_loop = getattr(self._player, "_bot_loop", None)
             if bot_loop is None or bot_loop is not asyncio.get_running_loop():
-                raise RuntimeError("native scripts must run on the Bot's event loop")
+                raise RuntimeError("native scripts must run on the Client's event loop")
         arguments = args if mode == "asyncio" else json.loads(json.dumps(args, allow_nan=False))
         while len(self._runs) + len(self._starting) >= _MAX_RUNS:
             oldest = next((run.id for run in self._runs.values() if run.state != "running"), None)
@@ -1295,7 +1295,7 @@ class MCPScripts:
         except KeyError:
             raise ValueError("unknown or expired script run ID") from None
 
-    async def observe_script(self, run_id: str, cursor: int = 0, wait_seconds: float = 0) -> _Observation:
+    async def get_script_status(self, run_id: str, cursor: int = 0, wait_seconds: float = 0) -> _Observation:
         """Read output after a cursor, counting expired chunks in lost.
 
         A host-stopped script reports stop_reason after cleanup completes. This is
@@ -1324,7 +1324,7 @@ class MCPScripts:
         return {"run_id": run.id, "state": run.state}
 
     async def close(self) -> None:
-        """Release all scripts before the current Bot is transferred or closed."""
+        """Release all scripts before the current Client is transferred or closed."""
         self._closing = True
         try:
             active = tuple(dict.fromkeys((*self._starting, *(run for run in self._runs.values()

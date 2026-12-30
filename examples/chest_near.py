@@ -4,7 +4,7 @@ import argparse
 import asyncio
 import json
 
-from endpilot import Bot
+from endpilot import Client
 
 
 PLAYER_NAME = "Knight"
@@ -26,7 +26,7 @@ def check_item(slots, index, item_id, count):
 
 
 async def run(url: str, item_id: int) -> None:
-    bot = Bot(PLAYER_NAME, protocol=2225)
+    bot = Client(PLAYER_NAME, protocol=2225)
     try:
         await bot.join_nethernet(url)
         print(f"spawned {PLAYER_NAME} runtime_id={bot.player_id}", flush=True)
@@ -40,7 +40,7 @@ async def run(url: str, item_id: int) -> None:
         pending = asyncio.create_task(bot.wait_for_block_update(TARGET, timeout=60))
         try:
             await asyncio.sleep(0)
-            print(f"Place a chest at {TARGET}. Bot position: {position}.", flush=True)
+            print(f"Place a chest at {TARGET}. Client position: {position}.", flush=True)
             block = await pending
         finally:
             if not pending.done():
