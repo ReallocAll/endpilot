@@ -11,7 +11,7 @@ from endpilot import Client
 async def run(
     url: str, position: tuple[int, int, int], face: int, *, equip: bool = False, protocol: int | None = None,
 ):
-    bot = Client("Knight") if protocol is None else Client("Knight", protocol=protocol)
+    bot = Client("Knight", protocol=protocol)
     try:
         if url.startswith("raknet://"):
             host, sep, port = url.removeprefix("raknet://").rpartition(":")
@@ -53,7 +53,7 @@ if __name__ == "__main__":
     parser.add_argument("z", type=int)
     parser.add_argument("--face", type=int, default=1)
     parser.add_argument("--equip", action="store_true", help="choose and equip a suitable tool before mining")
-    parser.add_argument("--protocol", type=int, help="override the SDK's default protocol")
+    parser.add_argument("--protocol", type=int, help="override server protocol discovery")
     args = parser.parse_args()
     asyncio.run(run(args.url, (args.x, args.y, args.z), args.face,
                     equip=args.equip, protocol=args.protocol))

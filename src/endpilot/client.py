@@ -72,7 +72,7 @@ def _validate_plugin(plugin: object) -> None:
 
 
 class Client(SessionOwner, WorldEvents, PlayerControls, TerrainAccess, InventoryAccess, ContainerAccess, BlockActions, Communication, PlayerStatus, EntityAccess):
-    def __init__(self, name: str = "EndPilot", protocol: int | None = DEFAULT_PROTOCOL, *,
+    def __init__(self, name: str = "EndPilot", protocol: int | None = None, *,
                  input_source: Callable[[], ForwardInput] | None = None,
                  movement_prediction_enabled: bool = True,
                  on_input_sent: Callable[[int, int], None] | None = None,
@@ -93,7 +93,7 @@ class Client(SessionOwner, WorldEvents, PlayerControls, TerrainAccess, Inventory
                  offline_self_signed_id: str | UUID | None = None):
         """Create a bot with an optional classic skin for each login.
 
-        Pass protocol=None to use the target's protocol advertisement at each join.
+        Each join uses the target's protocol advertisement unless you specify a number.
         Optionally supply forward input for the regular 50 ms movement clock.
         The synchronous source runs after the server provides a position. The
         clock keeps one monotonic schedule for the session and skips missed

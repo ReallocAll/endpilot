@@ -4,7 +4,9 @@
 For a private local test, use a Bedrock Dedicated Server (BDS) on protocol
 2259 (1.26.7x) with `online-mode=false`. Keep it isolated from public networks.
 If the server requires Xbox authentication, [sign in with the CLI](#sign-in-to-xbox-with-the-cli).
-For protocol 2225, [set the protocol in Python](../reference/session.md#select-a-protocol-for-one-server).
+The CLI prints the selected protocol on success. It uses the server's
+advertisement by default. Use `--protocol 2225` to pin a known older server.
+See [protocol selection](../reference/session.md#select-a-protocol-for-one-server).
 
 ## Join an offline-mode server
 

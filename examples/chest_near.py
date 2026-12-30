@@ -26,7 +26,7 @@ def check_item(slots, index, item_id, count):
 
 
 async def run(url: str, item_id: int) -> None:
-    bot = Client(PLAYER_NAME, protocol=2225)
+    bot = Client(PLAYER_NAME)
     try:
         await bot.join_nethernet(url)
         print(f"spawned {PLAYER_NAME} runtime_id={bot.player_id}", flush=True)

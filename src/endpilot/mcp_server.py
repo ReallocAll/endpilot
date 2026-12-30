@@ -21,8 +21,8 @@ from .blocks import BlockUpdate
 from ._mcp_actions import PlayerActions, _MovementAction
 from .client import Client
 from .chat import ManagedChatSigner, ManagedChatVerifier
-from .login import LoginRefused, SessionEnd
-from .protocol import DEFAULT_PROTOCOL, _supports_feature
+from .login import LoginRefused, SessionEnd, _AdvertisedProtocolError
+from .protocol import _supports_feature
 from .resource_packs import ResourcePackDecision, ResourcePackError
 from .skin import Skin
 
@@ -64,7 +64,7 @@ class _ConnectionTarget:
     xuid: str | None = None
     accept_resource_packs: bool = False
     locale: str = DEFAULT_LOCALE
-    protocol: int = DEFAULT_PROTOCOL
+    protocol: int | None = None
     skin_path: str | None = None
     offline_uuid: str | None = None
     offline_self_signed_id: str | None = None
@@ -74,7 +74,7 @@ class _ConnectionTarget:
         if self.xuid is not None:
             if self.skin_path is not None:
                 raise _SkinSourceError("skin_path is only available for offline login")
-            if not _supports_feature(self.protocol, "xbox_login"):
+            if self.protocol is not None and not _supports_feature(self.protocol, "xbox_login"):
                 raise AccountError(_XBOX_PROTOCOL_HELP)
             try:
                 from .xbox._cache import _valid_xuid
@@ -117,12 +117,14 @@ class _JoinError(RuntimeError):
 
 def _join_diagnostic(error: Exception, details: JoinFailureDetails | None, scheme: str | None,
                      target: _ConnectionTarget, reason_name: str | None) -> str:
+    if isinstance(error, _AdvertisedProtocolError):
+        return str(error)
     if isinstance(error, ModuleNotFoundError):
         if reason_name == "UNSUPPORTED_PROTOCOL":
             return f"The installed Bedrock codec does not support protocol {target.protocol}."
         if reason_name == "MISSING_RAKNET":
             return "RakNet transport is unavailable. Check the EndPilot installation."
-    xbox_supported = _supports_feature(target.protocol, "xbox_login")
+    xbox_supported = target.protocol is None or _supports_feature(target.protocol, "xbox_login")
     transport = _JOIN_TRANSPORTS.get(_EXPLICIT_TRANSPORTS.get(scheme))
     if transport is None and details is not None:
         transport = _JOIN_TRANSPORTS.get(details.transport)
@@ -204,6 +206,7 @@ class _Chat(TypedDict):
 class _Joined(TypedDict):
     name: str
     player_id: int
+    protocol: int
     transport: str
 
 
@@ -318,19 +321,19 @@ class MCPPlayer(PlayerActions):
             name = bot.identity.name
         return {"state": state, "server": server, "name": name,
                 "xuid": None if target is None else target.xuid,
-                "protocol": None if target is None else target.protocol,
+                "protocol": bot.protocol.number if bot is not None else (target.protocol if target else None),
                 "player_id": bot.player_id if state == "connected" else None,
                 "last_end": end or self._last_end, "last_join_failure": self._join_failure}
 
     async def connect(self, url: str, name: str = "EndPilot", xuid: str | None = None, *,
                       accept_resource_packs: bool = False, locale: str = DEFAULT_LOCALE,
-                      protocol: int = DEFAULT_PROTOCOL, skin_path: str | None = None,
+                      protocol: int | None = None, skin_path: str | None = None,
                       offline_uuid: str | None = None, offline_self_signed_id: str | None = None) -> _Joined:
-        """Join a server by address with a fixed Bedrock protocol."""
+        """Join using the advertised protocol or an explicit override."""
         if type(accept_resource_packs) is not bool:
             raise TypeError("accept_resource_packs must be a boolean")
-        if type(protocol) is not int:
-            raise TypeError("protocol must be an integer")
+        if protocol is not None and type(protocol) is not int:
+            raise TypeError("protocol must be an integer or null")
         _validate_locale(locale)
         _validate_offline_identity_fields(xuid, offline_uuid, offline_self_signed_id)
         async with self._lifecycle:
@@ -416,7 +419,7 @@ class MCPPlayer(PlayerActions):
                     bot_options["managed_chat_signer"] = self._managed_chat_signer
                 if self._managed_chat_verifier is not None:
                     bot_options["managed_chat_verifier"] = self._managed_chat_verifier
-                if target.protocol != DEFAULT_PROTOCOL:
+                if target.protocol is not None:
                     bot_options["protocol"] = target.protocol
                 if skin is not None:
                     bot_options["skin"] = skin
@@ -450,7 +453,9 @@ class MCPPlayer(PlayerActions):
                         and details.code_source in ("raknet_result", "nethernet_session_error")):
                     reason_name = _symbol_code(details.code)
                 message = None
-                if isinstance(error, LoginRefused):
+                if isinstance(error, _AdvertisedProtocolError):
+                    reason_name = "UNSUPPORTED_PROTOCOL"
+                elif isinstance(error, LoginRefused):
                     reason_name = error.reason_name
                     # A refusal can reflect any part of a full signaling URL.
                     if not address.netloc or (address.username is None and address.path in ("", "/")
@@ -490,7 +495,7 @@ class MCPPlayer(PlayerActions):
             self._session_watch = asyncio.create_task(self._watch_session_end(bot))
             transport = bot._session._transport_name if scheme is None else _EXPLICIT_TRANSPORTS[scheme]
             return {"name": target.name if target.xuid is None else bot.identity.name,
-                    "player_id": bot.player_id, "transport": transport}
+                    "player_id": bot.player_id, "transport": transport, "protocol": bot.protocol.number}
         finally:
             self._joining = False
 
@@ -628,7 +633,7 @@ def create_server(
 
     async def connect(url: str, name: str = "EndPilot", xuid: str | None = None, *,
                       accept_resource_packs: StrictBool = False, locale: str = DEFAULT_LOCALE,
-                      protocol: StrictInt = DEFAULT_PROTOCOL, skin_path: str | None = None,
+                      protocol: StrictInt | None = None, skin_path: str | None = None,
                       offline_uuid: StrictStr | None = None,
                       offline_self_signed_id: StrictStr | None = None) -> _Joined:
         """Join a Bedrock server. Use xuid for a remembered Xbox account.
@@ -641,8 +646,9 @@ def create_server(
 
         Set accept_resource_packs to true to download and verify the server's resource packs.
         Set locale to the Bedrock language code for this connection.
-        Set protocol to a Bedrock protocol number supported by the installed codec. The
-        default is 2259. Xbox login supports 2225 and 2259.
+        Omit protocol to read the server advertisement on each join (fallback 2259).
+        Pass an integer to pin a protocol. The result reports the protocol used.
+        Xbox login supports 2225 and 2259.
         Set skin_path to a host-local PNG, single-entry .mcpack, or single-entry skin-pack
         directory for offline login. Use account_skin_set for a remembered Xbox account.
         Pass offline_uuid and offline_self_signed_id together to keep an offline player's

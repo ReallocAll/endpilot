@@ -9,7 +9,7 @@ import math
 from endpilot import Client
 
 
-async def run(url: str, target: tuple[int, int, int], protocol: int, radius: int) -> None:
+async def run(url: str, target: tuple[int, int, int], protocol: int | None, radius: int) -> None:
     bot = Client("Knight", protocol=protocol)
     try:
         await bot.join_nethernet(url)
@@ -53,7 +53,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url", help="NetherNet HTTP URL")
     parser.add_argument("target", type=int, nargs=3, metavar=("X", "Y", "Z"))
-    parser.add_argument("--protocol", type=int, default=2225)
+    parser.add_argument("--protocol", type=int, help="override server protocol discovery")
     parser.add_argument("--search-radius", type=int, default=8)
     args = parser.parse_args()
     asyncio.run(run(args.url, tuple(args.target), args.protocol, args.search_radius))

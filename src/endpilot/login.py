@@ -147,6 +147,10 @@ async def _close_after_failed_join(resource, error: BaseException, activity: str
     return None
 
 
+class _AdvertisedProtocolError(ValueError):
+    """A rejected numeric advertisement, safe to report without the signaling URL."""
+
+
 def _validate_chunk_radius(radius: int) -> None:
     if type(radius) is not int or not 1 <= radius <= 96:
         raise ValueError("chunk_radius must be in 1..96")
@@ -460,9 +464,9 @@ class JoinSession:
             except ModuleNotFoundError as error:
                 if error.name != f"bedrock_protocol.v{number}":
                     raise
-                raise ValueError(f"server advertised unsupported Bedrock protocol {number}") from error
+                raise _AdvertisedProtocolError(f"server advertised unsupported Bedrock protocol {number}") from error
             if isinstance(identity, _OnlineIdentity) and not _supports_feature(number, "xbox_login"):
-                raise ValueError(f"online login requires protocol 2225 or 2259, server advertised {number}")
+                raise _AdvertisedProtocolError(f"online login requires protocol 2225 or 2259, server advertised {number}")
             if number in (2225, 2259):
                 await _prepare_block_palette(protocol=number)
 

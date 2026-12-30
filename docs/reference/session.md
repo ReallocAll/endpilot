@@ -30,8 +30,7 @@ Joining uses the normal world, pack, timeline, and spawn options.
 The optional `experimental_dry_navigation=True` selects a single-use
 [experimental input owner](navigation.md#experimental-dry-navigation-opt-in)
 for an explicit offline protocol 2225 session; the default remains ordinary
-navigation. With
-`protocol=None`, this entry point uses protocol 2259 and publishes that
+navigation. With the default `protocol=None`, this entry point uses protocol 2259 and publishes that
 session's protocol at successful spawn. A supplied RakNet wrapper must
 forward the underlying transport's synchronous `enable_encryption(key)`.
 Use `join_nethernet` for online NetherNet signaling that needs login
@@ -55,11 +54,12 @@ server.
 
 ## Select a protocol for one server
 
-`Client()` uses protocol 2259. Pass an integer to select a fixed protocol, or pass
-`None` to select from the target's advertisement on each join.
+`Client()` and `Bot()` read the target's advertisement on every network join.
+Omitting `protocol` is equivalent to passing `None`. Pass an integer to pin
+a protocol and skip discovery. A supplied transport has no advertisement.
 
 ```python
-bot = Client("Knight", protocol=None)
+bot = Client("Knight")
 await bot.join_address("raknet://127.0.0.1:19132")
 ```
 

@@ -50,8 +50,9 @@ server. Their game actions require a live connection.
 ## Connect to a local Bedrock server
 
 Use a compatible Bedrock Dedicated Server (BDS) with `online-mode=false`.
-Most scripts use the SDK default, protocol 2259 (Bedrock 1.26.7x).
-Check the script for a protocol override if you use an older server.
+Network examples discover the advertised protocol by default. If an older
+server omits its protocol, pin it with `--protocol` where available or pass
+`protocol=2225` to the player constructor.
 
 | Transport | Endpoint |
 | --- | --- |

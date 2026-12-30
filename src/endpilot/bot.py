@@ -2,7 +2,6 @@
 
 from .client import Client
 from .navigation import FootGoal, NavigationResult, NavigationRules
-from .protocol import DEFAULT_PROTOCOL
 from .skin import Skin
 
 
@@ -120,7 +119,7 @@ async def goto(client: Client, x: int, y: int, z: int, *, timeout: float = 15,
 class Bot:
     """One player. Use client for custom transports, plugins and packet access."""
 
-    def __init__(self, name: str = "EndPilot", *, protocol: int | None = DEFAULT_PROTOCOL,
+    def __init__(self, name: str = "EndPilot", *, protocol: int | None = None,
                  skin: Skin | None = None, auto_respawn: bool = False,
                  offline_uuid: str | None = None, offline_self_signed_id: str | None = None):
         self._client = client = Client(name, protocol, skin=skin, auto_respawn=auto_respawn,

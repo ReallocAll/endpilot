@@ -33,7 +33,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url", help="NetherNet HTTP URL or raknet://host:port")
     parser.add_argument("--name", default="Knight")
-    parser.add_argument("--protocol", type=int, default=2225)
+    parser.add_argument("--protocol", type=int, help="override server protocol discovery")
     parser.add_argument("--kind", choices=("title", "subtitle", "actionbar", "times", "clear", "reset"))
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()

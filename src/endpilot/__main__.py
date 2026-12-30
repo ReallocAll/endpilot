@@ -15,6 +15,7 @@ from ._cli_terminal import (
 )
 from ._join_address import _parse_join_address
 from ._join_failure import _join_failure_code
+from .login import _AdvertisedProtocolError
 from ._skin_source import _SkinSourceError, _load_skin_source
 
 
@@ -165,6 +166,7 @@ def _parser() -> argparse.ArgumentParser:
     join = commands.add_parser("join", help="connect to a Bedrock server")
     join.add_argument("address", metavar="ADDRESS",
                       help="host:port or a raknet://, https:// or http:// server URL")
+    join.add_argument("--protocol", type=int, help="override the server's advertised Bedrock protocol")
     join.add_argument("--xbox", action="store_true", help="sign in with an Xbox account")
     _add_account_selector(join, requires_xbox=True)
     join.add_argument("--skin", type=Path, metavar="PATH", help="use a PNG, .mcpack, or skin-pack directory")
@@ -200,12 +202,16 @@ def _parser() -> argparse.ArgumentParser:
 async def _join(args, authorize_account=None, *, selected_account=None) -> None:
     from . import Client, ResourcePackDecision
 
-    if args.skin is None:
-        bot = Client("EndPilot")
-    else:
+    skin = None
+    if args.skin is not None:
         skin = _load_skin_source(args.skin, args.skin_model, entry=args.skin_entry,
                                  preserve_geometry_version=args.preserve_geometry_version)
-        bot = Client("EndPilot", skin=skin)
+    try:
+        bot = Client("EndPilot", protocol=args.protocol, skin=skin)
+    except ModuleNotFoundError as error:
+        if error.name != f"bedrock_protocol.v{args.protocol}":
+            raise
+        raise _CommandError(f"Unsupported Bedrock protocol {args.protocol}.") from None
 
     hold_failure = None
     try:
@@ -234,7 +240,7 @@ async def _join(args, authorize_account=None, *, selected_account=None) -> None:
             args.address, credential_provider=credential_provider, server_key_sha256=args.server_key_sha256,
             on_resource_packs=on_resource_packs,
         )
-        _print_status("Joined.", flush=True)
+        _print_status(f"Joined. Bedrock protocol {bot.protocol.number}.", flush=True)
         if args.hold:
             try:
                 end = await bot.wait_for_session_end(timeout=args.hold)
@@ -485,6 +491,9 @@ def main(argv: list[str] | None = None) -> int:
     except (KeyboardInterrupt, asyncio.CancelledError):
         _print_status("Stopped.", file=sys.stderr)
         return 130
+    except _AdvertisedProtocolError as error:
+        _print_status(str(error), file=sys.stderr)
+        return 1
     except LoginRefused as error:
         _print_status(_login_refusal_message(error), file=sys.stderr)
         return 1

@@ -10,7 +10,8 @@ import raknet.asyncio
 from aiortc import RTCIceGatherer
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from endpilot import Client
+from endpilot import Bot, Client
+from endpilot.mcp_server import MCPPlayer
 from endpilot.protocol import Protocol, read_batch, write_batch
 
 
@@ -61,18 +62,61 @@ class TransportSmoke(IsolatedAsyncioTestCase):
             await bot.close()
         self.assertIsNone(bot.reported_server_version)
 
-    async def test_raknet_connect_join_and_close(self):
+    async def raknet_exchange(self, server, number, action):
         checked, closed = asyncio.Event(), asyncio.Event()
-        async with asyncio.timeout(8), await raknet.asyncio.create_server(("127.0.0.1", 0)) as server:
-            async def accept():
-                async with await server.accept() as connection:
-                    await self.peer(connection, checked=checked, closed=closed,
-                                    disconnect=raknet.asyncio.ConnectionClosed, raknet_envelope=True)
 
-            async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(accept())
-                await self.check_join(lambda bot: bot.join_raknet(*server.local_address, timeout=4), checked)
-                await closed.wait()
+        async def accept():
+            async with await server.accept() as connection:
+                await self.peer(connection, checked=checked, closed=closed, number=number,
+                                disconnect=raknet.asyncio.ConnectionClosed, raknet_envelope=True)
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(accept())
+            await action(checked)
+            await closed.wait()
+
+    async def test_raknet_connect_join_and_close(self):
+        cases = (
+            (Bot("Automatic").client, b"MCPE;World;2225;1.26.70;", 2225),
+            (Client("Pinned", protocol=2259), b"MCPE;World;2225;1.26.70;", 2259),
+            (Client("Fallback"), b"missing", 2259),
+        )
+        for bot, advertisement, number in cases:
+            async with asyncio.timeout(10), await raknet.asyncio.create_server(
+                ("127.0.0.1", 0), offline_ping_response=advertisement,
+            ) as server:
+                async def join(checked):
+                    try:
+                        await bot.join_raknet(*server.local_address, timeout=6)
+                        await checked.wait()
+                        self.assertEqual(bot.protocol.number, number)
+                        self.assertEqual(bot.reported_server_version, "loopback-fixture")
+                    finally:
+                        await bot.close()
+                    self.assertIsNone(bot.reported_server_version)
+
+                await self.raknet_exchange(server, number, join)
+
+    async def test_mcp_reconnect_discovers_server_upgrade(self):
+        player = MCPPlayer()
+        async with asyncio.timeout(15), await raknet.asyncio.create_server(("127.0.0.1", 0)) as server:
+            url = "raknet://%s:%d" % server.local_address
+            for number in (2225, 2259):
+                server.offline_ping_response = f"MCPE;World;{number};test;".encode()
+
+                async def join(checked):
+                    try:
+                        result = await player.connect(url) if number == 2225 else await player.reconnect()
+                        await checked.wait()
+                        self.assertEqual(result["protocol"], number)
+                        self.assertEqual((await player.get_session_status())["protocol"], number)
+                    finally:
+                        await player.disconnect()
+
+                await self.raknet_exchange(server, number, join)
+            server.offline_ping_response = b"MCPE;World;999999;test;"
+            with self.assertRaisesRegex(RuntimeError, "unsupported Bedrock protocol 999999"):
+                await player.reconnect()
 
     async def test_nethernet_connect_join_and_close(self):
         key = nethernet.generate_operator_key()

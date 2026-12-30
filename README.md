@@ -30,6 +30,10 @@ For a private local server running Bedrock 1.26.7x (protocol 2259) with
 python -m endpilot join 127.0.0.1:19132 --hold 10
 ```
 
+EndPilot reads the server's protocol on each join. If the server omits it,
+EndPilot uses 2259. To pin a known version, add `--protocol 2225` or pass
+`protocol=2225` to `Bot` or `Client`.
+
 Look for `Joined.` in the terminal and `EndPilot` in the player list.
 After ten seconds the client prints `Disconnected.` and exits.
 If your server requires an account, [sign in with Xbox](docs/tutorials/login.md#sign-in-to-xbox-with-the-cli).
