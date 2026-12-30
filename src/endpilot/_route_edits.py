@@ -139,7 +139,10 @@ class EditAttempt:
             and self.owner.world.blocks.terrain.flat_stance(self.edit.stance, allow_vegetation=True) is True
             and (
                 self.tower is None
-                or self.owner.reports.observed_ground is True
+                or (self.owner.reports.observed_ground is True
+                    or self.owner.reports.observed_ground is None
+                    and self.owner.actor._supported_stationary_input(
+                        self.owner.world.blocks, owner="navigation") is not None)
                 and not any(self.owner.motion.velocity[::2])
                 and self.owner.actor._at_standing_height(self.edit.stance[1], tolerance=0.001)
                 and self.owner.motion.pending_landing is None
