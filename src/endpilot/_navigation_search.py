@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearXZGoal, Point, XZGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _LADDER_STRIDE,
+    NavigationPassage, NavigationPlan, NearGoal, NearXZGoal, Point, XZGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _LADDER_STRIDE,
     _LOWER_SLAB_STRIDES, _PARKOUR_VERTICAL_COST, _WATER_SPANS, _singleton_goal,
 )
 from ._navigation_expansion import (
@@ -126,7 +126,7 @@ class _GoalBounds:
     composite_feet: tuple[tuple[int, int], ...]
 
     @classmethod
-    def resolve(cls, graph, destination):
+    def resolve(cls, graph, destination, point):
         if isinstance(destination, FootGoal):
             goal_xz = (destination.position[0], destination.position[2])
         elif isinstance(destination, XZGoal):
@@ -138,9 +138,15 @@ class _GoalBounds:
         # Their geometry and availability are still checked by the goal and
         # edges, including after permitted edits. Do not pick a single face.
         face_cells = tuple(_block_face_cells(destination.position)) if isinstance(destination, BlockFaceGoal) else ()
-        near_bound = (destination if isinstance(destination, NearXZGoal)
-                      and graph.rules.max_digs == graph.rules.max_placements == 0
-                      and not graph.allow_water else None)
+        near_bound = None
+        if graph.rules.max_digs == graph.rules.max_placements == 0 and not graph.allow_water:
+            if isinstance(destination, NearXZGoal):
+                near_bound = destination
+            elif isinstance(destination, (NearGoal, EntityNearGoal)) and point is not None:
+                # A 3-D match differs by at most ceil(radius) columns on
+                # either axis, including fractional targets and edge poses.
+                # Only the cost estimate uses this enclosing square.
+                near_bound = NearXZGoal((math.floor(point[0]), math.floor(point[2])), math.ceil(destination.radius))
         if (heuristic_xz is None and isinstance(destination, AllGoal)
                 and graph.rules.max_digs == 0 and graph.rules.max_placements == 0
                 and not graph.allow_parkour):
@@ -343,8 +349,9 @@ class StandingSearch:
 
     def select_passes(self):
         self.destination = _singleton_goal(self.goal.goal)
-        self.goal_bounds = _GoalBounds.resolve(self.graph, self.destination)
-        goal_xz, face_cells, self.near_bound = self.goal_bounds.goal_xz, self.goal_bounds.face_cells, self.goal_bounds.near_bound
+        self.goal_bounds = _GoalBounds.resolve(self.graph, self.destination, self.goal.point)
+        goal_xz, face_cells = self.goal_bounds.goal_xz, self.goal_bounds.face_cells
+        self.near_bound = self.goal_bounds.near_bound if isinstance(self.destination, NearXZGoal) else None
         self.required_foot = self.goal.required_foot() if self.window.window_origins is not None else None
         self.prove_across_windows = self.window.handoffs is not None
         self.follow_point = (self.goal.point if self.window.follow_partial is not None and isinstance(self.goal.goal, EntityNearGoal)

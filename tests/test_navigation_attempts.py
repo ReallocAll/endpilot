@@ -6,7 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot._movement_intent import FrameIntent
-from endpilot import AllGoal, BlockInteractionGoal, Client, FootGoal, EntityNearGoal, NavigationCosts, NavigationRegion
+from endpilot import AllGoal, BlockInteractionGoal, Client, FootGoal, EntityNearGoal, NearGoal, NavigationCosts, NavigationRegion
 from endpilot.entities import Entities
 from endpilot.block_data import _hashes_for_name
 import native_ground as region
@@ -278,6 +278,24 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                 self.assertIs(result.movement_attempted,False)
                 self.assertEqual(result.expanded, proposal.plan.expanded)
 
+
+    async def test_near_search_reaches_fractional_targets_within_a_small_budget(self):
+        actor, _, bot, rules, _ = self.fixture(max_expansions=32)
+        protocol = actor.packets.protocol
+        b = protocol.binding
+        actor._entities = Entities(actor.packets, own_runtime_id=1)
+        actor._entities._on_packet(protocol.encode(b.AddActorPacket(
+            entity_id=7, runtime_id=2, actor_type="minecraft:villager_v2",
+            pos=b.Vec3(x=7.75, y=66., z=.5))))
+        for goal, end in ((EntityNearGoal(7, .25), (7, 66, 0)), (NearGoal((-6.6, 66., .5), 1.4), (-6, 66, 0))):
+            with self.subTest(goal=goal):
+                plan = await bot.plan_navigation_async(goal, rules=rules)
+                self.assertEqual(plan.status, "found")
+                self.assertEqual(plan.nodes[-1], end)
+                self.assertEqual(plan.cost, abs(end[0]))
+        # No other cell center satisfies a smaller radius on the same flat floor.
+        outside = await bot.plan_navigation_async(EntityNearGoal(7, nextafter(.25, 0.)), rules=rules)
+        self.assertNotEqual(outside.status, "found")
 
     async def test_dynamic_actor_goals_never_gain_static_execution_authority(self):
         actor, blocks, bot, rules, attempt = self.fixture()

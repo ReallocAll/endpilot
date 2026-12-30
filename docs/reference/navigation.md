@@ -215,6 +215,10 @@ cows, sheep, pigs, mooshrooms and chickens with a known feet reference, a
 ground report and ordinary body dimensions. Recheck after a jump, lost sight
 or a change of pose. A nearby stance alone does not establish a clear shot.
 
+For dry routes without terrain edits, the planner can use the horizontal
+extent of a `NearGoal` or `EntityNearGoal` to prioritize search. Arrival
+still requires the full three-dimensional distance check.
+
 ```python
 target = bot.observed_navigation_target(runtime_id)
 if target is not None:
