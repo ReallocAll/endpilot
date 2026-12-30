@@ -216,11 +216,11 @@ class EditAttempt:
             or not self.validate_edit(owned_request)
         ):
             return False
-        # The 2259 entity geometry set is deliberately limited. An
+        # The 2193/2259 entity geometry sets are deliberately limited. An
         # unmodelled observed actor near an ordinary support placement
         # cannot establish that the destination is clear.
         if (
-            self.owner.world.blocks._protocol == 2259
+            self.owner.world.blocks._protocol in (2193, 2259)
             and self.edit.kind == "place"
             and self.tower is None
             and _placement_blocked(

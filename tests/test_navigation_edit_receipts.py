@@ -1,9 +1,12 @@
 """Navigation edits share the real input budget; the peer supplies observations."""
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from types import SimpleNamespace as NS
 
 from endpilot import Client, FootGoal, NavigationRules
 from endpilot._navigation_interactions import NavigationInteractions
+from endpilot._route_edits import EditAttempt
+from endpilot._navigation_edits import GraphEdits
 from endpilot._route_contracts import _NavigationEditResources
 from native_ground import RegionNativeModel, put_block
 from endpilot.block_data import _hashes_for_name
@@ -17,7 +20,7 @@ class EditReceipts(IsolatedAsyncioTestCase):
     play, block, slot = core.CoreContracts.play,core.CoreContracts.block,core.CoreContracts.slot
 
     def test_survival_placement_uses_reach_after_an_earlier_planned_edit(self):
-        for protocol in (2225, 2259):
+        for protocol in (2193, 2225, 2259):
             with self.subTest(protocol=protocol):
                 self.check_tower_plan(protocol)
 
@@ -49,8 +52,13 @@ class EditReceipts(IsolatedAsyncioTestCase):
             replace(rules, allow_tower=0)
 
     def test_disabling_towers_keeps_adjacent_placement(self):
-        actor, blocks = RegionNativeModel().fixture(2225)
-        bot = Client("EndWright", protocol=2225)
+        for protocol in (2193, 2225, 2259):
+            with self.subTest(protocol=protocol):
+                self.check_adjacent_placement(protocol)
+
+    def check_adjacent_placement(self, protocol):
+        actor, blocks = RegionNativeModel().fixture(protocol)
+        bot = Client("EndWright", protocol=protocol)
         bot._live.movement, bot._live.blocks = actor, blocks
         put_block(blocks, (1, 65, 0, 0), HASHED_AIR_RUNTIME_ID)
         rules = NavigationRules(search_radius=1, vertical_radius=1, max_digs=0,
@@ -61,6 +69,37 @@ class EditReceipts(IsolatedAsyncioTestCase):
             plan = bot.plan_navigation(FootGoal((1, 66, 0)), rules=rules)
         self.assertEqual(plan.status, "found")
         self.assertEqual([(e.kind, e.position) for e in plan.edits], [("place", (1, 65, 0))])
+
+    def test_support_resources_require_supported_palette_and_version(self):
+        material=object()
+        for protocol,readable,expected in ((2193,True,True),(2193,False,False),
+                                           (2259,True,True),(2259,False,False),
+                                           (2225,False,True),(2169,True,False),(1001,True,False)):
+            with self.subTest(protocol=protocol,readable=readable):
+                blocks=NS(_protocol=protocol,_can_read_block_state=Mock(return_value=readable),
+                          _navigation_support_state=Mock(return_value=material))
+                graph=NS(blocks=blocks,rules=NS(support_blocks=None,support_block="minecraft:dirt"))
+                result=GraphEdits._supports_to_place(graph,(("minecraft:dirt",2),))
+                self.assertEqual(result,((material,2),) if expected else ())
+
+    def test_unmodeled_actor_blocks_2193_placement_handoff(self):
+        box=(((1,64,0),(2,65,1)),)
+        for protocol in (2193,2259):
+            with self.subTest(protocol=protocol):
+                actor=NS(_navigation_placement_boxes=Mock(return_value=box))
+                owner=NS(world=NS(blocks=NS(_protocol=protocol)),actor=actor,
+                         edits=NS(edit_submitted=False),budget=NS(remaining=4))
+                attempt=EditAttempt(owner)
+                attempt.tower_launch=None
+                attempt.tower=None
+                attempt.required_frames=1
+                attempt.edit=NS(kind="place",position=(1,64,0))
+                attempt.dig_is_protected=Mock(return_value=False)
+                attempt.validate_edit=Mock(return_value=True)
+                self.assertFalse(attempt.mark_submitted(None))
+                self.assertFalse(owner.edits.edit_submitted)
+                actor._navigation_placement_boxes.assert_called_once_with(
+                    owner.world.blocks,unresolved_near=(1,64,0))
 
     async def test_actual_mining_input_handoff_is_billed_once(self):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
