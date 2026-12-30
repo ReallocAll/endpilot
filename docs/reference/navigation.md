@@ -219,7 +219,9 @@ An `AnyGoal` can still reach an independently verified alternative.
 A nearby stance alone does not establish a clear shot.
 
 For dry routes without terrain edits, the planner can use the horizontal
-extent of a `NearGoal` or `EntityNearGoal` to prioritize search. Arrival
+extent of a `NearGoal` or `EntityNearGoal` to prioritize search. With
+ordinary steps, the estimate accounts for travel on both horizontal axes
+to the square enclosing the target radius. Arrival
 still requires the full three-dimensional distance check. After a verified
 one-block transition, a dry route may continue along its remaining steps
 when the landing, next edge and current goal still allow it. Moving targets

@@ -198,6 +198,11 @@ class _GoalBounds:
         def lower_bound(cell):
             if near_bound is not None:
                 gx, gz = near_bound.position
+                if graph.rules._ordinary_steps_only:
+                    # Ordinary steps pay per axis, including both components
+                    # of a diagonal entry or descent. Regions only add cost.
+                    return column_unit * (max(0, abs(cell[0] - gx) - near_radius)
+                                          + max(0, abs(cell[2] - gz) - near_radius))
                 distance = max(abs(cell[0] - gx), abs(cell[2] - gz))
                 return column_unit * max(0, distance - near_radius)
             if face_cells:

@@ -357,6 +357,14 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         plan = await bot.plan_navigation_async(AnyGoal((missing, alternative)), rules=rules)
         self.assertEqual((plan.status, plan.endpoint), ("found", alternative.position))
 
+    async def test_ordinary_near_search_prices_both_axes_before_the_budget_runs_out(self):
+        _, _, bot, rules, _ = self.fixture(max_expansions=72)
+        for point, radius, end in (((-6.6, 66., 5.9), 1.4, (-6, 66, 5)), ((7.6, 66., 6.5), 1.8, (6, 66, 5))):
+            with self.subTest(point=point):
+                goal = NearGoal(point, radius)
+                plan = await bot.plan_navigation_async(goal, rules=rules)
+                self.assertEqual((plan.status, plan.endpoint, plan.cost), ("found", end, 11))
+
     async def test_near_search_reaches_fractional_targets_within_a_small_budget(self):
         actor, _, bot, rules, _ = self.fixture(max_expansions=32)
         protocol = actor.packets.protocol
