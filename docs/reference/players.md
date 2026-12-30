@@ -797,7 +797,9 @@ ordinary grounded delta with no position components before selection resumes.
 If exact geometry is missing, a vanilla mob on 2225 or 2259 may still
 have a bounded region of uncertainty. This requires a live spawn, observed
 health, known vanilla dimensions, reported size, pose and velocity. Moving estimates expand with
-age and expire after two seconds. The region can rule out overlap with a ray
+age and expire after two seconds. On 2225, a partially known box can
+retain its observed planes while this estimate bounds the missing axes.
+If the two disagree, the estimate is discarded. The region can rule out overlap with a ray
 but cannot produce a hit. Ambiguous overlap still returns `unknown`.
 
 An upright baby pig uses its observed adult base dimensions at scale 0.5.

@@ -617,6 +617,19 @@ class ActorIndex:
         return expanded_box((tuple(p-e for p,e in zip((x,y,z),extent)),
                              tuple(p+e for p,e in zip((x,y,z),extent))))
 
+    def _cursor_uncertainty(self, state: EntityState, envelope: Box, blocks) -> Box:
+        if envelope is _UNBOUNDED_BOX:
+            return self._local_uncertainty_box(state, blocks)
+        if self.protocol.number != 2225 or all(map(math.isfinite, (*envelope[0], *envelope[1]))):
+            return envelope
+        local = self._local_uncertainty_box(state, blocks)
+        if local is _UNBOUNDED_BOX:
+            return envelope
+        low = tuple(map(max, envelope[0], local[0]))
+        high = tuple(map(min, envelope[1], local[1]))
+        # Conflicting evidence cannot prove the actor absent from the ray.
+        return (low, high) if all(lo <= hi for lo, hi in zip(low, high, strict=True)) else envelope
+
     def entity_at_cursor(self, pose, blocks, max_distance: float) -> EntityCursorResult:
         self.sync_reader()
         number = getattr(self.protocol, "number", None)
@@ -649,8 +662,7 @@ class ActorIndex:
                     candidates.append((state, box))
                 else:
                     assert envelope is not None
-                    unresolved.append(self._local_uncertainty_box(state, blocks)
-                                      if envelope is _UNBOUNDED_BOX else envelope)
+                    unresolved.append(self._cursor_uncertainty(state, envelope, blocks))
         status, entity, distance = trace_entities(
             pose, candidates, unresolved, max_distance=max_distance,
             trace_blocks=lambda reach: blocks._raycast_public_view(pose, reach, include_plant_outlines=False),

@@ -293,6 +293,41 @@ class GroundActorGeometry(IsolatedAsyncioTestCase):
             await self.applied(bot, wire, creeper)
             self.assertEqual(bot.entity_at_cursor(source="input").status, "unknown")
 
+    async def test_partial_ground_actor_uncertainty_keeps_all_supported_planes(self):
+        bot = self.bot()
+        wire = self.peer(bot)
+        b = wire.protocol.binding
+        await self.connect(bot, wire)
+        await self.applied(bot, wire, self.spawn(b, 80), self.move(b, 80, is_on_ground=True))
+        for runtime, point in ((81, (38., 64., 2.)), (82, (4., 65., 2.)), (83, (4., 64., 2.))):
+            skeleton = self.spawn(b, runtime, kind="skeleton", size=(.6, 1.9))
+            skeleton.pos = b.Vec3(x=point[0], y=point[1], z=point[2])
+            skeleton.attributes = [b.SyncedAttribute(name="minecraft:health", current_value=20., max_value=20.),
+                                   b.SyncedAttribute(name="minecraft:movement", current_value=.2, max_value=1.)]
+            with (patch.object(bot._live.movement, "_entity_input_cursor_pose",
+                               return_value=((4., 64.5, 1.), (0., 0.))),
+                  patch.object(bot._live.blocks, "_raycast_public_view", return_value=BlockRaycastResult("miss", 0))):
+                await self.applied(bot, wire, skeleton)
+                self.assertIsNone(bot.observed_entity_geometry(runtime).bounding_box)
+                selected = bot.entity_at_cursor(source="input")
+                self.assertEqual(selected.status, "unknown" if runtime==83 else "hit")
+                if runtime == 81:
+                    actors=bot._live.entities.actors
+                    instance=actors.actor_instance(runtime)
+                    instance.envelope_moving=True
+                    with patch("endpilot.entity_view.monotonic", return_value=instance.envelope_at+3.):
+                        self.assertEqual(bot.entity_at_cursor(source="input").status,"unknown")
+                    instance.envelope_moving=False
+                    velocity=instance.state.reported_velocity
+                    instance.update(reported_velocity=(.6,0.,0.))
+                    self.assertEqual(bot.entity_at_cursor(source="input").status,"unknown")
+                    instance.update(reported_velocity=velocity)
+                    with patch.object(actors, "runtime", side_effect=lambda eid: None if eid==-runtime else 80):
+                        self.assertEqual(bot.entity_at_cursor(source="input").status,"unknown")
+                    with patch.object(actors, "_local_uncertainty_box", return_value=((38., 60., 2.),(39., 61., 3.))):
+                        self.assertEqual(bot.entity_at_cursor(source="input").status,"unknown")
+                await self.applied(bot, wire, b.RemoveActorPacket(entity_id=-runtime))
+
     async def test_attack_guard_sees_motion_received_while_waiting_for_position(self):
         import asyncio
         bot = self.bot()
