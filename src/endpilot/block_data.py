@@ -126,6 +126,15 @@ class VanillaBlockState:
         return self.name == "minecraft:ice" and self.unit_cube and self.friction == 0.98
 
 
+_SMALL_FLOWERS = frozenset(
+    "minecraft:" + name for name in (
+        "allium azure_bluet blue_orchid cornflower dandelion lily_of_the_valley "
+        "orange_tulip oxeye_daisy pink_tulip poppy red_tulip white_tulip"
+    ).split()
+)
+_OFFSET_FLOWERS = _SMALL_FLOWERS | {"minecraft:torchflower"}
+
+
 def _dry_exterior_indices(raw: object, names: list[str]) -> frozenset[int]:
     # Verify generated indices against the independently loaded vanilla palette.
     leaves = (
@@ -133,14 +142,10 @@ def _dry_exterior_indices(raw: object, names: list[str]) -> frozenset[int]:
             "dark_oak_leaves jungle_leaves mangrove_leaves oak_leaves orange_poplar_leaves "
             "pale_oak_leaves red_poplar_leaves spruce_leaves yellow_poplar_leaves"
     ).split()
-    small_flowers = (
-        "allium azure_bluet blue_orchid cornflower dandelion lily_of_the_valley "
-        "orange_tulip oxeye_daisy pink_tulip poppy red_tulip white_tulip"
-    ).split()
     expected = {"minecraft:bush": 1, "minecraft:fern": 1, "minecraft:vine": 16,
                 "minecraft:brown_mushroom": 1, "minecraft:deadbush": 1, "minecraft:short_dry_grass": 1,
                 "minecraft:tall_dry_grass": 1, "minecraft:wildflowers": 32, **{"minecraft:" + name: 4 for name in leaves},
-                **{"minecraft:" + name: 1 for name in small_flowers}}
+                **{name: 1 for name in _SMALL_FLOWERS}}
     if (type(raw) is not list or len(raw) != sum(expected.values())
             or any(type(index) is not int or not 0 <= index < len(names) for index in raw)
             or any(names.count(name) != size for name, size in expected.items())):
@@ -301,13 +306,13 @@ def _collision_shapes_2259() -> tuple:
     return _shape_tables_2259()[0]
 
 
-# r26_u7 exports the outline at the origin; these three state-free
+# r26_u7 exports the outline at the origin; these state-free
 # plants also have current, position-dependent Script API ray evidence.
 # The UI/base box and actual position translation must not be conflated.
 _OFFSET_PLANT_ORIGIN_2259 = {
     "minecraft:short_grass": (-.083333336, -.040000007, -.016666658, .71666664, .76, .7833333),
     "minecraft:fern": (-.083333336, -.040000007, -.016666658, .71666664, .76, .7833333),
-    "minecraft:dandelion": (-.03333333, 0, .033333346, .51666665, .6, .5833333),
+    **{name: (-.03333333, 0, .033333346, .51666665, .6, .5833333) for name in _OFFSET_FLOWERS},
 }
 
 
@@ -334,6 +339,8 @@ def _known_offset_plant(runtime_id: int, protocol: int = 2259) -> bool:
         if _catalog()[1].get(runtime_id) != row[1]:
             return False
     elif protocol != 2259 and _hashed_registry(protocol)[1].get(runtime_id) != entry:
+        return False
+    if name in _OFFSET_FLOWERS and name != "minecraft:dandelion" and protocol not in (2193, 2225, 2259):
         return False
     sample = _OFFSET_PLANT_ORIGIN_2259.get(name)
     return (sample is not None and not properties and row[1] >= 0

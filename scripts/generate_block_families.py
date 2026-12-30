@@ -88,9 +88,13 @@ def item_delta(root, files, provenance):
 def validate_offset_plants(root, files):
     base = block_rows(files)
     shapes = json.loads(files["shapes.json"])
-    for name, ui in (("short_grass", [0.1, 0, 0.1, 0.9, 0.8, 0.9]),
-                     ("fern", [0.1, 0, 0.1, 0.9, 0.8, 0.9]),
-                     ("dandelion", [0.15, 0, 0.15, 0.7, 0.6, 0.7])):
+    grasses = ("short_grass", "fern")
+    flowers = (
+        "allium azure_bluet blue_orchid cornflower dandelion lily_of_the_valley "
+        "orange_tulip oxeye_daisy pink_tulip poppy red_tulip torchflower white_tulip"
+    ).split()
+    for name in (*grasses, *flowers):
+        ui = [0.1, 0, 0.1, 0.9, 0.8, 0.9] if name in grasses else [0.15, 0, 0.15, 0.7, 0.6, 0.7]
         block = json.loads((root / "blocks" / f"{name}.json").read_bytes())["block"]
         _, layout, (row,) = base[f"minecraft:{name}"]
         part, = block["permutations"]

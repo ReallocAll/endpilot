@@ -466,6 +466,12 @@ other eleven bamboo permutations and both flowers also require an observed
 empty secondary layer. Plant outlines use Bedrock's world-coordinate
 float32 precision. If rounding collapses the outline, the result stays unknown.
 
+On verified hashed palettes for 2193, 2225 and 2259, selection and
+interaction rays also use the position-dependent outline of each tulip,
+allium, azure bluet, blue orchid, cornflower, dandelion, lily of the valley,
+oxeye daisy, poppy and torchflower. A flower can obstruct a low click
+even when it permits walking. The secondary layer must be observed empty.
+
 ## Observe remote player equipment
 
 `bot.observed_player_equipment(runtime_id)` reads the latest immutable

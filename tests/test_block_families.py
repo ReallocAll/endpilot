@@ -89,6 +89,47 @@ class BlockFamilies(unittest.TestCase):
         put_block(blocks, (*plant, 1), _hashes_for_name("minecraft:water")[0])
         self.assertEqual(trace().status, "unknown")
 
+    def test_offset_flowers_can_block_a_low_click_but_leave_a_high_one_clear(self):
+        from endpilot.block_data import _hashes_for_name
+        from endpilot.block_raycast import trace_blocks_towards
+
+        plant, target = (0, 66, 0), (0, 66, 1)
+        for protocol in (2193, 2225, 2259):
+            _, blocks = RegionNativeModel().fixture(protocol)
+            def put(position, name, layer=0):
+                runtime = _hashes_for_name("minecraft:" + name, protocol=protocol)[0]
+                put_block(blocks, (*position, layer), runtime)
+
+            def trace(height):
+                return trace_blocks_towards((.425, height, -1.5), (.425, height, 1.5),
+                                            dimension_id=0, max_distance=4, outline_at=blocks._outline_at)
+
+            put(target, "oak_log")
+            for name in ("allium", "azure_bluet", "blue_orchid", "cornflower", "dandelion",
+                         "lily_of_the_valley", "orange_tulip", "oxeye_daisy", "pink_tulip",
+                         "poppy", "red_tulip", "torchflower", "white_tulip"):
+                with self.subTest(protocol=protocol, name=name):
+                    put(plant, name)
+                    self.assertEqual(trace(66.4).position, plant)
+                    self.assertEqual(trace(66.8).position, target)
+            put(plant, "water", 1)
+            self.assertEqual(trace(66.8).status, "unknown")
+
+    def test_offset_flowers_use_measured_world_coordinates_only_in_verified_families(self):
+        from endpilot.block_data import _hashes_for_name, _known_offset_plant
+
+        pos = (16, 64, 7)
+        runtime = _hashes_for_name("minecraft:orange_tulip")[0]
+        self.assertFalse(_known_offset_plant(runtime, 2169))
+        _, blocks = RegionNativeModel().fixture(2259)
+        put_block(blocks, (*pos, 0), runtime)
+        put_block(blocks, (*pos, 1), _hashes_for_name("minecraft:air")[0])
+        bounds, unknown = blocks._outline_at(pos)
+        self.assertFalse(unknown)
+        # The north face overhangs the cell. Bedrock reports its absolute local offset.
+        for actual, expected in zip(bounds, (.133333, 0., -.066667, .683334, .599998, .483333), strict=True):
+            self.assertAlmostEqual(actual, expected, places=5)
+
     def test_stock_checksum_does_not_authorize_custom_declarations(self):
         checksum = 2895848103575852611
         for number in (2168, 2169):

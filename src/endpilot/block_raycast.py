@@ -10,6 +10,8 @@ from math import atan2, copysign, cos, degrees, floor, hypot, inf, isfinite, nex
 from struct import Struct
 from typing import Literal
 
+from .block_data import _OFFSET_FLOWERS
+
 
 Position = tuple[int, int, int]
 Point = tuple[float, float, float]
@@ -149,7 +151,7 @@ def _plant_raycast_outline(
             return None, True
         upper = _BAMBOO_OUTLINE_MAX[thickness]
         return _offset_plant_outline(position, (0.5, 0., 0.5, upper, 1., upper))
-    if empty_extra_layer and not properties and name in ("minecraft:dandelion", "minecraft:poppy"):
+    if empty_extra_layer and not properties and name in _OFFSET_FLOWERS:
         return _offset_plant_outline(position, _FLOWER_OUTLINE)
     return None, True
 
