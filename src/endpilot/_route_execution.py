@@ -34,6 +34,7 @@ class RouteCandidate:
     announced: bool = False
     wait_for_announcement: bool = False
     activation_reads: "TerrainProof | None" = None
+    verified_points: tuple[Point | None, ...] = ()
 
     @property
     def needs_observation(self) -> bool:

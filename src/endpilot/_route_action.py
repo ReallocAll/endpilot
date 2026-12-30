@@ -544,7 +544,9 @@ class NavigationRun:
             return None
         active = self.cursor.active
         goal = self.cursor.current_goal
-        points = goal.moving_points() if goal is not None else ()
+        # A cooperative search can already have proved that later target
+        # coordinates match the same stances. Check from that exact sample.
+        points = active.candidate.verified_points or (goal.moving_points() if goal is not None else ())
         stamp = _RouteActivationStamp.capture(self.actor, self.world.blocks)
         self.cursor.report_considered(active.plan, adopted=True)
         if callbacks.on_plan is not None:

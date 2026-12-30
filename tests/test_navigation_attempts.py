@@ -297,6 +297,50 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         outside = await bot.plan_navigation_async(EntityNearGoal(7, nextafter(.25, 0.)), rules=rules)
         self.assertNotEqual(outside.status, "found")
 
+    async def test_observer_handoff_uses_the_last_verified_target_in_the_search(self):
+        from endpilot._route_search import RouteSearch
+
+        for during_observer in (False, True):
+            with self.subTest(during_observer=during_observer):
+                actor, _, bot, rules, _ = self.fixture()
+                protocol = actor.packets.protocol
+                b = protocol.binding
+                actor._entities = Entities(actor.packets, own_runtime_id=1)
+                actor._entities._on_packet(protocol.encode(b.AddActorPacket(
+                    entity_id=7, runtime_id=2, actor_type="minecraft:villager_v2",
+                    pos=b.Vec3(x=1.5, y=66., z=.5))))
+                events = []
+                original = RouteSearch.search_steps
+
+                def move(x):
+                    actor._entities._on_packet(protocol.encode(b.MoveActorDeltaPacket(
+                        move_data=b.MoveActorDeltaData(runtime_id=2, new_position_x=x, is_on_ground=True))))
+
+                def search(owner, *args, **kwargs):
+                    if not events:
+                        move(1.52)
+                        yield
+                    return (yield from original(owner, *args, **kwargs))
+
+                def observer(event):
+                    if event.kind == "plan" and not events:
+                        events.append(event)
+                        if during_observer:
+                            move(2.5)
+                    elif event.kind == "invalidated":
+                        events.append(event)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                with patch.object(RouteSearch, "search_steps", search), patch.object(
+                        actor, "_send_typed_input", side_effect=send):
+                    result = await bot.navigate(EntityNearGoal(7, .3), rules=rules, on_event=observer)
+                self.assertEqual(result.status, "reached")
+                self.assertEqual(result.stand_position, (2 if during_observer else 1, 66, 0))
+                self.assertEqual([event.reason for event in events[1:]], ["goal_unmatched"] if during_observer else [])
+
     async def test_dynamic_actor_goals_never_gain_static_execution_authority(self):
         actor, blocks, bot, rules, attempt = self.fixture()
         p=actor.packets.protocol

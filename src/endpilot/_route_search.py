@@ -406,7 +406,7 @@ class RouteSearch:
             )
             proof = (terrain_reads, observations, launch.placements) if self.edit_resources is not None else None
             return RouteCandidate(plan, proof, expected_eye, handoffs, graph=graph, follow=follow,
-                               descent_certificate=descent_certificate,
+                               descent_certificate=descent_certificate, verified_points=latest_goal.moving_points(),
                                activation_reads=terrain_reads if graph is not None and plan.status == "found"
                                and plan.rules._ordinary_steps_only and not self.target.instances else None)
 
