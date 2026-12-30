@@ -42,6 +42,12 @@ def ordinary_transition_arrival_proven(owner, landing, *, settling=False):
         or (
             (owner.motion.fall_velocity is not None or owner.reports.observed_ground is not True)
             and owner.actor._idle_motion.contact_at(owner.world.blocks, landing[1]) is None
+            # Some spawn observations omit ground for the entire route.
+            # Only a stopped, navigation-owned dry stance can replace it.
+            and (
+                settling or owner.reports.observed_ground is not None
+                or owner.actor._supported_stationary_input(owner.world.blocks, owner="navigation") is None
+            )
         )
     ):
         return False

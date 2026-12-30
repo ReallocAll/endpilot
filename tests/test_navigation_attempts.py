@@ -69,6 +69,8 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         for stand, remove_target in ((0, False), (0, True), (1, False), (1, True), (2, False)):
             with self.subTest(stand=stand, remove_target=remove_target):
                 actor, blocks, bot, rules, _ = self.fixture()
+                if stand == 1:
+                    actor._reports.observed_ground = None
                 stone, = _hashes_for_name("minecraft:stone", protocol=2259)
                 air, = _hashes_for_name("minecraft:air", protocol=2259)
                 target = (6, 67, 0)
