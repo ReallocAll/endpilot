@@ -404,11 +404,18 @@ class NavigationRegion:
             object.__setattr__(self, "dimension", _navigation_dimension_id(self.dimension))
 
     def _intersects(self, source: Point, destination: Point) -> bool:
-        delta = tuple(v - u for u, v in zip(source, destination, strict=True))
-        length2 = sum(v * v for v in delta)
-        t = (0. if length2 == 0. else max(0., min(1.,
-             sum((p - u) * v for p, u, v in zip(self.center, source, delta, strict=True)) / length2)))
-        nearest = tuple(u + t * v for u, v in zip(source, delta, strict=True))
+        x, y, z = source
+        end_x, end_y, end_z = destination
+        dx, dy, dz = end_x - x, end_y - y, end_z - z
+        # Keep sum's floating-point rounding at tangencies without building
+        # several generator expressions per region and candidate step.
+        length2 = sum((dx * dx, dy * dy, dz * dz))
+        if length2 == 0.:
+            return math.dist(self.center, source) <= self.radius
+        cx, cy, cz = self.center
+        projection = sum(((cx - x) * dx, (cy - y) * dy, (cz - z) * dz))
+        t = max(0., min(1., projection / length2))
+        nearest = (x + t * dx, y + t * dy, z + t * dz)
         return math.dist(self.center, nearest) <= self.radius
 
 

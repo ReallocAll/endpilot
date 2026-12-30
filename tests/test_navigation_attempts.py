@@ -1,11 +1,12 @@
 """Explicit prepared-route ownership; synthetic terrain and typed peer only."""
 import asyncio
 from dataclasses import replace
+from math import nextafter
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot._movement_intent import FrameIntent
-from endpilot import AllGoal, BlockInteractionGoal, Client, FootGoal, EntityNearGoal, NavigationCosts
+from endpilot import AllGoal, BlockInteractionGoal, Client, FootGoal, EntityNearGoal, NavigationCosts, NavigationRegion
 from endpilot.entities import Entities
 from endpilot.block_data import _hashes_for_name
 import native_ground as region
@@ -19,6 +20,19 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         rules = replace(region.RULES, preserve_ordinary_route=True, max_expansions=max_expansions)
         return actor, blocks, bot, rules, bot.navigation_attempt(rules=rules, ticks=120, timeout=timeout)
 
+
+    async def test_region_grazing_a_step_preserves_the_inclusive_boundary(self):
+        _, _, bot, rules, _ = self.fixture()
+        start, end = (0, 66, 0), (1, 66, 0)
+        for radius, forbidden, expected in (
+            (1., True, 3.), (nextafter(1., 0.), True, 1.), (1., False, 1.25)
+        ):
+            with self.subTest(radius=radius, forbidden=forbidden):
+                region = NavigationRegion((1., 66., 1.5), radius, forbidden=forbidden, extra_cost=0.25)
+                plan = await bot.plan_navigation_async(FootGoal(end), rules=replace(rules, step_regions=(region,)))
+                self.assertEqual(plan.status, "found")
+                self.assertEqual(plan.cost, expected)
+                self.assertEqual((plan.nodes[0], plan.nodes[-1]), (start, end))
 
     async def test_interaction_stand_needs_more_than_a_shared_solid_edge(self):
         _, blocks, bot, rules, _ = self.fixture()
