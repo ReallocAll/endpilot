@@ -2,7 +2,10 @@
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from endpilot import FootGoal, NavigationRules
+from endpilot import Client, FootGoal, NavigationRules
+from endpilot._navigation_interactions import NavigationInteractions
+from endpilot._route_contracts import _NavigationEditResources
+from native_ground import RegionNativeModel, put_block
 from endpilot.block_data import _hashes_for_name
 from endpilot.blocks import HASHED_AIR_RUNTIME_ID
 import test_public_wire_receipts as core
@@ -12,6 +15,28 @@ class EditReceipts(IsolatedAsyncioTestCase):
     bot, peer, connect, task, applied = (core.CoreContracts.bot,core.CoreContracts.peer,
         core.CoreContracts.connect,core.CoreContracts.task,core.CoreContracts.applied)
     play, block, slot = core.CoreContracts.play,core.CoreContracts.block,core.CoreContracts.slot
+
+    def test_survival_placement_uses_reach_after_an_earlier_planned_edit(self):
+        actor, blocks = RegionNativeModel().fixture(2225)
+        bot = Client("EndWright", protocol=2225)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        for layer in (0, 1):
+            put_block(blocks, (0, 71, 0, layer), HASHED_AIR_RUNTIME_ID)
+        rules = NavigationRules(search_radius=1, vertical_radius=3, allow_swimming=False,
+                                allow_parkour=False, allow_sprinting=False, max_digs=0,
+                                max_placements=2, support_block="minecraft:dirt")
+
+        def plan(count):
+            stock = _NavigationEditResources(placement_materials=(("minecraft:dirt", count),))
+            with patch.object(NavigationInteractions, "resources", return_value=stock):
+                return bot.plan_navigation(FootGoal((0, 68, 0)), rules=rules)
+
+        route = plan(2)
+        self.assertEqual(route.status, "found")
+        self.assertEqual([(edit.kind, edit.position) for edit in route.edits],
+                         [("place", (0, 66, 0)), ("place", (0, 67, 0))])
+        self.assertIs(bot.observed_block((0, 66, 0)).is_air, True)
+        self.assertNotEqual(plan(1).status, "found")
 
     async def test_actual_mining_input_handoff_is_billed_once(self):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):

@@ -121,6 +121,13 @@ class _EditedBlockView(BlockView):
     def ordinary_placement_selection_range(self) -> float:
         return self._source.ordinary_placement_selection_range
 
+    @property
+    def ordinary_block_use_selection_range(self) -> float:
+        return self._source.ordinary_block_use_selection_range
+
+    def _use_position_in_range(self, eye, position) -> bool:
+        return self._source._use_position_in_range(eye, position)
+
     def _can_read_block_state(self) -> bool:
         # A hypothetical view has no transport of its own. Keep the original
         # session's protocol and verified vanilla palette authority.
