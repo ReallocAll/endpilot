@@ -184,7 +184,7 @@ class OrdinaryCrossing:
             return (
                 self.owner.reports.server_grounding is coast.grounding
                 and self.owner.actor.position_observation is coast.observation
-                and self.owner.reports.observed_ground is False
+                and self.owner.reports.observed_ground is coast.grounding[1]
                 and self.owner.actor._positions.sequence == coast.observation.sequence
                 and self.owner.actor._positions.sequence != self.owner.reports.external_motion_position_sequence
                 and self.owner.motion.unconfirmed_ground_release_tick is None
@@ -204,7 +204,7 @@ class OrdinaryCrossing:
             not self.pose_current()
             or not self.prediction_pose_current()
             or self.indeterminate
-            or (self.launch == "supported_drop" or self.contact_drop)
+            or self.corrected_release is None and (self.launch == "supported_drop" or self.contact_drop)
             and self.predicted is not None
             and self.owner.actor.input_position is not self.submitted_position
             or self.corrected_release is not None
@@ -371,7 +371,7 @@ class OrdinaryCrossing:
                     or self.owner.motion.velocity != motion
                     or origin is not self.corrected_release.position
                 )
-                or (self.launch == "supported_drop" or self.contact_drop)
+                or self.corrected_release is None and (self.launch == "supported_drop" or self.contact_drop)
                 and (
                     (self.owner.actor._stop_requested or self.owner.expired())
                     and not releasing
@@ -508,31 +508,38 @@ class OrdinaryCrossing:
         report = self.owner.reports.server_grounding
         observation = self.owner.actor.position_observation
         pose = self.owner.actor._dry_prediction_pose(self.owner.actor._ordinary_prediction_pose())
+        # A grounded correction supersedes the unreported launch pose. Only
+        # the last confirmed directional input can own that new release.
+        corrected_drop = (
+            self.launch == "supported_drop" and self.result == "edge_unavailable"
+            and self.last_wire is not None and self.last_wire[1] and self.last_wire[0].confirmed
+            and report is not None and report[1] is True
+            and report[0] == self.last_wire[0].tick == self.owner.reports.ground_correction_tick
+        )
+        corrected_jump = (
+            self.result == "position_changed" and self.edge.kind == "jump"
+            and self.jump_submitted and not self.witnessed and report is not None and not report[1]
+        )
         if (
-            self.result == "position_changed"
-            and self.edge.kind == "jump"
-            and self.jump_submitted
-            and not self.witnessed
-
+            (corrected_drop or corrected_jump)
             and self.owner.goal_spec.follow_wake is None
             and self.owner.goal_spec.pickup is None
             and self.owner.unassisted_route
             and not (self.owner.leases.opened_passages or self.owner.leases.pressure_passages)
-            and self.owner.reports.observed_ground is False
+            and self.owner.reports.observed_ground is report[1]
             and observation is not None
             and observation.source == "CorrectPlayerMovePrediction"
             and observation.sequence == self.owner.actor._positions.sequence > self.launch_sequence
             and self.owner.actor._positions.sequence != self.owner.reports.external_motion_position_sequence
-            and report is not None
-            and not report[1]
             and report[2] is self.owner.actor.position is self.owner.actor.input_position
             and report[3] == self.owner.motion.velocity
             and pose is not None
             and self.owner.motion.unconfirmed_ground_release_tick is None
             and self.owner.interrupted() is None
         ):
-            # The prior hop failed, but this is a new real own pose
-            # and velocity. Track its neutral release independently.
+            # Re-prove only a neutral stop. Never resume the discarded edge.
+            if corrected_drop:
+                self.floor = self.owner.actor._foot_cell(report[2])[1]
             self.corrected_release = _CorrectedCoast(
                 report, observation, pose, self.owner.world.blocks.terrain_proof(),
                 self.owner.actor.input_position,

@@ -553,6 +553,12 @@ Do not retry movement or continue an interaction based on that count when
 release is unconfirmed. The block-interaction MCP movement outcome also
 reports the reason and this flag. Mining release evidence is separate.
 
+A grounded position correction during a supported drop can invalidate
+the planned landing. If the correction matches the last confirmed movement
+input and the new terrain supports a safe stop, navigation can brake
+with neutral input and plan again. The correction alone never proves
+arrival. A stale correction or missing support cannot authorize this recovery.
+
 In an owned dry navigation, a result with `status="unknown"` and
 `reason="effect_unobserved"` means the complete nominal motion program was
 submitted without a known interruption, but its actual effect was not
