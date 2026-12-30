@@ -173,6 +173,12 @@ beds and all 16 colors of wool carpet. Wool carpet has one box covering the
 full cell horizontally from local Y `0` to `0.0625`. Moss carpet and pale moss
 carpet yield `None`.
 
+For protocol 2225, the pinned palette supplies a full cube for all four
+persistent and update bit combinations in each of 14 leaf families.
+The additional dry shapes require observed air in the secondary layer.
+A dry center cell alone does not prove support when the player's footprint
+overlaps a wet or unobserved neighbor.
+
 Red shrubs and shelf mushrooms use the fixed palette boxes verified against
 their collision declarations. A red shrub has empty geometry. Shelf mushroom
 boxes depend on growth and orientation. These states require a verified

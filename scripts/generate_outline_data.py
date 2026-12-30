@@ -227,6 +227,13 @@ def _dry_pane_collisions(rows):
         raise ValueError("missing glass pane connection states")
 
 
+_CANOPY_LEAVES = frozenset("minecraft:" + name for name in (
+            "acacia_leaves azalea_leaves azalea_leaves_flowered birch_leaves cherry_leaves "
+            "dark_oak_leaves jungle_leaves mangrove_leaves oak_leaves orange_poplar_leaves "
+            "pale_oak_leaves red_poplar_leaves spruce_leaves yellow_poplar_leaves"
+    ).split())
+
+
 def _dry_builtin_collisions(rows):
     empty = {
         "minecraft:short_grass": {},
@@ -236,9 +243,8 @@ def _dry_builtin_collisions(rows):
     iron_chain = "minecraft:iron_chain"
     leaf_litter = "minecraft:leaf_litter"
     litter_direction = "minecraft:cardinal_direction"
-    canopy_leaves = {"minecraft:oak_leaves", "minecraft:cherry_leaves"}
     leaf_flags = ("persistent_bit", "update_bit")
-    eligible = empty.keys() | canopy_leaves | {iron_chain, leaf_litter}
+    eligible = empty.keys() | _CANOPY_LEAVES | {iron_chain, leaf_litter}
     remaining = {(name, None) for name in empty} | {(iron_chain, axis) for axis in "xyz"}
     remaining.update(
         (leaf_litter, (("int", growth), ("string", direction)))
@@ -246,7 +252,7 @@ def _dry_builtin_collisions(rows):
     )
     remaining.update(
         (name, flags)
-        for name in canopy_leaves
+        for name in _CANOPY_LEAVES
         for flags in product((("byte", 0), ("byte", 1)), repeat=len(leaf_flags))
     )
     for index, row in enumerate(rows):
@@ -268,8 +274,8 @@ def _dry_builtin_collisions(rows):
             if states.keys() != {"growth", litter_direction}:
                 raise ValueError("unexpected leaf litter state properties")
             variant = states["growth"], states[litter_direction]
-        elif name in canopy_leaves:
-            # Stock BDS reports a full body box in all four states of these two leaves.
+        elif name in _CANOPY_LEAVES:
+            # Require the exported full cube for each persistent/update bit combination.
             if states.keys() != set(leaf_flags):
                 raise ValueError(f"unexpected {name} state properties")
             variant = tuple(states[key] for key in leaf_flags)
@@ -334,13 +340,8 @@ def shape_id_rows(shape_ids):
 
 def _sampled_dry_owner_contained(rows, block_types):
     # These builtins have only sampled collision evidence, not declarations.
-    # Admit neither touching motion nor support, and never infer a family
-    # from plant/material tags or from an empty sample alone.
-    leaf_names = {"minecraft:" + name for name in (
-            "acacia_leaves azalea_leaves azalea_leaves_flowered birch_leaves cherry_leaves "
-            "dark_oak_leaves jungle_leaves mangrove_leaves oak_leaves orange_poplar_leaves "
-            "pale_oak_leaves red_poplar_leaves spruce_leaves yellow_poplar_leaves"
-    ).split()}
+    # Containment alone proves neither contact nor support. The separate
+    # dry collision table checks contact shapes for each admitted state.
     # PMMP Flower inherits Flowable's empty collision. Only the complete
     # pinned stock classic small-flower family gets this noncontact bound.
     small_flowers = {"minecraft:" + name for name in (
@@ -367,7 +368,7 @@ def _sampled_dry_owner_contained(rows, block_types):
         **{name: {
             (("persistent_bit", ("byte", persistent)), ("update_bit", ("byte", update)))
             for persistent, update in product(range(2), repeat=2)
-        } for name in leaf_names},
+        } for name in _CANOPY_LEAVES},
         "minecraft:vine": {(("vine_direction_bits", ("int", d)),) for d in range(16)},
         "minecraft:wildflowers": {
             (("growth", ("int", growth)), ("minecraft:cardinal_direction", ("string", direction)))
@@ -382,7 +383,7 @@ def _sampled_dry_owner_contained(rows, block_types):
         state = tuple(sorted(parse_properties(row["states"]).items()))
         # All these stock leaves have a unit collider, never an empty one.
         # This records containment only, not body clearance or support.
-        leaf = name in leaf_names
+        leaf = name in _CANOPY_LEAVES
         shape = (tuple(_UNIT_COLLISION[0]),) if leaf else ()
         # Fern and small flowers have position-offset selection bounds.
         # Only their physical collision is relevant to this exterior bound.
