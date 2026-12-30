@@ -847,6 +847,12 @@ for a recipe that fits that screen. The destination is a main inventory
 slot with room for the output. The call returns the server's item-stack
 verdict. Check the verdict and the observed destination stack.
 
+For one result, EndPilot rechecks the window, recipe and every ingredient
+and output slot at the packet writer. A pickup that changes a touched
+slot before submission can raise `RuntimeError` without sending a request.
+Recheck the live inventory before planning another craft. A delayed
+response cannot clear a different stack that appeared after the write.
+
 On protocol 2225, to craft a recipe with multiple results, the SDK needs
 all four slots of the personal crafting grid observed empty and one distinct,
 confirmed empty main inventory slot per result. Supply slots in the order

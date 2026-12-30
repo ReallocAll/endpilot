@@ -881,11 +881,12 @@ class Recipes:
         output_descriptor = output_descriptors[destination_slot]
         touched = {int(action.source.slot) for action in consumes}
         touched.add(destination_slot)
-        planned_slots = {slot: _stack_snapshot(carried.get(slot)) for slot in touched} if tagged else None
-        result_stack = _stack_snapshot(output_descriptor) if tagged else None
+        planned_slots = {slot: _stack_snapshot(carried.get(slot)) for slot in touched}
+        result_stack = _stack_snapshot(output_descriptor)
 
-        def before_send():
-            if self.containers is not None and self.containers.window is not window:
+        def at_write():
+            if self.containers is not None and (self.containers.window is not window
+                    or window is not None and self.containers._window_close_requested):
                 raise RuntimeError("the crafting window changed before submission")
             if self.get(recipe_id) is not recipe:
                 raise RuntimeError("the recipe changed before submission")
@@ -899,26 +900,22 @@ class Recipes:
             for index, slot in _player_slot_updates(response, touched):
                 current = current_slots.get(index)
                 delivering = success and index == destination_slot
-                if planned_slots is not None:
-                    planned = planned_slots[index]
-                    observed = _stack_snapshot(current)
-                    if observed != planned:
-                        # A receipt with only an amount and net ID cannot
-                        # identify a replacement for a submitted stack.
-                        expected = result_stack if delivering else planned
-                        if expected is None or observed is None or not observed.net_id or not slot.amount:
-                            continue
-                        normalized = replace(
-                            observed, count=expected.count,
-                            net_id=expected.net_id if delivering else observed.net_id,
-                        )
-                        if normalized == expected:
-                            corrected = _correct_observed_item(b, current, slot)
-                            if corrected is not None:
-                                inventory._set_slot(index, corrected)
+                planned = planned_slots[index]
+                observed = _stack_snapshot(current)
+                if observed != planned:
+                    # A receipt with only an amount and net ID cannot
+                    # identify a replacement for a submitted stack.
+                    expected = result_stack if delivering else planned
+                    if expected is None or observed is None or not observed.net_id or not slot.amount:
                         continue
-                elif current is not carried.get(index):
-                    inventory._set_slot(index, _correct_observed_item(b, current, slot))
+                    normalized = replace(
+                        observed, count=expected.count,
+                        net_id=expected.net_id if delivering else observed.net_id,
+                    )
+                    if normalized == expected:
+                        corrected = _correct_observed_item(b, current, slot)
+                        if corrected is not None:
+                            inventory._set_slot(index, corrected)
                     continue
                 previous = current or inventory.item_or_empty(index)
                 fallback = previous
@@ -928,18 +925,13 @@ class Recipes:
                 inventory._set_slot(index, _response_item(b, previous, fallback, slot))
 
         endpoints = None
-        at_write = None
         if self.containers is not None and self.containers._is_personal_inventory_window(window):
             # A personal automatic craft uses the grid even though its item actions address main inventory.
             endpoints = (inventory._request_player_endpoints(request)
                          | {_CraftingGridEndpoint(id(window), slot) for slot in _PERSONAL_GRID_SLOTS})
 
-            def at_write():
-                if self.containers.window is not window or self.containers._window_close_requested:
-                    raise RuntimeError("the crafting window changed before submission")
-
         return await inventory._request_item_stack(
-            request, apply, timeout=timeout, _legacy_craft_results=recipe.results[:len(output_descriptors)], _legacy_item_names=self.item_names, before_send=before_send if planned_slots is not None else None,
+            request, apply, timeout=timeout, _legacy_craft_results=recipe.results[:len(output_descriptors)], _legacy_item_names=self.item_names,
             _endpoints=endpoints, _at_write=at_write,
         )
 
