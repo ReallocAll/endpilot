@@ -11,7 +11,7 @@ from ._route_input import can_release_input, release as release_route_input
 
 
 
-from .navigation import BlockFaceGoal, FootGoal, NavigationEvent, NavigationResult, NearXZGoal
+from .navigation import BlockFaceGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, NearXZGoal
 from .simulation import _REST_SPEED
 
 
@@ -89,7 +89,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     suffix = active.remaining_suffix(landing) if active is not None else None
     if (
         abs(source[1] - landing[1]) != 1
-        or not isinstance(owner.cursor.goal, (FootGoal, NearXZGoal, BlockFaceGoal))
+        or not isinstance(owner.cursor.goal, (FootGoal, NearXZGoal, NearGoal, EntityNearGoal, BlockFaceGoal))
         or owner.cursor.preferred_goal is not None
         or suffix is None
         or (not block_face and (owner.world.rules.max_digs != 0 or owner.world.rules.max_placements != 0))
@@ -164,6 +164,20 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
             ):
                 return False
         if not unchanged() or not goal_still_matches():
+            return False
+    if isinstance(owner.cursor.goal, (NearGoal, EntityNearGoal)):
+        goal = owner.cursor.goal
+        if isinstance(goal, EntityNearGoal) and owner.bound_target is None:
+            return False
+        # Resolve through this action's original actor bindings, including
+        # death and replacement checks. Never inherit an old target point.
+        latest = owner.planner.resolve_search_goal(goal)
+        if latest.point is None or suffix.plan.goal != goal:
+            return False
+        if suffix.plan.status == "partial":
+            if not owner.partial_advances(latest, suffix.endpoint):
+                return False
+        elif suffix.plan.status != "found" or owner.world.graph.check_goal(latest, suffix.endpoint)[0] is not True:
             return False
     if not ordinary_transition_arrival_proven(owner,landing):
         return False
