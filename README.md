@@ -2,7 +2,8 @@
 
 Build headless Minecraft Bedrock players in Python. A bot can join a server,
 observe players and terrain, move, mine, craft and manage inventory.
-Use the same actions from an async Python script or an MCP client.
+Use Python for bots and automated tests, or inspect a session interactively
+with a trusted MCP client. Your application chooses goals and recovery rules.
 
 [Documentation](docs/README.md) · [Examples](examples/README.md) · [Contributing](CONTRIBUTING.md)
 

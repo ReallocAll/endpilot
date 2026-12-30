@@ -11,6 +11,14 @@ Follow a public action from a script or MCP through Bot to its owner. The transp
 | Actor and pickup | `entities` tracks instances. Pickup evidence follows the original item and collector through Take and inventory observations. | `Bot.collect_drop` returns ItemPickup. Inspect PickupProgress on exceptional exit. Runtime IDs can be reused. |
 | Item request | Inventory owns pending requests and ordinary within-inventory or within-container two-slot settlement. Containers owns the current window instance. | Range transfers and recipes use the applicable slot layout. A window ID alone cannot identify a reopened window. |
 
+## SDK and application boundaries
+
+Python and MCP share the same Bot. Keep route search, input release and effect
+correlation here. For example, `collect_and_store` tracks supplied targets,
+pickups and storage receipts. Choosing which resources to gather, deciding
+when to retreat and continuing a saved objective belong to the caller.
+An application with its own task server can call the SDK directly.
+
 ## What completes an action
 
 A proposal can be valid while a later handoff is unsafe. An accepted send can precede a failed response. Keep the last completed frame and any outstanding handoff when deciding release. Inspect stationary support, reach and sight separately before an interaction. A block edit requires the corresponding observed effect. A pickup or slot transaction needs its own correlated evidence.

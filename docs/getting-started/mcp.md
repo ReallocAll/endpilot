@@ -1,5 +1,16 @@
 # Start EndPilot over MCP
 
+Use this server to reproduce a plugin bug, inspect a block or test an action
+on a connected player. Start with `session_status`, then connect, inspect
+the world and disconnect. A caller chooses the next action and checks its
+effect. Keep resource goals, retries and survival strategy in the application.
+
+Only grant this server to a trusted client. It includes account management
+and `run_script`, which can execute Python with the server user's permissions.
+For an agent that only needs a predefined task, expose the task in a separate
+process with its own Bot and a limited tool list. Never give both processes
+control of the same player at the same time.
+
 [Install EndPilot](install.md) in the environment your MCP client will use.
 
 Configure your MCP client to launch this command over stdio. Use the absolute
