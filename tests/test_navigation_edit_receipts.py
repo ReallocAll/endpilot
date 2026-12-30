@@ -26,10 +26,10 @@ class EditReceipts(IsolatedAsyncioTestCase):
                                 allow_parkour=False, allow_sprinting=False, max_digs=0,
                                 max_placements=2, support_block="minecraft:dirt")
 
-        def plan(count):
+        def plan(count, *, selected_rules=rules):
             stock = _NavigationEditResources(placement_materials=(("minecraft:dirt", count),))
             with patch.object(NavigationInteractions, "resources", return_value=stock):
-                return bot.plan_navigation(FootGoal((0, 68, 0)), rules=rules)
+                return bot.plan_navigation(FootGoal((0, 68, 0)), rules=selected_rules)
 
         route = plan(2)
         self.assertEqual(route.status, "found")
@@ -37,6 +37,25 @@ class EditReceipts(IsolatedAsyncioTestCase):
                          [("place", (0, 66, 0)), ("place", (0, 67, 0))])
         self.assertIs(bot.observed_block((0, 66, 0)).is_air, True)
         self.assertNotEqual(plan(1).status, "found")
+        from dataclasses import replace
+        self.assertTrue(rules.allow_tower)
+        self.assertNotEqual(plan(2, selected_rules=replace(rules, allow_tower=False)).status, "found")
+        with self.assertRaises(TypeError):
+            replace(rules, allow_tower=0)
+
+    def test_disabling_towers_keeps_adjacent_placement(self):
+        actor, blocks = RegionNativeModel().fixture(2225)
+        bot = Client("EndWright", protocol=2225)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        put_block(blocks, (1, 65, 0, 0), HASHED_AIR_RUNTIME_ID)
+        rules = NavigationRules(search_radius=1, vertical_radius=1, max_digs=0,
+                                max_placements=1, allow_tower=False, support_block="minecraft:dirt",
+                                allow_swimming=False, allow_sprinting=False, allow_parkour=False)
+        stock = _NavigationEditResources(placement_materials=(("minecraft:dirt", 1),))
+        with patch.object(NavigationInteractions, "resources", return_value=stock):
+            plan = bot.plan_navigation(FootGoal((1, 66, 0)), rules=rules)
+        self.assertEqual(plan.status, "found")
+        self.assertEqual([(e.kind, e.position) for e in plan.edits], [("place", (1, 65, 0))])
 
     async def test_actual_mining_input_handoff_is_billed_once(self):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):

@@ -126,7 +126,7 @@ class SearchPass:
             node = Expansion(state, rank, cell, edits, origin, window, graph, is_start, entering)
             self.expand(node)
             if not entering:
-                if self.allow_edits and self.search.place_count:
+                if self.allow_edits and self.search.place_count and graph.rules.allow_tower:
                     self.tower(node)
                 elif not self.allow_edits and graph._parkour_chains is not None:
                     result = self.parkour(node)

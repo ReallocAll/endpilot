@@ -30,6 +30,7 @@ class _NavigationOptions(TypedDict, total=False):
     allow_swimming: bool
     allow_sprinting: bool
     allow_parkour: bool
+    allow_tower: bool
     allow_open_doors: bool
     max_digs: int | None
     max_placements: int | None

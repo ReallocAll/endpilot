@@ -439,6 +439,8 @@ class NavigationRules:
     allowlist disables the corresponding action. Protected block positions
     cannot be dug. Default support materials are dirt and cobblestone. Use
     None to select any verified support material from actual inventory.
+    Set allow_tower to False to exclude same-column jump placements while
+    retaining other permitted placements.
     Doors are opened only when explicitly permitted. Exclusions also block
     pressure-plate activation. Unqualified coordinates bind to the starting
     dimension of the navigation action.
@@ -474,6 +476,7 @@ class NavigationRules:
     step_regions: tuple[NavigationRegion, ...] = ()
     preserve_ordinary_route: bool = False
     prefer_adjacent_edit: bool = False
+    allow_tower: bool = True
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
@@ -483,7 +486,7 @@ class NavigationRules:
         if not isinstance(self.costs, NavigationCosts):
             raise TypeError("expected NavigationCosts")
         for name in ("allow_swimming", "allow_sprinting", "allow_parkour", "allow_open_doors",
-                     "prefer_feasible_ordinary", "preserve_ordinary_route", "prefer_adjacent_edit"):
+                     "prefer_feasible_ordinary", "preserve_ordinary_route", "prefer_adjacent_edit", "allow_tower"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be a bool")
         for name in ("max_digs", "max_placements"):
