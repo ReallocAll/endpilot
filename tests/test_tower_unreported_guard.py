@@ -1,7 +1,7 @@
 """Tower admission must not invent a server ground report."""
 from types import SimpleNamespace as NS
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from endpilot._route_edits import EditAttempt
 
@@ -54,3 +54,15 @@ class TowerGroundGuard(TestCase):
         attempt.owner.motion.velocity=(0.,0.,0.)
         attempt.tower_column_clear.return_value=False
         self.assertFalse(attempt.valid_stance())
+
+    def test_unresolved_actor_blocks_every_tower_height(self):
+        blocks = object()
+        actor = NS(_navigation_placement_boxes=Mock(return_value=()))
+        attempt = EditAttempt(NS(world=NS(blocks=blocks), actor=actor))
+        attempt.edit = NS(stance=(0, 64, 0), position=(0, 64, 0))
+        with patch("endpilot._route_edits._tower_column", return_value=True):
+            self.assertTrue(attempt.tower_column_clear())
+            for y in range(64, 68):
+                actor._navigation_placement_boxes.return_value = (((0, y, 0), (1, y + 1, 1)),)
+                self.assertFalse(attempt.tower_column_clear())
+            actor._navigation_placement_boxes.assert_called_with(blocks, unresolved_near=(0, 64, 0))

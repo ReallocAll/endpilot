@@ -17,8 +17,13 @@ class EditReceipts(IsolatedAsyncioTestCase):
     play, block, slot = core.CoreContracts.play,core.CoreContracts.block,core.CoreContracts.slot
 
     def test_survival_placement_uses_reach_after_an_earlier_planned_edit(self):
-        actor, blocks = RegionNativeModel().fixture(2225)
-        bot = Client("EndWright", protocol=2225)
+        for protocol in (2225, 2259):
+            with self.subTest(protocol=protocol):
+                self.check_tower_plan(protocol)
+
+    def check_tower_plan(self, protocol):
+        actor, blocks = RegionNativeModel().fixture(protocol)
+        bot = Client("EndWright", protocol=protocol)
         bot._live.movement, bot._live.blocks = actor, blocks
         for layer in (0, 1):
             put_block(blocks, (0, 71, 0, layer), HASHED_AIR_RUNTIME_ID)

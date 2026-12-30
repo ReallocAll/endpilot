@@ -452,7 +452,7 @@ game mode and server permissions.
 | `prefer_adjacent_edit` | `False` | Prefer a fully proved adjacent exact `FootGoal` dig before global search, for dry ordinary axis steps without placements or special traversal. This selects a feasible edit, not a globally least-cost route. If unproved, use the regular planner. |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
-| `allow_tower` | `True` | Permit verified same-column jump placement on 2225. Without a ground report the bot needs current centered dry support at rest. An explicit airborne report blocks launch. Setting `False` still allows adjacent placements. |
+| `allow_tower` | `True` | Permit verified same-column jump placement on 2225 and 2259. Without a ground report the bot needs current centered dry support at rest. An explicit airborne report blocks launch. Setting `False` still allows adjacent placements. |
 | `max_digs`, `max_placements` | `None` | Independent edit limits for the call. `None` means no caller-specified count limit. `0` prohibits that edit. |
 | `dig_blocks` | `None` | Allow any eligible material or supply an exact block-name allowlist. `()` prohibits digging. |
 | `support_block` | `("minecraft:dirt", "minecraft:cobblestone")` | Use the default materials in order, an exact block name, or `None` to select any verified support material from inventory. |

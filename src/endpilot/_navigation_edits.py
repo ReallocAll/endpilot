@@ -272,7 +272,7 @@ class GraphEdits:
         blocks = graph.blocks
         # Stationary ordinary placement and jumping onto a freshly placed tower
         # block have different motion/receipt contracts. Keep the latter scoped.
-        if (graph.blocks._protocol != 2225 or not graph.allow_gap or not graph.allow_vertical or graph.ascent_jump_boost != 0
+        if (graph.blocks._protocol not in (2225, 2259) or not graph.allow_gap or not graph.allow_vertical or graph.ascent_jump_boost != 0
                 or not graph.in_bounds(above) or len(edits.placed) >= place_count or source in edits.dug
                 or _tower_column(blocks, source) is not True
                 or any(occupied((x, height, z)) for height in range(y, y + 4))):
