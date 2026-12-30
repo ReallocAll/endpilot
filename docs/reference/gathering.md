@@ -655,7 +655,11 @@ observations. To observe what entered the inventory, use inventory observations.
 `await bot.collect_drop(runtime_id, ticks=120, timeout=15)` approaches an item
 from `bot.observed_drops` and returns an `ItemPickup`
 when the server reports that this player took the bound actor. Check inventory
-income separately. When a planned gap jump lacks live launch evidence, the
+income separately. For a grounded item one block above the player, the bot
+can wait beside the ledge when the standing space and the gap at item height
+are clear. It never walks into the ledge to force a pickup.
+
+When a planned gap jump lacks live launch evidence, the
 next search can prefer an alternate approach. The bot remembers up to two
 such edges for this action while terrain and motion evidence stay current.
 A failed launch never confirms ground contact. Direct movement, replanning

@@ -21,6 +21,11 @@ from ._movement_types import (
 )
 
 
+# Stock item centers rest an eighth of a block above a full support.
+_ITEM_HALF = .125
+_LEDGE_RADIUS = math.hypot(_DROP_PICKUP_RADIUS, 1 + _ITEM_HALF)
+
+
 def _below_pickup_plane(anchor: Point, feet_y: float) -> bool:
     """Horizontal tracking cannot establish pickup from a higher stance."""
     return anchor[1] < feet_y
@@ -73,10 +78,25 @@ class PickupTarget:
                 return anchor
 
     def clearance(self, feet, anchor, *, approach=False):
-        if _below_pickup_plane(anchor, feet[1]) or math.dist(feet, anchor) > _DROP_PICKUP_RADIUS:
+        if _below_pickup_plane(anchor, feet[1]):
             return False
         dx, dz = anchor[0] - feet[0], anchor[2] - feet[2]
         distance = math.hypot(dx, dz)
+        if math.dist(feet, anchor) > _DROP_PICKUP_RADIUS:
+            # An item on a low shelf can overlap the standing player's
+            # pickup area without a walkable lane into the shelf itself.
+            # This proves only a waiting stance, never a terminal direction.
+            if (approach or distance > _DROP_PICKUP_RADIUS
+                    or anchor[1] != feet[1] + 1 + _ITEM_HALF
+                    or self.supported(self.live()) != (anchor, True)):
+                return False
+            terrain = self.blocks.terrain
+            standing = terrain.flight_clearance(feet, feet)
+            if standing is not True:
+                return standing
+            base = anchor[1] - _ITEM_HALF
+            return terrain.flight_clearance((feet[0], base, feet[2]), (anchor[0], base, anchor[2]),
+                                            body_height=2 * _ITEM_HALF, half_width=_ITEM_HALF)
         # A directional approach needs the full standing body swept toward the item.
         scale = 0.0 if distance <= _PLAYER_HALF_WIDTH else 1.0 - _PLAYER_HALF_WIDTH / distance
         sweep = self.blocks.terrain.flight_clearance(feet, (feet[0] + dx * scale, feet[1], feet[2] + dz * scale))
@@ -233,6 +253,6 @@ class EntityApproach:
         radius = {} if search_radius is None else {"search_radius": int(search_radius)}
         rules = NavigationRules(**radius, allow_swimming=False, allow_sprinting=False,
                                 allow_parkour=False, max_digs=0, max_placements=0)
-        await self._navigate_goal(blocks, EntityNearGoal(target.entity_id, _DROP_PICKUP_RADIUS),
+        await self._navigate_goal(blocks, EntityNearGoal(target.entity_id, _LEDGE_RADIUS),
                                   rules, attempt.budget, pickup=pickup, route_guard=route_guard,
                                   on_plan=pickup.adopted)

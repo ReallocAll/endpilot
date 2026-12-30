@@ -240,11 +240,11 @@ class Terrain:
 
     def flight_clearance(
         self, start: tuple[float, float, float], end: tuple[float, float, float], *,
-        swept_bounds: bool = False, body_height: float = _PLAYER_HEIGHT,
+        swept_bounds: bool = False, body_height: float = _PLAYER_HEIGHT, half_width: float = _PLAYER_HALF_WIDTH,
     ) -> bool | None:
         """Check a swept observed collision volume (default standing body)."""
-        low = (-_PLAYER_HALF_WIDTH, 0.0, -_PLAYER_HALF_WIDTH)
-        high = (_PLAYER_HALF_WIDTH, body_height, _PLAYER_HALF_WIDTH)
+        low = (-half_width, 0.0, -half_width)
+        high = (half_width, body_height, half_width)
         delta = tuple(b - a for a, b in zip(start, end))
         if swept_bounds:
             # Include both possible orders of vertical and horizontal motion.
