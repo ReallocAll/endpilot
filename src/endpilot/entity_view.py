@@ -526,11 +526,8 @@ class ActorIndex:
 
     def observe_envelope_spawn(self, instance: _ActorInstance, *, linked: bool) -> None:
         state = instance.state
-        if self.protocol.number != 2259 and not (
-            self.protocol.number == 2225 and state.actor_type in _HOSTILE_CURSOR_TYPES
-        ):
-            return
-        if (not instance.riding_block and not linked and state.entity_id not in self.rides
+        if (self.protocol.number in (2225, 2259) and not instance.riding_block
+                and not linked and state.entity_id not in self.rides
                 and state.actor_type in vanilla_entity_dimensions() and all(map(math.isfinite, state.position))):
             instance.envelope_at = monotonic()
 

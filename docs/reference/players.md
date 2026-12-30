@@ -794,9 +794,9 @@ Ordinary adult zombies and skeletons require default dimensions, scale 1,
 an upright pose, and reported ground contact. From an already confirmed
 grounded feet position, a forced one-axis horizontal update needs a later
 ordinary grounded delta with no position components before selection resumes.
-When the exact feet reference is missing, a distant zombie or skeleton on
-2225 may still have a bounded region of uncertainty. This requires a live
-ordinary spawn, dimensions, pose and velocity. Moving estimates expand with
+If exact geometry is missing, a vanilla mob on 2225 or 2259 may still
+have a bounded region of uncertainty. This requires a live spawn, observed
+health, known vanilla dimensions, reported size, pose and velocity. Moving estimates expand with
 age and expire after two seconds. The region can rule out overlap with a ray
 but cannot produce a hit. Ambiguous overlap still returns `unknown`.
 

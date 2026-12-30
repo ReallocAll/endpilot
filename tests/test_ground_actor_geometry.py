@@ -117,6 +117,11 @@ class GroundActorGeometry(IsolatedAsyncioTestCase):
         zombie.pos = b.Vec3(x=40., y=64., z=2.)
         await self.applied(bot, wire, zombie, self.move(b, zombie.runtime_id, is_on_ground=False))
         self.assertIsNone(bot.observed_entity_geometry(81).bounding_box)
+        creeper = self.spawn(b, 83, kind="creeper", size=(.6, 1.7))
+        creeper.attributes = zombie.attributes
+        creeper.pos = b.Vec3(x=-30., y=64., z=1.)
+        await self.applied(bot, wire, creeper)
+        self.assertIsNone(bot.observed_entity_geometry(83).bounding_box)
         with patch.object(bot._live.movement, "_entity_input_cursor_pose",
                           return_value=((4., 64.5, 1.), (0., 0.))), patch.object(
                 bot._live.blocks, "_raycast_public_view", return_value=BlockRaycastResult("miss", 0)):
@@ -125,7 +130,7 @@ class GroundActorGeometry(IsolatedAsyncioTestCase):
             self.assertEqual(selected.entity.runtime_id, 80)
             with patch("endpilot.entity_view.monotonic", return_value=float("inf")):
                 self.assertEqual(bot.entity_at_cursor(source="input").status, "unknown")
-            zombie.runtime_id, zombie.entity_id = 82, -82
-            zombie.pos = b.Vec3(x=4., y=64., z=2.)
-            await self.applied(bot, wire, zombie, self.move(b, zombie.runtime_id, is_on_ground=False))
+            creeper.runtime_id, creeper.entity_id = 82, -82
+            creeper.pos = b.Vec3(x=4., y=64., z=2.)
+            await self.applied(bot, wire, creeper)
             self.assertEqual(bot.entity_at_cursor(source="input").status, "unknown")
