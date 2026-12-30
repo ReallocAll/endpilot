@@ -432,6 +432,14 @@ class ActorIndex:
             return instance, feet.position if all(map(math.isfinite, feet.position)) else None
         if state.actor_type == _VILLAGER:
             return instance, self._non_player_feet(state)
+        if (self.protocol.number == 2225 and state.actor_type in {_PIG, _COW, _SHEEP, _MOOSHROOM, _CHICKEN}
+                and not instance.death_observed and not instance.riding_block):
+            body = instance.cursor_body
+            if (body is not None and body.on_ground is True and body.scale == 1.0
+                    and body.size == _STANDING_CURSOR_SIZES[state.actor_type]):
+                point, trusted = self._cursor_feet(state, self.protocol.binding)
+                if trusted:
+                    return instance, point
         return instance, None
 
     def observed_navigation_target(self, runtime_id: int) -> NavigationTarget | None:
@@ -516,6 +524,16 @@ class ActorIndex:
         return (number == 2225 or number == 2259 and state.actor_type in _CURSOR_2259_GROUND_TYPES
                 and blocks._protocol == number and blocks._can_read_block_state())
 
+    def observe_envelope_spawn(self, instance: _ActorInstance, *, linked: bool) -> None:
+        state = instance.state
+        if self.protocol.number != 2259 and not (
+            self.protocol.number == 2225 and state.actor_type in _HOSTILE_CURSOR_TYPES
+        ):
+            return
+        if (not instance.riding_block and not linked and state.entity_id not in self.rides
+                and state.actor_type in vanilla_entity_dimensions() and all(map(math.isfinite, state.position))):
+            instance.envelope_at = monotonic()
+
     def _local_uncertainty_box(self, state: EntityState, blocks) -> Box:
         """Conservative local estimate for an observed ordinary vanilla living actor.
 
@@ -525,7 +543,7 @@ class ActorIndex:
         full dimension on both sides of the raw reference plus a margin.
         """
         instance = self.metadata_instance(state.runtime_id)
-        if (self.protocol.number != 2259 or blocks._protocol != 2259
+        if (blocks._protocol != self.protocol.number
                 or not blocks._can_read_block_state() or instance is None
                 or instance.envelope_at is None or instance.death_observed
                 or instance.riding_block or not state.entity_id

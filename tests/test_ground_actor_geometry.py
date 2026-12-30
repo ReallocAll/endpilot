@@ -1,26 +1,29 @@
-"""Protocol 2225 adult chicken geometry through the public observation API."""
+"""Protocol 2225 ground actor geometry through the public observation API."""
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from endpilot.block_raycast import BlockRaycastResult
 
 from bedrock_protocol import DataItemEntry, DataItemFloatPayload, DataItemInt64Payload
 
 import test_public_wire_receipts as core
 
 
-class ChickenGeometry(IsolatedAsyncioTestCase):
+class GroundActorGeometry(IsolatedAsyncioTestCase):
     bot = core.CoreContracts.bot
     peer = core.CoreContracts.peer
     connect = core.CoreContracts.connect
     applied = core.CoreContracts.applied
 
-    def spawn(self, b, runtime_id, *, scale=1.):
+    def spawn(self, b, runtime_id, *, scale=1., kind="chicken", size=(.6, .8)):
         data = b.SynchedActorData.CopyableDataList(data=[
             DataItemEntry(id=key, payload=DataItemInt64Payload(value=0)) for key in (0, 92)
         ] + [
             DataItemEntry(id=key, payload=DataItemFloatPayload(value=value))
-            for key, value in ((38, scale), (53, .6), (54, .8))
+            for key, value in ((38, scale), (53, size[0]), (54, size[1]))
         ])
         return b.AddActorPacket(entity_id=-runtime_id, runtime_id=runtime_id,
-                                actor_type="minecraft:chicken", pos=b.Vec3(x=4., y=64., z=3.),
+                                actor_type=f"minecraft:{kind}", pos=b.Vec3(x=4., y=64., z=3.),
                                 velocity=b.Vec3(), data=data)
 
     def move(self, b, runtime_id, **fields):
@@ -40,6 +43,7 @@ class ChickenGeometry(IsolatedAsyncioTestCase):
                                                   new_position_z=z, is_on_ground=True))
             observed = bot.observed_entity_geometry(80)
             self.assertEqual(observed.feet_position, (x, 64., z))
+            self.assertEqual(bot.observed_navigation_target(80).feet_position, observed.feet_position)
             low, high = observed.bounding_box
             self.assertAlmostEqual(low[0], x - .3)
             self.assertAlmostEqual(high[1], 64.8)
@@ -77,3 +81,51 @@ class ChickenGeometry(IsolatedAsyncioTestCase):
                 await self.applied(bot, wire, self.move(b, runtime_id, new_position_x=4.125,
                                                        new_position_z=3.25, is_on_ground=True))
                 self.assertIsNone(bot.observed_entity_geometry(runtime_id).bounding_box)
+
+    async def test_navigation_uses_current_grounded_adult_feet_only(self):
+        bot = self.bot()
+        wire = self.peer(bot)
+        b = wire.protocol.binding
+        await self.connect(bot, wire)
+        for runtime, (kind, size) in enumerate((
+            ("pig", (.9, .9)), ("sheep", (.9, 1.3)), ("mooshroom", (.9, 1.3)), ("cow", (.9, 1.3))
+        ), 80):
+            with self.subTest(kind=kind):
+                await self.applied(bot, wire, self.spawn(b, runtime, kind=kind, size=size))
+                self.assertIsNone(bot.observed_navigation_target(runtime))
+                await self.applied(bot, wire, self.move(b, runtime, new_position_x=5., is_on_ground=True))
+                target = bot.observed_navigation_target(runtime)
+                self.assertEqual(target.entity.entity_id, -runtime)
+                self.assertEqual(target.feet_position, (5., 64., 3.))
+                await self.applied(bot, wire, self.move(b, runtime, is_on_ground=False, new_position_y=64.5))
+                self.assertIsNone(bot.observed_navigation_target(runtime))
+        for runtime, size, scale in ((90, (.9, .9), .5), (91, (.9, 1.2), 1.)):
+            await self.applied(bot, wire, self.spawn(b, runtime, kind="pig", size=size, scale=scale),
+                               self.move(b, runtime, is_on_ground=True))
+            self.assertIsNone(bot.observed_navigation_target(runtime))
+
+    async def test_distant_uncertain_hostile_is_never_a_cursor_target(self):
+        bot = self.bot()
+        wire = self.peer(bot)
+        b = wire.protocol.binding
+        await self.connect(bot, wire)
+        await self.applied(bot, wire, self.spawn(b, 80, kind="pig", size=(.9, .9)),
+                           self.move(b, 80, is_on_ground=True))
+        zombie = self.spawn(b, 81, kind="zombie", size=(.6, 1.9))
+        zombie.attributes = [b.SyncedAttribute(name="minecraft:health", current_value=20., max_value=20.),
+                             b.SyncedAttribute(name="minecraft:movement", current_value=.2, max_value=1.)]
+        zombie.pos = b.Vec3(x=40., y=64., z=2.)
+        await self.applied(bot, wire, zombie, self.move(b, zombie.runtime_id, is_on_ground=False))
+        self.assertIsNone(bot.observed_entity_geometry(81).bounding_box)
+        with patch.object(bot._live.movement, "_entity_input_cursor_pose",
+                          return_value=((4., 64.5, 1.), (0., 0.))), patch.object(
+                bot._live.blocks, "_raycast_public_view", return_value=BlockRaycastResult("miss", 0)):
+            selected = bot.entity_at_cursor(source="input")
+            self.assertEqual(selected.status, "hit")
+            self.assertEqual(selected.entity.runtime_id, 80)
+            with patch("endpilot.entity_view.monotonic", return_value=float("inf")):
+                self.assertEqual(bot.entity_at_cursor(source="input").status, "unknown")
+            zombie.runtime_id, zombie.entity_id = 82, -82
+            zombie.pos = b.Vec3(x=4., y=64., z=2.)
+            await self.applied(bot, wire, zombie, self.move(b, zombie.runtime_id, is_on_ground=False))
+            self.assertEqual(bot.entity_at_cursor(source="input").status, "unknown")

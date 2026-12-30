@@ -9,7 +9,6 @@ from time import monotonic
 from typing import Literal
 from uuid import UUID
 from bedrock_protocol import DecodeError
-from .entity_registry import vanilla_entity_dimensions
 from .expression import animation
 from .inventory import HeldItemStack, _stack_snapshot
 from .player_state import _armor_hidden_metadata, _effect_from_packet
@@ -1209,10 +1208,7 @@ class Entities:
             instance.llama_inventory = _llama_inventory(metadata, b)
         riding_block = getattr(actor, "passenger_of_block_data", None) is not None
         instance.riding_block = riding_block
-        if (self.packets.protocol.number == 2259 and not riding_block and not actor.links
-                and state.entity_id not in self.actors.rides and state.actor_type in vanilla_entity_dimensions()
-                and all(map(math.isfinite, state.position))):
-            instance.envelope_at = monotonic()
+        self.actors.observe_envelope_spawn(instance, linked=bool(actor.links))
         if actor.actor_type in _ACTOR_SPAWN_FEET_TYPES and riding_block:
             instance.feet_known = False
         if ((actor.actor_type in _CURSOR_BODY_TYPES and self.packets.protocol.number == 2225)

@@ -158,7 +158,7 @@ class EntityAccess:
         return self._live.entities.actors.observed_entity_geometry(runtime_id, self._live.blocks)
 
     def observed_navigation_target(self, runtime_id: int) -> NavigationTarget | None:
-        """Read a remote player or ordinary villager with verified navigation feet without sending packets."""
+        """Read an observed remote actor with verified navigation feet without sending packets."""
         return None if self._live.entities is None else self._live.entities.actors.observed_navigation_target(runtime_id)
 
     @_scope_subscription

@@ -257,7 +257,7 @@ class BlockPlacementGoal:
 
 @dataclass(frozen=True, slots=True)
 class EntityNearGoal:
-    """Stand near a player or ordinary villager by unique ID, optionally verifying identity."""
+    """Stand near a supported actor by unique ID, optionally verifying identity."""
 
     entity_id: int
     radius: float

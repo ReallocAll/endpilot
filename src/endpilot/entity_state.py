@@ -394,7 +394,7 @@ class NavigationTarget:
     """A remote actor and its verified feet for navigation.
 
     Players carry the canonical UUID from their current AddPlayer observation.
-    Ordinary villagers have no player UUID.
+    Non-player targets have no player UUID.
     """
 
     entity: EntityState
