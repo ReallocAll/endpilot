@@ -37,9 +37,10 @@ class _RouteRank:
     move: int
     openings: int = 0
     detours: int = 0
+    height_changes: int = 0
 
     def __lt__(self, other: "_RouteRank") -> bool:
-        # Dijkstra enqueues equal-cost routes in predecessor settlement
+        # Break remaining ties in predecessor settlement
         # order, then move order. Walk linked ranks without recursion.
         ordered = False
         left, right = self, other
@@ -48,6 +49,8 @@ class _RouteRank:
                 return left.cost < right.cost
             if left.openings != right.openings:
                 return left.openings < right.openings
+            if left.height_changes != right.height_changes:
+                return left.height_changes < right.height_changes
             if left.move != right.move:
                 ordered = left.move < right.move
             if left.parent is None or right.parent is None:

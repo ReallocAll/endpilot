@@ -5,7 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot._movement_intent import FrameIntent
-from endpilot import Client, FootGoal, EntityNearGoal
+from endpilot import Client, FootGoal, EntityNearGoal, NavigationCosts
 from endpilot.entities import Entities
 from endpilot.block_data import _hashes_for_name
 import native_ground as region
@@ -19,6 +19,23 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         rules = replace(region.RULES, preserve_ordinary_route=True, max_expansions=max_expansions)
         return actor, blocks, bot, rules, bot.navigation_attempt(rules=rules, ticks=120, timeout=timeout)
 
+
+    async def test_preserved_route_avoids_equal_cost_rise_and_drop(self):
+        _, blocks, bot, rules, _ = self.fixture()
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        region.put_block(blocks, (1, 66, 0, 0), stone)
+        goal = FootGoal((2, 66, 1))
+        rules = replace(rules, vertical_radius=2)
+        level = await bot.navigation_attempt(rules=rules).prepare(goal)
+        self.assertTrue(level.executable)
+        self.assertEqual(level.plan.cost, 3)
+        self.assertEqual({y for _, y, _ in level.plan.nodes}, {66})
+
+        cheaper = replace(rules, costs=NavigationCosts(up=.5, down=.5))
+        over = await bot.navigation_attempt(rules=cheaper).prepare(goal)
+        self.assertTrue(over.executable)
+        self.assertEqual(over.plan.cost, 2)
+        self.assertIn((1, 67, 0), over.plan.nodes)
 
     async def test_workbench_rest_needs_release_evidence_and_no_residual_motion(self):
         actor, blocks = region.RegionNativeModel().fixture(protocol=2225)

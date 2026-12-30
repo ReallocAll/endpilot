@@ -187,7 +187,9 @@ class SearchPass:
                 move = i * self.moves_per_direction + j
                 if not (can_edit_step or can_take_exit or can_open) and old_rank is not None and candidate > old_rank.cost:
                     continue
-                next_rank = _RouteRank(candidate, rank, move, rank.openings, rank.detours)
+                # A preserved rise or drop needs its own landing and release frames.
+                changes = rank.height_changes + int(dy != 0 and graph.rules.preserve_ordinary_route)
+                next_rank = _RouteRank(candidate, rank, move, rank.openings, rank.detours, changes)
                 ranked = old_rank is None or next_rank < old_rank
                 if not (ranked or can_edit_step or can_take_exit or can_open):
                     continue
