@@ -278,7 +278,7 @@ class _FollowWait:
 
 
 @dataclass(frozen=True, slots=True)
-class _DescentFailureStamp:
+class _WalkFailureStamp:
     origin: Cell
     allow_gap: bool
     allow_short_descent: bool
@@ -288,24 +288,25 @@ class _DescentFailureStamp:
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class _DescentFailure:
+class _WalkFailure:
     edge: tuple[Cell, Cell]
-    stamp: _DescentFailureStamp
+    stamp: _WalkFailureStamp
     reads: "TerrainProof"
 
 
-class _DescentRecoveryMemory:
+class _WalkRecoveryMemory:
     """Action-local advisory failures and a one-use replan certificate.
 
-    Full stamps govern the two remembered descents. A certified new plan or
+    Full stamps govern the last two descents or pickup jumps. Only a descent
+    can supply a handoff certificate. A certified new plan or
     a detected cycle uses only the original motion and terrain evidence:
     its origin and route shape can have changed. Nothing here grants motion,
     defers a search unconditionally, or confirms a release.
     """
 
     def __init__(self):
-        self._failures: deque[_DescentFailure] = deque(maxlen=2)
-        self._certificate: tuple[NavigationPlan, tuple[Cell, Cell], tuple[_DescentFailure, ...]] | None = None
+        self._failures: deque[_WalkFailure] = deque(maxlen=2)
+        self._certificate: tuple[NavigationPlan, tuple[Cell, Cell], tuple[_WalkFailure, ...]] | None = None
         self._handoff_used = False
 
     @property
@@ -315,11 +316,11 @@ class _DescentRecoveryMemory:
     def clear_failures(self) -> None:
         self._failures.clear()
 
-    def _matches(self, record: _DescentFailure, stamp: _DescentFailureStamp) -> bool:
+    def _matches(self, record: _WalkFailure, stamp: _WalkFailureStamp) -> bool:
         return record.stamp == stamp and record.reads.current
 
-    def record(self, edge: tuple[Cell, Cell], stamp: _DescentFailureStamp,
-               read_terrain: Callable[[], "TerrainProof"]) -> tuple[_DescentFailure, ...] | None:
+    def record(self, edge: tuple[Cell, Cell], stamp: _WalkFailureStamp,
+               read_terrain: Callable[[], "TerrainProof"]) -> tuple[_WalkFailure, ...] | None:
         # A new observation replaces an invalid history. A search lookup
         # alone does not mutate the history or its certificate.
         if any(not self._matches(record, stamp) for record in self._failures):
@@ -331,21 +332,21 @@ class _DescentRecoveryMemory:
                 if (source[1] == other_source[1]
                         and max(abs(source[0] - other_source[0]), abs(source[2] - other_source[2])) <= 1):
                     return prior, other
-        self._failures.append(_DescentFailure(edge, stamp, read_terrain()))
+        self._failures.append(_WalkFailure(edge, stamp, read_terrain()))
         return None
 
-    def deferred(self, edge: tuple[Cell, Cell], stamp: _DescentFailureStamp) -> _DescentFailure | None:
+    def deferred(self, edge: tuple[Cell, Cell], stamp: _WalkFailureStamp) -> _WalkFailure | None:
         return next((record for record in self._failures
                      if record.edge == edge and self._matches(record, stamp)), None)
 
-    def motion_current(self, records: tuple[_DescentFailure, ...], capabilities: tuple, pose: tuple | None) -> bool:
+    def motion_current(self, records: tuple[_WalkFailure, ...], capabilities: tuple, pose: tuple | None) -> bool:
         return all(record.stamp.capabilities == capabilities and record.stamp.pose == pose
                    and record.reads.current for record in records)
 
-    def certify(self, plan: NavigationPlan, edge: tuple[Cell, Cell], records: tuple[_DescentFailure, ...]) -> None:
+    def certify(self, plan: NavigationPlan, edge: tuple[Cell, Cell], records: tuple[_WalkFailure, ...]) -> None:
         self._certificate = plan, edge, records
 
-    def handoff_for(self, plan: NavigationPlan | None, edge: tuple[Cell, Cell]) -> tuple[_DescentFailure, ...] | None:
+    def handoff_for(self, plan: NavigationPlan | None, edge: tuple[Cell, Cell]) -> tuple[_WalkFailure, ...] | None:
         certificate = self._certificate
         if (self._handoff_used or certificate is None
                 or certificate[0] is not plan or certificate[1] != edge):

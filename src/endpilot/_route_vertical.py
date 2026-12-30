@@ -557,7 +557,7 @@ class Descent:
         )
         self.handoff_stop = bool(bounded_handoff and self.direct_stop)
         if self.handoff_stop:
-            self.owner.descent_recovery.consume_handoff()
+            self.owner.walk_recovery.consume_handoff()
         self.short |= self.direct_stop or self.path_landing
         self.dx, self.dz = self.landing[0] - self.source[0], self.landing[2] - self.source[2]
         if not self.short and self.source[1] - self.landing[1] == 1 and abs(self.dx) + abs(self.dz) == 1:

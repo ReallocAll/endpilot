@@ -653,14 +653,14 @@ item, including stacks with different custom names or enchantments. The drop's
 observations. To observe what entered the inventory, use inventory observations.
 
 `await bot.collect_drop(runtime_id, ticks=120, timeout=15)` approaches an item
-from `bot.observed_drops` and returns the original snapshot when the server
-confirms this player's pickup of that instance. If the nearby direct path is
-blocked by observed terrain and the drop has a known ground anchor, the bot
-uses bounded ground navigation to reach a clear approach. A clear path or
-insufficient terrain observations keep the direct approach. The bot also
-checks the path as the drop moves. Direct movement, routing, and the final
-approach share the call's movement and timeout budgets. Pass `ticks=0` to wait
-for the pickup without walking.
+from `bot.observed_drops` and returns an `ItemPickup`
+when the server reports that this player took the bound actor. Check inventory
+income separately. When a planned gap jump lacks live launch evidence, the
+next search can prefer an alternate approach. The bot remembers up to two
+such edges for this action while terrain and motion evidence stay current.
+A failed launch never confirms ground contact. Direct movement, replanning
+and the final approach share the original movement and timeout budgets.
+Pass `ticks=0` to wait for the pickup without walking.
 
 ## Collect blocks and existing drops together
 

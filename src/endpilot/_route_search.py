@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from ._navigation_attempt import NavigationBudget
 
 from ._route_contracts import _NO_EDIT_RESOURCES, _EditResources, _FollowNearState, _StandingNearState
-from ._route_execution import RouteCandidate, _DescentFailureStamp, _FollowSearchEvidence
+from ._route_execution import RouteCandidate, _WalkFailureStamp, _FollowSearchEvidence
 from ._route_motion import _WATER_MIN_TICKS
 from ._route_state import (
     EditState,
@@ -53,15 +53,15 @@ def route_capabilities(actor, world):
             actor._water_ready() if world.rules.allow_swimming else None)
 
 
-def descent_failure_stamp(actor, world, graph, pose):
-    return _DescentFailureStamp(graph.origin, graph.allow_gap, graph.allow_short_descent,
+def walk_failure_stamp(actor, world, graph, pose):
+    return _WalkFailureStamp(graph.origin, graph.allow_gap, graph.allow_short_descent,
                                 graph.allow_parkour, route_capabilities(actor,world), pose)
 
 
 @dataclass(frozen=True, slots=True)
 class SearchHistory:
     used_ascents: frozenset
-    deferred_descent: Callable | None
+    deferred_walk: Callable | None
 
 
 @dataclass(slots=True, kw_only=True)
@@ -220,8 +220,8 @@ class RouteSearch:
                 pose = self.actor._unreported_ground_pose(self.world.blocks)
                 if pose is None or self.world.ordinary_departure() is not None:
                     return False
-                record = history.deferred_descent((source,destination),
-                    descent_failure_stamp(self.actor,self.world,search_graph,pose))
+                record = history.deferred_walk((source,destination),
+                    walk_failure_stamp(self.actor,self.world,search_graph,pose))
                 if record is None:
                     return False
                 if not any(record is saved for saved in used_deferrals):
@@ -237,7 +237,7 @@ class RouteSearch:
                     expired=self.budget.expired,
                     should_pause=should_pause,
                     launch=(replace(launch, defer_walk_edge=probe_deferral)
-                            if defer and history.deferred_descent is not None else launch),
+                            if defer and history.deferred_walk is not None else launch),
                     resources=resources if allow_edits else _NO_EDIT_RESOURCES,
                     window=SearchWindow(
                         window_origins=origins,
@@ -341,7 +341,7 @@ class RouteSearch:
         # account for spent edits separately, for the lifetime of this action.
         plan = replace(plan, rules=self.plan_rules, expanded=self.budget.expanded - before)
         descent_certificate = None
-        if used_deferrals and plan.status == "found" and not (plan.edits or plan.passages):
+        if used_deferrals and self.target.pickup is None and plan.status == "found" and not (plan.edits or plan.passages):
             for source, destination in pairwise(plan.nodes):
                 if (
                     source[1] - destination[1] == 1
