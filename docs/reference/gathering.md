@@ -254,6 +254,14 @@ own pickup receipt, matching main-inventory gain, and confirmed input release.
 If `mining_release_unconfirmed` is true, keep the pickup evidence but reconnect
 before attempting to mine again.
 
+A freshly broken block can throw an item through pickup range and
+out again. Before starting a navigation follow, collection watches
+an upward launch for a ground report from the same item for up to
+0.8 seconds within the existing deadline. A pickup during flight
+can settle immediately. If no landing is reported, collection can
+still use the latest live position. Fixed-stance collection remains
+passive.
+
 ### Touch reach validation
 
 On stock BDS 1.26.71.1 (protocol 2259), one Survival actor stayed at the

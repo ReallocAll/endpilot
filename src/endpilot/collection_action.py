@@ -614,6 +614,39 @@ class _BlockAttempt:
                        or any(r.result.input_release_unconfirmed for r in result.pickup_routes)
                        or result.input_release_unconfirmed)
 
+    async def _wait_for_pickup_change(self, observation, until, *, landing=None) -> bool:
+        """Race a receipt or a bound landing against the original guard and cutoff."""
+        def moved(event):
+            if event.on_ground and landing.same_actor(event.entity):
+                observation.changed.set()
+
+        unsubscribe = None
+        if landing is not None:
+            unsubscribe = self.session.entities.subscribe_entity_movement(moved)
+        try:
+            observation.changed.clear()
+            loop = asyncio.get_running_loop()
+            while self.allowed():
+                remaining = None if until is None else until - loop.time()
+                if remaining is not None and remaining <= 0:
+                    return False
+                wait = remaining
+                if self.route_guard is not None:
+                    wait = .15 if wait is None else min(.15, wait)
+                cutoff = asyncio.timeout(wait)
+                try:
+                    async with cutoff:
+                        await observation.changed.wait()
+                except TimeoutError:
+                    if not cutoff.expired():
+                        raise
+                else:
+                    return True
+            return False
+        finally:
+            if unsubscribe is not None:
+                unsubscribe()
+
     async def _mine(self):
         blocks, entities = self.blocks, self.session.entities
         position, epoch = self.evidence.position, self.epoch
@@ -635,27 +668,6 @@ class _BlockAttempt:
         deadline = asyncio.timeout(timeout)
         allowed = self.allowed
         route_guard = self.route_guard
-
-        async def wait_for_pickup_change(until) -> bool:
-            observation.changed.clear()
-            loop = asyncio.get_running_loop()
-            while allowed():
-                remaining = None if until is None else until - loop.time()
-                if remaining is not None and remaining <= 0:
-                    return False
-                wait = remaining
-                if route_guard is not None:
-                    wait = .15 if wait is None else min(.15, wait)
-                cutoff = asyncio.timeout(wait)
-                try:
-                    async with cutoff:
-                        await observation.changed.wait()
-                except TimeoutError:
-                    if not cutoff.expired():
-                        raise
-                else:
-                    return True
-            return False
 
         def pickup_cutoff_result() -> BlockCollection:
             if not observation.batch_pending:
@@ -714,6 +726,7 @@ class _BlockAttempt:
                     raise
                 return pickup_cutoff_result()
             followed = set()
+            landing_until = None
             pickup_moved = False
             remaining_follow_ticks = 0 if self.fixed else 120
             if not self.fixed and self.prefer_current:
@@ -724,7 +737,7 @@ class _BlockAttempt:
                 remaining_follow_ticks = 0 if spent is None else min(120, max(0, int(self.ticks) - spent))
             while True:
                 if observation.batch_pending:
-                    if not await wait_for_pickup_change(pickup_deadline):
+                    if not await self._wait_for_pickup_change(observation, pickup_deadline):
                         return pickup_cutoff_result()
                     continue
                 result = observation.result()
@@ -762,6 +775,19 @@ class _BlockAttempt:
                         return result
                     if next_drop is not None and direction_allowed(False):
                         drop, current = next_drop
+                        if (cutoffs.follow_start is None and cutoffs.follow_end is None
+                                and drop.reported_velocity and drop.reported_velocity[1] > 0
+                                and entities.actors.item_footing(current)[1] is False):
+                            # A newly launched item can pass through pickup range before
+                            # landing outside it. Keep the single follow for its landing.
+                            loop = asyncio.get_running_loop()
+                            if landing_until is None:
+                                landing_until = loop.time() + .8
+                                if pickup_deadline is not None:
+                                    landing_until = min(landing_until, pickup_deadline)
+                            if loop.time() < landing_until:
+                                await self._wait_for_pickup_change(observation, landing_until, landing=current)
+                                continue
                         followed.add(drop._drop_key)
                         if progress is not None:
                             # Interrupted motion may never report its submitted frames.
@@ -775,7 +801,7 @@ class _BlockAttempt:
                         if progress is not None:
                             progress.mark_pickup(pickup_moved)
                         continue
-                if not await wait_for_pickup_change(pickup_deadline):
+                if not await self._wait_for_pickup_change(observation, pickup_deadline):
                     return pickup_cutoff_result()
 
         with observation.watch() as watcher:

@@ -131,6 +131,53 @@ class Round4Peer(IsolatedAsyncioTestCase):
 
 
 
+    async def test_launched_drop_uses_its_landing_or_earlier_take(self):
+        for mode in ("landing", "passive", "silent", "refused"):
+            with self.subTest(mode=mode):
+                bot, wire, target = await self.make_current()
+                b = self.b
+                started = asyncio.Event()
+                positions = []
+                allowed = True
+
+                async def follow(blocks, entities, current, resolve, **kwargs):
+                    positions.append(current.position)
+                    started.set()
+
+                with patch.object(bot._live.movement, "_approach_drop", side_effect=follow):
+                    pending = self.task(bot.collect_block(target, prefer_current=True, ticks=40, timeout=3,
+                                                           route_guard=lambda view: allowed))
+                    await self.start_break(wire, target)
+                    drop = self.drop(position=(-1.5, 100.375, 4.5))
+                    drop.velocity = b.Vec3(x=.08, y=.2, z=0.)
+                    drop.item = b.SerializedNetworkItemStackDescriptor(id=21, stack_size=1)
+                    await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID), drop)
+                    await self.applied(bot, wire, b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+                        runtime_id=191, new_position_x=-1.25, new_position_y=100.625, is_on_ground=False)))
+                    await asyncio.sleep(.05)
+                    self.assertFalse(started.is_set())
+                    if mode == "refused":
+                        allowed = False
+                        result = await asyncio.wait_for(pending, 1)
+                        self.assertEqual(result.status, "stopped")
+                        self.assertFalse(result.pickup_confirmed)
+                        self.assertFalse(started.is_set())
+                        continue
+                    if mode == "silent":
+                        await asyncio.wait_for(started.wait(), 1.2)
+                    if mode == "landing":
+                        await self.applied(bot, wire, b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+                            runtime_id=191, new_position_x=-.75, new_position_y=100.125,
+                            new_position_z=4.5, is_on_ground=True)))
+                        await asyncio.wait_for(started.wait(), .5)
+                    await self.applied(bot, wire, b.TakeItemActorPacket(item_id=191, actor_id=core.PLAYER),
+                                       self.slot(21, 1))
+                    result = await asyncio.wait_for(pending, 1)
+                    self.assertEqual(result.status, "collected")
+                    expected = {"passive": [], "landing": [(-.75, 100.125, 4.5)],
+                                "silent": [(-1.25, 100.625, 4.5)]}
+                    self.assertEqual(positions, expected[mode])
+
     async def test_mined_drop_timeout_uses_current_owner_release_evidence(self):
         from endpilot._route_action import NavigationRun
         from endpilot._navigation_attempt import NavigationBudget
