@@ -72,6 +72,14 @@ continuing. A submitted or predicted endpoint is not an independent
 server-confirmed arrival, and uncertain input release does not authorize
 another action.
 
+For an ordinary grounded route already in motion, execution may stop issuing
+directions shortly before its time limit to leave room for neutral input and
+coasting within that limit. The bounded estimate uses current speed, one
+possible next directional impulse, and ordinary ground friction; it allows at
+least two ticks and at most eight. It does not guarantee release if observations
+or transport are delayed. The result is still `budget`, not arrival. If a safe
+release cannot be confirmed, it remains explicitly unconfirmed.
+
 ## Optional region costs for ordinary routes
 
 The Python SDK can include static spatial preferences and exclusions in the existing standing-position search, analogous to Mineflayer Pathfinder's [movement exclusion costs](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/master/lib/movements.js). This is not a second planner or a combat policy.

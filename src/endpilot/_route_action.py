@@ -4,6 +4,7 @@ from ._route_input import release as release_route_input, send_ground_frame
 from ._route_passages import passage_timeout_outcome, watch_passages
 from dataclasses import dataclass, replace
 import asyncio
+import math
 from collections.abc import Callable
 from contextlib import asynccontextmanager, closing
 
@@ -51,9 +52,7 @@ from ._route_watch import _FlatRouteWatch
 from .client_clock import TICK_PERIOD_NS
 from .navigation import EntityNearGoal, FootGoal, NavigationResult, NavigationRules
 from ._navigation_goals import _is_gap_jump, _VisibilityBudgetExhausted, _VisibilityScanBudget
-from .simulation import (
-    _REST_SPEED,
-)
+from .simulation import _GROUND_FRICTION, _REST_SPEED
 
 from ._movement_types import (
     _NavigationMiningEvidence, _FollowTargetLost, _PickupGoalMoved, _NavigationGroundSpeedLost, _NAVIGATION_SEARCH_SLICE_NS
@@ -79,6 +78,15 @@ class RouteInteractions:
     emit_event: Callable | None
     speed_start_current: Callable
     guard: object | None = None
+
+
+def _ordinary_release_seconds(speed):
+    """Bound the two neutral frames and ordinary ground coast in server ticks."""
+    frames = 0
+    while math.isfinite(speed) and speed >= _REST_SPEED and frames < 8:
+        speed *= _GROUND_FRICTION
+        frames += 1
+    return max(2, frames if math.isfinite(speed) else 8) * TICK_PERIOD_NS / 1e9
 
 
 class NavigationRun:
@@ -207,13 +215,29 @@ class NavigationRun:
             raise _WalkInterrupted(self.outcome("budget"))
 
     def _account_frame(self, check, moving, *, business, ground_release: ReleaseGeometry | None = None, receipt: InputReceipt | None = None):
+        def allowance():
+            self._check_frame_allowance()
+            # Include one possible directional impulse: this check runs before
+            # the next handoff, so current speed alone underestimates its coast.
+            if (moving and self.budget.deadline is not None
+                    and self.budget.movement_frames_handed_off and self.controls.release_input
+                    and self.unassisted_route and not self.has_passage_permissions
+                    and self.reports.observed_ground is True
+                    and not self.controls.geometry.ice
+                    and self.motion.jump.floor is None and self.motion.pending_landing is None
+                    and self.motion.fall_velocity is None and not self.motion.jump_was_pressed
+                    and self.actor._standard_ground_motion(self.world.blocks)
+                    and self.budget.deadline - self.budget.loop.time()
+                    < _ordinary_release_seconds(self.surfaces.horizontal_speed() + self.actor._movement_speed)):
+                raise _WalkInterrupted(self.outcome("budget"))
+
         def verify(tick):
             if business:
-                self._check_frame_allowance()
+                allowance()
             if check is not None:
                 check(tick)
                 if business:
-                    self._check_frame_allowance()
+                    allowance()
                     if self.target_check is not None:
                         self.target_check()
             if business and not self.budget.input_frames_handed_off and self.cursor.active is not None:
