@@ -99,10 +99,10 @@ async def visit_first(bot, destinations):
         attempt.close()
 ```
 
-A search may consider digging and placement. A static route that needs
-neither can still be executable. Execution disables terrain edits for the
-entire walk, including replans. A route containing edits or passage actions
-remains a preview. For dry adjacent steps, pass
+A search may consider digging and placement. When `proposal.executable`
+is true, the default execution disables terrain edits for the entire walk,
+including replans. An edited proposal requires separate permission.
+For dry adjacent steps, pass
 `preserve_ordinary_route=True` to `execute()` to keep the planned steps.
 Check `proposal.can_preserve_ordinary_route` first. It requires compatible
 dry movement rules and adjacent steps.
@@ -113,6 +113,37 @@ level walks to cell goals, a block update on a discarded search branch
 can leave the proposal usable. Changes to a required block invalidate it,
 even if that block changes back before execution. Other routes can retain
 the full search dependencies. A standalone preview has no execution rights.
+
+### Execute a route with terrain edits
+
+For a static cell goal such as `FootGoal`, inspect the proposed actions
+before opting in. This example lets the SDK dig one dirt block anywhere
+along the route, including on a replan.
+
+```python
+async def cross_dirt(bot, cell):
+    rules = NavigationRules(max_digs=1, dig_blocks=("minecraft:dirt",), max_placements=0)
+    attempt = bot.navigation_attempt(rules=rules, ticks=200, timeout=15)
+    try:
+        proposal = await attempt.prepare(FootGoal(cell))
+        if proposal.executable:
+            return await attempt.execute(proposal)
+        if proposal.can_execute_with_edits:
+            return await attempt.execute(proposal, allow_edits=True)
+        return None
+    finally:
+        attempt.close()
+```
+
+**Permission covers the attempt's rules across replans.** To restrict
+edits to specific actions, also supply a `route_guard` that checks each
+adopted plan and the edits already confirmed in `view.edit_receipts`.
+The SDK rechecks the chosen edges and ordered edits against live terrain,
+resources and placement occupancy before using them. It charges the
+initial search once and shares the remaining budget with replans.
+A stale or unsupported route can fail before any input. Inspect the
+result and its receipts before deciding whether another action is safe.
+Passage actions and moving targets remain preview-only in this API.
 
 ### Adjacent alternatives
 

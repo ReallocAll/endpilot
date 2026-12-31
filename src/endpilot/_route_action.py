@@ -503,7 +503,7 @@ class NavigationRun:
         if proof is None and self.prepared is not None:
             prepared, self.prepared = self.prepared, None
             with blocks._track_navigation_terrain(prepared._proof.terrain):
-                proof = self.planner.prepared_route(prepared, current, goal, start_eye, bounds,
+                proof = self.planner.prepared_route(prepared, current, goal, start_eye, bounds, resources,
                                                     entry_edge=entry_edge, offset_tread=offset_tread)
         hint, self.edits.route_hint = self.edits.route_hint, None
         if proof is None and start_confirmed and entry_edge is None and not offset_tread:

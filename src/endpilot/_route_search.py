@@ -602,6 +602,13 @@ class RouteSearch:
         nodes = plan.nodes[plan.nodes.index(current):]
         if len(nodes) < 2:
             return None
+        suffix = replace(plan, start=current, nodes=nodes, edits=remaining, expanded=0)
+        return self.replay_route(suffix, goal, bounds, start_eye, used_ascents, resources)
+
+    def replay_route(self, plan, goal, bounds, start_eye, used_ascents, resources):
+        """Rebuild either an entire prepared edit route or a confirmed edit's suffix."""
+        world = self.world
+        current, nodes, remaining = plan.start, plan.nodes, plan.edits
         reads = world.blocks.terrain_proof()
         with world.blocks._track_navigation_terrain(reads):
             # Reprice the fixed suffix under the same moves as the original
@@ -618,15 +625,15 @@ class RouteSearch:
             cost = self.fixed_route_cost(graph, goal, launch, resources.permitted(), nodes, remaining)
         if cost is None or not reads.current or not launch.placements.current():
             return None
-        route = replace(plan, start=current, nodes=nodes, edits=remaining, expanded=0, reused=True, cost=cost)
+        route = replace(plan, reused=True, cost=cost)
         stamp = (reads, observations, launch.placements) if remaining else None
         return RouteCandidate(route, stamp=stamp, graph=graph, activation_reads=reads)
 
-    def prepared_route(self, candidate, current, goal, start_eye, bounds, *, entry_edge, offset_tread):
+    def prepared_route(self, candidate, current, goal, start_eye, bounds, resources, *, entry_edge, offset_tread):
         """Recheck the one proposal already claimed by the new action."""
         actor, world = self.actor, self.world
         plan, evidence = candidate.plan, candidate._proof
-        if (self.world.window_origins is None or self.edit_resources is not None
+        if (self.world.window_origins is None or bool(plan.edits) != (self.edit_resources is not None)
                 or self.target.pickup is not None or self.target.follow_wake is not None
                 or self.target.preferred_goal is not None or self.target.instances
                 or self.edits.resume_handoffs
@@ -637,7 +644,14 @@ class RouteSearch:
                 or evidence.contact_entry != (entry_edge is not None) or evidence.offset_tread != offset_tread
                 or evidence.invalidated_by(actor, world.blocks, world.rules, phase="active", plan=plan) is not None
                 or (entry_edge is not None and entry_edge(plan.nodes[1] if len(plan.nodes)>1 else current) is not True)):
-            return RouteCandidate(replace(plan, goal=goal.goal, status="unknown", nodes=(), matches=()))
+            return RouteCandidate(replace(plan, goal=goal.goal, status="unknown", nodes=(), matches=(), edits=()))
+        if plan.edits:
+            selected = replace(plan, goal=goal.goal, rules=self.plan_rules)
+            replay = self.replay_route(selected, goal, bounds, start_eye, frozenset(), resources)
+            if replay is not None:
+                return replay
+            status = "budget" if self.budget.expired() else "unknown"
+            return RouteCandidate(replace(selected, status=status, nodes=(), matches=(), edits=()))
         matched, faces = world.graph.check_goal(
             goal, plan.endpoint, eye=start_eye if plan.endpoint == current else None,
             visibility_standing=self.visibility_standing if plan.endpoint == current else None)

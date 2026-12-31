@@ -642,7 +642,13 @@ class EditReceipts(IsolatedAsyncioTestCase):
     async def test_guard_can_decline_a_reused_post_edit_walk(self):
         await self.check_confirmed_final_dig(block_next=False, veto=True)
 
-    async def check_confirmed_final_dig(self, *, block_next, rise=False, veto=False):
+    async def test_prepared_dig_requires_explicit_edit_permission(self):
+        await self.check_confirmed_final_dig(block_next=False, prepared=True)
+
+    async def test_prepared_stair_narrows_to_the_chosen_landing(self):
+        await self.check_confirmed_final_dig(block_next=False, rise=True, prepared=True)
+
+    async def check_confirmed_final_dig(self, *, block_next, rise=False, veto=False, prepared=False):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
             bot, wire = await self.play(protocol=2259)
         b = self.b
@@ -700,8 +706,27 @@ class EditReceipts(IsolatedAsyncioTestCase):
 
         wire.on_send = confirm
         goal = AnyGoal((FootGoal(target), FootGoal((-3, 101, 2)))) if rise else FootGoal(target)
-        result = await bot.navigate(goal, rules=rules, ticks=80, timeout=8,
-                                    on_plan=plans.append, on_event=event, route_guard=guard)
+        if prepared:
+            await self.reject_unapproved_prepared_edit(bot, goal, rules)
+            denied = bot.navigation_attempt(rules=rules, ticks=80, timeout=8)
+            preview = await denied.prepare(goal)
+            denial = await denied.execute(
+                preview, allow_edits=True, goal=goal.goals[1] if rise else goal,
+                route_guard=lambda view: rise or view.phase != "adopted")
+            self.assertFalse(denial.arrived)
+            self.assertEqual(denial.edit_receipts, ())
+            self.assertEqual(breaks, [])
+            attempt = bot.navigation_attempt(rules=rules, ticks=80, timeout=8)
+            proposal = await attempt.prepare(goal)
+            self.assertTrue(proposal.can_execute_with_edits)
+            self.assertFalse(proposal.executable)
+            self.assertEqual([(e.kind, e.position) for e in proposal.plan.edits], [("dig", target)])
+            self.assertEqual(breaks, [])
+            result = await attempt.execute(proposal, goal=FootGoal(target), allow_edits=True, on_plan=plans.append,
+                                           on_event=event, route_guard=guard)
+        else:
+            result = await bot.navigate(goal, rules=rules, ticks=80, timeout=8,
+                                        on_plan=plans.append, on_event=event, route_guard=guard)
         self.assertFalse(result.input_release_unconfirmed)
         self.assertEqual(len(breaks), 1)
         self.assertEqual([(receipt.edit.position, receipt.effect) for receipt in result.edit_receipts],
@@ -730,6 +755,10 @@ class EditReceipts(IsolatedAsyncioTestCase):
                     self.assertEqual((plan.nodes, plan.edits, plan.cost), ((target,), (), 0))
             else:
                 self.assertFalse(settling)
+            if prepared:
+                self.assertTrue(original.reused)
+                self.assertEqual(original.goal, FootGoal(target))
+                self.assertEqual(original.expanded, proposal.plan.expanded)
             self.assertEqual(len(original.edits), 1)
             self.assertEqual(continuation.edits, ())
             self.assertTrue(continuation.reused)
@@ -848,6 +877,22 @@ class EditReceipts(IsolatedAsyncioTestCase):
         await self.tower_click(remove_support=False)
 
     async def test_confirmed_support_placement_reuses_flat_walk(self):
+        await self.check_confirmed_support_placement(prepared=False)
+
+    async def test_prepared_placement_requires_explicit_edit_permission(self):
+        await self.check_confirmed_support_placement(prepared=True)
+
+    async def reject_unapproved_prepared_edit(self, bot, goal, rules):
+        attempt = bot.navigation_attempt(rules=rules, ticks=80, timeout=8)
+        proposal = await attempt.prepare(goal)
+        self.assertTrue(proposal.can_execute_with_edits)
+        self.assertFalse(proposal.executable)
+        result = await attempt.execute(proposal)
+        self.assertFalse(result.arrived)
+        self.assertFalse(result.input_attempted)
+        self.assertEqual(result.edit_receipts, ())
+
+    async def check_confirmed_support_placement(self, *, prepared):
         bot, wire = await core.CoreContracts.pickup_world(self)
         b = self.b
         dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
@@ -871,7 +916,19 @@ class EditReceipts(IsolatedAsyncioTestCase):
                 await self.applied(bot, wire, self.block(support, dirt), stack(1))
 
         wire.on_send = placement
-        result = await bot.navigate(FootGoal(target), rules=rules, ticks=80, timeout=8, on_plan=plans.append)
+        goal = FootGoal(target)
+        if prepared:
+            await self.reject_unapproved_prepared_edit(bot, goal, rules)
+            self.assertEqual(clicks, [])
+            attempt = bot.navigation_attempt(rules=rules, ticks=80, timeout=8)
+            proposal = await attempt.prepare(goal)
+            self.assertTrue(proposal.can_execute_with_edits)
+            self.assertFalse(proposal.executable)
+            self.assertEqual([(e.kind, e.position) for e in proposal.plan.edits], [("place", support)])
+            self.assertEqual(clicks, [])
+            result = await attempt.execute(proposal, allow_edits=True, on_plan=plans.append)
+        else:
+            result = await bot.navigate(goal, rules=rules, ticks=80, timeout=8, on_plan=plans.append)
         self.assertTrue(result.arrived, result)
         self.assertEqual(result.stand_position, target)
         self.assertFalse(result.input_release_unconfirmed)
@@ -881,6 +938,9 @@ class EditReceipts(IsolatedAsyncioTestCase):
                          [("place", support, "confirmed")])
         self.assertEqual(len(plans), 2, plans)
         original, continuation = plans
+        if prepared:
+            self.assertTrue(original.reused)
+            self.assertEqual(original.expanded, proposal.plan.expanded)
         stance = original.edits[0].stance
         self.assertEqual(continuation.nodes, original.nodes[original.nodes.index(stance):])
         self.assertEqual(continuation.edits, ())

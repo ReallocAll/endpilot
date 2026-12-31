@@ -56,6 +56,14 @@ class _RouteEvidence:
     offset_tread: bool
     stop_state: tuple
 
+    def publish(self, actor, rules, plan) -> NavigationProposal:
+        failure = self.invalidated_by(actor, self.blocks, rules, phase="prepared", plan=plan)
+        if failure is None:
+            return NavigationProposal(plan, self)
+        reason = ("input_owner_or_release_pending" if failure in ("owner", "stop")
+                  else "prepared_route_invalid")
+        return NavigationProposal(plan, None, reason)
+
     def invalidated_by(self, actor, blocks, rules, *,
                        phase: Literal["prepared", "claim", "active"], plan: NavigationPlan) -> str | None:
         """Read the same evidence at publication, claim and first use."""
@@ -88,7 +96,12 @@ class NavigationProposal:
 
     @property
     def executable(self) -> bool:
-        return self._proof is not None
+        return self._proof is not None and not self.plan.edits
+
+    @property
+    def can_execute_with_edits(self) -> bool:
+        """An edited candidate eligible for live replay under its search rules."""
+        return self._proof is not None and bool(self.plan.edits)
 
     @property
     def can_preserve_ordinary_route(self) -> bool:
@@ -304,8 +317,13 @@ class NavigationAttempt:
 
     async def execute(self, proposal: NavigationProposal, *, goal: NavigationGoal | None = None,
                       on_plan=None, on_event=None, route_guard=None, preserve_ordinary_route: bool = False,
+                      allow_edits: bool = False,
                       ticks: int | None = None, timeout: float | None = None, max_expansions: int | None = None) -> NavigationResult:
-        """Walk one static proposal. Neither the first route nor replans can edit terrain."""
+        """Consume one proposal. Opting into edits authorizes the rules across replans."""
+        if type(allow_edits) is not bool:
+            raise TypeError("allow_edits must be a bool")
+        if allow_edits and (preserve_ordinary_route or not proposal.can_execute_with_edits):
+            raise ValueError("allow_edits requires an editable proposal without strict walk constraints")
         if type(preserve_ordinary_route) is not bool:
             raise TypeError("preserve_ordinary_route must be a bool")
         if ticks is not None and (type(ticks) is not int or not 0 <= ticks <= self._budget.remaining):
@@ -328,6 +346,9 @@ class NavigationAttempt:
             if self.remaining_seconds <= 0:
                 return NavigationResult("budget", 0, expanded=self._budget.expanded, reason="attempt_budget",
                                         input_attempted=False, movement_attempted=False)
+            if not allow_edits and proposal.can_execute_with_edits:
+                return NavigationResult("rejected", 0, expanded=self._budget.expanded, reason="edits_not_authorized",
+                                        input_attempted=False, movement_attempted=False)
             if not self._current() or proposal._proof is None:
                 return NavigationResult("unknown", 0, expanded=self._budget.expanded,
                                         reason=proposal.reason or "prepared_route_unavailable",
@@ -337,14 +358,14 @@ class NavigationAttempt:
                         and (self._guard is None or self._guard(view) is True)
                         and (route_guard is None or route_guard(view) is True))
 
-            # The search can price edits. A walk consumes only the chosen
-            # edit-free route, including when a live obstruction forces a replan.
-            walk_rules = replace(self._rules, max_digs=0, max_placements=0,
-                                 preserve_ordinary_route=self._rules.preserve_ordinary_route or preserve_ordinary_route)
-            if walk_rules != self._rules:
-                plan = replace(proposal.plan, rules=walk_rules._bind_dimensions(self._world[0]))
+            rules = self._rules
+            if not allow_edits:
+                rules = replace(rules, max_digs=0, max_placements=0,
+                                preserve_ordinary_route=rules.preserve_ordinary_route or preserve_ordinary_route)
+            if rules != self._rules:
+                plan = replace(proposal.plan, rules=rules._bind_dimensions(self._world[0]))
                 proposal = replace(proposal, plan=plan)
-            execution_rules = replace(walk_rules, max_expansions=self.expanded+self._expansion_limit(max_expansions))
+            execution_rules = replace(rules, max_expansions=self.expanded+self._expansion_limit(max_expansions))
             self._budget.restrict(ticks, timeout)
             return await self._actor.navigate(
                 self._blocks, selected, execution_rules, self._budget,

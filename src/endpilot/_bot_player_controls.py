@@ -517,7 +517,7 @@ class PlayerControls:
 
     def navigation_attempt(self, *, rules: NavigationRules = NavigationRules(), ticks: int = 160,
                            timeout: float = 15, guard=None) -> NavigationAttempt:
-        """Bind static ordinary candidate selection and one execution to a common budget.
+        """Bind static route selection and one execution to a common budget.
 
         Preparing a candidate sends no input. Only a current proposal made
         by this attempt can execute, and its search cost is charged once.

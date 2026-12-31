@@ -493,19 +493,19 @@ class RouteAdmission:
                         plan = replace(plan, rules=public_rules)
                     if not issue_proof or plan.status != "found":
                         return NavigationProposal(plan, None)
-                    if not plan.nodes or plan.edits or plan.passages or instances or points:
+                    if not plan.nodes or plan.passages or instances or points:
                         return NavigationProposal(plan, None, "not_static_readonly_route")
-                    reads = selected_walk_reads(graph, current_goal, plan, initial, reads, expired) or reads
+                    if plan.edits:
+                        if (not _matches_by_cell(goal) or launch.entry_edge is not None
+                                or launch.offset_tread or graph.shared_passages):
+                            return NavigationProposal(plan, None, "unsupported_edit_replay")
+                    else:
+                        reads = selected_walk_reads(graph, current_goal, plan, initial, reads, expired) or reads
                     if expired():
                         return incomplete("budget")
                     proof = _RouteEvidence(blocks, reads, pose, launch.entry_edge is not None,
                                            launch.offset_tread, stop_state)
-                    failure = proof.invalidated_by(self, blocks, rules, phase="prepared", plan=plan)
-                    if failure is None:
-                        return NavigationProposal(plan, proof)
-                    reason = ("input_owner_or_release_pending" if failure in ("owner", "stop")
-                              else "prepared_route_invalid")
-                    return NavigationProposal(plan, None, reason)
+                    return proof.publish(self, rules, plan)
                 await asyncio.sleep(0)
                 if expired():
                     return incomplete("budget")
