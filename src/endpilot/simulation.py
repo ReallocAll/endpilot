@@ -118,6 +118,12 @@ class _Terrain:
     height: float
     cells: tuple[_Cell | Literal[False] | None, ...]
 
+    # Repeated sweeps during prediction often span exactly the same cells.
+    # Only this immutable capture can reuse the shapes, never a later world view.
+    _sweeps: dict[tuple[range, range, range], tuple[tuple[_Box, _Support], ...]] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
+
     def body(self, feet: tuple[float, float, float]) -> _Box:
         x, y, z = feet
         w = self.half_width
@@ -140,6 +146,10 @@ class _Terrain:
         if (columns.start < 0 or columns.stop > _CAPTURE_WIDTH or rows.start < 0
                 or rows.stop > _CAPTURE_WIDTH or layers.start < 0 or layers.stop > _CAPTURE_HEIGHT):
             return None
+        key = columns, layers, rows
+        cached = self._sweeps.get(key)
+        if cached is not None:
+            return cached
         boxes = []
         for x, y, z in product(columns, layers, rows):
             cell = self.cells[(x * _CAPTURE_HEIGHT + y) * _CAPTURE_WIDTH + z]
@@ -148,7 +158,9 @@ class _Terrain:
             shapes, ordinary = cell
             for shape in shapes:
                 boxes.append((shape, ordinary))
-        return tuple(boxes)
+        result = tuple(boxes)
+        self._sweeps[key] = result
+        return result
 
 
 def _overlap(body: _Box, box: _Box, axis: int) -> bool:
