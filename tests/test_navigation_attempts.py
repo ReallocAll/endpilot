@@ -330,6 +330,46 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                     self.assertEqual(result.input_frames_handed_off, 0)
                     self.assertEqual(result.budget_ticks_charged, 0)
 
+    async def test_prepared_route_ignores_changed_search_dead_end_before_claim(self):
+        dead_end, route_cell = (0, 66, 2), (1, 66, 1)
+        goal = FootGoal((2, 66, 0))
+        for cell, material, should_arrive in ((dead_end, "dirt", True), (route_cell, "stone", False)):
+            with self.subTest(cell=cell, material=material):
+                actor, blocks, _, _, attempt = self.fixture()
+                protocol = actor.packets.protocol
+                binding = protocol.binding
+
+                def update(cell, material):
+                    x, y, z = cell
+                    runtime_id, = _hashes_for_name(f"minecraft:{material}", protocol=2259)
+                    blocks._on_packet(protocol.encode(binding.UpdateBlockPacket(
+                        pos=binding.BlockPos(x=x, y=y, z=z), runtime_id=runtime_id,
+                    )))
+
+                update((1, 66, 0), "stone")
+                update(dead_end, "stone")
+                proposal = await attempt.prepare(goal)
+                self.assertTrue(proposal.executable)
+                self.assertIn(route_cell, proposal.plan.nodes)
+                self.assertNotIn(dead_end, proposal.plan.nodes)
+                update(cell, material)
+
+                async def send(packet, before_send=None):
+                    before_send()
+
+                adopted = []
+                with patch.object(actor, "_send_typed_input", side_effect=send) as writer:
+                    result = await attempt.execute(proposal, on_plan=adopted.append, max_expansions=0)
+                self.assertEqual(result.expanded, proposal.plan.expanded)
+                self.assertEqual(result.arrived, should_arrive, result)
+                if should_arrive:
+                    self.assertEqual(result.stand_position, goal.position)
+                    self.assertEqual([plan.reused for plan in adopted], [True])
+                    self.assertGreater(writer.await_count, 0)
+                else:
+                    self.assertEqual(result.frames, 0)
+                    writer.assert_not_awaited()
+
     async def test_prepared_terrain_aba_pose_and_session_invalidated_without_input(self):
         for fault in ("terrain_aba", "displaced_report", "disconnect"):
             with self.subTest(fault=fault):

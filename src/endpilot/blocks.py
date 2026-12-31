@@ -1,7 +1,7 @@
 """Block updates, observed sub-chunks and player-initiated placement."""
 
 import asyncio
-from collections import defaultdict, deque
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -25,6 +25,7 @@ from .block_view import (
     BlockView, BlockState, BlockStateObservation, FACE_OFFSETS, vanilla_block_state_from_properties,
 )
 from .terrain import Terrain
+from ._terrain_proof import TerrainProof, section_dependencies
 from .block_data import (
     BlockObservation, BlockUpdate, HASHED_AIR_RUNTIME_ID, HASHED_UNKNOWN_RUNTIME_ID,
     _ORDINARY_FLUID_BLOCKS,
@@ -262,44 +263,6 @@ def _vein_box_mask(section: tuple[int, int, int], low: tuple[int, int, int], hig
 
 def _vein_bit(x: int, y: int, z: int) -> int:
     return 1 << (256 * (x & 15) + 16 * (y & 15) + (z & 15))
-
-
-class TerrainProof:
-    """Dependencies of a synchronous read, retained across yields.
-
-    A route needs the exact observations it read. A swept volume can
-    instead prove the same physical predicate again at each mutation.
-    Loss of coverage on unload is terminal for both.
-    """
-
-    def __init__(self, world, predicate=None):
-        self.world = world
-        self.cells = defaultdict(set)
-        self.sections = set()
-        self.coverage = set()
-        self.current = True
-        self._predicate = predicate
-        world._terrain_proofs.add(self)
-        if predicate is not None:
-            self.invalidate()
-
-    def invalidate(self):
-        self.current = False
-        if self._predicate is not None:
-            self.cells.clear()
-            self.sections.clear()
-            self.coverage.clear()
-            with self.world._track_navigation_terrain(self):
-                self.current = self._predicate() is True
-
-    def unload(self, invalidated):
-        if (any(invalidated((x, z)) for x, _, z in self.cells.keys() | self.sections)
-                or any(map(invalidated, self.coverage))):
-            self.current = False
-
-    def read(self, key):
-        x, y, z, _ = key
-        self.cells[x >> 4, y >> 4, z >> 4].add(key)
 
 
 class Blocks(BlockView):
@@ -733,19 +696,8 @@ class Blocks(BlockView):
         kind = "coverage" if state.received else "loaded"
         same = replacing and state.received[y] == chunk
         updates = state.updates.get(y, {})
-        # Compare only cells actually consulted by a live route. Capture
-        # once across candidates, before retiring the section's overlay.
-        affected = defaultdict(set)
-        invalid = set()
-        for proof in self._terrain_proofs:
-            if not proof.current:
-                continue
-            if not replacing and key in proof.sections:
-                invalid.add(proof)
-            else:
-                for cell in proof.cells.get(key, ()):
-                    if not same or cell in updates:
-                        affected[cell].add(proof)
+        affected, invalid = section_dependencies(
+            self._terrain_proofs, key, replacing=replacing, same=same, updates=updates)
         with self._track_navigation_terrain(None):
             previous = {cell: self.observed_block(cell[:3], layer=cell[3]) for cell in affected}
             state.received[y] = chunk

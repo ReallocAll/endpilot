@@ -35,6 +35,7 @@ from .navigation import (
     NavigationResult,
     NavigationRules,
     Point,
+    _CellGoal,
     _require_goal,
 )
 from ._navigation_goals import PlacementProbe, _GoalState, _resolve_goal, _VisibilityScanBudget
@@ -466,6 +467,9 @@ class RouteAdmission:
         if pose is None:
             return incomplete("unknown")
         stop_state = self._stop_requested, self._completed_stop_pose
+        launch = options["launch"]
+        initial = (reads.fork_reads() if issue_proof and isinstance(goal, _CellGoal)
+                   and launch.entry_edge is None and launch.start_eye is None and not launch.offset_tread else None)
         points = current_goal.moving_points()
         check_resources = edit_resources is not None and (graph.rules.max_digs != 0 or graph.rules.max_placements != 0)
         slice_end = perf_counter_ns() + _NAVIGATION_SEARCH_SLICE_NS
@@ -491,7 +495,9 @@ class RouteAdmission:
                     if (not plan.nodes or plan.edits or plan.passages or instances or points
                             or not graph.rules.max_digs == graph.rules.max_placements == 0):
                         return NavigationProposal(plan, None, "not_static_readonly_route")
-                    launch = options["launch"]
+                    reads = _RouteEvidence.selected_reads(graph, current_goal, plan, initial, reads, expired)
+                    if expired():
+                        return incomplete("budget")
                     proof = _RouteEvidence(blocks, reads, pose, launch.entry_edge is not None,
                                            launch.offset_tread, stop_state)
                     failure = proof.invalidated_by(self, blocks, rules, phase="prepared", plan=plan)

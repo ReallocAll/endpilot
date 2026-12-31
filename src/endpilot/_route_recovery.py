@@ -9,7 +9,7 @@ from ._navigation_goals import _is_gap_jump
 from .navigation import Cell, FootGoal, NavigationPlan, NavigationResult
 
 if TYPE_CHECKING:
-    from .blocks import TerrainProof
+    from ._terrain_proof import TerrainProof
 
 
 def route_capabilities(actor, world, *, owns_sneak=False):

@@ -32,7 +32,8 @@ from .simulation import (
 )
 
 if TYPE_CHECKING:
-    from .blocks import Blocks, TerrainProof
+    from .blocks import Blocks
+    from ._terrain_proof import TerrainProof
     from .movement import Movement
 
 

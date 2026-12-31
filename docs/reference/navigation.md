@@ -31,6 +31,37 @@ timeout returns `budget` when exhausted. Cancellation propagates, and neither
 preview requests terrain, submits movement, or applies conditional edits. The synchronous
 `plan_navigation()` method is unchanged.
 
+### Prepare several destinations and walk to one
+
+Use `navigation_attempt()` when you want to inspect candidate routes before
+choosing one. Each call to `prepare()` spends part of the same search budget.
+The example chooses the first reachable destination in preference order.
+
+```python
+from endpilot import FootGoal, NavigationRules
+
+async def visit_first(bot, destinations):
+    rules = NavigationRules(max_digs=0, max_placements=0, max_expansions=4096)
+    attempt = bot.navigation_attempt(rules=rules, ticks=200, timeout=12)
+    try:
+        for cell in destinations:
+            proposal = await attempt.prepare(FootGoal(cell), max_expansions=512)
+            if proposal.executable:
+                return await attempt.execute(proposal)
+        return None
+    finally:
+        attempt.close()
+```
+
+Execution consumes the attempt. Check the returned result's `arrived` field.
+The SDK checks pose and terrain again before sending input. For verified
+level walks to cell goals, a block update on a discarded search branch
+can leave the proposal usable. Changes to a required block invalidate it,
+even if that block changes back before execution. Other routes can retain
+the full search dependencies. A standalone preview has no execution rights.
+
+### Follow a route
+
 Ordinary execution starts from the actual stance, checks movement against current
 terrain and rechecks the goal at arrival. It can request missing announced
 sections and replan on newly observed terrain or a change to the remaining

@@ -9,6 +9,7 @@ import asyncio
 import math
 from contextlib import closing
 from dataclasses import dataclass, replace, field
+from itertools import pairwise
 from typing import Callable, Literal
 from weakref import WeakSet
 
@@ -51,6 +52,26 @@ class _RouteEvidence:
     contact_entry: bool
     offset_tread: bool
     stop_state: tuple
+
+    @staticmethod
+    def selected_reads(graph, goal, plan, initial, searched, expired):
+        """Narrow a current search to the launch and a proved dry walk.
+
+        Never rebuild a stale proof from the latest blocks. Even a change
+        followed by a reversal during planning must remain visible.
+        """
+        if initial is None or not searched.current or len(plan.nodes) < 2:
+            return searched
+        blocks = graph.blocks
+        with blocks._track_navigation_terrain(initial), blocks._cache_navigation_blocks():
+            if not blocks.terrain.cruise_stance(plan.start):
+                return searched
+            for a, b in pairwise(plan.nodes):
+                if (expired() or a[1] != b[1] or abs(a[0]-b[0]) + abs(a[2]-b[2]) != 1
+                        or not blocks.terrain.cruise_stance(b) or graph.edge(a, b) is not True):
+                    return searched
+            matched, faces = graph.check_goal(goal, plan.endpoint)
+            return initial if matched is True and faces == plan.matches else searched
 
     def invalidated_by(self, actor, blocks, rules, *,
                        phase: Literal["prepared", "claim", "active"], plan: NavigationPlan) -> str | None:

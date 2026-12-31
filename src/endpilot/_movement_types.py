@@ -11,7 +11,8 @@ from ._route_motion import (
     _block_column,
     _Landing,
 )
-from .blocks import BlockUpdate, TerrainProof
+from .blocks import BlockUpdate
+from ._terrain_proof import TerrainProof
 from .client_clock import TICK_PERIOD_NS
 from .navigation import NavigationResult
 from .simulation import (
