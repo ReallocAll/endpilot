@@ -34,6 +34,7 @@ class _NavigationOptions(TypedDict, total=False):
     allow_sprinting: bool
     allow_parkour: bool
     allow_tower: bool
+    max_ledge_drop: int | None
     edit_policy: EditPolicy
     allow_open_doors: bool
     max_digs: int | None

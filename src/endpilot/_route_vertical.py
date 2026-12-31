@@ -437,7 +437,7 @@ async def descend_dry_ledge(owner, source, landing):
             if failed_landing:
                 return owner.abandon("unreachable", "position_changed")
             status = owner.surfaces.stance_failure(
-                owner.world.graph.edge(source, landing), owner.actor._standard_ground_motion(owner.world.blocks)
+                owner.world.graph.edge(source, landing, allow_ordinary=False), owner.actor._standard_ground_motion(owner.world.blocks)
             )
             if status is not None:
                 return owner.abandon(status, "edge_unavailable")
@@ -484,7 +484,7 @@ async def descend_dry_ledge(owner, source, landing):
                 # Accept corrections during the write, and consume them only after it succeeds.
                 step_tick = owner.actor._tick
                 def recheck_support(_tick):
-                    if stopped_support() != support or owner.world.graph.edge(source, landing) is not True:
+                    if stopped_support() != support or owner.world.graph.edge(source, landing, allow_ordinary=False) is not True:
                         raise _StraightWalkUnsafe
 
                 try:

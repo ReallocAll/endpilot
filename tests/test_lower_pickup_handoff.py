@@ -25,8 +25,7 @@ ANCHOR = (-412.125, 75.125, 42.58586883544922)
 ACTOR = -4294967287
 RUNTIME = 9
 GOAL = (-413, 75, 42)
-RULES = NavigationRules(max_digs=0, max_placements=0, allow_swimming=False,
-                        allow_sprinting=False, allow_parkour=False)
+SINGLE_STEP = NavigationRules(max_digs=0, max_placements=0, max_ledge_drop=1)
 
 PALETTE = {'a': ('minecraft:stone', {}), 'b': ('minecraft:dirt', {}), 'c': ('minecraft:grass_block', {}), 'd': ('minecraft:air', {}), 'e': ('minecraft:spruce_leaves', {'persistent_bit': 0, 'update_bit': 0}), 'f': ('minecraft:spruce_log', {'pillar_axis': 'y'}), 'g': ('minecraft:spruce_leaves', {'persistent_bit': 0, 'update_bit': 1})}
 COLUMNS = """
@@ -90,7 +89,7 @@ class NaturalLowerPickup(IsolatedAsyncioTestCase):
         move(grounded)
         return player, blocks, entities, hashes, spawn, move
 
-    async def trial(self, fault=None):
+    async def trial(self, fault=None, *, rules=None):
         player, blocks, entities, hashes, spawn, move = self.fixture()
         actor = entities.get(RUNTIME)
         packets, routes, stops, submitted = [], [], [], []
@@ -126,13 +125,23 @@ class NaturalLowerPickup(IsolatedAsyncioTestCase):
             await player._approach_drop(
                 blocks,entities,actor,
                 entities.get,
-                ticks=120,deadline=asyncio.get_running_loop().time()+(12 if fault is None else 5),on_route_result=done)
+                rules=rules, ticks=120,deadline=asyncio.get_running_loop().time()+(12 if fault is None else 5),on_route_result=done)
             if stops:
                 await asyncio.gather(*stops)
         return player,packets,routes,(stale, submitted)
 
+    async def test_compact_descent_reaches_same_item_without_a_detour_or_pickup_claim(self):
+        player, packets, routes, _ = await self.trial()
+        result, endpoint, state = routes[0]
+        self.assertEqual((result.status, result.stand_position, endpoint), ("reached", GOAL, GOAL))
+        self.assertFalse(any("JUMP" in flag.name for p in packets for flag in p.input_data))
+        self.assertTrue(any(p.pos_delta.y < -.07 for p in packets))
+        self.assertEqual(state.velocity, (0., 0., 0.))
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertIsNotNone(player._entities.get(RUNTIME))
+
     async def test_known_lower_item_uses_native_hop_and_budget_without_pickup_claim(self):
-        player,packets,routes,_=await self.trial()
+        player,packets,routes,_=await self.trial(rules=SINGLE_STEP)
         result,endpoint,state=routes[0]
         self.assertEqual((result.status,result.stand_position,endpoint),("reached",GOAL,GOAL))
         self.assertTrue(any(p.pos_delta.y<-.07 for p in packets))
@@ -149,7 +158,7 @@ class NaturalLowerPickup(IsolatedAsyncioTestCase):
     async def test_stale_irreversible_hop_never_reaches_transport(self):
         for fault in ("airborne","moved","replace","head"):
             with self.subTest(fault=fault):
-                player,packets,routes,(stale,submitted)=await self.trial(fault)
+                player,packets,routes,(stale,submitted)=await self.trial(fault, rules=SINGLE_STEP)
                 self.assertIsNotNone(stale)
                 # Later replanning may choose a fresh jump; the previous
                 # irreversible input must never enter the actual transport.

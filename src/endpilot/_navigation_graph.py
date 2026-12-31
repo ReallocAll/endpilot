@@ -440,10 +440,24 @@ class _StandingGraph(GraphEdits):
         return self._parkour_chains.find(self.blocks, source, self.in_bounds, expired, adaptive, destination,
                                          origin=self.origin)
 
+    def permits_ledge(self, depth: int) -> bool:
+        limit = self.rules.max_ledge_drop
+        return self.allow_dry_ledge_drop and (limit is None or depth <= limit)
+
     def ordinary_edge(self, source: Cell, destination: Cell, *, start=None, supported_launch=False):
         dx = abs(destination[0] - source[0])
         dz = abs(destination[2] - source[2])
         dy = destination[1] - source[1]
+        if self.allow_vertical and _is_dry_ledge_drop(source, destination) and self.permits_ledge(-dy):
+            # The long driver needs three lower cells. Only simulate a
+            # shorter stop when the lip and landing column are usable.
+            clear = self.blocks.terrain.dry_ledge_drop(source, (destination,))
+            if clear is not True:
+                return clear
+            launch = _ordinary_launch_pose(self.blocks, source, start, drop_floor=destination[1])
+            if not isinstance(launch, PlayerSimulationState):
+                return launch
+            return _ordinary_step_edge(self.blocks, destination, "drop", launch, axial_source=source)
         if self.allow_gap and dy == 0 and (
             _is_gap_jump(source, destination) or start is not None and max(dx, dz) == 1
         ):
@@ -603,9 +617,15 @@ class _StandingGraph(GraphEdits):
         if source[1] - destination[1] == 1 and all(source[a] != destination[a] for a in (0, 2)):
             ordinary = self.ordinary_edge(source, destination, start=ordinary_start) if allow_ordinary else False
             return True if isinstance(ordinary, _OrdinaryEdge) else ordinary
+        # Both ledge drivers must clear the lip. Reject flat ground
+        # before reading the full lane or simulating a shorter stop.
+        ledge = _is_dry_ledge_drop(source, destination)
+        if (ledge
+                and self.blocks.terrain.stance_clearance((destination[0], source[1] - 1, destination[2])) is False):
+            return False
         descent = self._descent_edge(source, destination, bounded, check_descent_source)
         if (descent is True or not allow_ordinary
-                or self.in_bounds(destination) and not self.in_bounds(_runout(source, destination))):
+                or not ledge and self.in_bounds(destination) and not self.in_bounds(_runout(source, destination))):
             return descent
         ordinary = self.ordinary_edge(source, destination, start=ordinary_start)
         return True if isinstance(ordinary, _OrdinaryEdge) else None if descent is None else ordinary
@@ -633,7 +653,7 @@ class _StandingGraph(GraphEdits):
         if _is_dry_ledge_drop(source, destination):
             last = _runout(destination, buffer)
             return self.blocks.terrain.dry_ledge_drop(source, (destination, buffer, last)) if (
-                self.allow_dry_ledge_drop and buffer_in_bounds and (not bounded or self.in_bounds(last))
+                self.permits_ledge(source[1] - destination[1]) and buffer_in_bounds and (not bounded or self.in_bounds(last))
             ) else False
         if source[1] - destination[1] != 1:
             return False

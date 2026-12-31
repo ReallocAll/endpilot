@@ -222,7 +222,7 @@ async def choose(run: NavigationRun, step: RouteStep):
         return await cross_treads(run, step, [landing])
     elif step.idle_contact is not None and dy == 1:
         return await rise(run, step)
-    elif ((_is_gap_jump(source, landing) or dy == -1) and not graph.uses_tread(source, landing)
+    elif ((_is_gap_jump(source, landing) or dy == -1 or _is_dry_ledge_drop(source, landing)) and not graph.uses_tread(source, landing)
           and graph.edge(source, landing, allow_ordinary=False) is not True):
         return await ordinary_departure(run, landing)
     elif is_stair_ascent(source, landing):
@@ -314,7 +314,9 @@ async def ordinary_departure(run, landing):
     launch = "ordinary" if drop_departure is None else (
         "supported_hop" if edge.kind == "jump" else "supported_drop")
     mode = "ordinary_gap" if _is_gap_jump(run.cursor.anchor, landing) else "ordinary"
-    return await cross(run, mode, OrdinaryCrossing(run).run(edge, landing, departure=drop_departure, launch=launch))
+    axial = run.cursor.anchor if _is_dry_ledge_drop(run.cursor.anchor, landing) else None
+    return await cross(run, mode, OrdinaryCrossing(run).run(
+        edge, landing, departure=drop_departure, launch=launch, axial_source=axial))
 
 
 async def rise(run: NavigationRun, step: RouteStep):

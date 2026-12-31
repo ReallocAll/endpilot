@@ -663,6 +663,7 @@ jumping and placing a block directly under the player.
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
 | `detour_heuristic_weight` | `3.0` | For cross-window detours with or without terrain edits, favor reaching the goal before the search budget runs out. Use `1.0` for unweighted search. Higher values can select longer paths. |
 | `edit_heuristic_weight` | `1.0` | During edit search, multiply the estimated remaining travel cost by this finite number (at least 1). Larger values favor progress under a tight search budget but may spend more materials or choose a costlier path. Reported cost, permissions and the ordinary route pass stay unchanged. |
+| `max_ledge_drop` | `None` | Cap the depth of multi-block dry ledge descents. Values below 2 disable them. Ordinary single steps, ladders and parkour have separate checks. |
 | `allow_tower` | `True` | Permit verified same-column jump placement on 2193, 2225 and 2259. Protocols 2193 and 2259 require a readable block palette. Without a ground report the bot needs current centered dry support at rest. An explicit airborne report blocks launch. The bot jumps, holds sneak for the placement click to avoid opening usable supports, then releases sneak during landing. Setting `False` still allows adjacent placements. |
 | `max_digs`, `max_placements` | `None` | Independent edit limits for the call. `None` means no caller-specified count limit. `0` prohibits that edit. |
 | `dig_blocks` | `None` | Allow any eligible material or supply an exact block-name allowlist. `()` prohibits digging. |
@@ -968,11 +969,16 @@ After a descent with no server ground flag, a turn onto a partial-height
 surface can start from a newly verified, stopped stance on a dry full
 block. Motion or loss of support prevents this handoff.
 
-For a two- or three-block ledge drop, the planner checks dry full blocks
-with ordinary friction under the launch, landing and two additional braking
-cells. These can be different materials, such as dirt and stone. Missing
-terrain, ice or a blocked fall column prevents this maneuver. A narrow pit
-without braking space still needs another way down.
+A two- or three-block dry descent can use a long landing lane or stop
+inside a single lower cell. Both require full dry support with ordinary
+friction, including mixed materials such as stone and dirt. The long
+maneuver reserves two extra braking cells. Without them, the planner
+simulates the player's body and checks that releasing input after each
+forward frame can stop safely on the lip or the landing. Unknown support
+or an obstructed fall prevents the compact descent.
+
+Use `NavigationRules(max_ledge_drop=1)` to search for another route before
+committing to a multi-block dry drop. This does not guarantee a return path.
 
 A two-block dry drop can follow a flat approach even when the server
 leaves the last reported position at the start. The bot checks the walked

@@ -39,8 +39,8 @@ class MoveSet:
         if not self.ordinary:
             if graph.allow_lower_slab_lane:
                 steps.extend((0, span, span * walk) for span in _LOWER_SLAB_STRIDES)
-            if graph.allow_dry_ledge_drop:
-                steps.extend((-height, 1, height * down) for height in _LEDGE_DROP_HEIGHTS)
+            steps.extend((-height, 1, height * down) for height in _LEDGE_DROP_HEIGHTS
+                         if graph.permits_ledge(height))
             if graph.allow_gap and graph.allow_vertical:
                 for dy, span in ((1, 2), (2, 3), (-2, 3), (-1, 2)):
                     vertical = dy * up if dy > 0 else -dy * down

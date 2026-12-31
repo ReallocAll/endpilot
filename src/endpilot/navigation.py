@@ -493,6 +493,8 @@ class NavigationRules:
     allowlist disables the corresponding action. Protected block positions
     cannot be dug. Default support materials are dirt and cobblestone. Use
     None to select any verified support material from actual inventory.
+    max_ledge_drop caps multi-block dry ledge descents. It does not
+    limit ordinary one-block steps, parkour or ladders.
     Set allow_tower to False to exclude same-column jump placements while
     retaining other permitted placements.
     Doors are opened only when explicitly permitted. Exclusions also block
@@ -533,8 +535,11 @@ class NavigationRules:
     allow_tower: bool = True
     edit_heuristic_weight: float = 1.0
     detour_heuristic_weight: float = 3.0
+    max_ledge_drop: int | None = None
 
     def __post_init__(self):
+        if self.max_ledge_drop is not None and (type(self.max_ledge_drop) is not int or self.max_ledge_drop < 0):
+            raise ValueError("max_ledge_drop must be a nonnegative integer or None")
         for name in ("search_radius", "vertical_radius", "max_expansions"):
             value = getattr(self, name)
             if not isinstance(value, int) or value < 0:

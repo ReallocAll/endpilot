@@ -90,3 +90,33 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
         self.assertFalse(result.input_release_unconfirmed)
         if change in ("cancel", "runout"):
             self.assertAlmostEqual(bot.stationary_supported_feet()[1], 63., delta=.001)
+
+    async def test_compact_drop_stops_inside_the_only_lower_cell(self):
+        for protocol, depth, ground in ((2225, 2, True), (2259, 3, None)):
+            with self.subTest(protocol=protocol, depth=depth):
+                actor, blocks = RegionNativeModel().fixture(protocol)
+                client = Client("EndPilot", protocol=protocol)
+                client._live.movement, client._live.blocks = actor, blocks
+                actor._reports.observed_ground = ground
+                air, = _hashes_for_name("minecraft:air", protocol=protocol)
+                stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+                floor = 66 - depth
+                for y in range(floor - 1, 66):
+                    put_block(blocks, (1, y, 0, 0), stone if y < floor else air)
+                    put_block(blocks, (1, y, 0, 1), air)
+                rules = replace(RULES, search_radius=1, vertical_radius=depth, max_ledge_drop=depth)
+                goal = FootGoal((1, floor, 0))
+                packets = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packets.append(actor.packets.protocol.decode(actor.packets.protocol.encode(packet)))
+
+                with patch.object(actor, "_send_typed_input", send):
+                    result = await client.navigate(goal, rules=rules, ticks=80, timeout=5)
+                self.assertTrue(result.arrived, result)
+                self.assertEqual(client.movement_state.velocity, (0., 0., 0.))
+                self.assertAlmostEqual(client.feet_position[1], floor, places=4)
+                self.assertLessEqual(max(p.pos.x for p in packets), 1.7)
+                self.assertFalse(packets[-1].move.x or packets[-1].move.y)

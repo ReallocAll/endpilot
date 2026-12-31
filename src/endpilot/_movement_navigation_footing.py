@@ -18,6 +18,7 @@ from .simulation import (
     _POSE_TOLERANCE,
     _REST_SPEED,
     PlayerSimulationState,
+    _is_dry_ledge_drop,
     _ordinary_launch_pose,
     _ordinary_step_edge,
     _OrdinaryEdge,
@@ -320,7 +321,7 @@ class NavigationFooting:
         """Read a local dry launch. Execution always requires the live owner."""
         if ((not read_only and (self._active_done is None or not self._action_lock.locked()))
                 or self._stop_requested or self._reports.observed_ground is not None
-                or source[1] - destination[1] != 1
+                or (source[1] - destination[1] != 1 and not _is_dry_ledge_drop(source, destination))
                 or max(abs(source[0] - destination[0]), abs(source[2] - destination[2])) != 1
                 or self._positions.input_origin is None or self._foot_cell(self._positions.input_origin) != source
                 or max(map(abs, self._motion.velocity)) >= _REST_SPEED

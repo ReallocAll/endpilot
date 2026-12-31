@@ -165,9 +165,12 @@ the new support and actual contact.
 [Baritone checks walkable landing support and clear space during descent](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementDescend.java#L147-L194).
 Use the Bedrock dry full-block and ordinary-friction predicate for the
 whole ledge corridor. Search, simulation and departure share the same
-terrain check. The current two- and three-block descent controller needs
-two braking cells past the landing. A deeper fall or shorter braking lane
-needs a corresponding motion model.
+terrain check. A long descent needs two braking cells past the landing.
+For a shorter lane, the ordinary simulator captures the floor at the
+destination height. At every powered frame, the neutral trajectory must
+stop within the launch and landing columns. Only the landing column can
+supply a lower contact. The long driver always rechecks its full lane
+before submission, even when the shorter maneuver would still be possible.
 
 After a water crossing, a found route to a fixed cell can keep its dry
 suffix when the current server report confirms the landing and swimming

@@ -538,8 +538,11 @@ def _axial_drop_coast(state, source, landing, *, upper_only=False, advance=None)
     coast = _ordinary_coast(state, source[1] if upper_only else landing[1], advance=advance)
     if not isinstance(coast, tuple):
         return coast
-    # The footprint may straddle the upper lip or the reserved lower runout.
-    runout = source if upper_only else (2 * landing[0] - source[0], landing[1], 2 * landing[2] - source[2])
+    # The compact ledge trajectory reserves only the landing. Every
+    # prefix must also be safe if the next input is neutral.
+    runout = source if upper_only else landing
+    if not upper_only and not _is_dry_ledge_drop(source, landing):
+        runout = _runout(source, landing)
     for frame in (state, *(frame for _, frame in coast)):
         if upper_only and (not frame.on_ground or abs(frame.feet_position[1] - source[1]) > _POSE_TOLERANCE):
             return False
@@ -627,10 +630,8 @@ def _ordinary_step_edge(
     if kind == "drop" and not .5 < state.feet_position[1] - height <= 1.0625:
         if axial_source is None or not _is_dry_ledge_drop(axial_source,destination):
             return False
-        buffer=_runout(axial_source,destination)
-        proved=blocks.terrain.dry_ledge_drop(axial_source,(destination,buffer,_runout(destination,buffer)))
-        if proved is not True:
-            return proved
+        if not math.isclose(feet[1], axial_source[1], abs_tol=_POSE_TOLERANCE):
+            return False
     advance = _ordinary_step_memo(state)
 
     if axial_source is not None:
