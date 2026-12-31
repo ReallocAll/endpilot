@@ -277,17 +277,22 @@ class NavigationRun:
         hooks = intent.hooks
         check = hooks.on_transport_send
         if business and self.goal_spec.pickup is not None and intent.jump.jump_pressed:
-            # An irreversible launch requires the current nearby actor anchor.
-            goal=self.cursor.current_goal
-            anchor=None if goal is None else goal.point
-            prior=check
+            # Do not launch toward an old anchor. A live item can still
+            # be pursued after the frame is rejected before handoff.
+            goal = self.cursor.current_goal
+            anchor = None if goal is None else goal.point
+            prior = check
+
+            def require_anchor():
+                if anchor is None or self.goal_spec.pickup.anchor() != anchor:
+                    self.check_follow_target()
+                    raise _PickupGoalMoved
+
             def check(tick):
-                if anchor is None or self.goal_spec.pickup.anchor()!=anchor:
-                    raise _FollowTargetLost
+                require_anchor()
                 if prior is not None:
                     prior(tick)
-                if self.goal_spec.pickup.anchor()!=anchor:
-                    raise _FollowTargetLost
+                    require_anchor()
         submission = self._account_frame(check, moving, business=business, ground_release=ground_release, receipt=receipt)
         return await self.actor._send_input(replace(intent, hooks=replace(hooks, on_transport_send=submission)))
 

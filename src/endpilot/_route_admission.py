@@ -339,15 +339,23 @@ async def resolve_goal(run: NavigationRun, step: RouteStep):
             await run.release_at_arrival(step.current)
             run.tracking.parked = True
             return RECHECK
-        # A falling item can settle below its spawn height. Size the first
-        # search from its supported position without renewing the budget.
-        if run.cursor.plan is None and not run.budget.charged_ticks:
-            descent = pickup.descent
-            rules = pickup.initial_route_rules(run.world.rules, anchor)
-            if rules != run.world.rules or descent != pickup.descent:
-                run.world.rules = run.planner.plan_rules = rules
-                run.world.install(run.actor._navigation_graph(run.world.blocks, run.world.start, rules, pickup=pickup))
+        # An item may fall again after the first input. Release against
+        # the old graph and re-read the actor before changing capabilities.
+        rules, descent = pickup.route_bounds(run.world.rules, anchor)
+        if rules != run.world.rules or descent != pickup.descent:
+            if run.cursor.plan is not None or run.controls.release_input:
+                if await run.travel.pacing.finish():
+                    return RECHECK
+                run.invalidate("goal_unmatched", preserve_cruise=True)
+                if run.controls.release_input and not await release(run, budgeted=True, planning=True):
+                    return run.outcome("budget")
                 return RECHECK
+            pickup.descent = descent
+            graph = run.actor._navigation_graph(run.world.blocks, run.world.start, rules, pickup=pickup)
+            graph.origin = run.world.graph.origin
+            run.world.rules = run.planner.plan_rules = rules
+            run.world.install(graph)
+            return RECHECK
     status = step.status
     if status is not None:
         if status == "unreachable":

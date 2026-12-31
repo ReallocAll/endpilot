@@ -75,7 +75,7 @@ class PickupTarget:
         if actor is None or anchor is None:
             return None
         if not _below_pickup_plane(anchor, self.launch[1]):
-            return None if self.descent else anchor
+            return None if self.descent and grounded is not True else anchor
         if grounded is True:
             return anchor
         # A motionless Add is a candidate only on a fully proved dry floor.
@@ -86,14 +86,16 @@ class PickupTarget:
                     and self.clearance((x + .5, y, z + .5), anchor) is True):
                 return anchor
 
-    def initial_route_rules(self, rules, anchor):
-        self.descent |= _below_pickup_plane(anchor, self.launch[1])
+    def route_bounds(self, rules, anchor):
+        """Keep the searched height range as the bound item changes support."""
         item_y = math.floor(anchor[1])
         bounds = self.blocks.dimension_bounds
         if bounds is not None and not bounds.min_y <= item_y < bounds.max_y_exclusive:
-            return rules
+            return rules, self.descent
         height = abs(item_y - self.launch[1])
-        return replace(rules, vertical_radius=height) if height > rules.vertical_radius else rules
+        if height > rules.vertical_radius:
+            rules = replace(rules, vertical_radius=height)
+        return rules, _below_pickup_plane(anchor, self.launch[1])
 
     def clearance(self, feet, anchor, *, approach=False):
         if _below_pickup_plane(anchor, feet[1]):

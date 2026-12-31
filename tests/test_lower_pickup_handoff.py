@@ -156,6 +156,12 @@ class NaturalLowerPickup(IsolatedAsyncioTestCase):
                 self.assertFalse(any(q is stale for q in submitted))
                 for result,_,_ in routes:
                     self.assertLessEqual(result.budget_ticks_charged,120)
+                if fault == "moved":
+                    # The obsolete jump was refused before handoff. The same
+                    # grounded item still permits a fresh route and launch.
+                    self.assertTrue(any(any("JUMP" in flag.name for flag in q.input_data)
+                                        for q in submitted))
+                    self.assertTrue(player._entities.get(RUNTIME))
                 if fault in ("airborne","replace"):
                     self.assertFalse(any(any("JUMP" in f.name for f in q.input_data)
                                          for q in packets))
