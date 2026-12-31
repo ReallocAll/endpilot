@@ -39,7 +39,11 @@ directional probes. EndPilot also considers turns between jumps, so
 `_parkour_search` enumerates the first landing within its predicted reach,
 then considers a second landing only across another gap. For a fixed target,
 both jumps must fit their respective reach bounds. Keep the x/z ordering
-stable for equal candidates. The bounds reject impossible distances.
+stable for equal candidates. Bound the runway and both flights with
+the same drag and vertical recurrence as the input simulation. Carry
+the first touchdown speed into the second launch, allow corner overlap
+on both pads and include braking distance when gathering runway supports.
+Only pads inside the swept footprint can contribute support intervals.
 `_parkour_motion` still checks runway, contact, clearance and braking
 using Bedrock inputs. A geometric match alone cannot authorize a jump.
 

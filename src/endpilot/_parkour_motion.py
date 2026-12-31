@@ -302,8 +302,15 @@ def _parkour_ground_sweep(blocks, supports, start, end):
     """Require positive top overlap throughout the movement, including coasting."""
     if blocks.terrain.flight_clearance(start, end) is not True:
         return False
+    # The runway can contain many possible launch pads. Only intersect
+    # intervals for columns overlapping this frame's swept footprint.
+    x0, x1 = min(start[0], end[0]), max(start[0], end[0])
+    z0, z1 = min(start[2], end[2]), max(start[2], end[2])
     intervals = []
     for cell in supports:
+        if (cell[0] - _PLAYER_HALF_WIDTH >= x1 or cell[0] + 1 + _PLAYER_HALF_WIDTH <= x0
+                or cell[2] - _PLAYER_HALF_WIDTH >= z1 or cell[2] + 1 + _PLAYER_HALF_WIDTH <= z0):
+            continue
         lower, upper = -math.inf, math.inf
         for axis in (0, 2):
             side = cell[axis] - _PLAYER_HALF_WIDTH

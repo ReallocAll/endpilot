@@ -19,6 +19,9 @@ from ._parkour_motion import (
 from .simulation import (
     _AIR_FRICTION,
     _GROUND_FRICTION,
+    _JUMP_TAKEOFF_SPEED,
+    _PLAYER_HALF_WIDTH,
+    _jump_step,
     _manual_acceleration,
 )
 
@@ -88,6 +91,39 @@ class ParkourSearch:
         return self._chains[key]
 
 
+def _chain_reach(level):
+    """Upper bounds on pad-center distances, independent of heading."""
+    acceleration = _manual_acceleration(.13, True, True)
+    carry = runway = 0.
+    for _ in range(_PARKOUR_RUNUP_LIMIT):
+        stride = carry + acceleration
+        runway += stride
+        carry = stride * _GROUND_FRICTION
+
+    def flight(speed):
+        y, rise, distance = float(level), _JUMP_TAKEOFF_SPEED, 0.
+        for frame in range(_PARKOUR_FLIGHT_LIMIT):
+            # Bound the vector norm by its previous norm plus the
+            # acceleration. Dropping near-zero components only shortens it.
+            stride = speed + (acceleration + .2 if not frame else _manual_acceleration(.13, False, True))
+            distance += stride
+            speed = stride * (_AIR_FRICTION if frame else _GROUND_FRICTION)
+            y, rise = _jump_step(y, float(level), rise)
+            if y <= level:
+                break
+        return distance, speed
+
+    # The runway also supports braking after a failed takeoff. Include
+    # the remaining free coast even though a jump cannot start there.
+    coast = carry / (1 - _GROUND_FRICTION)
+    first, arrival_speed = flight(carry)
+    second, _ = flight(arrival_speed)
+    # A supported foot can overlap the corner of a pad. Retain a
+    # centimeter of slack for floating-point accumulation at world limits.
+    offset = math.sqrt(2) * (.5 + _PLAYER_HALF_WIDTH) + .01
+    return runway + coast + offset, runway + first + offset, second + 2 * offset
+
+
 def _parkour_chain_candidates(blocks, source, in_bounds, expired=None, adaptive=True, destination=None):
     """Prove a level two-jump edge from observed supports and a stock input model."""
     if not isinstance(blocks, _ParkourPlanningTerrain):
@@ -105,13 +141,7 @@ def _parkour_chain_candidates(blocks, source, in_bounds, expired=None, adaptive=
         return (in_bounds(cell) and blocks._parkour_support((x, y - 1, z)) is True
                 and blocks.terrain.flight_clearance(center(cell), center(cell)) is True)
 
-    # The maximum sprint stride bounds both runway and launch carry. The air
-    # acceleration and drag bound the subsequent stride regardless of heading.
-    ground_stride = _manual_acceleration(.13, True, True) / (1 - _GROUND_FRICTION)
-    runway_length = _PARKOUR_RUNUP_LIMIT * ground_stride
-    air_stride = max(ground_stride + .2, _manual_acceleration(.13, False, True) / (1 - _AIR_FRICTION))
-    first_reach = runway_length + _PARKOUR_FLIGHT_LIMIT * air_stride + 1.15
-    second_reach = _PARKOUR_FLIGHT_LIMIT * (air_stride + .2) + 1.15
+    runway_reach, first_reach, second_reach = _chain_reach(y)
 
     def cells_in_reach(center_cell, reach):
         # Preserve x/z order for equivalent landing choices. Reject geometric
@@ -173,7 +203,7 @@ def _parkour_chain_candidates(blocks, source, in_bounds, expired=None, adaptive=
         if not destinations:
             continue
         if runway is None:
-            runway = tuple(pad for pad in cells_in_reach(source, runway_length + 1.15) if clear_pad(pad))
+            runway = tuple(pad for pad in cells_in_reach(source, runway_reach) if clear_pad(pad))
         if expired is not None and expired():
             return {}
         for heading, yaw in enumerate(_parkour_launch_yaws(center(source), middle)):
