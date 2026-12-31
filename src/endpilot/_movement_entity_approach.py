@@ -43,6 +43,7 @@ class PickupTarget:
     descent: bool
     on_route_result: Callable | None
     endpoint: Cell | None = None
+    on_parked: Callable[[], None] | None = None
 
     def adopted(self, plan):
         self.endpoint = plan.endpoint
@@ -242,7 +243,7 @@ class EntityApproach:
                              on_route: Callable[[], None] | None = None,
                              route_guard=None,
                              on_route_result: Callable[[NavigationResult, Cell | None], None] | None = None,
-                             _pickup: _DropAttempt | None = None) -> None:
+                             _pickup: _DropAttempt | None = None, on_parked: Callable[[], None] | None = None) -> None:
         self._require_prediction()
         launch = self._pickup_cell(blocks)
         if not target.entity_id or ticks <= 0 or launch is None:
@@ -255,7 +256,7 @@ class EntityApproach:
         attempt.budget = NavigationBudget(allowance=ticks, deadline=deadline)
         pickup = PickupTarget(blocks, entities.actors, target, resolve, launch,
                               anchor is not None and _below_pickup_plane(anchor, launch[1]),
-                              on_route_result)
+                              on_route_result, on_parked=on_parked)
         if on_route is not None:
             on_route()
         radius = {} if search_radius is None else {"search_radius": int(search_radius)}

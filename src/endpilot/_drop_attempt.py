@@ -1,6 +1,7 @@
 """One actor-bound pickup action and the movement release it owes."""
 
 import asyncio
+import math
 from dataclasses import dataclass
 
 from .entity_state import EntityState, ItemPickup
@@ -99,9 +100,12 @@ class _DropAttempt:
 
 async def collect_observed_drop(
     entities, movement, runtime_id: int | EntityState | PendingItemPickup, player_id: int, *,
-    ticks: int = 120, timeout: float = 15, blocks=None, route_guard=None,
+    ticks: int = 120, timeout: float = 15, blocks=None, route_guard=None, park_timeout: float | None = None,
 ) -> ItemPickup:
     """Approach an observed drop and return only after this player's pickup."""
+    if park_timeout is not None and (type(park_timeout) not in (int, float)
+                                     or not math.isfinite(park_timeout) or park_timeout <= 0):
+        raise ValueError("park timeout must be positive and finite")
     if isinstance(runtime_id, PendingItemPickup):
         pending = runtime_id
         if pending._owner is not entities or pending.collector_runtime_id != player_id:
@@ -117,6 +121,11 @@ async def collect_observed_drop(
     deadline = asyncio.timeout(timeout)
     routes = []
     refused = False
+
+    def shorten_parked_wait():
+        limit = asyncio.get_running_loop().time() + park_timeout
+        if not deadline.expired() and (deadline.when() is None or limit < deadline.when()):
+            deadline.reschedule(limit)
 
     def allowed(route):
         nonlocal refused
@@ -144,6 +153,7 @@ async def collect_observed_drop(
                 blocks, entities, drop, resolve, ticks=ticks, deadline=deadline.when(),
                 route_guard=allowed if route_guard is not None else None,
                 on_route_result=record, _pickup=attempt,
+                on_parked=shorten_parked_wait if park_timeout is not None else None,
             )
         receipt = await attempt.run(approach, pickup, deadline, refused=lambda: refused)
         entities._require_live()

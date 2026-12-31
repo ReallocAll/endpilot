@@ -81,6 +81,55 @@ class Round4Peer(IsolatedAsyncioTestCase):
         self.assertEqual(bot.inventory_count(core.DIRT),1)
 
 
+    async def test_invalid_park_wait_rejected_before_dispatch(self):
+        bot, wire = await self.play()
+        await self.applied(bot, wire, self.drop())
+        drop, = bot.observed_drops
+        for value in (0, -1, float("nan"), float("inf"), True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                await bot.collect_drop(drop, park_timeout=value)
+        self.assertTrue(bot.interaction_idle)
+
+    async def test_optional_park_wait_keeps_receipt_and_cancellation_contract(self):
+        for mode in ("timed", "default", "take", "cancel"):
+            with self.subTest(mode=mode):
+                bot, wire = await self.play()
+                await self.applied(bot, wire, self.drop())
+                drop, = bot.observed_drops
+                parked = asyncio.Event()
+
+                async def approach(*_, on_parked, **kwargs):
+                    if on_parked is not None:
+                        on_parked()
+                    parked.set()
+
+                with patch.object(type(bot._live.movement), "_approach_drop", new=approach):
+                    options = {} if mode == "default" else {"park_timeout": .02 if mode == "timed" else .5}
+                    pending = self.task(bot.collect_drop(drop.runtime_id, timeout=1., **options))
+                    await asyncio.wait_for(parked.wait(), .5)
+                    if mode == "timed":
+                        with self.assertRaises(TimeoutError) as failure:
+                            await asyncio.wait_for(asyncio.shield(pending), .5)
+                    elif mode == "cancel":
+                        pending.cancel()
+                        with self.assertRaises(asyncio.CancelledError) as failure:
+                            await pending
+                    else:
+                        # A completed approach has not consumed the original
+                        # own-Take waiter. Old default waits beyond a short grace.
+                        if mode == "default":
+                            await asyncio.sleep(.04)
+                        self.assertFalse(pending.done())
+                        await self.applied(bot, wire, self.b.TakeItemActorPacket(
+                            item_id=drop.runtime_id, actor_id=core.PLAYER))
+                        self.assertEqual((await asyncio.wait_for(pending, .5)).item, drop)
+                        continue
+                progress = failure.exception.pickup_progress
+                self.assertEqual(progress.target, drop)
+                self.assertIsNone(progress.take)
+                self.assertIs(progress.input_release_unconfirmed, False)
+                self.assertEqual(progress.charged_ticks, 0)
+
     async def test_mixed_collection_takes_only_the_original_actor(self):
         for kind in ("own", "other", "replacement"):
             with self.subTest(kind=kind):

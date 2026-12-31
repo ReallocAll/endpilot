@@ -507,7 +507,7 @@ class EntityAccess:
 
     async def collect_drop(
         self, runtime_id: int | EntityState | PendingItemPickup, *, ticks: int = 120, timeout: float = 15,
-        route_guard: Callable[[NavigationRouteView], bool] | None = None,
+        route_guard: Callable[[NavigationRouteView], bool] | None = None, park_timeout: float | None = None,
     ) -> ItemPickup:
         """Approach the observed drop and confirm the matching own pickup.
 
@@ -518,12 +518,15 @@ class EntityAccess:
         When the follow's input release has already started, allow it to finish
         within timeout. On failure, PickupProgress.from_error(error) exposes
         the bound target, any matching Take, route reports and release state.
+        An optional park_timeout caps passive waiting after a proved no-input
+        approach cannot find a route to the same grounded drop. The original
+        timeout still bounds search, approached routes, and release.
         The synchronous guard receives a NavigationRouteView with empty nodes while tracking directly.
         """
         joined(self._live.entities, self._live.movement)
         return await collect_observed_drop(
             self._live.entities, self._live.movement, runtime_id, self.player_id, ticks=ticks, timeout=timeout, blocks=self._live.blocks,
-            route_guard=route_guard,
+            route_guard=route_guard, park_timeout=park_timeout,
         )
 
     async def wait_for_item_drop(self, timeout: float = 15) -> EntityState:

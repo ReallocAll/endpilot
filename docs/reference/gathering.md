@@ -671,6 +671,14 @@ for a standard item, the bot checks for positive overlap with a known
 support at the exact resting height. This never establishes player footing
 or replaces the server pickup event.
 
+For example, `await bot.collect_drop(drop, timeout=15, park_timeout=0.5)`
+allows up to half a second of passive waiting after an
+unreachable or unresolved search parks before any input for the same
+currently grounded item. Omit the option to keep watching for a new route.
+Search, an approach already in motion, and
+release continue to use the original deadline. On timeout, pickup progress
+still reports any correlated Take and current release evidence.
+
 When a planned gap jump lacks live launch evidence, the
 next search can prefer an alternate approach. The bot remembers up to two
 such edges for this action while terrain and motion evidence stay current.

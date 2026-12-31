@@ -131,6 +131,14 @@ async def park_outside(owner, search, cell, *, approached=False):
         owner.cursor.aimed_cell = None
         owner.invalidate("position_changed")
         return None
+    pickup = owner.goal_spec.pickup
+    if (pickup is not None and pickup.on_parked is not None and not approached
+            and not owner.budget.input_frames_handed_off
+            and search.plan.status in ("unknown", "unreachable") and search.terrain_reads.current):
+        anchor, grounded = pickup.supported(pickup.live())
+        if grounded is True and anchor is not None and pickup.anchor() == search.target:
+            pickup.on_parked()
+            return owner.outcome(search.plan.status, reason="pickup_parked")
     owner.tracking.follow_wait = _FollowWait(search, position)
     owner.cursor.retire()
     owner.tracking.parked = True
