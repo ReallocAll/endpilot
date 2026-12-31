@@ -580,6 +580,10 @@ async def execute_passage(owner, action, lease=None):
             competed = owner.clearance.passage_competitor(position)
 
     def authorize():
+        # Recheck new clicks at transport handoff. Restoring an owned passage
+        # has its own lease and competition checks below.
+        if not restoring and owner.callbacks.guard is not None and not owner.callbacks.guard.check():
+            return False
         if (
             origin_task.cancelling() > cancellations
             or owner.interrupted() is not None

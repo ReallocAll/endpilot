@@ -567,8 +567,8 @@ rise can preserve the approach to the next edit while the terrain,
 materials and placement checks remain current. Even when the landing
 is the edit stance, the interaction still needs a fresh ray from the
 actual pose. Tower launches require separate checks.
-A route guard also runs immediately before submitting a dig or placement.
-Refusal stops the edit while still allowing input cleanup.
+A route guard also runs immediately before submitting a dig, placement or passage opening.
+Refusal stops the new action while still allowing input cleanup and checked restoration of an owned passage.
 
 A dig needs the block change to air. A placement needs both the expected
 block change and a one-item inventory decrease. An uncertain outcome ends
