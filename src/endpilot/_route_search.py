@@ -453,10 +453,22 @@ class RouteSearch:
             activation = terrain_reads if staged_window is not None or (detour and detour.edit_proof) else None
             if not self.target.instances and (plan.status == "found" or (
                     forecast is not None and plan.status == "partial")):
-                if initial is not None and not (plan.edits or plan.passages or handoffs or full_detour
+                if initial is not None and not (plan.passages or handoffs or full_detour
                                                 or descent_certificate or expected_eye is not None):
-                    activation = selected_walk_reads(
-                        planning_graph, latest_goal, plan, initial, terrain_reads, self.budget.expired) or activation
+                    if not plan.edits:
+                        activation = selected_walk_reads(
+                            planning_graph, latest_goal, plan, initial, terrain_reads, self.budget.expired) or activation
+                    elif (plan.rules.edit_policy == "cost" and proof and not ignore_permissions
+                          and terrain_reads.current and not planning_graph.shared_passages
+                          and self.target.preferred_goal is None):
+                        # Rank alternatives once. Retain only dependencies of the
+                        # selected itinerary if it reproduces the original price.
+                        with self.world.blocks._track_navigation_terrain(initial):
+                            price = self.fixed_route_cost(planning_graph._for_edit_pass(), latest_goal,
+                                                          launch, available, plan.nodes, plan.edits)
+                        if price is not None and price == plan.cost and initial.current:
+                            activation = initial
+                            proof = (initial, observations, launch.placements)
                 if activation is None and plan.rules._ordinary_steps_only:
                     activation = terrain_reads
             return RouteCandidate(plan, proof, expected_eye, handoffs, graph=graph, follow=follow, detour=detour,
@@ -553,6 +565,13 @@ class RouteSearch:
         )
         return announced, approach and not frontier.observation_only
 
+    def fixed_route_cost(self, graph, goal, launch, resources, nodes, edits):
+        """Replay only the chosen edges and ordered edits in the caller's terrain proof."""
+        search = StandingSearch(graph, nodes[0], goal, launch, resources,
+                                SearchWindow(), None, self.budget.expired, None)
+        with graph.blocks._cache_navigation_blocks():
+            return search.recheck_route(nodes, edits)
+
     def route_after_edit(self, plan, current, goal, bounds, start_eye, used_ascents, resources):
         """Use the old nodes only as geometry. Rebuild every remaining edit from live observations."""
         world = self.world
@@ -583,10 +602,7 @@ class RouteSearch:
                 ordinary_start=world.ordinary_departure, used_ascents=used_ascents,
                 visibility=self.visibility_standing)
             observations = self.edit_observations(goal, resources) if remaining else None
-            search = StandingSearch(graph, current, goal, launch, resources.permitted(),
-                                    SearchWindow(), None, self.budget.expired, None)
-            with world.blocks._cache_navigation_blocks():
-                cost = search.recheck_route(nodes, remaining)
+            cost = self.fixed_route_cost(graph, goal, launch, resources.permitted(), nodes, remaining)
         if cost is None or not reads.current or not launch.placements.current():
             return None
         route = replace(plan, start=current, nodes=nodes, edits=remaining, expanded=0, reused=True, cost=cost)

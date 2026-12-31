@@ -6,7 +6,7 @@ Follow a public action from a script or MCP through Client to its owner. The tra
 | --- | --- | --- |
 | Player input | Movement claims one stream from compression. `_movement_frame` records tick and handoff using the movement receipt. | Navigation and direct player controls use this stream. Cancellation after handoff retains the release obligation. |
 | Pose | `_movement_position` distinguishes accepted reports from predicted input origins. Equal coordinates may have a newer sequence. | `_movement_idle` and `_movement_stationary_input` evaluate support under the footprint and operation-specific readiness. Unknown support cannot establish readiness. |
-| Terrain | `blocks` applies observations. Terrain readers derive geometry from the observed cells. | Invalidate a route on relevant changes. For live and prepared routes, `_terrain_proof` separates launch observations from discarded branches. `_route_execution.selected_walk_reads` verifies the selected level walk and cell goal before narrowing the terrain checks for departure. Completed dry forecasts can use the same check from their future stance. Crossing admission remains live. Partial forecasts and edit checks keep their full dependencies. An unrelated update alone must not spend another search budget. |
+| Terrain | `blocks` applies observations. Terrain readers derive geometry from the observed cells. | Invalidate a route on relevant changes. For live and prepared routes, `_terrain_proof` separates launch observations from discarded branches. `_route_execution.selected_walk_reads` verifies the selected level walk and cell goal before narrowing the terrain checks for departure. Completed dry forecasts can use the same check from their future stance. Crossing admission remains live. Cost-ranked edits can narrow their terrain checks after exact replay. Other edit policies keep the full search dependencies. An unrelated update alone must not spend another search budget. |
 | Route | `_navigation_attempt` associates proposals with one attempt. `_movement_route_admission` controls entry. `_route_execution` tracks the adopted route and suffix. | Search charges expansions. Recheck relevant pose, terrain, cancellation and deadline through the first input. Replacing a cursor preserves the action budget. |
 | Movement candidates | `MoveSet` prices steps for a launch. Search passes add eligible strides and the graph checks collision, support and entry. | Share prices with route rechecks. A strict ordinary search skips compound moves and excludes ladder discounts from its lower bound. Water may introduce longer spans from current terrain. |
 | Search passes | `StandingSearch` owns the edge memo for one plan. Verified walks and the empty edit state can share definite non-launch edges on the same graph, terrain collector and revision. | Bypass the memo for projected terrain, missing-section probes and new origins. Each state spends its own dig and placement allowances. Keep the ordinary walk available after the last edit. |
@@ -87,6 +87,14 @@ and establishes neither a completion time nor a drop.
 
 [Baritone compares moves with a shared accumulated cost](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/calc/AStarPathFinder.java#L150-L187).
 [Mineflayer Pathfinder expands neighbors from one queue](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/astar.js#L67-L91).
+[Mineflayer Pathfinder checks block updates near the route](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L408-L413).
+For a cost-ranked route with edits, replay the selected edges under the
+original launch while the search observations are current. Only an exact
+match of actions, price and cell goal can narrow the terrain dependencies.
+Keep live inventory, placement, pose and submission checks. A change on
+a discarded branch need not exhaust the search budget before the first
+dig. Keep alternative-route dependencies when avoiding edits by default.
+
 For `edit_policy="cost"`, rank walks and authorized terrain changes
 together. Include the edits and window origin in each state. On equal
 priority, prefer unedited states over pending or completed edits.
