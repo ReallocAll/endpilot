@@ -69,15 +69,15 @@ class _GoalState:
         return isinstance(self.goal, (BlockInteractionGoal, BlockPlacementGoal))
 
     def can_forecast(self, graph, *, rolling=False) -> bool:
+        # Reach can start between cell centers. For a rolling crossing
+        # also exclude the first outside cell and the braking footprint.
+        margin = 2 if rolling else 0
+        if isinstance(self.goal, NearGoal):
+            return not graph._sphere_intersects_window(self.goal.position, self.goal.radius, margin=margin)
         if self.fixed_walk_goal():
             return True
-        # A forecast must not race an off-center arrival in the current
-        # window. The full outline envelope must lie beyond one of its sides.
-        # A rolling walk enters the first outside cell before adoption.
-        # Include that cell and the next for the footprint and braking.
-        radius = graph.rules.search_radius + (2 if rolling else 0)
         return self.fixed_click_goal() and bool(
-            _GoalBounds.resolve(graph, self).axial_exits(graph.origin, radius)
+            _GoalBounds.resolve(graph, self).axial_exits(graph.origin, graph.rules.search_radius + margin)
         )
 
     def moving_points(self) -> tuple[Point | None, ...]:

@@ -253,8 +253,10 @@ On dry ground the forecast depends on the endpoint. The approach may
 include turns, climbs and drops between adjacent cells. Use spare time
 between walking inputs to plan from that stance, even on a single edge.
 A rolling exit attempt closes that opportunity for this approach.
-A level approach can
-cross directly. A grounded one-block rise or drop can carry speed into
+A level approach can cross directly. For a sphere or block target,
+`_GoalState.can_forecast` checks the entire window for possible early
+arrival. Rolling adds the exit column and one more for braking. Recheck
+actual feet or the eye ray at arrival. A grounded one-block rise or drop can carry speed into
 a completed forecast if its first step continues straight on dry ground.
 Claim the forecast through the ordinary window departure checks. Publish
 the new plan and allow the guard to stop it before any further movement.

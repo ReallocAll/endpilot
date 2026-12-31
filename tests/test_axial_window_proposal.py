@@ -493,12 +493,12 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
 
     async def test_fixed_sphere_guides_only_windows_outside_its_radius(self):
         rules = replace(RULES, search_radius=4, max_expansions=12, prefer_feasible_ordinary=True)
-        for radius, obstacle in ((.45, False), (.45, True), (3.7, False)):
+        for radius, obstacle in ((.45, False), (.45, True), (1.2, False), (3.7, False)):
             with self.subTest(radius=radius, obstacle=obstacle):
                 actor, blocks = RegionNativeModel().fixture(2259)
                 bot = Client("Sphere", protocol=2259)
                 bot._live.movement, bot._live.blocks = actor, blocks
-                plans = []
+                plans, speeds = [], []
                 goal = NearGoal((8.1, 66.1, .5), radius)
 
                 async def send(packet, before_send=None):
@@ -509,6 +509,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
 
                 def observe(plan):
                     plans.append(plan)
+                    speeds.append(abs(actor._motion.velocity[0]))
                     if len(plans) == 1:
                         cell = (2, 66, 0, 0) if obstacle else (9, 66, 8, 0)
                         put_block(blocks, cell, _hashes_for_name("minecraft:stone", protocol=2259)[0])
@@ -521,6 +522,11 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 self.assertTrue(result.arrived, result)
                 statuses = ["found"] if radius == 3.7 else ["partial", "found"]
                 self.assertEqual([p.status for p in plans], statuses)
+                if radius == .45:
+                    self.assertGreater(speeds[1], _REST_SPEED)
+                elif radius == 1.2:
+                    # Reach starts inside the braking area beyond the first window.
+                    self.assertLess(speeds[1], _REST_SPEED)
                 self.assertTrue(all(p.goal == goal for p in plans))
                 self.assertLessEqual(math.dist(bot.feet_position, goal.position), radius)
 

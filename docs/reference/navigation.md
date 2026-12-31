@@ -236,7 +236,9 @@ can start planning the next window while walking toward a bend or a
 one-block step on dry ground. The next window can start at a different
 height from the goal. For a three-dimensional `NearGoal`, planning ahead
 requires the entire current window to lie outside the target sphere.
-The bot checks its actual feet at the boundary before continuing.
+On a straight, level approach the bot can continue without stopping
+when the sphere also excludes the exit and braking area. Otherwise it
+checks its actual feet at the boundary before continuing.
 
 For block interaction and placement goals, the bot can also plan ahead
 when every possible click is beyond the current window. This includes

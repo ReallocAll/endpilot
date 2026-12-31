@@ -412,9 +412,9 @@ class _StandingGraph(GraphEdits):
             return lambda cell: min(metric(cell) - baseline for metric, baseline in alternatives)
         return goal.progress_distance if goal.progress_distance(self.origin) is not None else None
 
-    def _sphere_intersects_window(self, point: Point, radius: float) -> bool:
+    def _sphere_intersects_window(self, point: Point, radius: float, *, margin: int = 0) -> bool:
         def nearest_column(coordinate, center):
-            cells = self.rules.search_radius
+            cells = self.rules.search_radius + margin
             upper = center + cells + 1
             # A foot center may occupy any part of a cell. The upper edge is
             # already in the next column, even if the footprint straddles it.
