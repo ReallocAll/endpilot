@@ -422,9 +422,7 @@ class _GoalBounds:
             high_x, _, high_z = destination.upper
             columns = (x, high_x, z, high_z)
         elif near_bound is not None:
-            x, z = near_bound.position
-            radius = math.floor(near_bound.radius)
-            columns = (x - radius, x + radius, z - radius, z + radius)
+            columns = cls._radius_columns(*near_bound.position, math.floor(near_bound.radius))
         return cls(goal_xz, face_cells, near_bound, heights=state.cell_heights(), columns=columns)
 
     def _horizontal_extent(self):
@@ -444,9 +442,18 @@ class _GoalBounds:
         left, right, near, far = zip(*constrained, strict=True)
         return lower(left), upper(right), lower(near), upper(far)
 
-    def axial_exits(self, origin, radius):
+    @staticmethod
+    def _radius_columns(x, z, extent):
+        return x - extent, x + extent, z - extent, z + extent
+
+    def axial_exits(self, goal, origin, radius):
         """Rank cardinal exits by distance to the nearest target extent."""
         bounds = self._horizontal_extent()
+        if bounds is None and isinstance(goal, NearGoal):
+            # Swimming changes travel costs, not which columns a fixed
+            # sphere can touch. Keep this enclosure out of the cost estimate.
+            x, _, z = goal.position
+            bounds = self._radius_columns(math.floor(x), math.floor(z), math.ceil(goal.radius))
         if bounds is None or bounds[0] > bounds[1] or bounds[2] > bounds[3]:
             return ()
         x, _, z = origin

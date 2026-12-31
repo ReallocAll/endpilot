@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
     AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearXZGoal, Point, _matches_by_cell, _HORIZONTAL_STEPS, _singleton_goal,
+    NavigationPassage, NavigationPlan, NearGoal, NearXZGoal, Point, _matches_by_cell, _HORIZONTAL_STEPS, _singleton_goal,
 )
 from ._navigation_expansion import (
     SearchPass,
@@ -536,18 +536,21 @@ class StandingSearch:
         graph, rules = self.graph, self.graph.rules
         goal = self.goal.goal
         origins = self.window.window_origins
+        # A fixed sphere can guide a partial exit only when its conservative
+        # column bounds put every possible match beyond this window. The
+        # eventual arrival still uses the actual three-dimensional feet.
         # The probe checks every adjacent edge, including hard exclusions.
         # Priced regions need the full cost comparison in the ordinary pass.
         if (not rules.prefer_feasible_ordinary or any(region.extra_cost for region in rules.step_regions)
                 or origins is None
-                or not _matches_by_cell(goal)
+                or not (_matches_by_cell(goal) or isinstance(goal, NearGoal))
                 or self.stance is not True or self.launch.entry_edge is not None
                 or rules.max_digs != 0 or rules.max_placements != 0
                 or self.can_edit or self.can_use_passages
                 or self.window.handoffs is not None
                 or self.window.preferred_handoffs or self.launch.defer_walk_edge is not None):
             return
-        exits = self.goal_bounds.axial_exits(graph.origin, rules.search_radius)
+        exits = self.goal_bounds.axial_exits(goal, graph.origin, rules.search_radius)
         if not exits:
             return
         metric = graph._window_metric(self.goal)

@@ -1,10 +1,11 @@
 """A fully observed ordinary axial window can be proposed before general search."""
 import asyncio
+import math
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from endpilot import BoxGoal, Client, FootGoal, NavigationRegion, NearXZGoal, XZGoal
+from endpilot import BoxGoal, Client, FootGoal, NavigationRegion, NearGoal, NearXZGoal, XZGoal
 from endpilot.block_data import _hashes_for_name
 from endpilot._route_search import RouteSearch
 from endpilot.simulation import _REST_SPEED
@@ -326,8 +327,29 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         input_writer.assert_not_awaited()
         self.assertFalse(blocks._section_observed((1, 4, 0)))
 
+    async def test_fixed_sphere_guides_only_windows_outside_its_radius(self):
+        rules = replace(RULES, search_radius=4, max_expansions=12, prefer_feasible_ordinary=True)
+        for radius, statuses in ((.45, ["partial", "found"]), (3.7, ["found"])):
+            with self.subTest(radius=radius):
+                actor, blocks = RegionNativeModel().fixture(2259)
+                bot = Client("Sphere", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                plans = []
+                goal = NearGoal((8.1, 66.1, .5), radius)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                actor._send_typed_input = send
+                result = await bot.navigate(goal, rules=rules, ticks=100, timeout=9, on_plan=plans.append)
+                self.assertTrue(result.arrived, result)
+                self.assertEqual([p.status for p in plans], statuses)
+                self.assertTrue(all(p.goal == goal for p in plans))
+                self.assertLessEqual(math.dist(bot.feet_position, goal.position), radius)
+
     async def test_axial_budget_and_observation_controls(self):
-        for mode in ("observed", "offset", "both_outside", "blocked", "unknown", "unobserved_exit", "opted_out", "detour"):
+        for mode in ("observed", "sphere", "offset", "both_outside", "blocked", "unknown", "unobserved_exit", "opted_out", "detour"):
             with self.subTest(mode=mode):
                 actor, blocks = RegionNativeModel().fixture(2259)
                 bot = Client("EndPilot", protocol=2259)
@@ -343,12 +365,13 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 rules = replace(RULES, search_radius=4, max_expansions=512 if mode == "detour" else 5,
                                 allow_swimming=True, prefer_feasible_ordinary=mode != "opted_out")
                 plans = []
-                goal = FootGoal((9, 66, {"offset": 1, "both_outside": 9, "detour": 1}.get(mode, 0)))
+                goal = (NearGoal((9.1, 66., .5), .4) if mode == "sphere" else
+                        FootGoal((9, 66, {"offset": 1, "both_outside": 9, "detour": 1}.get(mode, 0))))
                 result = await bot.navigate(goal, rules=rules, ticks=80,
                                             timeout=5, on_plan=plans.append,
                                             route_guard=lambda view: view.phase != "adopted")
                 self.assertFalse(result.movement_attempted)
-                if mode in ("observed", "offset", "both_outside"):
+                if mode in ("observed", "sphere", "offset", "both_outside"):
                     (plan,) = plans
                     self.assertEqual(plan.goal, goal)
                     self.assertEqual(plan.status, "partial")

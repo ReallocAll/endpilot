@@ -621,3 +621,19 @@ After the window closed, executing the prepared tower returned
 The expansion count stayed at 14. BDS confirmed that the player stayed
 at the lower level. The offline tool-loss test isolates the resource
 check from window and pose changes.
+
+### Distant fixed radius
+
+On fresh vanilla 1.26.71.1 Survival worlds over NetherNet HTTP, a dry
+walk to a `NearGoal` eight blocks away used a three-block search radius,
+a 0.35-block arrival radius and 90 expansions. With feasible-first
+planning enabled, the original search spent all 90 expansions after one
+window. Using the sphere's column bounds took 4, 4 and 3 expansions
+across three windows. The player arrived in 38 movement frames. BDS
+reported Z 272.49585 for a target at Z 272.5.
+
+An onward target at Y 70 inside dirt exhausted its search budget without
+arrival. A separate 40-block return to the surface start with an
+eight-block window used 58 expansions and 185 movement frames. BDS
+reported protocol Y 72.62001 and Z 264.50336 for target feet at
+Y 71 and Z 264.5. Neither call allowed terrain edits.

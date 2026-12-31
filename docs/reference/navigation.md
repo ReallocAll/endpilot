@@ -228,6 +228,14 @@ The `Bot.goto` and MCP `navigate_to` shortcuts enable
 The lower-level `NavigationRules` default remains off. Swimming permission
 does not prevent dry proposals. A wet approach uses the general search.
 
+With `prefer_feasible_ordinary=True`, a fixed three-dimensional `NearGoal`
+can use a dry window exit when digging and placement are disabled, even
+with swimming allowed. The planner encloses the
+sphere in horizontal columns to propose an exit only when no point
+in the current window can satisfy the goal. It still checks the original radius
+against the player's feet, including height. A target buried beneath
+the surface may require a different destination or permission to dig.
+
 With `prefer_feasible_ordinary`, a straight exit can be proposed when the
 entire target lies beyond a side of the window. For a target beyond
 two sides, the planner tries the axis with the larger distance to the
@@ -424,7 +432,7 @@ plan = await bot.plan_navigation_async(BlockInteractionGoal((15, 65, 23)), rules
 
 Regions use a finite world-space center and nonnegative radius. A hard region rejects a route edge whose segment between foot-cell centers touches the sphere, including its endpoints. A soft region adds its nonnegative cost once per intersecting edge; overlapping soft costs add. Collision/terrain proof and goal visibility remain independent checks. `dimension=None` binds a region to the starting dimension; a named or numbered dimension may be specified explicitly.
 
-This first version is restricted to ordinary dry, adjacent route steps without edits, passage actions, swimming, sprinting, parkour, or continuous following. Conflicting rules or following are rejected. It does not select compound multi-cell gap/drop/slab/ladder or open-door traversal routes. A start already inside a hard region is rejected rather than automatically allowing an escape; an application may decide its own separate retreat policy. Empty `step_regions` keeps the ordinary planner unchanged unless `preserve_ordinary_route=True` is selected. In that mode equal-cost routes favor fewer height changes to reduce landing and braking time. The same ordinary step-only search and execution apply without any spatial cost or exclusion. It is useful when an application monitors the graph route supplied to `on_plan`: the SDK does not substitute long direct, corner, or ice shortcuts for those route steps. The option has the same rule restrictions as nonempty regions and disables the optional feasible-first proposal. The feature is currently exposed in the Python SDK, not the MCP navigation options.
+This first version is restricted to ordinary dry, adjacent route steps without edits, passage actions, swimming, sprinting, parkour, or continuous following. Conflicting rules or following are rejected. It does not select compound multi-cell gap/drop/slab/ladder or open-door traversal routes. A start already inside a hard region is rejected rather than automatically allowing an escape; an application may decide its own separate retreat policy. Empty `step_regions` keeps the ordinary planner unchanged unless `preserve_ordinary_route=True` is selected. In that mode equal-cost routes favor fewer height changes to reduce landing and braking time. The same ordinary step-only search and execution apply without any spatial cost or exclusion. It is useful when an application monitors the graph route supplied to `on_plan`: the SDK does not substitute long direct, corner, or ice shortcuts for those route steps. The option has the same rule restrictions as nonempty regions. It disables the local column shortcut, but still allows a verified window exit under the same step rules. The feature is currently exposed in the Python SDK, not the MCP navigation options.
 
 Regions describe **planned centerline exposure**, not a physical collision volume, a player's swept body, or the future location/attack range of an actor. Use them as path preferences/exclusions, with application-chosen safety margins. Policies are immutable snapshots; they do not follow entities. When an observed hazard moves or changes, the application can normally stop the current action with `await bot.stop_moving()`, wait for the action and release outcome, and plan again using a new snapshot and the remaining task budget. A partial route is not goal arrival, and no route is proof of safety.
 
@@ -748,7 +756,7 @@ jumping and placing a block directly under the player.
 | `search_radius` | `8` | Horizontal radius in blocks along each axis for one search window. |
 | `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
-| `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. For `FootGoal`, `XZGoal`, `BoxGoal` and `NearXZGoal`, a target wholly beyond the window on one or both horizontal axes can follow a verified route to a dry window exit. Other searches use the complete planner. |
+| `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. For `FootGoal`, `XZGoal`, `BoxGoal`, `NearXZGoal` and dry fixed `NearGoal` searches, a target wholly beyond the window on one or both horizontal axes can follow a verified route to a dry window exit. Other searches use the complete planner. |
 | `edit_policy` | `"avoid"` | Prefer unedited paths, compare permitted shortcuts by `"cost"`, or try [adjacent alternatives](#adjacent-alternatives) with `"adjacent"`. |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0, dig_tick=0.25)` | Positive base costs plus an optional nonnegative rate per estimated mining tick. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
