@@ -182,6 +182,16 @@ class PoseEvidence:
         return (ride_epoch, self._reports.prediction_pose_revision, self._actor_flag(flags.SNEAKING),
                 self._actor_flag(flags.CRAWLING), self._swimming)
 
+    def _matches_jump_pose(self, launch, *, owns_sneak):
+        current = self._ordinary_prediction_pose()
+        if current is None or launch is None:
+            return False
+        # A sneak echo can arrive during ascent or after the release frame.
+        if owns_sneak:
+            ride, revision, _, crawl, swim = current
+            current = (ride, revision, launch[2], crawl, swim)
+        return current == launch
+
     @staticmethod
     def _dry_prediction_pose(pose):
         """Absent and clear swimming metadata are equivalent only for proved dry motion."""

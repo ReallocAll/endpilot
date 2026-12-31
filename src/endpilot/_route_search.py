@@ -47,8 +47,9 @@ class TerrainObservations:
                 self.side_used = True
 
 
-def route_capabilities(actor, world):
-    return (actor._sprint_key, actor._sneaking, actor._standard_ground_motion(world.blocks),
+def route_capabilities(actor, world, *, owns_sneak=False):
+    return (actor._sprint_key, actor._sneaking and not owns_sneak,
+            actor._standard_ground_motion(world.blocks, owns_sneak=owns_sneak),
             actor._navigation_ascent_boost(world.blocks),
             actor._water_ready() if world.rules.allow_swimming else None)
 
@@ -115,17 +116,18 @@ class RouteSearch:
             track_terrain=track_terrain,
         )
 
-    def edit_observations(self, current_goal, resources):
+    def edit_observations(self, current_goal, resources, *, owns_sneak=False):
         targets = current_goal.moving_points()
         boost = self.actor._navigation_ascent_boost(self.world.blocks)
-        return targets, resources.stamp, route_capabilities(self.actor,self.world), self.actor._navigation_ascent_start(boost)
+        capabilities = route_capabilities(self.actor, self.world, owns_sneak=owns_sneak)
+        return targets, resources.stamp, capabilities, self.actor._navigation_ascent_start(boost)
 
-    def edit_proof_current(self, proof, current_goal, resources):
+    def edit_proof_current(self, proof, current_goal, resources, *, owns_sneak=False):
         if proof is None:
             return False
         reads, observations, placements = proof
         return (reads.current
-                and observations == self.edit_observations(current_goal, resources)
+                and observations == self.edit_observations(current_goal, resources, owns_sneak=owns_sneak)
                 and placements.current())
 
     def same_search_matches(

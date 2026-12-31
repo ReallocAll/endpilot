@@ -77,7 +77,7 @@ class NearTransitionSuffix(IsolatedAsyncioTestCase):
                 owner.edits.edit_submitted = mode=="submitted"
                 owner.planner.search_rules = lambda: rules
                 owner.planner.edit_resources = lambda r, request: "changed" if mode == "stock" else "stock"
-                owner.planner.edit_observations = lambda g, resources: resources
+                owner.planner.edit_observations = lambda g, resources, *, owns_sneak: resources
                 owner.planner.edit_proof_current = RouteSearch.edit_proof_current.__get__(owner.planner)
                 result = await self.retain(owner, source=(1,64,0) if mode=="other_source" else source,
                                            changed="position_changed" if mode=="lost_pose" else None)

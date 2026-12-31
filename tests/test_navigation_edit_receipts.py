@@ -142,3 +142,49 @@ class EditReceipts(IsolatedAsyncioTestCase):
         self.assertFalse(result.mining_release_unconfirmed)
         self.assertEqual(bot.observed_block_state(target).name,"minecraft:air")
         self.assertNotEqual(result.status,"reached")
+
+    async def test_tower_sneaks_through_one_placement_and_releases_before_arrival(self):
+        await self.tower_click(remove_support=False)
+
+    async def test_tower_losing_support_releases_sneak_without_clicking(self):
+        await self.tower_click(remove_support=True)
+
+    async def tower_click(self, *, remove_support):
+        bot, wire = await core.CoreContracts.pickup_world(self)
+        b = self.b
+        dirt = _hashes_for_name("minecraft:dirt", protocol=2259)[0]
+        target = (-3, 100, 3)
+
+        def stack(count):
+            return b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=0,
+                item=b.SerializedNetworkItemStackDescriptor(id=core.DIRT, stack_size=count, net_id_variant=7))
+
+        # Resolve the underside of the support for the placement ray.
+        await self.applied(bot, wire, stack(2), *(self.block((x, 98, z), HASHED_AIR_RUNTIME_ID, layer=l)
+            for x in range(-4, -1) for z in range(2, 5) for l in (0, 1)))
+        rules = NavigationRules(search_radius=1, vertical_radius=1, max_digs=0, max_placements=1,
+                                support_block="minecraft:dirt", allow_swimming=False, allow_parkour=False,
+                                allow_sprinting=False)
+        events = []
+
+        async def placement(packet):
+            if isinstance(packet, b.PlayerAuthInputPacket):
+                for name in ("START_SNEAKING", "STOP_SNEAKING"):
+                    if getattr(b.PlayerAuthInputPacket.InputData, name) in packet.input_data:
+                        events.append(name)
+                        if remove_support and name == "START_SNEAKING":
+                            await self.applied(bot, wire, self.block((-3, 99, 3), HASHED_AIR_RUNTIME_ID))
+            elif isinstance(packet, b.InventoryTransactionPacket):
+                events.append("click")
+                await self.applied(bot, wire, self.block(target, dirt), stack(1))
+
+        wire.on_send = placement
+        result = await bot.navigate(FootGoal((-3, 101, 3)), rules=rules, ticks=28, timeout=5)
+        if remove_support:
+            self.assertEqual(events, ["START_SNEAKING", "STOP_SNEAKING"], result)
+            self.assertNotEqual(result.status, "reached")
+        else:
+            self.assertEqual(events, ["START_SNEAKING", "click", "STOP_SNEAKING"], result)
+            self.assertEqual(result.status, "reached")
+        self.assertFalse(bot.movement_state.sneaking)
+        self.assertFalse(result.input_release_unconfirmed)

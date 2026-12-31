@@ -21,6 +21,7 @@ class EditAttempt:
     def __init__(self,owner):
         self.owner = owner
         self.revoked = False
+        self.tower_sneak = False
 
     @property
     def deadline(self) -> float:
@@ -58,7 +59,11 @@ class EditAttempt:
         self.tower_sequence = None
         self.tower_landing = None
 
-        return await self.drive()
+        try:
+            return await self.drive()
+        finally:
+            if self.tower_sneak and self.owner.controls.release_sneak:
+                self.owner.actor.steer_sneak(False)
 
     def dig_is_protected(self):
         if self.edit.kind != "dig" or not self.protected_digs:
@@ -89,10 +94,10 @@ class EditAttempt:
         if (
             not self.owner.dimension_is_current()
             or not can_release_input(self.owner)
-            or not self.owner.actor._standard_ground_motion(self.owner.world.blocks)
+            or not self.owner.actor._standard_ground_motion(self.owner.world.blocks, owns_sneak=self.tower_sneak)
             or self.owner.actor._navigation_ascent_boost(self.owner.world.blocks) != 0
             or self.owner.reports.teleport_pending is not None
-            or self.owner.actor._ordinary_prediction_pose() != self.tower_pose
+            or not self.owner.actor._matches_jump_pose(self.tower_pose, owns_sneak=self.tower_sneak)
             or position is None
             or math.dist(position[::2], self.tower_origin[::2]) > _POSE_TOLERANCE
             or self.owner.motion.velocity[0]
@@ -159,7 +164,8 @@ class EditAttempt:
         proof = self.owner.cursor.active.candidate
         return ((in_launch or proof.expected_eye is None
                      or self.owner.actor.input_position == proof.expected_eye)
-                and self.owner.planner.edit_proof_current(proof.stamp, current_goal, resources))
+                and self.owner.planner.edit_proof_current(
+                    proof.stamp, current_goal, resources, owns_sneak=in_launch and self.tower_sneak))
 
     def validate_edit(self, owned_request):
         if self.revoked or not self.valid_stance():
@@ -269,15 +275,25 @@ class EditAttempt:
                 self.tower_landing = self.owner.actor.reserve_tower_landing()
 
         try:
+            # Jump upright. Hold sneak through the click so usable supports
+            # receive a placement instead of opening their interaction UI.
+            sneak = not (launch or releasing or self.owner.edits.edit_submitted)
+            changed = not launch and sneak != self.owner.actor._sneaking
+            if changed:
+                self.tower_sneak = True
+                self.owner.controls.release_sneak = True
+                self.owner.actor.steer_sneak(sneak)
             submit = self.owner.release_frame if releasing else self.owner.send_input
             tick = await submit(FrameIntent(
-                steering=Steering(move_vector=(0.0, 0.0)),
+                steering=Steering(move_vector=(0.0, 0.0), sneak_changed=changed),
                 jump=JumpIntent(
                     jump_pressed=launch, jump_surface=self.tower_surface if launch else None,
                     landing_target=(self.edit.stance[1], frozenset({self.edit.stance[::2]})) if launch else None,
                 ),
                 hooks=SubmissionChecks(on_transport_send=check),
             ))
+            if changed and not sneak:
+                self.owner.controls.release_sneak = False
         except (Exception, asyncio.CancelledError):
             if launch and self.tower_launch is not None and self.owner.actor._ordinary_prediction_pose() == self.tower_pose:
                 # Only a frame admitted by our transport check can owe a jump release.
