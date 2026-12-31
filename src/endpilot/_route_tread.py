@@ -28,6 +28,17 @@ class TreadCrossing:
     def __init__(self,owner):
         self.owner=owner
 
+    def stopped_origin(self, source, x, z):
+        owner = self.owner
+        blocks = owner.world.blocks
+        if blocks.terrain.ice_stance(source):
+            # A braked ice leg can still own the eventual neutral input.
+            # Continue under that same owner without acknowledging release.
+            return (owner.surfaces.at_center(source, x, z)
+                    and owner.actor._supported_stop_feet(blocks, owner="navigation") is not None)
+        return (not owner.controls.release_input
+                and owner.actor._supported_stationary_input(blocks, owner="navigation") is not None)
+
     async def run(
         self,
         source,
@@ -54,11 +65,10 @@ class TreadCrossing:
         self.contact = self.owner.actor._idle_motion.contact_at(self.owner.world.blocks)
         owner = self.owner
         if (not traversal and self.contact is None and owner.reports.observed_ground is None
-                and not owner.controls.release_input and not owner.surfaces.unreported_contact()
+                and not owner.surfaces.unreported_contact()
                 and owner.actor._foot_cell(owner.actor.input_position) == source
-                and owner.actor._supported_stationary_input(owner.world.blocks, owner="navigation") is not None):
-            # A previous ordinary step can finish far from the last server
-            # observation. Bind only the current released dry stance.
+                and self.stopped_origin(source, x, z)):
+            # Bind only the current local contact. The server ground bit stays unknown.
             owner.controls.bind_contact(owner.actor._idle_motion.unreported_reference(
                 owner.world.blocks, owner.actor._unreported_ground_pose(owner.world.blocks), owner.actor.input_position))
         if self.contact is not None:
@@ -119,7 +129,7 @@ class TreadCrossing:
         self.owner.travel.use_ground_velocity = True
         self.height = SurfaceHeight("tread",self.walk_height,
             contact_sweep=self.check_tread_contact_coast, traversal=self.surface is Surface.TRAVERSAL)
-        self.geometry = ReleaseGeometry(self.height)
+        self.geometry = ReleaseGeometry(self.height, ice=False)
         return await self.owner.drive_supported_ground(self)
 
     def sweep_height(self, origin, next_x, next_z, *, end_height=None, contact_walk=False):

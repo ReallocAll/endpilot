@@ -97,6 +97,11 @@ for braking as well as forward movement. A release receipt describes
 input ownership. For a follow-up interaction, check the current position
 and velocity after any server correction.
 
+When a route continues from a stopped ice surface onto a shallow step,
+the current movement owner can recheck the floor and body clearance
+without a new server ground report. The step uses its own stopping
+geometry. The original owner remains responsible for releasing input.
+
 ## Optional region costs for ordinary routes
 
 The Python SDK can include static spatial preferences and exclusions in the existing standing-position search, analogous to Mineflayer Pathfinder's [movement exclusion costs](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/master/lib/movements.js). This is not a second planner or a combat policy.

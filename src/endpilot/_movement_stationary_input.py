@@ -222,7 +222,10 @@ class StationaryInput:
         return pose
 
     def stationary_supported_feet(self, blocks) -> Point | None:
-        pose = self._stopped_input_pose(blocks, owner="observer")
+        return self._supported_stop_feet(blocks, owner="observer")
+
+    def _supported_stop_feet(self, blocks, *, owner):
+        pose = self._stopped_input_pose(blocks, owner=owner)
         if pose is None:
             return None
         feet = pose[2]

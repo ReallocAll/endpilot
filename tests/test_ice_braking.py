@@ -3,7 +3,7 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
-from endpilot import Client, FootGoal
+from endpilot import AnyGoal, Client, FootGoal
 from endpilot.block_data import _hashes_for_name
 from endpilot.simulation import _ice_braking_speed, _ICE_ACCELERATION, _ICE_RETENTION
 from native_ground import RULES, RegionNativeModel, put_block
@@ -92,3 +92,39 @@ class IceArrival(IsolatedAsyncioTestCase):
                 self.assertEqual(bot.stationary_supported_feet(), feet)
                 actor._motion.velocity = (.0005, 0., 0.)
                 self.assertIsNone(bot.stationary_supported_feet())
+
+    async def test_prepared_route_leaves_stopped_ice_for_snow_without_ground_report(self):
+        protocol = 2225
+        for floor in ("ice", "packed_ice"):
+            with self.subTest(floor=floor):
+                actor, blocks = RegionNativeModel().fixture(protocol)
+                actor._reports.observed_ground = None
+                bot = Client("Ice", protocol=protocol)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                ice, = _hashes_for_name("minecraft:" + floor, protocol=protocol)
+                snow = _hashes_for_name("minecraft:snow_layer", protocol=protocol)[1]
+                for x in range(4):
+                    put_block(blocks, (x, 65, 0, 0), ice)
+                for x in range(4, 9):
+                    put_block(blocks, (x, 66, 0, 0), snow)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                goal = FootGoal((7, 66, 0))
+                rules = replace(RULES, preserve_ordinary_route=True, prefer_feasible_ordinary=True)
+                attempt = bot.navigation_attempt(rules=rules, ticks=120, timeout=8)
+                with patch.object(actor, "_send_typed_input", side_effect=send):
+                    proposal = await attempt.prepare(AnyGoal((goal,)), timeout=4)
+                    self.assertTrue(proposal.executable, proposal.plan)
+                    self.assertEqual(proposal.plan.nodes, tuple((x, 66, 0) for x in range(8)))
+                    result = await attempt.execute(proposal, goal=goal)
+
+                self.assertTrue(result.arrived, result)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertIsNone(bot.movement_state.on_ground)
+                x, y, z = bot.movement_state.feet_position
+                self.assertAlmostEqual(x, 7.5, delta=.01)
+                self.assertAlmostEqual(y, 66.125)
+                self.assertAlmostEqual(z, .5)
