@@ -12,6 +12,7 @@ from .entity_state import EntityState, ItemPickup
 from .harvest import HarvestTool, HarvestToolAcquisition, HarvestToolChest
 from .inventory_observation import _InventoryObservation
 from .movement import BlockApproach
+from .navigation import NavigationResult
 
 _KELP = "minecraft:kelp"
 
@@ -33,6 +34,8 @@ class BlockCollection:
     multi-chest trip also records each attempted chest in storage_attempts.
     mining_release_unconfirmed means a mining release may or may not have
     been sent in this session; confirmed block and pickup evidence still stands.
+    drop_origin_route records an optional step toward the newly cleared cell.
+    It does not identify an item actor or prove pickup.
     pickup_routes records only returned ordinary drop-follow navigation attempts;
     an empty tuple does not distinguish no route from an interrupted attempt.
     """
@@ -56,6 +59,7 @@ class BlockCollection:
         default=(), kw_only=True,
     )
     confirmed_takes: tuple[ItemPickup, ...] = field(default=(), kw_only=True)
+    drop_origin_route: NavigationResult | None = field(default=None, kw_only=True, compare=False)
     pickup_routes: tuple[PickupRouteObservation, ...] = field(default=(), kw_only=True, compare=False)
     pending_pickup: PendingItemPickup | None = field(default=None, kw_only=True, repr=False, compare=False)
     mining_release_unconfirmed: bool = field(default=False, kw_only=True)
@@ -158,6 +162,7 @@ class _CollectionObservation:
         self.follow: _DropAttempt | None = None
         self.inventory_feedback: _InventoryObservation | None = None
         self.items = DropEvidence(entities)
+        self.drop_origin_route: NavigationResult | None = None
         self.pickup_routes: list[PickupRouteObservation] = []
         self.requested_drop_id = requested_drop_id
         self.allow_other_item_at_timeout = allow_other_item_at_timeout
@@ -430,6 +435,7 @@ class _CollectionObservation:
             storage_attempt=attempt or self.base.storage_attempt,
             storage_attempts=self.base.storage_attempts + storage_attempts,
             confirmed_takes=confirmed,
+            drop_origin_route=self.drop_origin_route,
             pickup_routes=tuple(self.pickup_routes),
             pending_pickup=pending,
         )

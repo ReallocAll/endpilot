@@ -180,6 +180,66 @@ class Round4Peer(IsolatedAsyncioTestCase):
 
 
 
+    async def test_multiple_drops_share_one_origin_step_and_the_remaining_ticks(self):
+        for mode in ("step", "release", "no_support", "changed", "picked_up"):
+            with self.subTest(mode=mode):
+                bot, wire, _ = await self.make_current()
+                b = self.b
+                target = (-2, 100, 3)
+                await self.applied(bot, wire, self.block(target, 825916963))
+                calls, follows = [], []
+                started = asyncio.Event()
+
+                async def step(blocks, goal, rules, budget, *, route_guard):
+                    from types import SimpleNamespace
+                    from endpilot._navigation_attempt import NavigationRouteView
+                    calls.append((goal, budget.remaining))
+                    self.assertTrue(route_guard(NavigationRouteView()))
+                    start = (-3, 100, 3)
+                    for middle, ok in (((), True), (((-2, 100, 4),), True), (((-2, 100, 5),), False),
+                                       (((-2, 101, 4),), False), (((-3, 100, 4), (-2, 100, 4)), False)):
+                        plan = SimpleNamespace(nodes=(start, *middle, goal.position))
+                        self.assertEqual(route_guard(NavigationRouteView(phase="adopted", plan=plan)), ok)
+                    if mode == "changed":
+                        await self.applied(bot, wire, self.block(target, 825916963))
+                        self.assertFalse(route_guard(NavigationRouteView()))
+                    budget._charge_frame(True)
+                    budget._charge_frame(False, business=False)
+                    if mode == "picked_up":
+                        await self.applied(bot, wire,
+                            b.TakeItemActorPacket(item_id=191, actor_id=core.PLAYER), self.slot(21, 1),
+                            b.TakeItemActorPacket(item_id=192, actor_id=core.PLAYER), self.slot(21, 2))
+                        self.assertFalse(route_guard(NavigationRouteView()))
+                    return NavigationResult("stopped", 1, input_release_unconfirmed=mode=="release", charged_ticks=2)
+
+                async def follow(*args, **kwargs):
+                    follows.append(kwargs["ticks"])
+                    started.set()
+
+                with patch.object(bot._live.movement, "_navigate_goal", side_effect=step), \
+                     patch.object(bot._live.movement, "_approach_drop", side_effect=follow):
+                    pending = self.task(bot.collect_block(target, prefer_current=True, ticks=13, timeout=3))
+                    await self.start_break(wire, target)
+                    drops = [self.drop(i, position=(-1.5, 100.375, 3.5)) for i in (191, 192)]
+                    for drop in drops:
+                        drop.item = b.SerializedNetworkItemStackDescriptor(id=21, stack_size=1)
+                    floor = [self.block((-2,99,3), HASHED_AIR_RUNTIME_ID)] if mode == "no_support" else []
+                    await self.applied(bot, wire, *floor, self.block(target, HASHED_AIR_RUNTIME_ID), *drops)
+                    if mode not in ("release", "picked_up"):
+                        await asyncio.wait_for(started.wait(), 1)
+                        await self.applied(bot, wire,
+                            b.TakeItemActorPacket(item_id=191, actor_id=core.PLAYER), self.slot(21, 1),
+                            b.TakeItemActorPacket(item_id=192, actor_id=core.PLAYER), self.slot(21, 2))
+                    result = await asyncio.wait_for(pending, 1)
+                self.assertEqual(calls, [] if mode == "no_support" else [(FootGoal(target), 13)])
+                self.assertEqual(result.drop_origin_route is None, mode == "no_support")
+                self.assertEqual(result.input_release_unconfirmed, mode == "release")
+                self.assertEqual(result.pickup_confirmed, mode != "release")
+                if mode in ("release", "picked_up"):
+                    self.assertFalse(follows)
+                else:
+                    self.assertEqual(follows[0], 13 if mode == "no_support" else 11)
+
     async def test_launched_drop_uses_its_landing_or_earlier_take(self):
         for mode in ("landing", "passive", "silent", "refused"):
             with self.subTest(mode=mode):

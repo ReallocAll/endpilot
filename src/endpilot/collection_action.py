@@ -17,7 +17,7 @@ from .harvest import HarvestToolAcquisition, HarvestToolChest
 from .inventory import _InventoryMoveNotSubmitted, _MAIN_INVENTORY_SIZE, _stack_snapshot
 from .item_registry import vanilla_item_stack_limits
 from .movement import BlockApproach
-from .navigation import AllGoal, BlockFaceGoal, BlockInteractionGoal, BlockInteractionMatch, NavigationRules
+from .navigation import AllGoal, BlockFaceGoal, BlockInteractionGoal, BlockInteractionMatch, FootGoal, NavigationRules
 from .protocol import _supports_feature
 
 
@@ -611,6 +611,7 @@ class _BlockAttempt:
                 status = "ambiguous_drop"
         return replace(result, status=status, mining_release_unconfirmed=release,
                        input_release_unconfirmed=self.movement._motion.unconfirmed_ground_release_tick is not None
+                       or (result.drop_origin_route is not None and result.drop_origin_route.input_release_unconfirmed)
                        or any(r.result.input_release_unconfirmed for r in result.pickup_routes)
                        or result.input_release_unconfirmed)
 
@@ -646,6 +647,43 @@ class _BlockAttempt:
         finally:
             if unsubscribe is not None:
                 unsubscribe()
+
+    async def _approach_drop_origin(self, observation, ticks, deadline):
+        """Approach a group before its members scatter, using at most two dry edges."""
+        target = self.evidence.position
+        origin = self.movement._pickup_cell(self.blocks)
+        if origin is None or abs(origin[1] - target[1]) > 1 or self.search_radius < 1:
+            return
+        x, y, z = target
+        if abs(origin[0] - x) + abs(origin[2] - z) != 1:
+            return
+
+        def clear():
+            return (observation.after is not None and observation.after.is_air is True
+                    and self.blocks.observed_block(target) == observation.after
+                    and self.blocks.terrain.flat_stance(target) is True
+                    and self.blocks._dry_full_support((x, y - 1, z)) is True)
+
+        def local_path(plan):
+            # Descent can need a lateral landing before entering the target.
+            if plan is None:
+                return True
+            return (1 <= len(plan.nodes) <= 3 and plan.nodes[-1] == target
+                    and all(max(abs(a-x), abs(c-z)) <= 1 and min(y, origin[1]) <= b <= max(y, origin[1])
+                            for a, b, c in plan.nodes))
+
+        def guard(view):
+            return (self.allowed(view) and clear() and local_path(view.plan)
+                    and any(observation.live_drop(d) is not None for d in observation.pickup_candidates()))
+
+        if not clear() or sum(observation.live_drop(d) is not None for d in observation.pickup_candidates()) < 2:
+            return
+        attempt = observation.follow = _DropAttempt()
+        attempt.budget = NavigationBudget(allowance=ticks, deadline=deadline)
+        rules = replace(self._navigation_rules(), search_radius=1, max_expansions=16)
+        observation.drop_origin_route = await self.movement._navigate_goal(
+            self.blocks, FootGoal(target), rules, attempt.budget, route_guard=guard)
+        return attempt
 
     async def _mine(self):
         blocks, entities = self.blocks, self.session.entities
@@ -775,6 +813,14 @@ class _BlockAttempt:
                         return result
                     if next_drop is not None and direction_allowed(False):
                         drop, current = next_drop
+                        if (self.prefer_current and not followed and len(candidates) > 1
+                                and observation.drop_origin_route is None):
+                            attempt = await self._approach_drop_origin(observation, remaining_follow_ticks, deadline.when())
+                            if attempt is not None:
+                                if attempt.phase != "idle" or observation.drop_origin_route.input_release_unconfirmed:
+                                    return observation.result()
+                                remaining_follow_ticks = max(0, remaining_follow_ticks - attempt.charged_ticks)
+                                continue
                         if (cutoffs.follow_start is None and cutoffs.follow_end is None
                                 and drop.reported_velocity and drop.reported_velocity[1] > 0
                                 and entities.actors.item_footing(current)[1] is False):

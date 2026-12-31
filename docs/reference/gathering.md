@@ -290,6 +290,28 @@ verified direct mining around 5.61 blocks on real BDS. Collection at extended
 reach has synthetic wire-contract coverage on both protocols; the real
 high-level collection experiment above is 2259 only.
 
+## Collect scattered drops from one block
+
+For a reachable block that can yield several items, start beside it.
+Use `prefer_current=True` to try breaking it from the current stance.
+After a confirmed break with multiple live drops the bot can step toward
+the empty source cell if it is adjacent and has dry support. A descent
+may include one intermediate landing beside the target. The bot stops
+when the drops disappear. Further pickup attempts use the remaining
+ticks, including the cost of neutral input.
+
+```python
+result = await bot.collect_block(position, prefer_current=True, ticks=120)
+if result.drop_origin_route is not None:
+    print(result.drop_origin_route.status, result.drop_origin_route.charged_ticks)
+print(result.status, result.confirmed_pickups, result.inventory_delta)
+```
+
+A stopped step can accompany a complete collection. Check the pickup
+and inventory evidence separately. Only routes to specific item actors
+appear in `pickup_routes`. Use the fixed stance action when the player
+must stay in place.
+
 ## Collect several blocks
 
 `collect_targets` removes duplicate coordinates, then attempts the remaining

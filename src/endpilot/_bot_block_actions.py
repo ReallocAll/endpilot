@@ -631,7 +631,10 @@ class BlockActions:
         inventory increase. The approach uses the given moving-frame budget
         and search radius. One timeout covers approach, equipment, break
         and active pickup. Required release can outlast it. prefer_current
-        first tries a proved fixed stance. A synchronous route_guard(view)
+        first tries a proved fixed stance. For multiple drops it can then
+        walk up to two dry edges toward the cleared cell within the remaining ticks.
+        BlockCollection.drop_origin_route reports that step separately from
+        actor-bound pickup_routes. A synchronous route_guard(view)
         must return True at adoption and on live checks (view.nodes is empty off route). Reconnect before mining again
         if mining_release_unconfirmed is set; pickup evidence remains valid.
         """
