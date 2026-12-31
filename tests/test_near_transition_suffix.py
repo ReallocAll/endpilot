@@ -4,7 +4,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 from endpilot import (AllGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal,
-                      BlockInteractionMatch, EntityNearGoal, FootGoal, NearGoal)
+                      BlockInteractionMatch, EntityNearGoal, FootGoal, NearGoal, YGoal)
 from endpilot.movement import Movement
 from endpilot.navigation import NavigationEdit, NavigationPlan, NavigationRules
 from endpilot._route_execution import ActiveRoute, RouteCandidate
@@ -57,14 +57,17 @@ class NearTransitionSuffix(IsolatedAsyncioTestCase):
         self.assertEqual(anchor.called, result)
         return result
 
-    async def test_uphill_approach_retains_only_a_current_walk_before_the_edit(self):
+    async def test_uphill_approach_retains_only_a_current_route_to_the_edit(self):
         source, landing, stance, target = (0,64,0), (0,65,0), (1,65,0), (2,65,0)
-        goal = FootGoal(target)
-        for mode in ("current", "terrain", "stock", "placement", "submitted", "at_edit",
+        for mode in ("current", "height", "lost_ray", "tower", "wrong_height", "terrain", "stock", "placement", "submitted", "at_edit",
                      "partial", "edge", "other_source", "lost_pose"):
             with self.subTest(mode=mode):
+                goal = YGoal(66) if mode == "wrong_height" else YGoal(65) if mode == "height" else FootGoal(target)
                 owner = self.owner(goal, edge=mode!="edge")
-                edit = NavigationEdit("place", landing if mode=="at_edit" else stance, (2,64,0), "minecraft:dirt")
+                owner.actor._stationary_mining_pose = lambda: None if mode == "lost_ray" else object()
+                at_edit = mode in ("at_edit", "height", "lost_ray", "tower", "wrong_height")
+                position = landing if mode == "tower" else (1 if at_edit else 2, 64, 0)
+                edit = NavigationEdit("place", landing if at_edit else stance, position, "minecraft:dirt")
                 rules = NavigationRules(max_placements=1, support_block="minecraft:dirt")
                 plan = NavigationPlan(goal, rules, 0, source, "partial" if mode=="partial" else "found",
                                       (source, landing, stance, target), edits=(edit,))
@@ -81,7 +84,7 @@ class NearTransitionSuffix(IsolatedAsyncioTestCase):
                 owner.planner.edit_proof_current = RouteSearch.edit_proof_current.__get__(owner.planner)
                 result = await self.retain(owner, source=(1,64,0) if mode=="other_source" else source,
                                            changed="position_changed" if mode=="lost_pose" else None)
-                self.assertEqual(result, mode=="current")
+                self.assertEqual(result, mode in ("current", "at_edit", "height"))
                 self.assertIs(active.action, edit)
                 self.assertNotIn(target, active)
 

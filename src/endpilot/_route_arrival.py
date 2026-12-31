@@ -10,7 +10,7 @@ from ._route_motion import _OrdinaryAscentLanding
 from ._route_input import can_release_input, release as release_route_input
 
 from .navigation import (
-    BlockFaceGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, NearXZGoal,
+    BlockFaceGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, NearXZGoal, YGoal,
     _constrained_click,
 )
 from .simulation import _REST_SPEED
@@ -92,14 +92,22 @@ def anchor_transition_suffix(owner, landing):
 def _current_edit_approach(owner, active, source, landing):
     """Retain only the walk up to the next edit, never its execution."""
     goal = owner.cursor.goal
-    if not isinstance(goal, FootGoal) or source[1] + 1 != landing[1] or active is None:
+    if not isinstance(goal, (FootGoal, YGoal)) or source[1] + 1 != landing[1] or not active:
         return False
     plan = active.plan
-    if (plan.status != "found" or plan.goal != goal or plan.endpoint != goal.position
+    if plan.endpoint is None:
+        return False
+    matches = plan.endpoint == goal.position if isinstance(goal, FootGoal) else plan.endpoint[1] == goal.y
+    if (plan.status != "found" or plan.goal != goal or not matches
             or plan.passages or not plan.edits or active.action != plan.edits[0]
-            or len(active) < 2 or active[0] != landing or active[-1] != active.action.stance
+            or active[0] != landing or active[-1] != active.action.stance
             or not active.index or plan.nodes[active.index - 1] != source):
         return False
+    if len(active) == 1:
+        # At the edit stance retain only a settled approach. The edit owner
+        # still samples the live ray and rechecks inventory before submission.
+        if active.action._tower_landing is not None or owner.actor._stationary_mining_pose() is None:
+            return False
     planner = owner.planner
     resources = planner.edit_resources(planner.search_rules(), None)
     return planner.edit_proof_current(active.candidate.stamp, planner.resolve_search_goal(goal), resources)
@@ -119,7 +127,8 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
                 and not (active.plan.edits or active.plan.passages))
     if (
         abs(source[1] - landing[1]) != 1
-        or not (block_face or interaction or isinstance(owner.cursor.goal, (FootGoal, NearXZGoal, NearGoal, EntityNearGoal)))
+        or not (block_face or interaction or isinstance(owner.cursor.goal, (FootGoal, NearXZGoal, NearGoal, EntityNearGoal))
+                or owner.cursor.action is not None and isinstance(owner.cursor.goal, YGoal))
         or owner.cursor.preferred_goal is not None
         or owner.cursor.terrain_prefix
         or owner.edits.edit_submitted
@@ -220,7 +229,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
             return False
     if not ordinary_transition_arrival_proven(owner,landing):
         return False
-    if terminal:
+    if terminal or (owner.cursor.action is not None and len(active) == 1):
         anchor_transition_suffix(owner, landing)
         return True
     # An idle contact can enter an axial descent through the existing
