@@ -262,6 +262,20 @@ class ActiveRoute(Sequence[Cell]):
         start, end = self.index, self.index + len(self)
         return (self.plan.nodes[i] for i in range(start, end))
 
+    def forward_walk_index(self, landing: Cell) -> int | None:
+        """Find an unambiguous later node without crossing an action boundary."""
+        plan = self.plan
+        if (self.phase_end != len(plan.nodes) or self.pending_exit is not None
+                or plan.edits or plan.passages or plan.status not in ("found", "partial")):
+            return None
+        try:
+            index = plan.nodes.index(landing)
+        except ValueError:
+            return None
+        if index <= self.index or plan.nodes.count(landing) != 1:
+            return None
+        return index
+
     def remaining_suffix(self, landing: Cell) -> "_RouteSuffix | None":
         plan = self.plan
         if (plan.status not in ("partial", "found") or plan.edits or plan.passages

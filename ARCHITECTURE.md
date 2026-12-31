@@ -20,6 +20,16 @@ Follow a public action from a script or MCP through Client to its owner. The tra
 | Actor and pickup | `entities` tracks instances. `PickupWindow` binds new appearances to own Takes over a caller-selected interval. Keep source attribution and inventory changes separate. `PickupInventory` pairs original single-item Takes with adjacent main inventory changes in one connection and dimension. | `Client.collect_drop` returns ItemPickup. Inspect PickupProgress on exceptional exit. Runtime IDs can be reused. |
 | Item request | Inventory owns pending requests and ordinary within-inventory or within-container two-slot settlement. Containers owns the current window instance. | Range transfers and recipes use the applicable slot layout. A window ID alone cannot identify a reopened window. |
 
+## Rejoining a walk
+
+[Baritone’s PathExecutor](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/path/PathExecutor.java#L102-L132)
+matches actual player positions against the route. [Mineflayer Pathfinder](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L218-L245)
+stops trimming at digs and placements. EndPilot uses a fresh grounded server
+correction to advance a flat walk to a unique later cell. The cursor keeps
+its identity and budget. A corrected endpoint stays at the head for ordinary
+arrival checks, including release and window progress. A rewind requires a
+new plan so a guard never sees a previously consumed action come back.
+
 ## Parkour search
 
 [Baritone’s MovementParkour](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementParkour.java#L63-L166)
