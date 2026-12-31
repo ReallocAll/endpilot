@@ -474,11 +474,29 @@ class _GoalBounds:
         if self.children:
             # Alternatives need just one child. Conjuncts share movement,
             # so summing their individual lower bounds could overestimate.
-            estimates = tuple(child._estimate(cost_per_block, column_unit, up, down, ordinary)
-                              for child in self.children)
+            combine = max if self.require_all else min
+            # Exact columns at the same height share the vertical bound.
+            # Both min and max commute with max(horizontal, vertical).
+            # Compare integer distances before applying the rational price.
+            groups = {}
+            estimates = []
+            for child in self.children:
+                if child.goal_xz is not None:
+                    groups.setdefault(child.heights, []).append(child)
+                else:
+                    estimates.append(child._estimate(cost_per_block, column_unit, up, down, ordinary))
+            for heights, group in groups.items():
+                if len(group) == 1:
+                    estimates.append(group[0]._estimate(cost_per_block, column_unit, up, down, ordinary))
+                    continue
+
+                def horizontal(cell, targets=tuple(item.goal_xz for item in group)):
+                    x, _, z = cell
+                    return cost_per_block * combine(abs(x - a) + abs(z - b) for a, b in targets)
+
+                estimates.append(self._with_height(horizontal, heights, up, down))
             if len(estimates) == 1:
                 return estimates[0]
-            combine = max if self.require_all else min
             return lambda cell: combine(estimate(cell) for estimate in estimates)
 
         goal_xz, columns, face_cells = self.goal_xz, self.columns, self.face_cells
@@ -500,9 +518,13 @@ class _GoalBounds:
                 return 0
             return cost_per_block * (abs(cell[0] - goal_xz[0]) + abs(cell[2] - goal_xz[1]))
 
-        if self.heights is None:
+        return self._with_height(lower_bound, self.heights, up, down)
+
+    @staticmethod
+    def _with_height(lower_bound, heights, up, down):
+        if heights is None:
             return lower_bound
-        low, high = self.heights
+        low, high = heights
 
         def directed_bound(cell):
             # Steps, ladders and multi-block drops pay at least the directed
