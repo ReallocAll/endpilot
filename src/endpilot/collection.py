@@ -271,7 +271,7 @@ class _BlockCollector:
         requested_drop_id: int | None = None, additions: CollectionTargetQueue | None = None,
         target_start_timeout: float | None = None, pickup_wait_timeout: float | None = None,
         break_start_timeout: float | None = None, drop_follow_start_timeout: float | None = None,
-        work_timeout: float | None = None,
+        work_timeout: float | None = None, rules=None,
     ) -> BlockCollectionBatch:
         cutoffs = _CollectionCutoffs.from_timeouts(
             work_timeout, target_start_timeout, pickup_wait_timeout, break_start_timeout, drop_follow_start_timeout)
@@ -347,7 +347,7 @@ class _BlockCollector:
                     await self._collect_batch(
                         bot, progress, targets, epoch, ticks=ticks, search_radius=search_radius, timeout=timeout,
                         supply=supply,
-                        requested_drop_id=requested_drop_id, cutoffs=cutoffs,
+                        requested_drop_id=requested_drop_id, cutoffs=cutoffs, rules=rules,
                     )
                 finally:
                     if seal is not None:
@@ -389,13 +389,13 @@ class _BlockCollector:
         self, bot: "Client", seed: tuple[int, int, int], *, item_id: int, count: int,
         max_blocks: int, max_distance: int, flood_radius: int, ticks: int, search_radius: int, timeout: float,
         tool_chest: HarvestToolChest | None = None, tool_chests: Sequence[HarvestToolChest] | None = None,
-        storage: CollectionStorage | None = None,
+        storage: CollectionStorage | None = None, rules=None,
     ) -> CountedBlockCollection:
         return await self._collect_counted(
             bot, partial(self.blocks.find_block_vein, seed, max_blocks=max_blocks, max_distance=max_distance,
                          flood_radius=flood_radius),
             item_id=item_id, count=count, ticks=ticks, search_radius=search_radius, timeout=timeout,
-            tool_chest=tool_chest, tool_chests=tool_chests, storage=storage,
+            tool_chest=tool_chest, tool_chests=tool_chests, storage=storage, rules=rules,
         )
 
     async def _collect_counted(
@@ -481,7 +481,7 @@ class _BlockCollector:
 
     async def collect_mixed_targets(
         self, targets: Iterable[_Target], *, count: int | None = None, ticks: int = 160,
-        search_radius: int = 8, timeout: float = 15,
+        search_radius: int = 8, timeout: float = 15, rules=None,
     ) -> MixedCollectionBatch:
         if count is not None and (not isinstance(count, int) or count < 0):
             raise ValueError("collection count must be a nonnegative integer")
@@ -510,7 +510,7 @@ class _BlockCollector:
             entries = ((target, None if isinstance(target, EntityState) else before[target]) for target in targets)
             await self._run(self._collect_batch(
                 None, progress, entries, epoch, ticks=ticks, search_radius=search_radius, timeout=timeout,
-                selected=selected,
+                selected=selected, rules=rules,
             ))
             return progress.snapshot()
         except (Exception, asyncio.CancelledError) as error:
@@ -565,6 +565,7 @@ class _BlockCollector:
                     if isinstance(target, EntityState):
                         result = await self._collect_selected_drop(
                             target, drops, progress, ticks=ticks, search_radius=search_radius, timeout=timeout,
+                            rules=rules,
                         )
                     else:
                         result = await _BlockAttempt(
@@ -585,7 +586,7 @@ class _BlockCollector:
 
     async def _collect_selected_drop(
         self, target: EntityState, drops: "_SelectedDrops", progress: _MixedProgress, *, ticks: int,
-        search_radius: int, timeout: float,
+        search_radius: int, timeout: float, rules=None,
     ) -> DropCollection:
         result = drops.result(target)
         if result is not None:
@@ -603,7 +604,7 @@ class _BlockCollector:
         receipt = drops.arm(target)
         approach = self.movement._approach_drop(
             self.blocks, self.entities, target, resolve, ticks=ticks, search_radius=search_radius,
-            deadline=deadline.when(), on_route=progress.mark_pickup, _pickup=attempt,
+            deadline=deadline.when(), on_route=progress.mark_pickup, _pickup=attempt, rules=rules,
         )
         try:
             await attempt.run(approach, receipt, deadline)

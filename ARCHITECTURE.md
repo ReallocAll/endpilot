@@ -122,6 +122,11 @@ and actual click reach against server positions on each supported protocol.
 ## Collection boundaries
 
 [Mineflayer CollectBlock dispatches block and entity targets separately](https://github.com/PrismarineJS/mineflayer-collectblock/blob/2e3a79cc1ba6d233272287cb8eb54cd74b599099/src/CollectBlock.ts#L16-L48).
+[Its pathfinder shares a movement policy between targets](https://github.com/PrismarineJS/mineflayer-collectblock/blob/2e3a79cc1ba6d233272287cb8eb54cd74b599099/src/CollectBlock.ts#L238-L245).
+Use the same navigation defaults for block approaches and item pursuit.
+Collection authorizes only the selected break. Explicit movement rules
+can restrict travel without granting extra terrain edits or passage actions.
+
 EndPilot records the reason for leaving the batch at the dispatch loop.
 Candidate coverage, confirmed gains, pending effects and release evidence
 remain independent. A partially observed area can contain a known target

@@ -680,8 +680,12 @@ class BlockActions:
         additions: CollectionTargetQueue | None = None, target_start_timeout: float | None = None,
         pickup_wait_timeout: float | None = None, break_start_timeout: float | None = None,
         drop_follow_start_timeout: float | None = None, work_timeout: float | None = None,
+        rules: NavigationRules | None = None,
     ) -> BlockCollectionBatch:
         """Collect unique targets in input order, up to count.
+
+        Optional rules replace search_radius for block and pickup routes and must
+        disable route edits and passage actions.
 
         Apply the movement and wait budgets to each target. Stop at the first
         result whose status is not collected or whose mining release is
@@ -749,7 +753,7 @@ class BlockActions:
             tool_chest=tool_chest, tool_chests=tool_chests, storage=storage, additions=additions,
             target_start_timeout=target_start_timeout, pickup_wait_timeout=pickup_wait_timeout,
             break_start_timeout=break_start_timeout, drop_follow_start_timeout=drop_follow_start_timeout,
-            work_timeout=work_timeout,
+            work_timeout=work_timeout, rules=_collection_rules(rules, search_radius),
         )
 
     async def collect_by_count(
@@ -794,8 +798,12 @@ class BlockActions:
         max_distance: int = 16, flood_radius: int = 1, ticks: int = 160,
         search_radius: int = 8, timeout: float = 15, tool_chest: HarvestToolChest | None = None,
         tool_chests: Sequence[HarvestToolChest] | None = None, storage: CollectionStorage | None = None,
+        rules: NavigationRules | None = None,
     ) -> CountedBlockCollection:
         """Collect a positive count of one item from an observed block vein.
+
+        Optional rules replace search_radius for block and pickup routes and must
+        disable route edits and passage actions.
 
         Snapshot the candidates in find_block_vein order and attempt known
         matches even when search_complete is false. Count confirmed
@@ -814,13 +822,18 @@ class BlockActions:
             self, seed, item_id=item_id, count=count, max_blocks=max_blocks, max_distance=max_distance,
             flood_radius=flood_radius, ticks=ticks, search_radius=search_radius, timeout=timeout,
             tool_chest=tool_chest, tool_chests=tool_chests, storage=storage,
+            rules=_collection_rules(rules, search_radius),
         )
 
     async def collect_mixed_targets(
         self, targets: Iterable[tuple[int, int, int] | EntityState], *, count: int | None = None,
         ticks: int = 160, search_radius: int = 8, timeout: float = 15,
+        rules: NavigationRules | None = None,
     ) -> MixedCollectionBatch:
         """Collect block coordinates and observed item actors in the supplied order.
+
+        Optional rules replace search_radius for block and pickup routes and must
+        disable route edits and passage actions.
 
         At admission, a drop snapshot's two IDs select the current observed item.
         Each subsequent pickup is bound to that instance. The batch stops at
@@ -830,6 +843,7 @@ class BlockActions:
         self._require_inventory_enabled()
         return await joined(self._live.block_collector).collect_mixed_targets(
             targets, count=count, ticks=ticks, search_radius=search_radius, timeout=timeout,
+            rules=_collection_rules(rules, search_radius),
         )
 
     def _ordinary_mining_effects(self) -> tuple[tuple[PlayerEffect, ...], bool] | None:

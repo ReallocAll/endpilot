@@ -385,10 +385,15 @@ asyncio.run(main())
 
 ## Choose movement for gathering
 
-`collect_block`, `collect_by_count` and `collect_drop` take an optional
-`rules` argument. The same rules apply to the initial approach and to
-pursuit of a specific item actor. The rules supply the search radius.
-Without them the player uses dry movement without sprinting or parkour.
+`collect_block`, `collect_by_count`, `collect_targets`, `collect_vein_by_count`,
+`collect_mixed_targets` and `collect_drop` share the same movement defaults.
+The planner can use sprinting, swimming and parkour when the protocol,
+terrain and player state support them. Parkour requires sprint permission.
+Route edits and passage actions stay disabled.
+
+Pass `rules` to choose a movement policy and override `search_radius` for
+both the block approach and pursuit of a specific item actor. For example,
+keep sprinting on dry ground while excluding swimming and parkour.
 
 ```python
 from endpilot import NavigationRules

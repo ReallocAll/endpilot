@@ -138,12 +138,19 @@ class Round4Peer(IsolatedAsyncioTestCase):
                 drop, = bot.observed_drops
                 started = asyncio.Event()
 
+                dry = NavigationRules(max_digs=0, max_placements=0, search_radius=5,
+                                      allow_swimming=False, allow_sprinting=False, allow_parkour=False)
+                rules = dry if kind == "own" else None
+                observed = []
+
                 async def passive(*args, **options):
+                    observed.append(options["rules"])
                     started.set()
 
                 with patch.object(bot._live.movement, "_approach_drop", passive):
-                    pending = self.task(bot.collect_mixed_targets((drop,), ticks=0, timeout=1))
+                    pending = self.task(bot.collect_mixed_targets((drop,), ticks=0, timeout=1, rules=rules))
                     await asyncio.wait_for(started.wait(), 1)
+                    self.assertEqual(observed, [rules or NavigationRules(max_digs=0, max_placements=0)])
                     incoming = []
                     if kind == "replacement":
                         substitute = self.drop()
@@ -380,6 +387,7 @@ class Round4Peer(IsolatedAsyncioTestCase):
                 following = asyncio.Event()
 
                 async def route(*args, **kwargs):
+                    self.assertEqual(args[2], NavigationRules(max_digs=0, max_placements=0))
                     actual = await navigate(*args, **kwargs)
                     self.assertTrue(actual.arrived, actual)
                     routes.append(actual)

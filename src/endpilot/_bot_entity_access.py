@@ -513,7 +513,8 @@ class EntityAccess:
     ) -> ItemPickup:
         """Approach the observed drop and confirm the matching own pickup.
 
-        Supply rules for a terrain-aware approach without edits or passage actions.
+        The terrain-aware approach uses standard movement without edits or passage actions.
+        Supply rules to customize movement and search limits.
         A pending pickup or item snapshot binds its original actor instance.
         A runtime ID binds the actor visible at entry. The returned Take
         contains the item snapshot. Inventory income needs separate evidence.
