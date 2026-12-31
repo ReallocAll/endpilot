@@ -397,6 +397,12 @@ a support with a trusted vanilla full-cube collision shape and outline. The
 support's extra layer must be observed air. The stance keeps the bot clear
 of the destination.
 
+Combine each required stand and its interaction or placement with
+`AllGoal`, then pass the alternatives to `AnyGoal`. For ordinary walks
+the search can estimate distance to the nearest required stand when
+every alternative specifies one. Each candidate still needs to satisfy
+all its conditions, including the actual ray.
+
 Use `BlockPlacementGoal(destination, center_faces=(1,))` when the action
 must click the center of the supporting block's top face. A stance with
 only a side ray will not satisfy this goal. Omit the filter to allow any

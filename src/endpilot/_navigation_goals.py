@@ -24,7 +24,7 @@ from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
     BlockPlacementGoal, BlockPlacementMatch, BoxGoal, Cell, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationGoal,
     NearGoal, NearXZGoal, Point, XZGoal, YGoal, _HORIZONTAL_FACES, _HORIZONTAL_STEPS, _LADDER_APPROACH,
-    _LADDER_STRIDE, _LOWER_SLAB_STRIDES, _OutlineAt, _PARKOUR_STRIDE, _STANDING_HEAD_HEIGHT,
+    _CellGoal, _LADDER_STRIDE, _LOWER_SLAB_STRIDES, _OutlineAt, _PARKOUR_STRIDE, _STANDING_HEAD_HEIGHT,
 )
 
 
@@ -314,13 +314,7 @@ class _GoalState:
             return (None if hit.status == "unknown" else False), ()
 
         values = []
-        children = self.children
-        if isinstance(goal, AllGoal):
-            # An exact-foot mismatch makes every other requirement irrelevant.
-            # Check it before ray probes, without changing unknown or matches
-            # when the foot requirement actually holds.
-            children = tuple(sorted(children, key=lambda child: not isinstance(child.goal, FootGoal)))
-        for child in children:
+        for child in self.children:
             value = child.check(cell, eye=eye, visibility_standing=visibility_standing,
                                 edited_blocks=edited_blocks, interaction_stance=interaction_stance,
                                 edge_pose=edge_pose, feet=feet, traversal_only=traversal_only)
@@ -531,6 +525,10 @@ def _resolve_goal(
     if isinstance(goal, (AnyGoal, AllGoal)):
         children = tuple(_resolve_goal(child, blocks, entity_feet, visibility_budget, track_terrain=track_terrain)
                          for child in goal.goals)
+        if isinstance(goal, AllGoal):
+            # Resolve the check order once. Cell predicates produce no matches,
+            # so they can reject a stance before rays without reordering hits.
+            children = tuple(sorted(children, key=lambda child: not isinstance(child.goal, _CellGoal)))
         return _GoalState(goal, children=children)
     return _GoalState(goal)
 

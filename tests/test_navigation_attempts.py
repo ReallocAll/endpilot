@@ -333,13 +333,13 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
     async def test_route_ignores_changed_search_dead_end_before_first_input(self):
         dead_end, route_cell = (0, 66, 2), (1, 66, 1)
         goal = FootGoal((2, 66, 0))
-        # Allow exactly the first search. The general movement graph
-        # explores more alternatives than the step-only graph.
-        for mode, limit in (("prepared", 9), ("steps", 9), ("general", 15)):
+        # Leave no expansions for a replacement. A level-only search has
+        # the same horizontal estimate with or without ladder capability.
+        for mode in ("prepared", "steps", "general"):
             prepared = mode == "prepared"
             for cell, material, should_arrive in ((dead_end, "dirt", True), (route_cell, "stone", False)):
                 with self.subTest(mode=mode, cell=cell, material=material):
-                    actor, blocks, bot, rules, attempt = self.fixture(max_expansions=limit)
+                    actor, blocks, bot, rules, attempt = self.fixture(max_expansions=9)
                     if mode == "general":
                         rules = replace(rules, preserve_ordinary_route=False)
                     protocol = actor.packets.protocol

@@ -1,13 +1,48 @@
 """A usable floor need not accept a standing placement click."""
 import json
+from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
-from endpilot import AllGoal, AnyGoal, BlockInteractionGoal, BlockPlacementGoal, Client, FootGoal
+from endpilot import AllGoal, AnyGoal, BlockInteractionGoal, BlockPlacementGoal, Client, FootGoal, NearXZGoal, NavigationCosts
 from endpilot.block_data import _hashes_for_name
 from native_ground import RULES, RegionNativeModel, put_block
 
 
 class PlacementSupport(IsolatedAsyncioTestCase):
+    def test_region_mismatch_skips_rays_and_keeps_match_order_at_a_valid_stand(self):
+        from endpilot._navigation_goals import _resolve_goal
+
+        _, blocks = RegionNativeModel().fixture(2259)
+        targets = ((0, 66, 1), (1, 66, 0))
+        placements = tuple(BlockPlacementGoal(p, center_faces=(1,)) for p in targets)
+        group = AllGoal((*placements, NearXZGoal((0, 0), radius=0)))
+        state = _resolve_goal(group, blocks, self.fail, None)
+        with patch("endpilot._navigation_goals._interaction_probe", side_effect=self.fail):
+            self.assertEqual(state.check((2, 66, 0), edited_blocks=blocks), (False, ()))
+        valid, hits = state.check((0, 66, 0))
+        self.assertTrue(valid)
+        self.assertEqual(tuple(hit.destination for hit in hits), targets)
+
+    def test_level_search_prices_only_possible_moves_to_required_stands(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Builder", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        choices = tuple(
+            AllGoal((FootGoal((x, 66, z)), BlockPlacementGoal((x + 1, 66, z), center_faces=(1,))))
+            for x, z in ((5, 0), (0, 6))
+        )
+        rules = replace(RULES, max_expansions=6, costs=NavigationCosts(up=.25, down=.25))
+        for goal in (choices[0], AnyGoal(choices), AnyGoal(tuple(g.goals[0] for g in choices))):
+            with self.subTest(goal=goal):
+                plan = bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((plan.status, plan.cost, plan.endpoint), ("found", 5, (5, 66, 0)))
+
+        # A region alternative need not visit any of the fixed stands.
+        mixed = AnyGoal((*choices, NearXZGoal((-2, 0), radius=0)))
+        plan = bot.plan_navigation(mixed, rules=RULES)
+        self.assertEqual((plan.status, plan.cost, plan.endpoint), ("found", 2, (-2, 66, 0)))
+
     async def test_prepared_placement_alternatives_execute_selected_child(self):
         actor, blocks = RegionNativeModel().fixture(2259)
         bot = Client("Builder", protocol=2259)
