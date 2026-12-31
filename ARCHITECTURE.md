@@ -164,6 +164,23 @@ Candidate coverage, confirmed gains, pending effects and release evidence
 remain independent. A partially observed area can contain a known target
 that stopped on missing equipment. The caller chooses whether to continue.
 
+## Sprinting along selected steps
+
+[Mineflayer Pathfinder checks a straight run before sprinting](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L625-L637).
+`SurfaceChecks.sprint_runout` uses the selected dry steps and reserves the
+end of the strip for braking. The same footprint checks that support flat
+cruising can establish footing when the server omits the ground flag.
+For each hard region, test the closest possible foot center in the strip
+before accelerating. Each input and its neutral coast must keep the full
+footprint inside that strip. A stop uses the last accepted strip even if
+the route guard has since rejected the next input.
+
+A stock sprint speed update can arrive after its input leaves the short
+ground release history. Keep the first and last consecutive submitted
+sprint ticks with one unchanged action and speed pose. Only the matching
+boost while the key is held can use this interval. Walking and release
+acknowledgements still require their own input evidence.
+
 ## Carrying speed through a landing
 
 [Baritone checks directions across movement types](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/path/PathExecutor.java#L368-L445).

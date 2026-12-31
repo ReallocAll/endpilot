@@ -149,6 +149,76 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
         self.assertGreater(launches[0], .01)
         self.assertFalse(result.input_release_unconfirmed)
 
+    async def test_delayed_boost_belongs_only_to_the_continuous_sprint(self):
+        actor, _, bot, rules = self.fixture()
+        actor._navigation_hunger = lambda: 20
+        actor._reports.observed_ground = None
+        b = bot.protocol.binding
+        flags = b.PlayerAuthInputPacket.InputData
+        packets = []
+        boost = b.AttributeModifier(
+            id="d208fc00-42aa-4aad-9276-d5446530de43", name="Sprinting speed boost",
+            amount=.30, operation=b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL,
+            operand=b.AttributeOperands.OPERAND_CURRENT)
+
+        def observe(tick, active):
+            attribute = b.AttributeData(name="minecraft:movement", default_value=.10,
+                                        current_value=.13 if active else .10,
+                                        modifiers=[boost] if active else [])
+            actor._on_packet(bot.protocol.encode(b.UpdateAttributesPacket(
+                runtime_id=actor.player_id, tick=tick, attribute_data=[attribute])))
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            packets.append(packet)
+            if len(packets) == 6:
+                observe(packets[1].client_tick, True)
+            elif len(packets) > 1 and flags.STOP_SPRINTING in packets[-2].input_data:
+                observe(packets[-2].client_tick, False)
+
+        actor._send_typed_input = send
+        result = await bot.navigate(FootGoal((7, 66, 0)), ticks=100, timeout=10,
+                                    rules=replace(rules, allow_sprinting=True))
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(sum(flags.START_SPRINTING in p.input_data for p in packets), 1)
+        self.assertEqual(sum(flags.STOP_SPRINTING in p.input_data for p in packets), 1)
+        self.assertGreater(max(p.pos_delta.x for p in packets), .25)
+        self.assertFalse(result.input_release_unconfirmed)
+
+    async def test_region_sprint_reserves_braking_space_and_releases_on_veto(self):
+        for ground, offset, veto in ((True, 1., False), (None, 1., True), (True, .15, False)):
+            with self.subTest(ground=ground, offset=offset, veto=veto):
+                actor, _, bot, rules = self.fixture()
+                actor._navigation_hunger = lambda: 20
+                actor._reports.observed_ground = ground
+                # Both centerlines are legal. Only the closer sphere can touch
+                # the foot centers permitted by the sprint braking strip.
+                avoid = NavigationRegion((3.5, 66., .5 + offset), .05, forbidden=True)
+                rules = replace(rules, preserve_ordinary_route=False, allow_sprinting=True,
+                                step_regions=(avoid,))
+                packets = []
+                flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packets.append(packet)
+
+                def guard(view):
+                    return not (veto and view.phase == "executing" and len(packets) >= 5)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((7, 66, 0)), rules=rules,
+                                            ticks=100, timeout=10, route_guard=guard)
+                self.assertEqual(result.status, "stopped" if veto else "reached", result)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertEqual(any(flags.START_SPRINTING in p.input_data for p in packets), offset == 1.)
+                self.assertEqual(any(flags.STOP_SPRINTING in p.input_data for p in packets), offset == 1.)
+                if veto:
+                    self.assertTrue(all(not directional(p) for p in packets[5:]))
+                    self.assertEqual(actor._reports.observed_ground, ground)
+
     async def test_preserved_turn_follows_both_edges_without_waiting_for_rest(self):
         for regions in ((), (NavigationRegion((-3., 66., -3.), .5, forbidden=True),)):
             with self.subTest(regions=regions):

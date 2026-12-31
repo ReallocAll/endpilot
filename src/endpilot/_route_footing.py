@@ -97,7 +97,6 @@ class SurfaceChecks:
         # Reserve the last two cells of the straight leg for braking and walking.
         length = 4 if self.travel.sprint_start is None else 3
         if (deck_walk or descent_walk or self.travel.water_footing is not None or idle_contact is not None
-                or self.world.rules.preserve_ordinary_route and self.reports.observed_ground is not True
                 or not self.world.calibrated or not self.world.rules.allow_sprinting or extra is None or len(route) < length
                 or self.actor._navigation_hunger is None
                 or (self.travel.sprint_start is None and not self.actor._standard_ground_motion(self.world.blocks))
@@ -109,6 +108,18 @@ class SurfaceChecks:
         runout = tuple(islice(route, length))
         for step, cell in enumerate(runout[2:], start=2):
             if cell != tuple(a + step * (b - a) for a, b in zip(first, extra)) or not self.world.blocks.terrain.cruise_stance(cell):
+                return None
+        # check_cruise_coast confines the full footprint to this straight
+        # strip. Check every possible foot center in it before accelerating,
+        # so an early neutral release can use the same strip unconditionally.
+        for region in self.world.rules.step_regions:
+            if not region.forbidden:
+                continue
+            nearest = tuple(max(min(a, b) + _PLAYER_HALF_WIDTH,
+                                min(c, max(a, b) + 1 - _PLAYER_HALF_WIDTH))
+                            for a, b, c in zip(anchor[::2], runout[-1][::2], region.center[::2]))
+            feet_y = self.actor.input_position[1] - 1.62
+            if math.dist((nearest[0], feet_y, nearest[1]), region.center) <= region.radius:
                 return None
         hunger = self.actor._navigation_hunger()
         flags = self.actor.packets.protocol.binding.ActorFlags

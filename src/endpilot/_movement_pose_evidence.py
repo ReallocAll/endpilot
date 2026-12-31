@@ -218,6 +218,16 @@ class PoseEvidence:
                 and (not same_action or submitted[0] is current[0]) and submitted[1:3] == current[1:3]
                 and self._ground_speed_stance_matches(submitted[3], current[3]))
 
+    def _record_speed_input(self, frame, sprinting):
+        self._ground_speed_inputs.append(frame)
+        tick, pose, moving, *_ = frame
+        span = self._ground_sprint_span
+        if not sprinting or not moving or pose[0] is None:
+            self._ground_sprint_span = None
+            return
+        start = span[0] if span and span[1] + 1 == tick and span[2] == pose else tick
+        self._ground_sprint_span = start, tick, pose
+
     def _ground_speed_input_current(self, frame) -> bool:
         tick, submitted_pose, moving, can_reset, proposed, airborne_stop = frame
         pose = self._ground_speed_pose(airborne_stop=airborne_stop)
@@ -345,7 +355,15 @@ class PoseEvidence:
                     and mod.operation == b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL
                     and mod.operand == b.AttributeOperands.OPERAND_CURRENT
                     and math.isclose(mod.amount, .30, abs_tol=1e-6)):
-                self._observed_sprint_speed_at = (*stamp, self._tick, submitted[1] if submitted and submitted[2] else None)
+                # A boost can acknowledge an early frame of a still-held sprint
+                # after it has left the short release history. Only that boost
+                # may use the uninterrupted run of identical input poses.
+                pose = submitted[1] if submitted and submitted[2] else None
+                span = self._ground_sprint_span
+                if (submitted is None and span and span[0] <= tick <= span[1]
+                        and self._sprint_key and self._ground_speed_pose_matches(span[2], self._ground_speed_pose())):
+                    pose = span[2]
+                self._observed_sprint_speed_at = (*stamp, self._tick, pose)
 
     def _observe_pose_intent(self, flag: int) -> None:
         value = self._actor_flag(flag)

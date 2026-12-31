@@ -89,6 +89,7 @@ class Movement(FrameWriter, PoseEvidence, ServerMotion, StationaryInput, Facing,
         self._observed_sprint_speed_at = None
         self._observed_walk_speed_at = None
         self._ground_speed_inputs = deque(maxlen=3)
+        self._ground_sprint_span = None
         self._ground_stop_input = None
         self._ground_speed_moved_sequence = None
         self._teleport_speed_anchor = None

@@ -729,9 +729,11 @@ async def _transmit(self, intent: FrameIntent, captured: FrameOrigin, projected:
         # An asynchronous transport may suspend before enqueueing the frame.
         if pending.speed_input is not None and (self._ground_speed_input_current(pending.speed_input)
                 or pending.ground_stop is not None and self._ground_speed_corrected_follow_stop(pending.ground_stop)):
-            self._ground_speed_inputs.append(pending.speed_input)
+            self._record_speed_input(pending.speed_input, projected.sprinting)
             if pending.ground_stop is not None:
                 self._ground_stop_input = pending.ground_stop
+        else:
+            self._ground_sprint_span = None
         if pending.leaves_speed_stance and pending.speed_request is self._navigation_ground_speed:
             self._navigation_ground_speed = None
         if captured.generation == self._reports.pose_generation and self._reports.teleport_pending == captured.teleport_pending:

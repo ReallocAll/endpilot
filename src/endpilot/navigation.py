@@ -518,8 +518,8 @@ class NavigationRules:
     preserve_ordinary_route selects the same step-only execution without
     requiring regions. It preserves the graph route's ordinary steps, not
     an exact physical centerline or a guarantee about future observations.
-    Without step_regions, it may also use explicitly permitted, verified
-    straight dry sprinting. Region-constrained execution remains walk-only.
+    Both modes can sprint along selected straight dry steps when permitted.
+    A hard region touching the sprint or braking corridor prevents sprinting.
     """
 
     search_radius: int = 8
@@ -575,8 +575,7 @@ class NavigationRules:
             raise TypeError("expected NavigationRegion entries")
         object.__setattr__(self, "step_regions", regions)
         if self._ordinary_steps_only and (self.max_digs != 0 or self.max_placements != 0
-                                          or self.allow_swimming or self.allow_sprinting and bool(self.step_regions)
-                                          or self.allow_parkour
+                                          or self.allow_swimming or self.allow_parkour
                                           or self.allow_open_doors or self.open_passages or self.pressure_passages):
             option = "preserve_ordinary_route" if self.preserve_ordinary_route else "step_regions"
             raise ValueError(f"{option} require ordinary dry navigation without edits or passage actions")
