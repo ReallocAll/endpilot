@@ -33,7 +33,13 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
     async def test_guard_can_stop_after_wading_exit(self):
         await self.cross("grounded_shelf", continuation=True, veto=True)
 
-    async def cross(self, response, *, continuation=False, changed=False, veto=False, observed_exit=True):
+    async def test_wading_can_advance_to_a_dry_window_exit(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                await self.cross("grounded_shelf", continuation=True, changed=changed, windowed=True)
+
+    async def cross(self, response, *, continuation=False, changed=False, veto=False, observed_exit=True,
+                    windowed=False):
         actor, blocks = RegionNativeModel().fixture(protocol=2259)
         protocol = actor.packets.protocol
         binding = protocol.binding
@@ -109,6 +115,8 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                 asyncio.get_running_loop().call_soon(contradict)
 
         rules = replace(RULES, search_radius=18 if continuation else 15, vertical_radius=0, allow_swimming=True)
+        if windowed:
+            rules = replace(rules, search_radius=14, prefer_feasible_ordinary=True, max_expansions=32)
         plans = []
         water_completed = False
         def on_event(event):
@@ -144,7 +152,18 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                 return
             self.assertTrue(result.arrived, result)
             self.assertEqual(result.stand_position, goal)
-            if changed or not observed_exit:
+            if windowed:
+                self.assertEqual(plans[0].status, "partial")
+                self.assertEqual(plans[0].nodes, (SOURCE, LANDING, (14, 66, 0)))
+                self.assertLessEqual(result.expanded, rules.max_expansions)
+                self.assertEqual(plans[-1].status, "found")
+                if not changed:
+                    self.assertEqual(len(plans), 2)
+                    self.assertEqual(plans[1].start, plans[0].endpoint)
+                else:
+                    self.assertEqual(plans[1].start, LANDING)
+                    self.assertTrue(all((14, 66, 0) not in plan.nodes for plan in plans[1:]))
+            elif changed or not observed_exit:
                 self.assertGreaterEqual(len(plans), 2)
                 if changed:
                     self.assertNotIn((14, 66, 0), plans[-1].nodes)

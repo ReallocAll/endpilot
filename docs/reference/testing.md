@@ -637,3 +637,19 @@ arrival. A separate 40-block return to the surface start with an
 eight-block window used 58 expansions and 185 movement frames. BDS
 reported protocol Y 72.62001 and Z 264.50336 for target feet at
 Y 71 and Z 264.5. Neither call allowed terrain edits.
+
+### Wading to a window exit
+
+Two copies of the same stopped 1.26.71.1 Survival world (2259, NetherNet
+HTTP, Peaceful) started at feet X 110.5, Y 63, Z 170.50. The goal was
+`XZGoal((127, 168))` with a 16-block search radius, 320 expansions,
+swimming and feasible-first planning enabled, and edits, sprinting and
+parkour disabled. Both clients observed a valid crossing from (109, 63,
+168) to (125, 63, 168).
+
+The dry-only approach check exhausted 320 expansions without movement.
+Accepting the verified approach used 126 expansions to reach a dry exit
+and two more for the final step. BDS reported X 127.493, protocol Y 64.620
+and Z 168.500 after 120 movement frames. The reverse crossing did not
+pass the same geometry check. A bank that permits entry does not always
+permit exit.

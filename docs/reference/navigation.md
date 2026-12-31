@@ -247,7 +247,10 @@ it can use the other verified exit before requesting more terrain.
 If a straight approach is blocked or needs a height change, A* can
 return a verified exit as soon as it reaches the boundary. This includes
 a one-block climb or descent into the next window, or a side exit around
-an obstacle. The endpoint must advance along a target axis and be closer
+an obstacle. The approach can include a verified swim followed by a dry
+exit. The bot still checks air supply and remaining movement time before
+entering the water and checks the next step again after landing.
+The endpoint must advance along a target axis and be closer
 to the goal than both the current position and the window origin. The exit must remain walkable after recentering. This
 can save search work, but a later window may still reveal a dead end.
 Each crossing follows one axis. The search keeps the original goal,
