@@ -102,6 +102,34 @@ class _BeforeStartRejected(Exception):
         self.status = status
 
 
+@dataclass(frozen=True, slots=True)
+class _ParkedDrop:
+    rules: NavigationRules
+    visited: frozenset[tuple[int, int, int]]
+
+    def relocated(self, actors, current):
+        point, grounded = actors.item_footing(current)
+        return grounded is True and point is not None and tuple(map(math.floor, point)) not in self.visited
+
+    @classmethod
+    def after(cls, current, previous, routes, attempt, rules, radius):
+        if not routes or attempt.budget is None:
+            return None
+        route = routes[-1].result
+        refused_edge = route.status == "unknown" and route.reason == "edge_unavailable"
+        if route.release_failure or not (route.arrived or refused_edge):
+            return None
+        rules = _collection_rules(rules, radius)
+        left = rules.max_expansions - attempt.budget.expanded
+        if left <= 0:
+            return None
+        if not all(map(math.isfinite, current.position)):
+            return None
+        visited = previous.visited if previous else frozenset()
+        cell = tuple(map(math.floor, current.position))
+        return cls(replace(rules, max_expansions=left), visited | {cell})
+
+
 class _BlockAttempt:
     """Hold the original selection across queueing, equipment changes and transport."""
 
@@ -622,14 +650,14 @@ class _BlockAttempt:
                        or any(r.result.input_release_unconfirmed for r in result.pickup_routes)
                        or result.input_release_unconfirmed)
 
-    async def _wait_for_pickup_change(self, observation, until, *, landing=None) -> bool:
+    async def _wait_for_pickup_change(self, observation, until, *, landings=()) -> bool:
         """Race a receipt or a bound landing against the original guard and cutoff."""
         def moved(event):
-            if event.on_ground and landing.same_actor(event.entity):
+            if event.on_ground and any(drop.same_actor(event.entity) for drop in landings):
                 observation.changed.set()
 
         unsubscribe = None
-        if landing is not None:
+        if landings:
             unsubscribe = self.session.entities.subscribe_entity_movement(moved)
         try:
             observation.changed.clear()
@@ -707,6 +735,40 @@ class _BlockAttempt:
             self.blocks, FootGoal(target), rules, attempt.budget, route_guard=guard)
         return attempt
 
+    def _direction_allowed(self, started: bool) -> bool:
+        cutoffs = self.cutoffs
+        return (self.allowed() and (started or cutoffs.follow_start is None or monotonic() < cutoffs.follow_start)
+                and (cutoffs.follow_end is None or monotonic() < cutoffs.follow_end))
+
+    async def _pursue_drop(self, observation, drop, current, previous, ticks, end):
+        entities, blocks, cutoffs = self.session.entities, self.blocks, self.cutoffs
+        attempt = observation.follow = _DropAttempt()
+
+        def resolve(selected):
+            return observation.live_drop(drop) if selected == current.runtime_id else None
+
+        if cutoffs.follow_start is not None:
+            # A start-only cutoff is checked at the first directed input.
+            # It must not stop a follow already in progress.
+            await blocks.movement.follow_entity(
+                entities, current.runtime_id, ticks=ticks, stop_distance=0, _resolve=resolve,
+                _pickup=attempt, _allowed=self._direction_allowed,
+            )
+            return
+        # The shared work deadline caps route search and pursuit. Input
+        # cleanup retains its normal ownership beyond the cutoff.
+        rules = self.rules if previous is None else previous.rules
+        start = len(observation.pickup_routes)
+        if cutoffs.follow_end is not None:
+            end = min(end, cutoffs.pickup)
+        await blocks.movement._approach_drop(
+            blocks, entities, current, resolve, ticks=ticks, deadline=end,
+            rules=rules, search_radius=self.search_radius, route_guard=self.allowed if self.route_guard is not None else None,
+            _pickup=attempt, on_route_result=lambda route, endpoint: observation.pickup_routes.append(
+                PickupRouteObservation(current.runtime_id, current.entity_id, route, endpoint)),
+        )
+        return _ParkedDrop.after(current, previous, observation.pickup_routes[start:], attempt, rules, self.search_radius)
+
     async def _mine(self):
         blocks, entities = self.blocks, self.session.entities
         position, epoch = self.evidence.position, self.epoch
@@ -751,34 +813,6 @@ class _BlockAttempt:
         def submitted():
             observation.start_submitted = True
 
-        def direction_allowed(started: bool) -> bool:
-            return (allowed() and (started or cutoffs.follow_start is None or monotonic() < cutoffs.follow_start)
-                    and (cutoffs.follow_end is None or monotonic() < cutoffs.follow_end))
-
-        async def approach(drop, current, attempt, ticks):
-            def resolve(selected):
-                return observation.live_drop(drop) if selected == current.runtime_id else None
-
-            if cutoffs.follow_start is not None:
-                # A start-only cutoff is checked at the first directed input.
-                # It must not stop a follow already in progress.
-                await blocks.movement.follow_entity(
-                    entities, current.runtime_id, ticks=ticks, stop_distance=0, _resolve=resolve,
-                    _pickup=attempt, _allowed=direction_allowed,
-                )
-                return
-            # The shared work deadline caps route search and pursuit. Input
-            # cleanup retains its normal ownership beyond the cutoff.
-            end = deadline.when()
-            if cutoffs.follow_end is not None:
-                end = min(end, cutoffs.pickup)
-            await blocks.movement._approach_drop(
-                blocks, entities, current, resolve, ticks=ticks, deadline=end,
-                rules=self.rules, search_radius=self.search_radius, route_guard=allowed if route_guard is not None else None,
-                _pickup=attempt, on_route_result=lambda route, endpoint: observation.pickup_routes.append(
-                    PickupRouteObservation(current.runtime_id, current.entity_id, route, endpoint)),
-            )
-
         async def mine_and_wait():
             pickup_deadline = cutoffs.pickup
             blocks.require_life(epoch)
@@ -793,7 +827,9 @@ class _BlockAttempt:
                 if not self.refused:
                     raise
                 return pickup_cutoff_result()
-            followed = set()
+            # Each actor keeps its own search allowance. A later grounded
+            # move can reopen pursuit, never the original block transaction.
+            followed = {}
             landing_until = None
             pickup_moved = False
             remaining_follow_ticks = self._pickup_allowance()
@@ -828,15 +864,26 @@ class _BlockAttempt:
                         if (attempt.stop_reason != "complete" or result.pickup_confirmed
                                 or (result.status != "inventory_unconfirmed" and observation.live_drop(drop) is None)):
                             return result
-                        followed.discard(drop._drop_key)
+                        followed.pop(drop._drop_key, None)
+                landings = []
                 if result.status == "pickup_unconfirmed" and remaining_follow_ticks:
-                    next_drop = next(((drop, current) for drop in candidates
-                                      if drop._drop_key not in followed
-                                      and (current := observation.live_drop(drop)) is not None), None)
+                    next_drop = None
+                    for drop in candidates:
+                        current = observation.live_drop(drop)
+                        if current is None:
+                            continue
+                        if drop._drop_key not in followed:
+                            next_drop = drop, current, None
+                            break
+                        prior = followed[drop._drop_key]
+                        if prior is not None:
+                            landings.append(drop)
+                            if prior.relocated(entities.actors, current):
+                                next_drop = drop, current, prior
                     if next_drop is None and not followed and observation.storage_attempt is not None:
                         return result
-                    if next_drop is not None and direction_allowed(False):
-                        drop, current = next_drop
+                    if next_drop is not None and self._direction_allowed(False):
+                        drop, current, previous = next_drop
                         if (self.prefer_current and not followed and len(candidates) > 1
                                 and observation.drop_origin_route is None):
                             attempt = await self._approach_drop_origin(observation, remaining_follow_ticks, deadline.when())
@@ -849,21 +896,21 @@ class _BlockAttempt:
                                 and drop.reported_velocity and drop.reported_velocity[1] > 0
                                 and entities.actors.item_footing(current)[1] is False):
                             # A newly launched item can pass through pickup range before
-                            # landing outside it. Keep the single follow for its landing.
+                            # landing outside it. Save the approach for its landing.
                             loop = asyncio.get_running_loop()
                             if landing_until is None:
                                 landing_until = loop.time() + .8
                                 if pickup_deadline is not None:
                                     landing_until = min(landing_until, pickup_deadline)
                             if loop.time() < landing_until:
-                                await self._wait_for_pickup_change(observation, landing_until, landing=current)
+                                await self._wait_for_pickup_change(observation, landing_until, landings=(current,))
                                 continue
-                        followed.add(drop._drop_key)
                         if progress is not None:
                             # Interrupted motion may never report its submitted frames.
                             progress.mark_pickup(True)
-                        attempt = observation.follow = _DropAttempt()
-                        await approach(drop, current, attempt, remaining_follow_ticks)
+                        followed[drop._drop_key] = await self._pursue_drop(
+                            observation, drop, current, previous, remaining_follow_ticks, deadline.when())
+                        attempt = observation.follow
                         if attempt.phase != "idle":
                             return observation.result()
                         remaining_follow_ticks = max(0, remaining_follow_ticks - attempt.charged_ticks)
@@ -871,7 +918,7 @@ class _BlockAttempt:
                         if progress is not None:
                             progress.mark_pickup(pickup_moved)
                         continue
-                if not await self._wait_for_pickup_change(observation, pickup_deadline):
+                if not await self._wait_for_pickup_change(observation, pickup_deadline, landings=landings):
                     return pickup_cutoff_result()
 
         with observation.watch() as watcher:

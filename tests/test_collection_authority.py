@@ -247,6 +247,47 @@ class Round4Peer(IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(follows[0], 13 if mode == "no_support" else 11)
 
+    async def test_relocated_drop_can_resume_after_a_released_route(self):
+        from endpilot._navigation_attempt import NavigationBudget
+
+        bot, wire, target = await self.make_current()
+        b = self.b
+        attempts = asyncio.Queue()
+        rules = NavigationRules(max_digs=0, max_placements=0, max_expansions=32)
+
+        async def follow(blocks, entities, current, resolve, **kw):
+            kw["_pickup"].budget = NavigationBudget(allowance=kw["ticks"], deadline=kw["deadline"],
+                                                     expanded=7, input_frames_handed_off=3)
+            kw["on_route_result"](NavigationResult("unknown", 2, reason="edge_unavailable",
+                                                   expanded=7, charged_ticks=3), None)
+            attempts.put_nowait((kw["ticks"], kw["rules"].max_expansions, kw["deadline"]))
+
+        async def move(x, grounded):
+            await self.applied(bot, wire, b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+                runtime_id=191, new_position_x=x, new_position_y=100.125,
+                new_position_z=4.5, is_on_ground=grounded)))
+
+        with patch.object(bot._live.movement, "_approach_drop", side_effect=follow):
+            pending = self.task(bot.collect_block(target, prefer_current=True, ticks=13, timeout=3, rules=rules))
+            await self.start_break(wire, target)
+            drop = self.drop(position=(-1.5, 100.125, 4.5))
+            drop.item = b.SerializedNetworkItemStackDescriptor(id=21, stack_size=1)
+            await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID), drop)
+            ticks, expansions, end = await asyncio.wait_for(attempts.get(), 1)
+            self.assertEqual((ticks, expansions), (13, 32))
+            await move(-1.4, True)
+            await move(-.75, False)
+            self.assertTrue(attempts.empty())
+            await move(-.75, True)
+            self.assertEqual(await asyncio.wait_for(attempts.get(), .5), (10, 25, end))
+            await move(-1.5, True)
+            self.assertTrue(attempts.empty())
+            self.assertFalse(pending.done())
+            await self.applied(bot, wire, b.TakeItemActorPacket(item_id=191, actor_id=core.PLAYER), self.slot(21, 1))
+            result = await asyncio.wait_for(pending, 1)
+            self.assertEqual(result.status, "collected")
+            self.assertEqual(len(result.pickup_routes), 2)
+
     async def test_launched_drop_uses_its_landing_or_earlier_take(self):
         for mode in ("landing", "passive", "silent", "refused"):
             with self.subTest(mode=mode):

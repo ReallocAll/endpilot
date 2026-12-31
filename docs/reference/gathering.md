@@ -316,8 +316,12 @@ print(result.status, result.confirmed_pickups, result.inventory_delta)
 
 A stopped step can accompany a complete collection. Check the pickup
 and inventory evidence separately. Only routes to specific item actors
-appear in `pickup_routes`. Use the fixed stance action when the player
-must stay in place.
+appear in `pickup_routes`. The same item can have multiple routes. After
+an arrival or a refused edge with controls released, a new grounded
+position in another cell can restart pursuit. This spends the remaining
+movement ticks, search allowance for that actor and time. Reaching the
+item never substitutes for a pickup receipt. Use the fixed stance action
+when the player must stay in place.
 
 ## Collect several blocks
 
