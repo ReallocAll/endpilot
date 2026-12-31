@@ -28,7 +28,7 @@ _CURSOR_TRANSFERS = (
     "take_inventory_to_cursor", "take_container_to_cursor", "place_one_from_cursor",
     "return_cursor_to_inventory", "return_cursor_to_container",
 )
-_WINDOW_TRANSFERS = ("quick_move_window_slot", "distribute_cursor", "collect_to_cursor")
+_WINDOW_TRANSFERS = ("move_inventory_stack", "quick_move_window_slot", "distribute_cursor", "collect_to_cursor")
 _COLLECTION_STORAGE_CALLS = frozenset({"collect_targets", "collect_by_count", "collect_vein_by_count"})
 _SPECIAL_MEMBERS = dict.fromkeys(("equip_creative_armor_by_name", "equip_creative_offhand_by_name"), "async")
 

@@ -162,6 +162,10 @@ It returns one current view, never a union of samples from different times.
 checks the current hand before switching slots. EndPilot also excludes
 unsettled inventory observations and rechecks after the send. Moving a
 stack from storage is a separate transaction with its own receipt.
+[Mineflayer equipEmpty](https://github.com/PrismarineJS/mineflayer/blob/34bcfd254585f6cda0da17cb4b0f88537fdc7659/lib/plugins/simple_inventory.js#L60-L79)
+looks for an empty destination first. Bedrock can move the entire stack
+with one request. Keep that operation separate from quick move, which may
+merge into several stacks. Dropping an item requires an explicit action.
 
 ## SDK and application boundaries
 

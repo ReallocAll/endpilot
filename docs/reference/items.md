@@ -73,7 +73,7 @@ and worker code can use `item.user_data_hex` or
 The built-in JSON `place_block` tool continues to report its inventory
 change with `user_data_hex` on each observed stack.
 
-The script Client supports `quick_move_window_slot`, `swap_window_slot_with_hotbar`,
+The script Client supports `move_inventory_stack`, `quick_move_window_slot`, `swap_window_slot_with_hotbar`,
 `distribute_cursor`, and `collect_to_cursor` as described in
 [Organize window slots](#organize-window-slots). Quick move, distribution,
 and collection expose `confirmed_count`, ordered `steps` and `stop_reason`;
@@ -492,6 +492,13 @@ a rejection. Use entity observations to confirm that the dropped item is
 visible in the world.
 
 ### Organize window slots
+
+With a personal inventory open in survival on 2225 or 2259, use
+`await client.move_inventory_stack(12, 2)` or `await bot.inventory.move_stack(12, 2)`
+to move the entire stack into an empty slot. An occupied destination returns
+`destination_occupied` without sending a request, even for compatible stacks.
+Check `result.stop_reason == "complete"` before using the destination.
+A partial correction stays in `result.steps`. Reconcile it before another move.
 
 Protocol 2259 supports `quick_move_window_slot` only for the main inventory
 in a current personal inventory window in survival. Transfers move between

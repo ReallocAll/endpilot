@@ -29,6 +29,7 @@ class Inventory:
         self.select_hotbar = client.select_hotbar
         self.select_hotbar_item = client.select_hotbar_item
         self.move = client.move_inventory_item
+        self.move_stack = client.move_inventory_stack
         self.drop = client.drop_inventory_item
         self.open_container = client.open_container
         self.close_container = client.close_container

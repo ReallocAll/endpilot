@@ -1,5 +1,6 @@
 """Container Access for the joined player."""
 
+import asyncio
 from collections.abc import Callable, Sequence
 from typing import Literal
 
@@ -8,9 +9,11 @@ from .anvil import AnvilPreview
 from .containers import BrewingProgress, ContainerSlotChange, ContainerWindow, FurnaceProgress
 from .enchanting import Enchanting, EnchantOption
 from .inventory import (
-    HeldItemStack,
+    HeldItemStack, _TransferWrite, _stack_snapshot,
 )
+from ._transfer_receipts import _TransferProgress
 from .range_transfer import (
+    _organization_window, _perform_range_write, _PLAYER_SIZE,
     RangeTransferResult, _click_window_slot, _drop_cursor_item, _is_survival_cursor_workstation,
     _organize_cursor, _quick_move_window_slot, _swap_window_slot_with_hotbar, _transfer_cursor,
 )
@@ -347,13 +350,58 @@ class ContainerAccess:
         self._require_inventory_enabled()
         return await _click_window_slot(self, slot, area=area, button=button, timeout=timeout)
 
+    async def move_inventory_stack(
+        self, source_slot: int, destination_slot: int, *, timeout: float = 15,
+    ) -> RangeTransferResult:
+        """Move one entire stack to a specified empty personal slot in survival.
+
+        Requires an open personal inventory on protocol 2225 or 2259. Never
+        merge, split across requests, drop items or retry an uncertain write.
+        """
+        self._require_inventory_enabled()
+        if (source_slot == destination_slot or any(type(i) is not int or i not in range(_PLAYER_SIZE)
+                                                   for i in (source_slot, destination_slot))):
+            raise ValueError("choose distinct player slots from 0 through 35")
+        inventory, _, _, width, current = _organization_window(self, timeout, personal_2259=True)
+        if width is not None:
+            raise RuntimeError("open the personal inventory before moving a stack")
+        read = inventory._known_main_transfer_slot
+        source, destination = read(source_slot), read(destination_slot)
+        if source is None or destination is None:
+            return RangeTransferResult(0, (), "unobserved")
+        if not source.id:
+            return RangeTransferResult(0, (), "source_exhausted")
+        if destination.id:
+            return RangeTransferResult(source.stack_size, (), "destination_occupied")
+
+        progress = _TransferProgress(source.stack_size)
+        step = _TransferWrite(source_slot, destination_slot, source.stack_size, (source, destination))
+
+        async def send(write, left):
+            return await inventory.move_item(
+                write.source, write.destination, write.amount, timeout=left, _window_is_current=current,
+                _expected_slots=tuple(map(_stack_snapshot, write.expected)), _on_range_confirmed=write.confirm,
+            )
+
+        try:
+            stop = await _perform_range_write(progress, step, timeout, send, after_reply=current, exact=True)
+            if stop is None:
+                origin, target = read(source_slot), read(destination_slot)
+                if (origin is None or origin.id or target is None or target.id != source.id
+                        or target.stack_size != step.amount):
+                    stop = "unconfirmed"
+            return progress.result(stop or "complete")
+        except (Exception, asyncio.CancelledError) as error:
+            progress.attach_to(error)
+            raise
+
     async def quick_move_window_slot(
         self, slot: int, *, area: Literal["inventory", "container"] = "inventory", timeout: float = 15,
     ) -> RangeTransferResult:
-        """Shift-click an observed stack without changing the cursor in protocol 2225 survival.
+        """Shift-click an observed stack without changing the cursor in survival.
 
-        Move between storage and main inventory, or between the hotbar and
-        slots 9–35 in the personal inventory. Merge first, then fill empty
+        Move between storage and main inventory (2225), or between the hotbar and
+        slots 9–35 in the personal inventory (2225 or 2259). Merge first, then fill empty
         slots, each in ascending slot order. The result reports confirmed moves.
         """
         self._require_inventory_enabled()
