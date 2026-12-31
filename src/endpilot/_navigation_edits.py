@@ -290,13 +290,17 @@ class GraphEdits:
                 return above, updated, NavigationEdit("place", source, source, state.name)
         return None
 
-    def _edit_step(
+    def _edit_step(self, *args, **kwargs):
+        proposal = self._prepare_edit(*args, **kwargs)
+        return None if proposal is None else proposal.resolve()
+
+    def _prepare_edit(
         self, graph: "_StandingGraph", source: Cell, destination: Cell, edits: _EditState,
         support: tuple[tuple[BlockState, int], ...], eye: Point | None,
         can_dig: Callable[[Cell], bool] | None, place_count: int,
         ascent_start: tuple[Point, tuple[float, float]] | None, occupied: PlacementProbe,
         *, clear_runout: bool = False,
-    ) -> tuple[_EditState, tuple[NavigationEdit, ...], bool] | None:
+    ) -> _EditProposal | None:
         sx, sy, sz = source
         x, y, z = destination
         rising = y == sy + 1
@@ -382,43 +386,8 @@ class GraphEdits:
             placed = placed | {(floor, material_to_place.runtime_id)}
         completed = replace(edits, dug=edits.dug.union(*digs.values()),
                             dig_count=edits.dig_count + len(digs), placed=placed)
-        edge = self._with_edits(completed, support).edge(source, destination, ascent_start=ascent_start)
-        if edge is False:
-            return None
-
-        actions = []
-        while digs:
-            unresolved = None
-            for edit, affected in digs.items():
-                safety = tuple(blocks._navigation_dig_clearance(cell) for cell in affected)
-                if False in safety:
-                    continue
-                outline_at = blocks._navigation_door_outline_at if len(affected) > 1 else blocks._outline_at
-                hit = trace_mining_face(eye, edit.position, dimension_id=blocks.dimension_id,
-                                        max_distance=blocks.ordinary_mining_selection_range, outline_at=outline_at)
-                if all(safety) and hit.status == "hit":
-                    break
-                if hit.status in ("hit", "unknown"):
-                    unresolved = edit
-            else:
-                if unresolved is None:
-                    return None
-                edit = unresolved
-                confirmed = False
-            affected = digs.pop(edit)
-            actions.append(edit)
-            edits = replace(edits, dug=edits.dug.union(affected), dig_count=edits.dig_count + 1)
-            blocks = self._with_edits(edits, support).blocks
-        if material_to_place is not None:
-            probe = _block_placement_probe(BlockPlacementGoal(floor), blocks)
-            if probe is None:
-                return None
-            hit = probe(eye)
-            if hit.status == "miss":
-                return None
-            confirmed &= hit.status == "hit"
-            actions.append(NavigationEdit("place", source, floor, material_to_place.name))
-        return completed, tuple(actions), confirmed and edge is True
+        return _EditProposal(self, source, destination, edits, completed, support, eye, ascent_start,
+                             tuple(digs.items()), material_to_place, confirmed)
 
     def _passage_step(self, graph, source, destination, edits, support, eye, ascent_start):
         if not self.in_bounds(destination):
@@ -458,3 +427,66 @@ class GraphEdits:
     def passage_edge_current(self, action, eye, ascent_start):
         step = self._passage_step(self, action.stance, action.position, _NO_EDITS, None, eye, ascent_start)
         return step is not None and step[2] and step[1] == action
+
+
+@dataclass(frozen=True, slots=True)
+class _EditProposal:
+    """Exact edit counts and resulting terrain, pending collision and ordered rays."""
+
+    window: _StandingGraph
+    source: Cell
+    destination: Cell
+    before: _EditState
+    completed: _EditState
+    support: tuple[tuple[BlockState, int], ...]
+    eye: Point
+    ascent_start: tuple[Point, tuple[float, float]] | None
+    digs: tuple[tuple[NavigationEdit, tuple[Cell, ...]], ...]
+    material: BlockState | None
+    confirmed: bool
+
+    def resolve(self) -> tuple[_EditState, tuple[NavigationEdit, ...], bool] | None:
+        source, destination, eye = self.source, self.destination, self.eye
+        edits, completed, support = self.before, self.completed, self.support
+        ascent_start, confirmed = self.ascent_start, self.confirmed
+        digs, material_to_place = dict(self.digs), self.material
+        x, y, z = destination
+        floor = x, y - 1, z
+        edge = self.window._with_edits(completed, support).edge(source, destination, ascent_start=ascent_start)
+        if edge is False:
+            return None
+
+        actions = []
+        blocks = self.window._with_edits(edits, support).blocks
+        while digs:
+            unresolved = None
+            for edit, affected in digs.items():
+                safety = tuple(blocks._navigation_dig_clearance(cell) for cell in affected)
+                if False in safety:
+                    continue
+                outline_at = blocks._navigation_door_outline_at if len(affected) > 1 else blocks._outline_at
+                hit = trace_mining_face(eye, edit.position, dimension_id=blocks.dimension_id,
+                                        max_distance=blocks.ordinary_mining_selection_range, outline_at=outline_at)
+                if all(safety) and hit.status == "hit":
+                    break
+                if hit.status in ("hit", "unknown"):
+                    unresolved = edit
+            else:
+                if unresolved is None:
+                    return None
+                edit = unresolved
+                confirmed = False
+            affected = digs.pop(edit)
+            actions.append(edit)
+            edits = replace(edits, dug=edits.dug.union(affected), dig_count=edits.dig_count + 1)
+            blocks = self.window._with_edits(edits, support).blocks
+        if material_to_place is not None:
+            probe = _block_placement_probe(BlockPlacementGoal(floor), blocks)
+            if probe is None:
+                return None
+            hit = probe(eye)
+            if hit.status == "miss":
+                return None
+            confirmed &= hit.status == "hit"
+            actions.append(NavigationEdit("place", source, floor, material_to_place.name))
+        return completed, tuple(actions), confirmed and edge is True

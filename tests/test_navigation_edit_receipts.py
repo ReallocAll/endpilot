@@ -1,4 +1,5 @@
 """Navigation edits share the real input budget; the peer supplies observations."""
+from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock, patch
 from types import SimpleNamespace as NS
@@ -50,6 +51,33 @@ class EditReceipts(IsolatedAsyncioTestCase):
                     _, (edit,), confirmed = result
                     self.assertEqual((edit.kind, edit.position), ("dig", lower))
                     self.assertEqual(confirmed, status == "supported")
+
+    def test_unproved_direct_edit_does_not_suppress_an_alternate_stance(self):
+        actor, blocks = RegionNativeModel().fixture(2225)
+        bot = Client("Miner", protocol=2225)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        target = (1, 66, 0)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2225)
+        put_block(blocks, (*target, 0), dirt)
+        rules = NavigationRules(search_radius=2, vertical_radius=0, max_expansions=200,
+                                max_digs=1, max_placements=0, dig_blocks=("minecraft:dirt",),
+                                allow_swimming=False, allow_parkour=False, allow_sprinting=False)
+        stock = _NavigationEditResources(can_dig=lambda cell: True)
+        trace = _navigation_edits.trace_mining_face
+
+        def obstruct_start(eye, *args, **kwargs):
+            hit = trace(eye, *args, **kwargs)
+            return replace(hit, status="miss") if eye[0] < 1 else hit
+
+        with (patch.object(NavigationInteractions, "resources", return_value=stock),
+              patch.object(_navigation_edits, "trace_mining_face", side_effect=obstruct_start)):
+            plan = bot.plan_navigation(FootGoal(target), rules=rules)
+        self.assertEqual(plan.status, "found")
+        self.assertEqual(plan.cost, 11)
+        edit, = plan.edits
+        self.assertEqual(edit.position, target)
+        self.assertEqual(edit.stance, plan.nodes[-2])
+        self.assertNotEqual(edit.stance, plan.nodes[0])
 
     def test_survival_placement_uses_reach_after_an_earlier_planned_edit(self):
         for protocol in (2193, 2225, 2259):

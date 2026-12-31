@@ -20,7 +20,7 @@ from .navigation import (
     Cell, FootGoal, NavigationPlan, _ENTRY_STEPS, _PARKOUR_STRIDE, _PARKOUR_VERTICAL_COST, _WATER_SPANS,
 )
 from ._navigation_edits import (
-    _EditState, _NO_EDITS, _RouteRank, _TerrainFrontier,
+    _EditProposal, _EditState, _NO_EDITS, _RouteRank, _TerrainFrontier,
 )
 from ._navigation_goals import (
     _VisibilityBudgetExhausted,
@@ -38,6 +38,13 @@ class Expansion:
     graph: _StandingGraph
     is_start: bool
     entering: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PendingEdit:
+    parent: object
+    arrival: object
+    proposal: _EditProposal
 
 
 class SearchPass:
@@ -75,7 +82,25 @@ class SearchPass:
             # All per-node terrain collectors have exited at this boundary.
             yield from self.search.pause()
             _, rank, state = heappop(self.queue)
-            if rank is not self.ranks[state]:
+            if isinstance(state, PendingEdit):
+                # Keep every competing predecessor until its own rays succeed.
+                # Only proved arrivals participate in dominance and reconstruction.
+                pending = state
+                state = pending.arrival
+                incumbent = self.ranks.get(state)
+                if incumbent is not None and not rank < incumbent:
+                    continue
+                if self.search.timed_out():
+                    return self.search.budget_result()
+                edited = pending.proposal.resolve()
+                if edited is None:
+                    continue
+                _, actions, confirmed = edited
+                self.search.uncertain |= not confirmed
+                if not confirmed and not self.optimistic:
+                    continue
+                self.record(pending.parent, state, rank, actions)
+            elif rank is not self.ranks[state]:
                 continue
             if self.search.exhausted():
                 return self.search.budget_result()
@@ -134,13 +159,16 @@ class SearchPass:
                         return result
         return (yield from self.finish())
 
-    def relax(self, state, neighbor, arrival, rank, actions):
+    def record(self, state, arrival, rank, actions):
         if actions:
             self.edits_by_arrival[arrival] = actions
         elif self.using_states:
             self.edits_by_arrival.pop(arrival, None)
         self.previous[arrival] = state
         self.ranks[arrival] = rank
+
+    def relax(self, state, neighbor, arrival, rank, actions):
+        self.record(state, arrival, rank, actions)
         heappush(self.queue, (rank.cost + self.lower_bound(neighbor), rank, arrival))
 
     def expand(self, node: Expansion):
@@ -229,10 +257,18 @@ class SearchPass:
                             ranked = old_rank is None or next_rank < old_rank
                 if edge is False and can_edit_step:
                     eye = self.search.launch.start_eye if is_start else None
-                    edited = window._edit_step(graph, cell, neighbor, edits, self.search.support, eye, self.search.resources.can_dig,
-                                               self.search.place_count, edge_start, self.search.launch.placements,
-                                               clear_runout=dy == -1 and not graph.allow_short_descent)
-                    if dy == -1 and graph.allow_short_descent and (edited is None or not edited[2]):
+                    proposal = window._prepare_edit(
+                        graph, cell, neighbor, edits, self.search.support, eye, self.search.resources.can_dig,
+                        self.search.place_count, edge_start, self.search.launch.placements,
+                        clear_runout=dy == -1 and not graph.allow_short_descent)
+                    if dy != -1 or not graph.allow_short_descent:
+                        if proposal is not None:
+                            self.enqueue_edit(state, neighbor, origin, proposal, candidate, rank, move)
+                        continue
+                    # The short descent's proof determines whether we also
+                    # have to price an extended runout. Resolve that choice now.
+                    edited = None if proposal is None else proposal.resolve()
+                    if edited is None or not edited[2]:
                         # A bounded descent can keep an observed wall beyond the landing.
                         extended = window._edit_step(graph, cell, neighbor, edits, self.search.support, eye, self.search.resources.can_dig,
                                                      self.search.place_count, edge_start, self.search.launch.placements, clear_runout=True)
@@ -254,6 +290,17 @@ class SearchPass:
                 if not ranked:
                     continue
                 self.relax(state, neighbor, next_state, next_rank, actions)
+
+    def enqueue_edit(self, state, neighbor, origin, proposal, cost, rank, move):
+        arrival = neighbor, proposal.completed, origin
+        if proposal.digs:
+            cost += len(proposal.digs) * self.search.edit_costs["dig"]
+        if proposal.material is not None:
+            cost += self.search.edit_costs["place"]
+        priority = _RouteRank(cost, rank, move, rank.openings)
+        incumbent = self.ranks.get(arrival)
+        if incumbent is None or priority < incumbent:
+            heappush(self.queue, (cost + self.lower_bound(neighbor), priority, PendingEdit(state, arrival, proposal)))
 
     def tower(self, node: Expansion):
         state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
