@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
 import math
@@ -67,7 +68,7 @@ class CollectionTargetQueue:
 class CountedBlockCollection(BlockCollectionBatch):
     """Admitted candidates and confirmed main-inventory gains for one item ID.
 
-    search_complete records the admission-time completeness of a vein search.
+    search_complete records completeness at the last candidate search.
     Radius candidates are ordered by admission round, then by search order.
     """
 
@@ -345,7 +346,8 @@ class _BlockCollector:
 
     async def collect_by_count(
         self, bot: "Client", names: str | int | Iterable[str] | Iterable[int], *, item_id: int, count: int,
-        radius: int = 16, refresh_candidates: bool = False, ticks: int = 160, search_radius: int = 8, timeout: float = 15,
+        radius: int = 16, refresh_candidates: bool = False, wait_for_candidates: bool = False,
+        work_timeout: float | None = None, ticks: int = 160, search_radius: int = 8, timeout: float = 15,
         tool_chest: HarvestToolChest | None = None, tool_chests: Sequence[HarvestToolChest] | None = None,
         storage: CollectionStorage | None = None,
     ) -> CountedBlockCollection:
@@ -353,7 +355,7 @@ class _BlockCollector:
 
         def find_candidates() -> BlockSearchResult:
             nonlocal center, names
-            if refresh_candidates and names is not None and not isinstance(names, (str, int, tuple)):
+            if (refresh_candidates or wait_for_candidates) and names is not None and not isinstance(names, (str, int, tuple)):
                 names = tuple(names)
             search = self.blocks.find_blocks(names, radius=radius, limit=None, center=center)
             center = search.center
@@ -361,6 +363,7 @@ class _BlockCollector:
 
         return await self._collect_counted(
             bot, find_candidates, refresh_candidates=refresh_candidates,
+            wait_for_candidates=wait_for_candidates, work_timeout=work_timeout,
             item_id=item_id, count=count, ticks=ticks, search_radius=search_radius, timeout=timeout,
             tool_chest=tool_chest, tool_chests=tool_chests, storage=storage,
         )
@@ -375,24 +378,28 @@ class _BlockCollector:
             bot, partial(self.blocks.find_block_vein, seed, max_blocks=max_blocks, max_distance=max_distance,
                          flood_radius=flood_radius),
             item_id=item_id, count=count, ticks=ticks, search_radius=search_radius, timeout=timeout,
-            tool_chest=tool_chest, tool_chests=tool_chests, storage=storage, report_completeness=True,
+            tool_chest=tool_chest, tool_chests=tool_chests, storage=storage,
         )
 
     async def _collect_counted(
         self, bot: "Client", find_candidates: Callable[[], BlockSearchResult], *, item_id: int, count: int,
         ticks: int, search_radius: int, timeout: float, tool_chest: HarvestToolChest | None,
         tool_chests: Sequence[HarvestToolChest] | None, storage: CollectionStorage | None,
-        report_completeness: bool = False, refresh_candidates: bool = False,
+        refresh_candidates: bool = False, wait_for_candidates: bool = False, work_timeout: float | None = None,
     ) -> CountedBlockCollection:
         if not isinstance(item_id, int) or isinstance(item_id, bool) or item_id == 0:
             raise ValueError("collection item ID must be a nonzero integer")
         if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
             raise ValueError("collection count must be a positive integer")
+        if type(wait_for_candidates) is not bool:
+            raise TypeError("wait_for_candidates must be a bool")
+        cutoffs = _CollectionCutoffs.from_timeouts(work_timeout, None, None, None, None)
         supply = _CollectionSupply.authorize(bot, tool_chest, tool_chests, storage, timeout)
         progress = _CountedProgress(self.blocks.dimension_id, item_id, count, refresh_candidates)
         seen: set[tuple[int, int, int]] = set()
 
         def admit(search: BlockSearchResult) -> list[BlockObservation]:
+            progress.search_complete = search.complete
             observations = []
             for match in search.matches:
                 if match.position in seen:
@@ -408,8 +415,28 @@ class _BlockCollector:
             self._check_connection()
             epoch = self.blocks.life_epoch
             search = find_candidates()
-            if report_completeness:
-                progress.search_complete = search.complete
+            if wait_for_candidates and not search.matches and not search.complete:
+                progress.search_complete = False
+                # Subscribe before yielding. Coverage and sparse updates can
+                # independently reveal the first matching cell at spawn.
+                changed = asyncio.Event()
+                with ExitStack() as listeners:
+                    for subscribe in (bot.subscribe_column_coverage, bot.subscribe_block_changes,
+                                      bot.subscribe_dimension_changes, bot.subscribe_session_end):
+                        listeners.callback(subscribe(lambda _: changed.set()))
+                    wait = timeout
+                    if cutoffs.target is not None:
+                        left = max(0., cutoffs.target - monotonic())
+                        wait = left if wait is None else min(wait, left)
+                    async with asyncio.timeout(wait):
+                        while not search.matches and not search.complete:
+                            await changed.wait()
+                            changed.clear()
+                            self._check_connection()
+                            self.blocks.require_life(epoch)
+                            if bot.session_end is not None:
+                                raise ConnectionError("session ended while waiting for terrain")
+                            search = find_candidates()
             observations = admit(search)
             if observations:
                 def targets() -> Iterator[tuple[tuple[int, int, int], BlockObservation]]:
@@ -426,7 +453,7 @@ class _BlockCollector:
 
                 await self._run(self._collect_batch(
                     bot, progress, targets(), epoch, ticks=ticks, search_radius=search_radius,
-                    timeout=timeout, supply=supply, requested_drop_id=item_id,
+                    timeout=timeout, supply=supply, requested_drop_id=item_id, cutoffs=cutoffs,
                 ))
         except (Exception, asyncio.CancelledError) as error:
             error.collection_progress = progress.snapshot()

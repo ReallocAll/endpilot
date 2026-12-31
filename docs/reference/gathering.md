@@ -396,6 +396,17 @@ the same world generation. It stops at the requested count, when it runs out
 of candidates, or at any other failure. `ticks`, `search_radius`, and `timeout`
 apply to each attempt as in `collect_block`.
 
+The same operation is available as `player.world.collect_by_count` on a
+`Bot`. When calling just after spawn, use `wait_for_candidates=True`. An empty
+partial cache then waits for terrain updates until a match appears or the
+original sphere is known to be empty. No extra chunk requests are sent.
+A timeout raises `TimeoutError` with `collection_progress`.
+
+Pass `work_timeout` to share an allowance across the initial wait, new
+targets, mining starts, pickup waits and drop pursuit. The initial wait also
+respects `timeout`. Already submitted actions and cleanup can outlive the
+allowance. Inspect `collected_count` even when the request falls short.
+
 Pass `refresh_candidates=True` to check the cache again when the bot has
 tried the last candidate and still needs more items. Each check uses the
 initial search center, radius and block selectors. It sends no packets and
@@ -463,7 +474,7 @@ seed within the dimension's bounds yields an empty result with
 `search_complete=False`. Observed air or a position outside the known height
 yields an empty result with `search_complete=True`. An interrupted call
 includes the initial search completeness in `collection_progress` if the
-search finished. `collect_by_count` leaves `search_complete` as `None`.
+search finished. For `collect_by_count`, `search_complete` describes the last radius search.
 
 ## Refill harvest tools while collecting
 

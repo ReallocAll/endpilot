@@ -751,11 +751,16 @@ class BlockActions:
 
     async def collect_by_count(
         self, names: str | int | Iterable[str] | Iterable[int], *, item_id: int, count: int,
-        radius: int = 16, refresh_candidates: bool = False, ticks: int = 160, search_radius: int = 8, timeout: float = 15,
+        radius: int = 16, refresh_candidates: bool = False, wait_for_candidates: bool = False,
+        work_timeout: float | None = None, ticks: int = 160, search_radius: int = 8, timeout: float = 15,
         tool_chest: HarvestToolChest | None = None, tool_chests: Sequence[HarvestToolChest] | None = None,
         storage: CollectionStorage | None = None,
     ) -> CountedBlockCollection:
         """Collect a positive count of one item from nearby observed matching blocks.
+
+        Set wait_for_candidates to wait for the first match or a complete
+        empty search when terrain is still loading. A shared work_timeout
+        limits admission of further actions across the entire collection.
 
         Snapshot candidates in distance order. Pass refresh_candidates=True
         to check the same starting sphere for new coordinates after each
@@ -773,7 +778,7 @@ class BlockActions:
         return await joined(self._live.block_collector).collect_by_count(
             self, names, item_id=item_id, count=count, radius=radius, refresh_candidates=refresh_candidates, ticks=ticks,
             search_radius=search_radius, timeout=timeout, tool_chest=tool_chest, tool_chests=tool_chests,
-            storage=storage,
+            storage=storage, wait_for_candidates=wait_for_candidates, work_timeout=work_timeout,
         )
 
     async def collect_vein_by_count(

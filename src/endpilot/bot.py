@@ -17,6 +17,7 @@ class World:
         self.wait_for_update = client.wait_for_block_update
         self.place = client.place_block
         self.collect = client.collect_block
+        self.collect_by_count = client.collect_by_count
 
 
 class Inventory:
