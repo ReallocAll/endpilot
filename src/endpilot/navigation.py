@@ -673,6 +673,20 @@ class NavigationEdit:
 
 
 @dataclass(frozen=True, slots=True)
+class NavigationEditReceipt:
+    """Observed effect of an edit offered for submission by this navigation.
+
+    Unconfirmed means the edit may have taken effect. A confirmed effect
+    is historical and does not certify current terrain, input release or
+    arrival. Planned edits that never reached submission are omitted.
+    """
+
+    edit: NavigationEdit
+    dimension_id: int
+    effect: Literal["confirmed", "unconfirmed"]
+
+
+@dataclass(frozen=True, slots=True)
 class NavigationPassage:
     """A conditional empty-hand opening from a known stance."""
 
@@ -809,6 +823,7 @@ class NavigationResult:
         default=None, kw_only=True, compare=False, repr=False)
     mining_release_unconfirmed: bool = field(default=False, kw_only=True, compare=False)
     break_receipt: BlockUpdate | None = field(default=None, kw_only=True, compare=False)
+    edit_receipts: tuple[NavigationEditReceipt, ...] = field(default=(), kw_only=True, compare=False)
     input_release_unconfirmed: bool = field(default=False, kw_only=True, compare=False)
     # Includes neutral input and rejected sends. None when the owner did
     # not establish a complete interval, never inferred from frames.

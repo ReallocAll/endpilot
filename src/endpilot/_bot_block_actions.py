@@ -607,9 +607,9 @@ class BlockActions:
 
         If the final mining release enters the transport but does not return
         successfully, the exception has `mining_release_unconfirmed=True`.
-        Reconnect before mining again. If this attempt already accepted a
-        matching update, the same exception also carries a `break_receipt`
-        (BlockUpdate). This is not confirmation that the release was applied.
+        Reconnect before mining again. If an exception interrupts the call
+        after a matching update, its `break_receipt` holds that BlockUpdate
+        independently of the release outcome.
         """
         if continue_guard is not None and not callable(continue_guard):
             raise TypeError("continue_guard must be callable")

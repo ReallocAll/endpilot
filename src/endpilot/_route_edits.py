@@ -31,6 +31,9 @@ class EditAttempt:
     def record_mining_release(self, receipt):
         self.owner.mining.observed(receipt)
 
+    def record_confirmed_effect(self):
+        self.owner.edits.confirm_effect()
+
     async def run(self, edit):
         self.edit = edit
         self.tower = self.edit._tower_landing
@@ -266,7 +269,7 @@ class EditAttempt:
             )
         ):
             return False
-        self.owner.edits.edit_submitted = True
+        self.owner.edits.submit(self.edit, self.owner.world.dimension)
         return True
 
     def tower_surface(self, _x, _z):

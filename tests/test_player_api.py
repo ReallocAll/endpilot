@@ -3,7 +3,7 @@ import asyncio
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from endpilot import Bot, Client, FootGoal
+from endpilot import Bot, Client, FootGoal, NavigationEdit, NavigationEditReceipt
 from endpilot.mcp_server import create_server
 from endpilot.navigation import NavigationResult
 
@@ -55,3 +55,19 @@ class PlayerApi(IsolatedAsyncioTestCase):
             status = (await server.call_tool("get_walk_status", {})).structured_content
             self.assertEqual(status["status"], "stopped")
             self.assertTrue(status["input_release_unconfirmed"])
+
+            edit = NavigationEdit("dig", (0, 2, 3), (1, 2, 3), "minecraft:dirt")
+            error = asyncio.CancelledError()
+            error.navigation_edit_receipts = (NavigationEditReceipt(edit, 0, "unconfirmed"),)
+            navigate.side_effect = [error, asyncio.CancelledError()]
+            for expected in ("unconfirmed", None):
+                await server.call_tool("navigate_to", dict(point, allow_dig=True))
+                await asyncio.sleep(0)
+                outcome = (await server.call_tool("get_walk_status", {})).structured_content
+                self.assertEqual(outcome["state"], "cancelled")
+                receipts = outcome.get("edit_receipts")
+                if expected is None:
+                    self.assertIsNone(receipts)
+                else:
+                    self.assertEqual(receipts[0]["effect"], expected)
+                    self.assertEqual(tuple(receipts[0]["edit"]["position"]), edit.position)

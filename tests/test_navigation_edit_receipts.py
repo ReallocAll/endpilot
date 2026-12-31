@@ -188,6 +188,65 @@ class EditReceipts(IsolatedAsyncioTestCase):
                 actor._navigation_placement_boxes.assert_called_once_with(
                     owner.world.blocks,unresolved_near=(1,64,0))
 
+    async def test_two_digs_preserve_partial_effects_on_stop_and_cancellation(self):
+        for ending in ("stop", "cancel", "cancel_after_effect"):
+            with self.subTest(ending=ending):
+                bot, wire = await core.CoreContracts.pickup_world(self)
+                dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+                target = (-2, 100, 3)
+                head = (-2, 101, 3)
+                await self.applied(bot, wire, self.block(target, dirt), self.block(head, dirt))
+                rules = NavigationRules(search_radius=1, vertical_radius=0, max_digs=2, max_placements=0,
+                                        dig_blocks=("minecraft:dirt",), allow_swimming=False,
+                                        allow_parkour=False, allow_sprinting=False)
+                started = []
+                second = asyncio.Event()
+                finish_release = asyncio.Event()
+
+                async def observe(packet):
+                    if not isinstance(packet, self.b.PlayerAuthInputPacket):
+                        return
+                    for action, pos in core.block_changes(packet):
+                        if action == "START_DESTROY_BLOCK":
+                            started.append(pos)
+                            if len(started) == 1 or ending == "cancel_after_effect":
+                                await self.applied(bot, wire, self.block(pos, HASHED_AIR_RUNTIME_ID))
+                            else:
+                                second.set()
+                        if (ending == "cancel_after_effect" and len(started) == 2
+                                and action == "STOP_DESTROY_BLOCK"):
+                            second.set()
+                            await finish_release.wait()
+
+                wire.on_send = observe
+                nav = asyncio.create_task(bot.navigate(FootGoal(target), rules=rules, ticks=80, timeout=5))
+                try:
+                    await asyncio.wait_for(second.wait(), timeout=4)
+                    if ending != "stop":
+                        nav.cancel()
+                        finish_release.set()
+                        try:
+                            await nav
+                        except asyncio.CancelledError as error:
+                            receipts = error.navigation_edit_receipts
+                        else:
+                            self.fail("navigation swallowed task cancellation")
+                    else:
+                        await bot.stop_moving()
+                        result = await nav
+                        self.assertEqual(result.status, "stopped")
+                        receipts = result.edit_receipts
+                finally:
+                    finish_release.set()
+                    if not nav.done():
+                        nav.cancel()
+                        await asyncio.gather(nav, return_exceptions=True)
+
+                self.assertCountEqual(started, (target, head))
+                last_effect = "confirmed" if ending == "cancel_after_effect" else "unconfirmed"
+                self.assertEqual([(r.edit.position, r.dimension_id, r.effect) for r in receipts],
+                                 [(started[0], 0, "confirmed"), (started[1], 0, last_effect)])
+
     async def test_actual_mining_input_handoff_is_billed_once(self):
         await self.check_mining_handoff()
 
@@ -228,6 +287,7 @@ class EditReceipts(IsolatedAsyncioTestCase):
         result=await bot.navigate(FootGoal(target),rules=rules,ticks=2,timeout=2,route_guard=lambda _:False)
         self.assertEqual(result.frames,0)
         self.assertEqual(result.budget_ticks_charged,0)
+        self.assertEqual(result.edit_receipts, ())
         self.assertFalse(any(core.block_changes(q) for q in wire.sent[start:]))
         if unsafe:
             await self.applied(bot, wire, self.block((-4, 99, 3), HASHED_AIR_RUNTIME_ID))
@@ -339,5 +399,9 @@ class EditReceipts(IsolatedAsyncioTestCase):
         else:
             self.assertEqual(events, ["START_SNEAKING", "click", "STOP_SNEAKING"], result)
             self.assertEqual(result.status, "reached")
+            receipt, = result.edit_receipts
+            self.assertEqual((receipt.edit.position, receipt.effect), (target, "confirmed"))
+        if remove_support:
+            self.assertEqual(result.edit_receipts, ())
         self.assertFalse(bot.movement_state.sneaking)
         self.assertFalse(result.input_release_unconfirmed)

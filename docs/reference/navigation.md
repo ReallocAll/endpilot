@@ -708,6 +708,20 @@ optional `reason`. The frame budget also includes landing waits and
 braking before a replan. Terminal input release can take additional
 frames within `timeout`.
 
+An edit-capable result includes `edit_receipts` in submission order. Each
+`NavigationEditReceipt` identifies the edit and reports its historical effect as
+`confirmed` or `unconfirmed`. A later failed step can leave earlier effects
+confirmed. An unconfirmed edit may have changed terrain and should be reconciled
+before retrying. A confirmed effect is independent of arrival and release, and
+terrain may have changed since confirmation. Planned edits that never reached
+submission have no receipt. When task cancellation raises `CancelledError`,
+inspect its `navigation_edit_receipts` attribute when present.
+
+For an active MCP session, read `edit_receipts` from the terminal
+`get_walk_status` or `stop_walk` response. A cancelled task can have
+unknown history (`null`). Disconnecting clears the movement slot. If you
+lose the result, inspect the world and inventory before retrying.
+
 For ordinary navigation, `input_release_unconfirmed=True` means the motion
 release is still uncertain. It can accompany a different primary `reason`;
 when no reason is present, the result reports `input_release_unconfirmed`.

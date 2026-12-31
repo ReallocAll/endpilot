@@ -60,7 +60,7 @@ from ._navigation_attempt import NavigationAttempt, NavigationProposal, Navigati
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
     BlockPlacementGoal, BlockPlacementMatch, BlockRef, BoxGoal, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationCosts,
-    NavigationEdit, NavigationEvent, NavigationFrontierSummary, NavigationGoal, NavigationObservation, NavigationPassage, NavigationPlan, NavigationPlanFailure, NavigationRegion, NavigationResult, NavigationRules, NavigationStart,
+    NavigationEdit, NavigationEditReceipt, NavigationEvent, NavigationFrontierSummary, NavigationGoal, NavigationObservation, NavigationPassage, NavigationPlan, NavigationPlanFailure, NavigationRegion, NavigationResult, NavigationRules, NavigationStart,
     NavigationTerrainUpdate, NearGoal,
     NearXZGoal, XZGoal, YGoal,
 )
@@ -222,6 +222,7 @@ __all__ = [
     "NavigationEvent",
     "NavigationGoal",
     "NavigationEdit",
+    "NavigationEditReceipt",
     "NavigationPassage",
     "NavigationPlan",
     "NavigationAttempt",

@@ -238,6 +238,7 @@ class _Walk(TypedDict, total=False):
     expanded: int | None
     stand_position: tuple[int, int, int] | None
     matches: list[dict[str, Any]]
+    edit_receipts: list[dict[str, Any]] | None
     server_position: tuple[float, float, float] | None
 
 
@@ -470,7 +471,13 @@ class PlayerActions:
                 return {"state": "cancelled", "submitted_frames": None, "server_position": position}
             return {"state": "stopped" if stopped else "finished", "submitted_frames": action.task.result(),
                     "server_position": position}
-        result = None if action.task.cancelled() else action.task.result()
+        try:
+            result = action.task.result()
+        except asyncio.CancelledError as error:
+            result = None
+            receipts = getattr(error, "navigation_edit_receipts", None)
+        else:
+            receipts = result.edit_receipts
         state = "cancelled" if result is None else "stopped" if result.status == "stopped" else "finished"
         return {"state": state, "action": action.kind, "target": action.goal.position,
                 "status": None if result is None else result.status,
@@ -480,6 +487,7 @@ class PlayerActions:
                 "expanded": None if result is None else result.expanded,
                 "stand_position": None if result is None else result.stand_position,
                 "matches": [] if result is None else [asdict(match) for match in result.matches],
+                "edit_receipts": None if receipts is None else [asdict(receipt) for receipt in receipts],
                 "server_position": position}
 
     async def get_walk_status(self) -> _Walk:

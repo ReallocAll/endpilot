@@ -786,22 +786,22 @@ class Mining:
             pending = (operation.effect,) if submission is None else (operation.effect, submission)
             for task in pending:
                 task.cancel()
-            def keep_release_evidence(failure):
+            def keep_mining_evidence(failure):
                 submitted, tick, _ = operation.released.result()
                 if submitted and tick is None:
                     failure.mining_release_unconfirmed = True
-                    if operation.receipt is not None:
-                        failure.break_receipt = operation.receipt
+                if operation.receipt is not None:
+                    failure.break_receipt = operation.receipt
 
             try:
                 await self._settle_mining(operation, pending, update is not None, error)
             except (Exception, asyncio.CancelledError) as cleanup_error:
-                keep_release_evidence(cleanup_error)
+                keep_mining_evidence(cleanup_error)
                 end_attempt(cleanup_error)
                 raise
             else:
                 if error is not None:
-                    keep_release_evidence(error)
+                    keep_mining_evidence(error)
             finally:
                 end_attempt()
         return update

@@ -112,6 +112,8 @@ class NavigationRun:
             result = await self._drive()
         except (Exception, asyncio.CancelledError) as error:
             self.mining.attach(error)
+            if self.edits.receipts:
+                error.navigation_edit_receipts = tuple(self.edits.receipts)
             raise
         finally:
             unresolved = (self.controls.release_input or self.controls.release_sneak
@@ -121,7 +123,7 @@ class NavigationRun:
             self.budget.settle_input(released=not unresolved and self.dimension_is_current())
         # Both releases are final only after all input and edit tasks drain.
         return self.mining.outcome(_input_release_outcome(
-            result, unconfirmed=unresolved))
+            replace(result, edit_receipts=tuple(self.edits.receipts)), unconfirmed=unresolved))
 
     def _start(self):
         self.inherited_sprint = self.actor._observed_sprint_speed_at is not None

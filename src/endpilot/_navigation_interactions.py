@@ -26,6 +26,7 @@ from .navigation import _DEFAULT_SUPPORT_BLOCKS, BlockPlacementGoal, NavigationE
 from ._navigation_goals import _block_placement_probe, _tower_top_probe
 from .passages import _observed_empty_passage_hand, _PassageClickUnavailable
 from .placement import (
+    PlacementResult,
     observe_placement,
 )
 
@@ -508,17 +509,27 @@ class _EditInteraction:
                 _paired_break=self.paired_break,
             )
         except (Exception, asyncio.CancelledError) as error:
+            receipt = getattr(error, "break_receipt", None)
+            if (
+                not isinstance(receipt, BlockUpdate)
+                or receipt.position != self.edit.position
+                or receipt.layer != 0
+                or not accept_air(receipt)
+            ):
+                receipt = None
+            if receipt is not None:
+                self.control.record_confirmed_effect()
             if getattr(error, "mining_release_unconfirmed", False) is True:
-                receipt = getattr(error, "break_receipt", None)
-                if (
-                    not isinstance(receipt, BlockUpdate)
-                    or receipt.position != self.edit.position
-                    or receipt.layer != 0
-                ):
-                    receipt = None
                 self.control.record_mining_release(receipt)
             raise
+        self.control.record_confirmed_effect()
         return "confirmed" if self.blocks._navigation_dig_complete(self.dig_target) else "unknown"
+
+    def record_placement_effect(self, result):
+        if (isinstance(result, PlacementResult) and result.submitted is True
+                and result.target == self.edit.position and result.world_change is not None
+                and result.inventory_change is not None):
+            self.control.record_confirmed_effect()
 
     async def place(self):
         if self.bot._live.containers is None:
@@ -548,18 +559,23 @@ class _EditInteraction:
                 return False
             return self.mark()
 
-        result = await observe_placement(
-            self.bot._live.containers,
-            self.blocks,
-            self.creative,
-            hit.position,
-            face=hit.face,
-            click_pos=hit.click_pos,
-            expected_block_name=self.edit.block_name,
-            timeout=self.time_left(),
-            _validate_click=validate_click,
-            _advance=self.control.advance,
-        )
+        try:
+            result = await observe_placement(
+                self.bot._live.containers,
+                self.blocks,
+                self.creative,
+                hit.position,
+                face=hit.face,
+                click_pos=hit.click_pos,
+                expected_block_name=self.edit.block_name,
+                timeout=self.time_left(),
+                _validate_click=validate_click,
+                _advance=self.control.advance,
+            )
+        except asyncio.CancelledError as error:
+            self.record_placement_effect(getattr(error, "placement_progress", None))
+            raise
+        self.record_placement_effect(result)
         if result.reason == "observations_complete":
             state = self.blocks.ordinary_block_state(self.edit.position)
             if (

@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 from ._route_pacing import WalkPacing
 from ._route_execution import ActiveRoute, _FollowWait, RouteCandidate
 from .blocks import Blocks
-from .navigation import Cell, NavigationEvent, NavigationEdit, NavigationGoal, NavigationPassage, NavigationPlan, NavigationRules, Point
+from .navigation import Cell, NavigationEvent, NavigationEdit, NavigationEditReceipt, NavigationGoal, NavigationPassage, NavigationPlan, NavigationRules, Point
 from ._navigation_goals import _GoalState
 from ._navigation_graph import _StandingGraph
 
@@ -303,6 +303,16 @@ class EditState:
     digs: int = 0
     placements: int = 0
     edit_submitted: bool = False
+    receipts: list[NavigationEditReceipt] = field(default_factory=list)
+
+    def submit(self, action: NavigationEdit, dimension_id: int) -> None:
+        if not self.edit_submitted:
+            self.receipts.append(NavigationEditReceipt(action, dimension_id, "unconfirmed"))
+            self.edit_submitted = True
+
+    def confirm_effect(self) -> None:
+        if self.edit_submitted:
+            self.receipts[-1] = replace(self.receipts[-1], effect="confirmed")
 
     def confirm(self, action, handoffs):
         self.digs += int(action.kind == "dig")
