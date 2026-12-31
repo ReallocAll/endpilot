@@ -38,11 +38,30 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
             with self.subTest(changed=changed):
                 await self.cross("grounded_shelf", continuation=True, changed=changed, windowed=True)
 
-    async def cross(self, response, *, continuation=False, changed=False, veto=False, observed_exit=True,
-                    windowed=False):
+    async def test_recenter_before_swimming_only_when_the_far_bank_fits(self):
+        for radius in (13, 14):
+            with self.subTest(radius=radius):
+                bot, actor, *_ = self.channel(continuation=True)
+                actor._positions.observe((-2.5, 67.62, .5), "Respawn")
+                actor._positions.set_origin(actor.position)
+                rules = replace(RULES, search_radius=radius, max_expansions=12,
+                                allow_swimming=True, prefer_feasible_ordinary=True)
+                plans = []
+                with patch.object(actor, "_send_typed_input") as send:
+                    result = await bot.navigate(FootGoal((15, 66, 0)), rules=rules, ticks=220, timeout=20,
+                                                on_plan=plans.append, route_guard=lambda view: view.phase != "adopted")
+                send.assert_not_awaited()
+                if radius == 13:
+                    # The landing fits, but the braking cell does not.
+                    self.assertEqual(result.status, "budget")
+                    self.assertFalse(plans)
+                else:
+                    plan, = plans
+                    self.assertEqual((plan.status, plan.endpoint), ("partial", SOURCE))
+                    self.assertEqual(result.status, "stopped")
+
+    def channel(self, *, continuation):
         actor, blocks = RegionNativeModel().fixture(protocol=2259)
-        protocol = actor.packets.protocol
-        binding = protocol.binding
         actor._navigation_air_supply = lambda: 300
         actor._tick = 177
         bot = Client("ContractBot", protocol=2259)
@@ -62,6 +81,14 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                     for y in range(64, 70):
                         put_block(blocks, (x, y, z, 0), stone if y <= 65 else air)
                         put_block(blocks, (x, y, z, 1), air)
+
+        return bot, actor, blocks, air, stone
+
+    async def cross(self, response, *, continuation=False, changed=False, veto=False, observed_exit=True,
+                    windowed=False):
+        bot, actor, blocks, air, stone = self.channel(continuation=continuation)
+        protocol = actor.packets.protocol
+        binding = protocol.binding
 
         def correct(tick, position, delta):
             actor._on_packet(protocol.encode(binding.CorrectPlayerMovePredictionPacket(

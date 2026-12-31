@@ -653,3 +653,13 @@ and two more for the final step. BDS reported X 127.493, protocol Y 64.620
 and Z 168.500 after 120 movement frames. The reverse crossing did not
 pass the same geometry check. A bank that permits entry does not always
 permit exit.
+
+On a stopped copy from the far bank, the return goal was
+`XZGoal((109, 168))` with a 17-block radius and the same 320-expansion
+limit. The old search exhausted its allowance at X 127.49. With launch
+points eligible for recentering, two independent copies reached the goal
+via the neighboring channel at Z 166. The player walked to X 124, crossed
+to X 108 and stepped over a rise. BDS reported X 109.487, protocol Y 64.620
+and Z 168.481 in both runs. Both used 155 frames. They spent 262 and 147
+expansions respectively. The second run reused its forecast at the bank.
+The cause of the difference in search work was not established.

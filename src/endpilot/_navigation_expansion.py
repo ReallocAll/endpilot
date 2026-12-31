@@ -217,8 +217,8 @@ class SearchPass:
                 nodes, _, _ = yield from self.search.route_to(state, self.previous)
                 if self.search.timed_out():
                     return self.search.budget_result()
-                # The confirmed pass has priced and checked the approach,
-                # including any swim. Only the window exit must be dry.
+                # The confirmed pass checked the approach. It ends on
+                # dry ground, including when the next move is a swim.
                 return NavigationPlan(*self.search.args, "partial", nodes, cost=rank.cost, expanded=self.search.expanded)
 
             node = Expansion(state, rank, cell, edits, origin, window, graph, is_start, entering)

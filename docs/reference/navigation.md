@@ -250,6 +250,11 @@ a one-block climb or descent into the next window, or a side exit around
 an obstacle. The approach can include a verified swim followed by a dry
 exit. The bot still checks air supply and remaining movement time before
 entering the water and checks the next step again after landing.
+If a crossing extends past the current window, the planner can end the
+walk at a dry launch point inside the window. It verifies that the crossing
+and required stopping space fit a window centered on that launch point.
+The next search starts there and shares the remaining budget.
+
 The endpoint must advance along a target axis and be closer
 to the goal than both the current position and the window origin. The exit must remain walkable after recentering. This
 can save search work, but a later window may still reveal a dead end.

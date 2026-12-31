@@ -625,12 +625,24 @@ class StandingSearch:
         ox, _, oz = graph.origin
         # Moving back toward the centerline can shorten the distance
         # while undoing a detour. Keep those exits for exhaustive search.
-        if (max(abs(x - ox), abs(z - oz)) != graph.rules.search_radius
-                or not self.advancing_cell(cell)
+        boundary = max(abs(x - ox), abs(z - oz)) == graph.rules.search_radius
+        if (not (boundary or self.water) or not self.advancing_cell(cell)
                 or not any((x - ox) * dx + (z - oz) * dz > 0 for dx, dz in self.exit_axes)
                 or not graph.blocks.terrain.cruise_stance(cell)):
             return False
-        return graph.dry_window_exit(cell, self.launch.used_ascents)
+        if boundary and graph.dry_window_exit(cell, self.launch.used_ascents):
+            return True
+        # A swim can cross the boundary in one movement. Recenter on
+        # dry ground only if the far bank fits the window from here.
+        if self.water:
+            for dx, dz in self.exit_axes:
+                span = graph.blocks.terrain.water_surface_extent(cell, dx, dz, graph.rules.search_radius)
+                if span is None or span < 4:
+                    continue
+                bank = x + dx * span, y, z + dz * span
+                if graph._window_handoff_open(cell, bank, dx, dz):
+                    return True
+        return False
 
     def feasible_ordinary(self):
         # Explicit feasible-first opt-in. A cheap column is only a proposal:
