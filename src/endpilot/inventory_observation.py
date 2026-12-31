@@ -21,6 +21,22 @@ def _counts(slots: dict[int, tuple[int, int]]) -> Counter[int]:
     return totals
 
 
+def _pickup_batch_balanced(item_id, delta, takes) -> bool:
+    """Compare the whole interval, including earlier credited stacks."""
+    if delta is None or delta <= 0:
+        return False
+    total = 0
+    for take in takes:
+        item = take.item
+        if item is None or not item.item_network_id:
+            return False
+        if item.item_network_id == item_id:
+            if not item.item_count or item.item_count <= 0:
+                return False
+            total += item.item_count
+    return total == delta
+
+
 class _InventoryObservation:
     def __init__(self, inventory: Inventory, *, require_all_slots: bool = False):
         self._inventory = inventory

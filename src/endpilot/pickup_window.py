@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from ._bot_features import joined
 from ._run_scope import current_run_scope
 from .entity_state import EntityState, ItemPickup
+from .inventory_observation import _InventoryObservation, _pickup_batch_balanced
 
 if TYPE_CHECKING:
     from .client import Client
@@ -28,10 +29,12 @@ class PickupWindow(AbstractContextManager):
 
     Start before the items appear and read before leaving the context. The
     server does not identify what caused a drop or confirm inventory credit
-    in its Take packet. Check those conditions separately.
+    in its Take packet. With track_inventory=True, read_settled() checks
+    the cumulative main inventory gain. Keep unrelated writes to the same
+    material out of the interval. Check the source separately.
     """
 
-    def __init__(self, client: Client, item_id: int):
+    def __init__(self, client: Client, item_id: int, *, track_inventory: bool = False):
         if type(item_id) is not int or not item_id:
             raise ValueError("expected a nonzero item ID")
         self._client = client
@@ -42,6 +45,9 @@ class PickupWindow(AbstractContextManager):
         self._closed = False
         self._pending: dict[int, PendingItemPickup] = {}
         self._rows: list[ObservedPickup] = []
+        self._settled = 0
+        self._feedback = None
+        self._dirty = False
         visible = self._entities.drops()
         self._runtime_ids = {item.runtime_id for item in visible}
         self._entity_ids = {item.entity_id for item in visible}
@@ -51,6 +57,10 @@ class PickupWindow(AbstractContextManager):
             stack.callback(client.subscribe_item_pickups(self._take))
             stack.callback(client.subscribe_dimension_changes(self._end))
             stack.callback(client.subscribe_session_end(self._end))
+            if track_inventory:
+                client._require_inventory_enabled()
+                self._feedback = _InventoryObservation(joined(client._live.inventory), require_all_slots=True)
+                stack.callback(client.packets.subscribe_raw(self._observe_balance))
             # Scope cleanup removes the individual listeners. Also end the
             # interval so a retained observer cannot report stale evidence.
             if (scope := current_run_scope()) is not None:
@@ -99,6 +109,32 @@ class PickupWindow(AbstractContextManager):
                 self.close()
             else:
                 self._rows.append(ObservedPickup(pending.item, take))
+                self._dirty = True
+
+    def _observe_balance(self, raw):
+        if self._closed:
+            return
+        packets = self._client.packets
+        b = packets.protocol.binding
+        try:
+            if raw.packet_id in (b.InventoryContentPacket.ID, b.InventorySlotPacket.ID,
+                                 b.InventoryTransactionPacket.ID, b.ItemStackResponsePacket.ID):
+                self._feedback.observe(raw)
+                self._dirty = True
+            if self._dirty and packets.batch_ending:
+                self._dirty = False
+                if (len(self._rows) > self._settled and _pickup_batch_balanced(
+                        self._item, self._feedback.delta(self._item), (row.take for row in self._rows))):
+                    self._settled = len(self._rows)
+        except Exception:
+            self.close()
+            raise
+
+    def read_settled(self) -> tuple[ObservedPickup, ...] | None:
+        """Return the last balanced prefix of read(), or None for a lost window."""
+        if self._feedback is None:
+            raise RuntimeError("read_settled requires track_inventory=True")
+        return tuple(self._rows[:self._settled]) if self._live() else None
 
     def read(self) -> tuple[ObservedPickup, ...] | None:
         """Snapshot matching Takes in order. None means ambiguous or closed."""

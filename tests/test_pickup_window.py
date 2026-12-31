@@ -10,9 +10,9 @@ import test_public_wire_receipts as core
 
 
 class PickupWindowContract(IsolatedAsyncioTestCase):
-    bot, peer, connect, applied, drop = (
+    bot, peer, connect, applied, drop, slot = (
         core.CoreContracts.bot, core.CoreContracts.peer, core.CoreContracts.connect,
-        core.CoreContracts.applied, core.CoreContracts.drop,
+        core.CoreContracts.applied, core.CoreContracts.drop, core.CoreContracts.slot,
     )
 
     async def fixture(self, protocol=2259):
@@ -24,6 +24,13 @@ class PickupWindowContract(IsolatedAsyncioTestCase):
 
     async def take(self, bot, wire, runtime, collector=core.PLAYER):
         await self.applied(bot, wire, self.b.TakeItemActorPacket(item_id=runtime, actor_id=collector))
+
+    async def inventory_baseline(self, bot, wire):
+        b = self.b
+        await self.applied(bot, wire, b.InventoryContentPacket(
+            inventory_id=b.ContainerID.INVENTORY,
+            slots=[b.SerializedNetworkItemStackDescriptor() for _ in range(36)],
+        ))
 
     async def test_appearance_then_own_take_is_ordered_without_inventory(self):
         bot, wire = await self.fixture()
@@ -46,10 +53,75 @@ class PickupWindowContract(IsolatedAsyncioTestCase):
                 self.assertIs(result[0].take, received[0])
                 self.assertIs(result[1].take, received[1])
                 self.assertEqual(bot.inventory_count(core.DIRT), 0)
+                with self.assertRaises(RuntimeError):
+                    window.read_settled()
             self.assertIsNone(window.read())
             window.close()
         finally:
             stop()
+
+    async def test_multiple_takes_settle_together_only_after_the_receive_batch(self):
+        bot, wire = await self.fixture()
+        await self.inventory_baseline(bot, wire)
+        b = self.b
+        with PickupWindow(bot, core.DIRT, track_inventory=True) as window:
+            self.assertEqual(window.read_settled(), ())
+            await self.applied(bot, wire, self.drop(191), self.drop(192), self.drop(193))
+            during_batch = []
+
+            def observe(raw):
+                if raw.packet_id in (b.TakeItemActorPacket.ID, b.InventorySlotPacket.ID):
+                    during_batch.append(window.read_settled())
+
+            stop = bot.packets.subscribe_raw(observe)
+            try:
+                await self.applied(
+                    bot, wire,
+                    b.TakeItemActorPacket(item_id=192, actor_id=core.PLAYER),
+                    b.TakeItemActorPacket(item_id=191, actor_id=core.PLAYER),
+                    self.slot(core.DIRT, 2),
+                )
+            finally:
+                stop()
+            self.assertEqual(during_batch, [(), (), ()])
+            matched = window.read()
+            self.assertEqual([row.take.item_runtime_id for row in matched], [192, 191])
+            self.assertEqual(window.read_settled(), matched)
+
+            await self.applied(
+                bot, wire, b.TakeItemActorPacket(item_id=193, actor_id=core.PLAYER),
+                self.slot(core.DIRT, 5),
+            )
+            self.assertEqual([row.take.item_runtime_id for row in window.read()], [192, 191, 193])
+            self.assertEqual(bot.inventory_count(core.DIRT), 5)
+            self.assertEqual(window.read_settled(), matched)
+        self.assertIsNone(window.read_settled())
+
+    async def test_transient_balance_inside_one_batch_cannot_settle(self):
+        bot, wire = await self.fixture()
+        await self.inventory_baseline(bot, wire)
+        b = self.b
+        with PickupWindow(bot, core.DIRT, track_inventory=True) as window:
+            await self.applied(bot, wire, self.drop(191))
+            await self.applied(bot, wire, b.TakeItemActorPacket(item_id=191, actor_id=core.PLAYER),
+                               self.slot(core.DIRT, 1), self.slot(core.DIRT, 3))
+            self.assertEqual(len(window.read()), 1)
+            self.assertEqual(window.read_settled(), ())
+
+    async def test_inventory_before_take_must_match_its_exact_count(self):
+        for amount in (1, 3):
+            with self.subTest(amount=amount):
+                bot, wire = await self.fixture()
+                await self.inventory_baseline(bot, wire)
+                with PickupWindow(bot, core.DIRT, track_inventory=True) as window:
+                    await self.applied(bot, wire, self.drop(191), self.slot(core.DIRT, amount))
+                    self.assertEqual(window.read_settled(), ())
+                    await self.take(bot, wire, 191)
+                    observed = window.read()
+                    self.assertEqual(len(observed), 1)
+                    self.assertEqual(window.read_settled(), observed if amount == 1 else ())
+                    await self.take(bot, wire, 191)
+                    self.assertIsNone(window.read_settled())
 
     async def test_moving_item_keeps_its_original_position(self):
         for protocol in (2225, 2259):

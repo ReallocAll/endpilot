@@ -10,7 +10,7 @@ from .collection_storage import CollectionStorageResult
 from .entities import DropEvidence, Entities, PendingItemPickup
 from .entity_state import EntityState, ItemPickup
 from .harvest import HarvestTool, HarvestToolAcquisition, HarvestToolChest
-from .inventory_observation import _InventoryObservation
+from .inventory_observation import _InventoryObservation, _pickup_batch_balanced
 from .movement import BlockApproach
 from .navigation import NavigationResult
 
@@ -373,9 +373,8 @@ class _CollectionObservation:
         item_id, = item_ids
         pending = self._unsettled(item_id)
         if (pending and any(drop._drop_key in pending for drop in candidates)
-                and self._pickup_delta(item_id) == sum(
-                    take.item.item_count for group in (self.accounted_pickups, pending) for take in group.values()
-                    if take.item.item_network_id == item_id)):
+                and _pickup_batch_balanced(item_id, self._pickup_delta(item_id),
+                                           (*self.accounted_pickups.values(), *pending.values()))):
             self.accounted_pickups.update(pending)
 
     def result(

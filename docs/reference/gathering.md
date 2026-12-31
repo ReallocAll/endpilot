@@ -849,6 +849,34 @@ balance, compare the starting count plus observed pickups minus confirmed
 spending against the final inventory. Account for other changes to that
 material before drawing conclusions.
 
+### Reconcile a batch of pickups
+
+If several drops can arrive together, open a window with
+`track_inventory=True` before the action. Keep spending, transfers and
+other sources of the same material out of this window.
+
+```python
+from endpilot import PickupWindow
+
+async def observe_gains(client, item_id, action):
+    with PickupWindow(client, item_id, track_inventory=True) as window:
+        await action()
+        return window.read(), window.read_settled()
+```
+
+`read_settled()` returns the most recent prefix of Takes whose total
+quantity matched the main inventory increase at a completed receive
+batch. For example, two one-item Takes can match a single increase of
+two. If another item is taken before its inventory update arrives,
+`read()` includes it immediately and `read_settled()` still returns the
+first two. Both methods return `None` if the window is invalid.
+
+This is a snapshot, so allow time for the server's updates. A missing
+initial inventory snapshot or a gap in observation prevents new matches.
+A match describes past income. Check current stock separately before
+using it. The server does not link an inventory update to a specific
+action, so also verify the source and effect of the action.
+
 ### Match a pickup to an inventory gain
 
 Use `PickupInventory` when a single-item drop must explain a specific
