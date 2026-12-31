@@ -344,7 +344,8 @@ class GraphEdits:
             eye = x + .5, y + 1.62, z + .5
         actions = []
         confirmed = True
-        if _tower_column(blocks, source) is not True:
+        column = _tower_column(blocks, source)
+        if column is False:
             if can_dig is None:
                 return None
             clearance = (((x, y + 2, z), False), ((x, y + 3, z), False))
@@ -359,18 +360,25 @@ class GraphEdits:
                 return None
             edits, blocks, actions, confirmed = resolved
             confirmed &= known
-            if _tower_column(blocks, source) is not True:
+            column = _tower_column(blocks, source)
+            if column is False:
                 return None
+        # Missing clearance or an unresolved ray can identify terrain to
+        # request, but only a fully observed column can authorize a jump.
+        hit = _tower_top_probe(blocks, source)(eye)
+        if hit.status == "miss":
+            return None
+        confirmed &= column is True and hit.status == "hit"
         used = Counter(runtime_id for _, runtime_id in edits.placed)
         for state, count in support:
             if used[state.runtime_id] >= count:
                 continue
             updated = replace(edits, placed=edits.placed | {(source, state.runtime_id)})
-            if _tower_column(self._with_edits(updated, support).blocks, source, placed=True) is not True:
+            landing = _tower_column(self._with_edits(updated, support).blocks, source, placed=True)
+            if landing is False:
                 continue
-            if _tower_top_probe(blocks, source)(eye).status == "hit":
-                actions.append(NavigationEdit("place", source, source, state.name))
-                return updated, tuple(actions), confirmed
+            actions.append(NavigationEdit("place", source, source, state.name))
+            return updated, tuple(actions), confirmed and landing is True
         return None
 
     def _edit_step(self, *args, expected=(), **kwargs):

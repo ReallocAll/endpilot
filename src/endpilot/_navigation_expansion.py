@@ -476,7 +476,18 @@ class SearchPass:
             yield from self.search.pause()
             edits = edits_by_node[min(index + 1, len(nodes) - 1)]
             if edits.dug or edits.placed:
-                return False
+                # Replay the first vertical edit against the unmodified
+                # column. A terrain request never includes a projected step.
+                if (not self.optimistic or edits_by_node[index] != _NO_EDITS
+                        or destination != (source[0], source[1] + 1, source[2])):
+                    return False
+                with self.search.graph.blocks._track_missing_sections() as missing:
+                    tower = self.search.tower_step(self.search_graph, self.prefix_graph,
+                                                   source, _NO_EDITS, first=index == 0)
+                if tower is None or tower[2] or not missing:
+                    return False
+                return bool(self.search.accept_terrain(
+                    _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(missing))))
             # Request terrain beyond a provable opening, but approach only
             # as far as the live terrain permits with the door still closed.
             graph = self.search_graph._with_edits(edits, None) if edits.opened else self.prefix_graph

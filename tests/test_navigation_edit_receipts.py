@@ -309,6 +309,10 @@ class EditReceipts(IsolatedAsyncioTestCase):
             for limited in (replace(rules, max_digs=1), replace(rules, protected_digs=((0, 69, 0),)),
                             replace(rules, allow_tower=False)):
                 self.assertNotEqual(bot.plan_navigation(goal, rules=limited).status, "found")
+            forget_block(blocks, (0, 69, 0, 0))
+            unresolved = bot.plan_navigation(FootGoal((0, 67, 0)), rules=rules)
+            self.assertEqual(unresolved.status, "unknown")
+            self.assertFalse(unresolved.edits)
 
     def test_disabling_towers_keeps_adjacent_placement(self):
         for protocol in (2193, 2225, 2259):

@@ -732,7 +732,10 @@ When digging and jump placement are both permitted, a climb can
 include clearing the ceiling before takeoff. Each break consumes the
 dig allowance, even if a later jump fills that cell with a support.
 The planner counts only blocks already available for placement. It
-cannot assume that a drop will reach the inventory.
+cannot assume that a drop will reach the inventory. When a jump
+depends on an unobserved ceiling, the planner can request missing
+sections before the first edit. It cannot use a projected support
+as a waiting position.
 
 For consecutive jump placements the bot rechecks the remaining column
 and available blocks after each confirmed placement. Each vertical
