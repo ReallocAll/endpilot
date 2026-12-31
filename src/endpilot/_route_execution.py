@@ -1,8 +1,7 @@
 """Interpret a navigation plan as a bounded phase for the movement owner."""
 
 import asyncio
-from collections import deque
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -276,84 +275,3 @@ class _FollowSearchEvidence:
 class _FollowWait:
     search: _FollowSearchEvidence
     position: Point
-
-
-@dataclass(frozen=True, slots=True)
-class _WalkFailureStamp:
-    origin: Cell
-    allow_gap: bool
-    allow_short_descent: bool
-    allow_parkour: bool
-    capabilities: tuple
-    pose: tuple
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class _WalkFailure:
-    edge: tuple[Cell, Cell]
-    stamp: _WalkFailureStamp
-    reads: "TerrainProof"
-
-
-class _WalkRecoveryMemory:
-    """Action-local advisory failures and a one-use replan certificate.
-
-    Full stamps govern the last two descents or pickup jumps. Only a descent
-    can supply a handoff certificate. A certified new plan or
-    a detected cycle uses only the original motion and terrain evidence:
-    its origin and route shape can have changed. Nothing here grants motion,
-    defers a search unconditionally, or confirms a release.
-    """
-
-    def __init__(self):
-        self._failures: deque[_WalkFailure] = deque(maxlen=2)
-        self._certificate: tuple[NavigationPlan, tuple[Cell, Cell], tuple[_WalkFailure, ...]] | None = None
-        self._handoff_used = False
-
-    @property
-    def has_failures(self) -> bool:
-        return bool(self._failures)
-
-    def clear_failures(self) -> None:
-        self._failures.clear()
-
-    def _matches(self, record: _WalkFailure, stamp: _WalkFailureStamp) -> bool:
-        return record.stamp == stamp and record.reads.current
-
-    def record(self, edge: tuple[Cell, Cell], stamp: _WalkFailureStamp,
-               read_terrain: Callable[[], "TerrainProof"]) -> tuple[_WalkFailure, ...] | None:
-        # A new observation replaces an invalid history. A search lookup
-        # alone does not mutate the history or its certificate.
-        if any(not self._matches(record, stamp) for record in self._failures):
-            self.clear_failures()
-        if len(self._failures) == 2:
-            prior, other = self._failures
-            if prior.edge == edge and other.edge != edge:
-                source, other_source = edge[0], other.edge[0]
-                if (source[1] == other_source[1]
-                        and max(abs(source[0] - other_source[0]), abs(source[2] - other_source[2])) <= 1):
-                    return prior, other
-        self._failures.append(_WalkFailure(edge, stamp, read_terrain()))
-        return None
-
-    def deferred(self, edge: tuple[Cell, Cell], stamp: _WalkFailureStamp) -> _WalkFailure | None:
-        return next((record for record in self._failures
-                     if record.edge == edge and self._matches(record, stamp)), None)
-
-    def motion_current(self, records: tuple[_WalkFailure, ...], capabilities: tuple, pose: tuple | None) -> bool:
-        return all(record.stamp.capabilities == capabilities and record.stamp.pose == pose
-                   and record.reads.current for record in records)
-
-    def certify(self, plan: NavigationPlan, edge: tuple[Cell, Cell], records: tuple[_WalkFailure, ...]) -> None:
-        self._certificate = plan, edge, records
-
-    def handoff_for(self, plan: NavigationPlan | None, edge: tuple[Cell, Cell]) -> tuple[_WalkFailure, ...] | None:
-        certificate = self._certificate
-        if (self._handoff_used or certificate is None
-                or certificate[0] is not plan or certificate[1] != edge):
-            return None
-        return certificate[2]
-
-    def consume_handoff(self) -> None:
-        """Only the movement owner's actual direct stop consumes the allowance."""
-        self._handoff_used = True

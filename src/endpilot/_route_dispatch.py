@@ -156,7 +156,7 @@ async def advance(run: NavigationRun, step: RouteStep):
             run.launch.parkour_ground_cells = ()
         edge = run.edges.walks(run.cursor.anchor, run.cursor.route[0], live_departure=step.current == run.cursor.anchor)
         if edge is not True:
-            stopped = run.invalidate_walk_leg(run.cursor.anchor, run.cursor.route[0], edge, live_departure=step.current == run.cursor.anchor)
+            stopped = run.walk_recovery.invalidate_walk_leg(run.cursor.anchor, run.cursor.route[0], edge, live_departure=step.current == run.cursor.anchor)
             if stopped is not None:
                 return stopped
             return RECHECK
@@ -292,7 +292,9 @@ async def choose(run: NavigationRun, step: RouteStep):
 
 
 async def ordinary_departure(run, landing):
-    edge = run.world.graph.ordinary_edge(run.cursor.anchor, landing, start=run.world.ordinary_departure)
+    reads = run.world.blocks.terrain_proof()
+    with run.world.blocks._track_navigation_terrain(reads):
+        edge = run.world.graph.ordinary_edge(run.cursor.anchor, landing, start=run.world.ordinary_departure)
     drop_departure = None
     if (edge is None
             and (start := run.actor._navigation_supported_drop_start(run.world.blocks, run.cursor.anchor, landing)) is not None
@@ -309,6 +311,10 @@ async def ordinary_departure(run, landing):
             if isinstance(edge, _OrdinaryEdge) and edge.kind not in ("drop", "jump"):
                 edge = None
     if not isinstance(edge, _OrdinaryEdge):
+        if drop_departure is None:
+            refusal = run.walk_recovery.reject_launch(run.cursor.anchor, landing, reads, recheck_unknown=True)
+            if isinstance(refusal, NavigationResult):
+                return refusal
         run.invalidate("edge_unavailable")
         return RECHECK
     launch = "ordinary" if drop_departure is None else (

@@ -1,0 +1,70 @@
+"""Replan a drop only before takeoff and under the original navigation owner."""
+
+from dataclasses import replace
+from unittest import IsolatedAsyncioTestCase
+
+from endpilot import Client, FootGoal
+from endpilot.block_data import _hashes_for_name
+from native_ground import RegionNativeModel, RULES, put_block
+
+
+class LaunchReplan(IsolatedAsyncioTestCase):
+    async def trial(self, mode):
+        protocol = 2225
+        actor, blocks = RegionNativeModel().fixture(protocol)
+        bot = Client("Walker", protocol=protocol)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        air, = _hashes_for_name("minecraft:air", protocol=protocol)
+        ice, = _hashes_for_name("minecraft:packed_ice", protocol=protocol)
+        stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+        # From ice down to stone the default launch solver cannot establish
+        # an ordinary takeoff. Adjacent stone-to-stone descents remain usable.
+        for x in range(3, 11):
+            for z in range(-7, 8):
+                put_block(blocks, (x, 65, z, 0), air)
+        put_block(blocks, (2, 65, 0, 0), ice)
+        if mode == "sealed":
+            for z in (-1, 1):
+                for x in range(-7, 11):
+                    for y in range(65, 70):
+                        put_block(blocks, (x, y, z, 0), stone)
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        actor._send_typed_input = send
+        rules = replace(RULES, vertical_radius=2, search_radius=7,
+                        preserve_ordinary_route=True, prefer_feasible_ordinary=True)
+        plans, failures = [], []
+
+        def event(record):
+            if record.kind == "invalidated":
+                failures.append(record.reason)
+                if mode == "changed":
+                    put_block(blocks, (2, 65, 0, 0), stone)
+
+        result = await bot.navigate(FootGoal((5, 65, 0)), rules=rules, ticks=200, timeout=12,
+                                    on_plan=lambda plan: plans.append(plan.nodes), on_event=event,
+                                    route_guard=lambda view: not (mode == "deny" and failures and view.phase == "adopted"))
+        self.assertEqual(failures[0], "edge_unavailable")
+        self.assertEqual(plans[0][2:4], ((2, 66, 0), (3, 65, 0)))
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertLessEqual(result.expanded, rules.max_expansions)
+        self.assertLessEqual(result.budget_ticks_charged, 200)
+        if mode == "sealed":
+            self.assertLessEqual(len(plans), 2)
+        if mode in ("sealed", "deny"):
+            self.assertEqual(result.status, "stopped" if mode == "deny" else "unknown", result)
+            self.assertAlmostEqual(bot.movement_state.feet_position[0], 2.5, delta=.01)
+            self.assertEqual(bot.movement_state.feet_position[1], 66.)
+        else:
+            self.assertTrue(result.arrived, result)
+            self.assertEqual(result.stand_position, (5, 65, 0))
+            self.assertEqual(len(plans), 2)
+            self.assertEqual(plans[1][1] == (3, 65, 0), mode == "changed")
+
+    async def test_launch_replacement(self):
+        for mode in ("detour", "sealed", "deny", "changed"):
+            with self.subTest(mode=mode):
+                await self.trial(mode)

@@ -89,10 +89,6 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
     ):
         return owner.abandon("unknown", "edge_unavailable")
 
-    # Limit the new candidate to an observed ice landing and runout.
-    # Other material transitions continue through their own contracts.
-    allow_ice = owner.world.blocks.terrain.ice_descent(landing, buffer)
-
     def descent_departure():
         initial = owner.world.ordinary_departure()
         complete_terminal = (
@@ -144,7 +140,10 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
             return None
         return feet, (owner.motion.velocity[0], owner.motion.velocity[2])
 
-    launch = _ordinary_launch_pose(owner.world.blocks, source, descent_departure, allow_ice=allow_ice)
+    launch_reads = owner.world.blocks.terrain_proof()
+    with owner.world.blocks._track_navigation_terrain(launch_reads):
+        allow_ice = owner.world.blocks.terrain.ice_descent(landing, buffer)
+        launch = _ordinary_launch_pose(owner.world.blocks, source, descent_departure, allow_ice=allow_ice)
     active = owner.cursor.route
     partial_drop = active.remaining_suffix(landing) if launch is None and owner.cursor.partial and active is not None else None
 
@@ -183,14 +182,17 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
             edge, landing, axial_source=source, departure=departure, launch="supported_drop"
         )
     if not isinstance(launch, PlayerSimulationState):
-        return owner.abandon("unknown", "edge_unavailable")
-    edge = _ordinary_step_edge(owner.world.blocks, landing, "drop", launch, axial_source=source, allow_ice=allow_ice)
+        return owner.walk_recovery.reject_launch(source, landing, launch_reads)
+    with owner.world.blocks._track_navigation_terrain(launch_reads):
+        edge = _ordinary_step_edge(owner.world.blocks, landing, "drop", launch, axial_source=source, allow_ice=allow_ice)
     if not isinstance(edge, _OrdinaryEdge):
         # The ordinary cell-arrival tolerance can leave too much offset for a drop.
         # Center using one checked input and its full neutral stop on the upper cell.
         cx, _, cz = launch.feet_position
         align_x, align_z = source[0] + 0.5 - cx, source[2] + 0.5 - cz
-        if math.hypot(align_x, align_z) <= 0.01 or not isinstance(
+        if math.hypot(align_x, align_z) <= 0.01:
+            return owner.walk_recovery.reject_launch(source, landing, launch_reads)
+        if not isinstance(
             _axial_drop_coast(launch, source, landing, upper_only=True), tuple
         ):
             return owner.abandon("unknown", "edge_unavailable")
@@ -562,7 +564,7 @@ class Descent:
         )
         self.short = self.owner.world.blocks.terrain.descent_landing(self.buffer, runout=True) is not True
         x, _, z = self.owner.actor.input_position
-        bounded_handoff = not self.terminal and self.owner.proved_descent_handoff(self.source,self.landing)
+        bounded_handoff = not self.terminal and self.owner.walk_recovery.proved_descent_handoff(self.source,self.landing)
         self.direct_stop = not self.short and (
             (self.terminal or bounded_handoff)
             and self.owner.surfaces.at_center(self.source, x, z)

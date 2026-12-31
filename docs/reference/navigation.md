@@ -102,6 +102,11 @@ the current movement owner can recheck the floor and body clearance
 without a new server ground report. The step uses its own stopping
 geometry. The original owner remains responsible for releasing input.
 
+If the bot reaches a ledge but cannot establish a safe takeoff, it can
+replan from a supported stop before sending movement input. Search can avoid
+the failed direction while terrain, pose and capabilities stay current. The replacement
+route uses the original budget and guard. No alternate route is guaranteed.
+
 ## Optional region costs for ordinary routes
 
 The Python SDK can include static spatial preferences and exclusions in the existing standing-position search, analogous to Mineflayer Pathfinder's [movement exclusion costs](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/master/lib/movements.js). This is not a second planner or a combat policy.

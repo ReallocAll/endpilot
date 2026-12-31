@@ -15,7 +15,8 @@ if TYPE_CHECKING:
     from ._navigation_attempt import NavigationBudget
 
 from ._route_contracts import _NO_EDIT_RESOURCES, _EditResources, _FollowNearState, _StandingNearState
-from ._route_execution import RouteCandidate, _WalkFailureStamp, _FollowSearchEvidence
+from ._route_execution import RouteCandidate, _FollowSearchEvidence
+from ._route_recovery import route_capabilities
 from ._route_motion import _WATER_MIN_TICKS
 from ._route_state import (
     EditState,
@@ -45,18 +46,6 @@ class TerrainObservations:
                 self.clipped.update(frontier.sections)
             else:
                 self.side_used = True
-
-
-def route_capabilities(actor, world, *, owns_sneak=False):
-    return (actor._sprint_key, actor._sneaking and not owns_sneak,
-            actor._standard_ground_motion(world.blocks, owns_sneak=owns_sneak),
-            actor._navigation_ascent_boost(world.blocks),
-            actor._water_ready() if world.rules.allow_swimming else None)
-
-
-def walk_failure_stamp(actor, world, graph, pose):
-    return _WalkFailureStamp(graph.origin, graph.allow_gap, graph.allow_short_descent,
-                                graph.allow_parkour, route_capabilities(actor,world), pose)
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,11 +208,7 @@ class RouteSearch:
                 return fits
 
             def probe_deferral(search_graph, source, destination):
-                pose = self.actor._unreported_ground_pose(self.world.blocks)
-                if pose is None or self.world.ordinary_departure() is not None:
-                    return False
-                record = history.deferred_walk((source,destination),
-                    walk_failure_stamp(self.actor,self.world,search_graph,pose))
+                record = history.deferred_walk(search_graph, (source, destination))
                 if record is None:
                     return False
                 if not any(record is saved for saved in used_deferrals):
@@ -343,7 +328,9 @@ class RouteSearch:
         # account for spent edits separately, for the lifetime of this action.
         plan = replace(plan, rules=self.plan_rules, expanded=self.budget.expanded - before)
         descent_certificate = None
-        if used_deferrals and self.target.pickup is None and plan.status == "found" and not (plan.edits or plan.passages):
+        # Failed launches can influence routing, never authorize a direct stop.
+        if (used_deferrals and all(record.handoff_eligible for record in used_deferrals)
+                and self.target.pickup is None and plan.status == "found" and not (plan.edits or plan.passages)):
             for source, destination in pairwise(plan.nodes):
                 if (
                     source[1] - destination[1] == 1

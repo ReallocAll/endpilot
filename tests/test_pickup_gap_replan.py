@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from endpilot.block_data import _hashes_for_name
 from endpilot._route_action import NavigationRun
-from endpilot._route_search import walk_failure_stamp
+from endpilot._route_recovery import walk_failure_stamp
 from native_ground import put_block
 import test_public_wire_receipts as core
 
@@ -47,7 +47,7 @@ class PickupGapReplan(IsolatedAsyncioTestCase):
                 nonordinary = run.world.graph.edge(source, destination, allow_ordinary=False)
                 pose = run.actor._unreported_ground_pose(run.world.blocks)
                 stamp = walk_failure_stamp(run.actor, run.world, run.world.graph, pose)
-                run.unresolved_walk_cycle(source, destination, None, live_departure=True)
+                run.walk_recovery.unresolved_walk_cycle(source, destination, None, live_departure=True)
                 edge = (source, destination)
                 deferred = run.walk_recovery.deferred(edge, stamp) is not None
                 adjacent = ((-3, 100, 3), (-3, 100, 4))

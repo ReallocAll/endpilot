@@ -508,7 +508,7 @@ async def revalidate(run: NavigationRun, step: RouteStep):
                 or (run.travel.corner_corridor is None and run.cursor.anchor != next_cell and off_axis > 0.12)):
             run.invalidate("position_changed")
         elif (edge := run.edges.walks(run.cursor.anchor, next_cell, live_departure=step.current == run.cursor.anchor)) is not True:
-            stopped = run.invalidate_walk_leg(run.cursor.anchor, next_cell, edge, live_departure=step.current == run.cursor.anchor)
+            stopped = run.walk_recovery.invalidate_walk_leg(run.cursor.anchor, next_cell, edge, live_departure=step.current == run.cursor.anchor)
             if stopped is not None:
                 return stopped
         elif run.flat_watch.blocked_suffix(run.cursor.anchor, run.cursor.route, run.edges.walks):

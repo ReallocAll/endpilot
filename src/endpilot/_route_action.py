@@ -17,7 +17,8 @@ from ._route_clearance import PassageChecks
 
 
 from ._route_edges import RouteEdges
-from ._route_execution import _WalkRecoveryMemory, _RouteActivationStamp
+from ._route_execution import _RouteActivationStamp
+from ._route_recovery import RouteRecovery
 
 from ._route_footing import SurfaceChecks
 
@@ -29,8 +30,7 @@ from ._route_motion import (
 )
 
 
-from ._route_search import (RouteSearch, SearchHistory, TerrainObservations,
-                            walk_failure_stamp, route_capabilities)
+from ._route_search import RouteSearch, SearchHistory, TerrainObservations
 
 from ._movement_intent import FrameIntent
 from ._movement_wire import InputReceipt
@@ -51,8 +51,8 @@ from ._route_state import (
 from ._route_watch import _FlatRouteWatch
 
 from .client_clock import TICK_PERIOD_NS
-from .navigation import EntityNearGoal, FootGoal, NavigationResult, NavigationRules
-from ._navigation_goals import _is_gap_jump, _VisibilityBudgetExhausted, _VisibilityScanBudget
+from .navigation import EntityNearGoal, NavigationResult, NavigationRules
+from ._navigation_goals import _VisibilityBudgetExhausted, _VisibilityScanBudget
 from .simulation import _GROUND_FRICTION, _REST_SPEED
 
 from ._movement_types import (
@@ -139,7 +139,7 @@ class NavigationRun:
         self.leases = PassageState()
         self.edits = EditState()
         self._used_ascents = set()
-        self.walk_recovery = _WalkRecoveryMemory()
+        self.walk_recovery = RouteRecovery(self)
         self.launch = JumpState()
         self.route_observation_sequence = self.actor._positions.sequence
         self.recovered_walk_cells = set()
@@ -365,8 +365,7 @@ class NavigationRun:
 
     async def search_live(self, *args, staged_window=None, **options):
         """Drive the search budget and pacing. Probes cannot publish a graph or a route."""
-        history = SearchHistory(frozenset(self._used_ascents),
-            self.walk_recovery.deferred if self.walk_recovery.has_failures else None)
+        history = SearchHistory(frozenset(self._used_ascents), self.walk_recovery.search_filter)
         with closing(self.planner.live_steps(*args, history=history, staged_window=staged_window, **options)) as steps:
             while True:
                 try:
@@ -630,76 +629,6 @@ class NavigationRun:
 
     def launched_ascent(self, source, landing):
         self._used_ascents.add((source,landing))
-
-    @property
-    def descent_recovery_route(self):
-        rules = self.world.rules
-        return (isinstance(self.cursor.goal, FootGoal) and rules.max_digs==rules.max_placements==0
-                and not self.has_passage_permissions and self.unassisted_route
-                and self.cursor.plan.status=="found")
-
-    def proved_descent_handoff(self, source, landing):
-        certificate = self.walk_recovery.handoff_for(self.cursor.plan, (source,landing))
-        if certificate is None or not self.descent_recovery_route or self.world.ordinary_departure() is not None:
-            return False
-        pose = self.actor._unreported_ground_pose(self.world.blocks)
-        return pose is not None and self.walk_recovery.motion_current(
-            certificate, route_capabilities(self.actor,self.world), pose)
-
-    def unresolved_walk_cycle(self, source, destination, status, *, live_departure):
-        if status is not None or not live_departure:
-            return None
-        if _is_gap_jump(source, destination):
-            # The search may have evaluated a future jump from a centered
-            # pose. A live pickup still needs its own launch observation.
-            if self.goal_spec.pickup is None or not self.unassisted_route:
-                return None
-        elif (not self.descent_recovery_route or source[1] - destination[1] != 1
-                or max(abs(source[0] - destination[0]), abs(source[2] - destination[2])) != 1):
-            return None
-        if (self.world.graph.uses_tread(source, destination)
-                or self.world.graph.uses_traversal(source, destination)
-                or self.world.ordinary_departure() is not None
-                or self.world.graph.edge(source, destination, allow_ordinary=False) is not False):
-            return None
-        pose = self.actor._unreported_ground_pose(self.world.blocks)
-        if pose is None:
-            self.walk_recovery.clear_failures()
-            return None
-
-        def read_terrain():
-            reads = self.world.blocks.terrain_proof()
-            # Watch the launch and landing footprint's local collision volume.
-            with self.world.blocks._track_navigation_terrain(reads):
-                for x in range(min(source[0], destination[0]) - 1, max(source[0], destination[0]) + 2):
-                    for z in range(min(source[2], destination[2]) - 1, max(source[2], destination[2]) + 2):
-                        for y in range(destination[1] - 1, source[1] + 3):
-                            self.world.blocks.observed_block((x, y, z))
-                            self.world.blocks.observed_block((x, y, z), layer=1)
-            return reads
-
-        stamp = walk_failure_stamp(self.actor,self.world,self.world.graph,pose)
-        cycle = self.walk_recovery.record((source, destination), stamp, read_terrain)
-        if cycle is not None:
-            def current():
-                actual_pose = self.actor._unreported_ground_pose(self.world.blocks)
-                return actual_pose == pose and self.walk_recovery.motion_current(
-                    cycle, route_capabilities(self.actor,self.world), actual_pose)
-            return current
-        return None
-
-    def invalidate_walk_leg(self, source, destination, status, *, live_departure):
-        cycle_current = self.unresolved_walk_cycle(source, destination, status, live_departure=live_departure)
-        revision = self.world.blocks._navigation_revision
-        self.invalidate("edge_unavailable")
-        if cycle_current is not None:
-            ended = self.interrupted()
-            if ended is not None:
-                return ended
-            if (self.budget.remaining > 0 and self.budget.expanded < self.world.rules.max_expansions
-                    and revision == self.world.blocks._navigation_revision and cycle_current()):
-                return self.outcome("unknown")
-        return None
 
     def dimension_is_current(self):
         return not self.actor._changing_dimension and self.world.blocks.dimension_id == self.world.dimension and self.actor._dimension_epoch == self.world.epoch
