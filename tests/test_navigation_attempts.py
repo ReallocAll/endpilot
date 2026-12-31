@@ -435,6 +435,68 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
             await attempt.execute(proposal, goal=FootGoal(proposal.plan.endpoint))
         attempt.close()
 
+    async def test_partial_endpoint_proposal_executes_without_search(self):
+        for goal in (FootGoal((10, 66, 0)), AnyGoal((FootGoal((10, 66, 0)), FootGoal((10, 66, 3))))):
+            with self.subTest(goal=goal):
+                actor, _, bot, rules, _ = self.fixture()
+                rules = replace(rules, search_radius=4, prefer_feasible_ordinary=True)
+                attempt = bot.navigation_attempt(rules=rules, ticks=120, timeout=12)
+                partial = await attempt.prepare(goal)
+                self.assertEqual(partial.plan.status, "partial")
+                self.assertFalse(partial.executable)
+                expanded = attempt.expanded
+                other = bot.navigation_attempt(rules=rules, ticks=120, timeout=12)
+                with self.assertRaises(ValueError):
+                    other.endpoint_proposal(partial)
+                other.close()
+                selected = attempt.endpoint_proposal(partial)
+                self.assertIsNotNone(selected)
+                self.assertTrue(attempt.owns(selected))
+                self.assertEqual(attempt.expanded, expanded)
+                self.assertEqual(partial.plan.status, "partial")
+                self.assertFalse(partial.executable)
+                self.assertTrue(selected.executable)
+                self.assertEqual(selected.plan.status, "found")
+                self.assertEqual(selected.plan.goal, FootGoal(partial.plan.endpoint))
+                self.assertEqual(selected.plan.nodes, partial.plan.nodes)
+                self.assertEqual(selected.plan.cost, partial.plan.cost)
+                adopted, packets = [], []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packets.append(packet)
+
+                with patch.object(actor, "_send_typed_input", side_effect=send):
+                    result = await attempt.execute(selected, max_expansions=0, on_plan=adopted.append)
+                self.assertTrue(result.arrived, result)
+                self.assertEqual(result.stand_position, partial.plan.endpoint)
+                self.assertNotEqual(result.stand_position, (10, 66, 0))
+                self.assertEqual(result.expanded, expanded)
+                self.assertEqual(len(adopted), 1)
+                self.assertTrue(adopted[0].reused)
+                self.assertEqual(adopted[0].goal, FootGoal(partial.plan.endpoint))
+                self.assertTrue(any(p.move.x or p.move.y for p in packets))
+
+    async def test_partial_requires_endpoint_selection_and_current_terrain(self):
+        for obstruct in (False, True):
+            with self.subTest(obstruct=obstruct):
+                actor, blocks, bot, rules, _ = self.fixture()
+                rules = replace(rules, search_radius=4, prefer_feasible_ordinary=True)
+                attempt = bot.navigation_attempt(rules=rules, ticks=120, timeout=12)
+                partial = await attempt.prepare(FootGoal((10, 66, 0)))
+                self.assertEqual(partial.plan.status, "partial")
+                proposal = partial
+                if obstruct:
+                    proposal = attempt.endpoint_proposal(partial)
+                    stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                    region.put_block(blocks, (*partial.plan.nodes[1], 0), stone)
+                with patch.object(actor, "_send_typed_input") as send:
+                    result = await attempt.execute(proposal, max_expansions=0)
+                self.assertFalse(result.arrived)
+                send.assert_not_called()
+                self.assertEqual(result.expanded, partial.plan.expanded)
+
     async def test_explicit_older_proposal_survives_independent_plans_and_charges_all_searches(self):
         actor, blocks, bot, rules, attempt = self.fixture()
         packets, adopted = [], []

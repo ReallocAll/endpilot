@@ -115,7 +115,7 @@ class NavigationProposal:
 
     @property
     def executable(self) -> bool:
-        return self._proof is not None and not self.plan.edits
+        return self._proof is not None and self.plan.status == "found" and not self.plan.edits
 
     @property
     def can_execute_with_edits(self) -> bool:
@@ -343,6 +343,19 @@ class NavigationAttempt:
         finally:
             self._active = False
 
+    def endpoint_proposal(self, partial: NavigationProposal) -> NavigationProposal | None:
+        """Select the end of a partial walk as a separate destination without searching again."""
+        self._require_idle()
+        if not self.owns(partial):
+            raise ValueError("proposal does not belong to this attempt")
+        plan = partial.plan
+        if plan.status != "partial" or partial._proof is None:
+            return None
+        endpoint = replace(plan, goal=FootGoal(plan.endpoint), status="found", matches=())
+        selected = NavigationProposal(endpoint, partial._proof)
+        self._proposals.add(selected)
+        return selected
+
     async def execute(self, proposal: NavigationProposal, *, goal: NavigationGoal | None = None,
                       on_plan=None, on_event=None, route_guard=None, preserve_ordinary_route: bool = False,
                       allow_edits: bool = False,
@@ -375,7 +388,7 @@ class NavigationAttempt:
             if not allow_edits and proposal.can_execute_with_edits:
                 return NavigationResult("rejected", 0, expanded=self._budget.expanded, reason="edits_not_authorized",
                                         input_attempted=False, movement_attempted=False)
-            if not self._current() or proposal._proof is None:
+            if not self._current() or proposal._proof is None or proposal.plan.status != "found":
                 return NavigationResult("unknown", 0, expanded=self._budget.expanded,
                                         reason=proposal.reason or "prepared_route_unavailable",
                                         input_attempted=False, movement_attempted=False)

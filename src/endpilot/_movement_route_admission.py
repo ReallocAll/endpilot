@@ -483,7 +483,9 @@ class RouteAdmission:
                         return incomplete("budget")
                     if graph.rules is not public_rules:
                         plan = replace(plan, rules=public_rules)
-                    if not issue_proof or plan.status != "found":
+                    partial_walk = (plan.status == "partial" and len(plan.nodes) > 1
+                                    and not plan.edits and _matches_by_cell(goal))
+                    if not issue_proof or not (plan.status == "found" or partial_walk):
                         return NavigationProposal(plan, None)
                     if not plan.nodes or plan.passages or instances or points:
                         return NavigationProposal(plan, None, "not_static_readonly_route")

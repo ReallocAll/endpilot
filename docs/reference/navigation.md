@@ -107,6 +107,14 @@ to keep replans aimed at that same cell. This works for found routes to
 those goals. A different cell in the region is not a valid substitution.
 Omit `goal` to let replans choose any destination matching the original goal.
 
+A partial route leaves the original goal unfinished. If its endpoint is
+useful on its own, call `stop = attempt.endpoint_proposal(proposal)`.
+This returns a separate proposal for an exact `FootGoal` or `None` when
+the partial route lacks a reusable walk to a cell. Routes with edits or
+passage actions do not qualify. Inspect `stop.plan.endpoint` before
+calling `await attempt.execute(stop)`. Arrival applies only to that
+endpoint. Both proposals share one attempt and one search charge.
+
 A search may consider digging and placement. When `proposal.executable`
 is true, the default execution disables terrain edits for the entire walk,
 including replans. An edited proposal requires separate permission.
