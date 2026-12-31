@@ -417,8 +417,10 @@ class _GoalBounds:
         # which moves are permitted on the way to the goal.
         near_bound = destination if isinstance(destination, NearXZGoal) else None
         if (isinstance(destination, (NearGoal, EntityNearGoal)) and point is not None
-                and graph.rules.max_digs == graph.rules.max_placements == 0 and not graph.allow_water):
-            # Enclose fractional targets and edge poses for the estimate.
+                and graph.rules.max_digs == graph.rules.max_placements == 0
+                and (isinstance(destination, NearGoal) or not graph.allow_water)):
+            # Enclose fractional targets and edge poses. Water crossings
+            # pay by span, so the same per-column bound holds on both shores.
             near_bound = NearXZGoal((math.floor(point[0]), math.floor(point[2])), math.ceil(destination.radius))
         columns = None
         if isinstance(destination, BoxGoal):
@@ -450,14 +452,9 @@ class _GoalBounds:
     def _radius_columns(x, z, extent):
         return x - extent, x + extent, z - extent, z + extent
 
-    def axial_exits(self, goal, origin, radius):
+    def axial_exits(self, origin, radius):
         """Rank cardinal exits by distance to the nearest target extent."""
         bounds = self._horizontal_extent()
-        if bounds is None and isinstance(goal, NearGoal):
-            # Swimming changes travel costs, not which columns a fixed
-            # sphere can touch. Keep this enclosure out of the cost estimate.
-            x, _, z = goal.position
-            bounds = self._radius_columns(math.floor(x), math.floor(z), math.ceil(goal.radius))
         if bounds is None or bounds[0] > bounds[1] or bounds[2] > bounds[3]:
             return ()
         x, _, z = origin

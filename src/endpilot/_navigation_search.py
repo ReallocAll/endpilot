@@ -534,7 +534,6 @@ class StandingSearch:
         # Try straight dry prefixes before exploring the entire area.
         # A goal beyond a corner offers two separate cardinal exits.
         graph, rules = self.graph, self.graph.rules
-        goal = self.goal.goal
         origins = self.window.window_origins
         # A fixed sphere can guide a partial exit only when its conservative
         # column bounds put every possible match beyond this window. The
@@ -550,7 +549,7 @@ class StandingSearch:
                 or self.window.handoffs is not None
                 or self.window.preferred_handoffs or self.launch.defer_walk_edge is not None):
             return
-        exits = self.goal_bounds.axial_exits(goal, graph.origin, rules.search_radius)
+        exits = self.goal_bounds.axial_exits(graph.origin, rules.search_radius)
         if not exits:
             return
         metric = graph._window_metric(self.goal)

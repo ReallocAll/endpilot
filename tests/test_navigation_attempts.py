@@ -652,6 +652,11 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                 self.assertEqual(plan.status, "found")
                 self.assertEqual(plan.nodes[-1], end)
                 self.assertEqual(plan.cost, abs(end[0]))
+        # Enabling swimming should not turn a walk into an exhaustive flood fill.
+        actor._navigation_air_supply = lambda: 300
+        wet_rules = replace(rules, allow_swimming=True, preserve_ordinary_route=False)
+        plan = await bot.plan_navigation_async(NearGoal((6.5, 66.1, .5), .35), rules=wet_rules)
+        self.assertEqual((plan.status, plan.endpoint, plan.cost), ("found", (6, 66, 0), 6))
         # No other cell center satisfies a smaller radius on the same flat floor.
         outside = await bot.plan_navigation_async(EntityNearGoal(7, nextafter(.25, 0.)), rules=rules)
         self.assertNotEqual(outside.status, "found")
