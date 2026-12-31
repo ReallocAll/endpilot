@@ -229,6 +229,14 @@ one-block step on dry ground. The next window can start at a different
 height from the goal. For a three-dimensional `NearGoal`, planning ahead
 requires the entire current window to lie outside the target sphere.
 The bot checks its actual feet at the boundary before continuing.
+
+For block interaction and placement goals, the bot can also plan ahead
+when every possible click is beyond the current window. This includes
+`AnyGoal` alternatives made up of these two goal types. Changes to blocks
+read during the search invalidate the preview. At arrival the bot checks
+the ray again from the actual eye position. Reaching the stance does
+not perform the interaction or place a block.
+
 The `Bot.goto` and MCP `navigate_to` shortcuts enable
 `prefer_feasible_ordinary` when neither digging nor placement is allowed.
 The lower-level `NavigationRules` default remains off. Swimming permission

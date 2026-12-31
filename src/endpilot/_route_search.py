@@ -404,11 +404,11 @@ class RouteSearch:
         entry_edge=None, offset_tread=False, forecast=None, **options
     ):
         """Yield cooperative checkpoints without performing movement or installing a graph."""
-        if forecast is not None and (staged_window is None or not current_goal.fixed_walk_goal()
+        if forecast is not None and (staged_window is None or not current_goal.can_forecast(self.world.graph)
                                      or start_eye is not None or entry_edge is not None or offset_tread
                                      or resources is not _NO_EDIT_RESOURCES or self.target.pickup is not None
                                      or self.target.follow_wake is not None):
-            raise ValueError("a window forecast requires a fixed walk goal without edits")
+            raise ValueError("a window forecast requires a fixed walk or distant click without edits")
         if staged_window is None:
             # All replans use current abilities and keep the original vertical bounds.
             planning_graph = self.actor._navigation_graph(

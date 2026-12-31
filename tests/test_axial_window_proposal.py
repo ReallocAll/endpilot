@@ -5,6 +5,7 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
+from endpilot import BlockInteractionGoal, BlockPlacementGoal
 from endpilot import AnyGoal, BoxGoal, Client, FootGoal, NavigationRegion, NearGoal, NearXZGoal, XZGoal
 from endpilot.block_data import _hashes_for_name
 from endpilot._route_search import RouteSearch
@@ -37,6 +38,49 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertEqual(plan.endpoint, (7, 67, 0))
         self.assertIn((2, 67, 0), plan.nodes)
         self.assertLessEqual(plan.expanded, rules.max_expansions)
+
+    async def test_distant_click_preview_rechecks_the_target(self):
+        first = BlockInteractionGoal((10, 66, 0), 2.)
+        other = BlockInteractionGoal((10, 66, 2), 2.)
+        for goal in (first, BlockPlacementGoal((10, 66, 0), 2.8), AnyGoal((first, other))):
+            with self.subTest(goal=goal):
+                actor, blocks = RegionNativeModel().fixture(2259)
+                bot = Client("Click", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                if not isinstance(goal, BlockPlacementGoal):
+                    for target in (first, other):
+                        put_block(blocks, (*target.position, 0), stone)
+                previews, plans, removed = [], [], []
+                original = RouteSearch.live_steps
+
+                def record(search, *args, **kwargs):
+                    if kwargs.get("forecast") is not None:
+                        previews.append(actor.input_position[0])
+                    candidate = yield from original(search, *args, **kwargs)
+                    if kwargs.get("forecast") is not None and isinstance(goal, AnyGoal):
+                        removed.append(candidate.plan.matches[0].position)
+                        put_block(blocks, (*removed[0], 0), air)
+                        self.assertFalse(candidate.activation_reads.current)
+                    return candidate
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                actor._send_typed_input = send
+                rules = replace(RULES, search_radius=4, prefer_feasible_ordinary=True)
+                with patch.object(RouteSearch, "live_steps", record):
+                    result = await bot.navigate(goal, rules=rules, ticks=120, timeout=10, on_plan=plans.append)
+                self.assertTrue(result.arrived, result)
+                approach, arrival = plans
+                self.assertLess(previews[0], approach.endpoint[0] - 1)
+                self.assertTrue(arrival.matches)
+                if isinstance(goal, AnyGoal):
+                    self.assertEqual({removed[0], arrival.matches[0].position}, {first.position, other.position})
+                else:
+                    self.assertEqual(result.expanded, approach.expanded + arrival.expanded)
 
     async def test_staged_window_search_advances_during_paced_walk(self):
         for goal in (FootGoal((8, 66, 0)), XZGoal((8, 0)), BoxGoal((8, 65, 0), (10, 67, 0)),

@@ -555,7 +555,7 @@ class StandingSearch:
         # Priced regions need the full cost comparison in the ordinary pass.
         if (not rules.prefer_feasible_ordinary or any(region.extra_cost for region in rules.step_regions)
                 or origins is None
-                or not self.goal.fixed_walk_goal()
+                or not (self.goal.fixed_walk_goal() or self.goal.fixed_click_goal())
                 or self.stance is not True or self.launch.entry_edge is not None
                 or rules.max_digs != 0 or rules.max_placements != 0
                 or self.can_edit or self.can_use_passages

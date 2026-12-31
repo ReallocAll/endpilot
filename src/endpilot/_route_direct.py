@@ -55,7 +55,9 @@ def _window_stance(owner, *, preview):
             or owner.world.window_origins is None or cursor.passage_pause or owner.budget.remaining <= 0
             or owner.travel.sprint_start is not None or not owner.travel.use_ground_velocity
             or owner.goal_spec.pickup is not None or owner.goal_spec.follow_wake is not None
-            or not cursor.current_goal.fixed_walk_goal()):
+            or not cursor.current_goal.can_forecast(owner.world.graph)):
+        return None
+    if not preview and cursor.current_goal.fixed_click_goal():
         return None
     goal = cursor.current_goal.goal
     if isinstance(goal, NearGoal):
