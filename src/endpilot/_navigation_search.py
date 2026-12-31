@@ -567,46 +567,74 @@ class StandingSearch:
 
 
     def adjacent_edit(self):
-        # The caller may prefer one locally proved dig over global route cost.
-        # This shares the original edited graph, not a separate executor.
-        if (self.graph.rules.prefer_adjacent_edit and isinstance(self.goal.goal, FootGoal)
-                and self.stance is True and self.launch.entry_edge is None and not self.tread_start and not self.traversal_start
-                and self.can_edit and self.dig_enabled and self.graph.rules.max_placements == 0
-                and not (self.water or self.graph.allow_parkour or self.can_use_passages or self.prove_across_windows
-                         or self.graph.rules._ordinary_steps_only or self.graph.rules.allow_sprinting)
-                and not (self.graph.rules.allow_open_doors or self.graph.rules.open_passages or self.graph.rules.pressure_passages)
+        """Prefer an open step, then an authorized cut, within one search."""
+        graph, goal = self.graph, self.goal.goal
+        rules = graph.rules
+        if not (rules.prefer_adjacent_edit and self.stance is True and self.launch.entry_edge is None
+                and not self.tread_start and not self.traversal_start and self.can_edit and self.dig_enabled
+                and rules.max_placements == 0 and not self.prove_across_windows
+                and not (self.water or graph.allow_parkour or self.can_use_passages or rules._ordinary_steps_only
+                         or rules.allow_sprinting or rules.allow_open_doors or rules.open_passages or rules.pressure_passages)
                 and (self.limit is None or self.limit >= 2) and not self.timed_out()):
-            adjacent = self.goal.goal.position
-            dy = adjacent[1] - self.start[1]
-            if (abs(adjacent[0] - self.start[0]) + abs(adjacent[2] - self.start[2]) == 1
-                    and dy in (0, 1, -1) and self.graph.in_bounds(adjacent)
-                    and not (dy == 1 and (self.start, adjacent) in self.launch.used_ascents)
-                    and self.graph.blocks.terrain.flat_stance(self.start) is True
-                    and self.graph.blocks._dry_full_support((self.start[0], self.start[1] - 1, self.start[2])) is True
-                    and self.walk_edge(self.graph, self.start, adjacent, first=True) is False):
-                self.expanded += 1
-                edited = self.graph._edit_step(self.graph, self.start, adjacent, _NO_EDITS, self.support, self.launch.start_eye, self.resources.can_dig,
-                                         self.place_count, self.launch.ascent_start, self.launch.placements,
-                                         clear_runout=dy == -1 and not self.graph.allow_short_descent)
-                if edited is not None and edited[2]:
-                    updated, actions, _ = edited
-                    graph = self.graph._with_edits(updated, self.support)
-                    # Restrict this first local shortcut to ordinary full
-                    # blocks and single-block dig actions (no passage edits).
-                    if (actions and len(updated.dug) == len(actions)
-                            and all(action.kind == "dig" for action in actions)
-                            and graph.blocks.terrain.flat_stance(adjacent) is True
-                            and graph.blocks._dry_full_support((adjacent[0], adjacent[1] - 1, adjacent[2])) is True):
-                        matches, faces = graph.check_goal(self.goal, adjacent)
-                        if matches is True:
-                            if self.timed_out():
-                                return self.budget_result()
-                            yield from self.pause()
-                            if self.timed_out():
-                                return self.budget_result()
-                            cost = {0: self.walk, 1: self.up, -1: self.down}[dy] + len(actions) * self.edit_costs["dig"]
-                            return NavigationPlan(*self.args, "found", (self.start, adjacent), faces, cost,
-                                                  self.expanded + 1, actions)
+            return
+        goals = goal.goals if isinstance(goal, AnyGoal) else (goal,)
+        x, y, z = self.start
+        choices = {}
+        for child in goals:
+            if not isinstance(child, FootGoal):
+                return
+            a, h, b = child.position
+            if abs(a - x) + abs(b - z) != 1 or abs(h - y) > 1:
+                return
+            if graph.in_bounds(child.position) and not (
+                    h > y and (self.start, child.position) in self.launch.used_ascents):
+                choices[child.position] = h - y
+        if (not choices or graph.blocks.terrain.flat_stance(self.start) is not True
+                or graph.blocks._dry_full_support((x, y - 1, z)) is not True):
+            return
+
+        # A blocked candidate must not conceal an open sibling. Unknown
+        # terrain stays with the regular planner, never authorizes a dig.
+        blocked = []
+        for cell, dy in choices.items():
+            if self.exhausted():
+                return self.budget_result()
+            self.expanded += 1
+            edge = self.walk_edge(graph, self.start, cell, first=True)
+            if edge is False:
+                blocked.append((cell, dy))
+            elif edge is True:
+                plan = self.adjacent_plan(graph, cell, dy, ())
+                if plan is not None:
+                    return plan
+            yield from self.pause()
+        for cell, dy in blocked:
+            if self.exhausted():
+                return self.budget_result()
+            self.expanded += 1
+            edited = graph._edit_step(graph, self.start, cell, _NO_EDITS, self.support, self.launch.start_eye,
+                                      self.resources.can_dig, self.place_count, self.launch.ascent_start,
+                                      self.launch.placements, clear_runout=dy == -1 and not graph.allow_short_descent)
+            yield from self.pause()
+            if edited is not None and edited[2]:
+                updated, actions, _ = edited
+                if actions and len(updated.dug) == len(actions) and all(e.kind == "dig" for e in actions):
+                    plan = self.adjacent_plan(graph._with_edits(updated, self.support), cell, dy, actions)
+                    if plan is not None:
+                        return plan
+
+    def adjacent_plan(self, graph, cell, dy, actions):
+        x, y, z = cell
+        if (graph.blocks.terrain.flat_stance(cell) is not True
+                or graph.blocks._dry_full_support((x, y - 1, z)) is not True):
+            return None
+        matches, faces = graph.check_goal(self.goal, cell)
+        if matches is not True:
+            return None
+        if self.timed_out():
+            return self.budget_result()
+        cost = {0: self.walk, 1: self.up, -1: self.down}[dy] + len(actions) * self.edit_costs["dig"]
+        return NavigationPlan(*self.args, "found", (self.start, cell), faces, cost, self.expanded, actions)
 
 
     def feasible_axial_window(self):

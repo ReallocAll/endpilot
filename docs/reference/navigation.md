@@ -60,6 +60,38 @@ can leave the proposal usable. Changes to a required block invalidate it,
 even if that block changes back before execution. Other routes can retain
 the full search dependencies. A standalone preview has no execution rights.
 
+### Adjacent alternatives
+
+To climb one block in any of several directions, supply the acceptable
+feet cells together. This example permits clearing dirt above a landing.
+
+```python
+from endpilot import AnyGoal, FootGoal, NavigationRules
+
+async def preview_climb(bot, x, y, z):
+    goal = AnyGoal((
+        FootGoal((x + 1, y + 1, z)),
+        FootGoal((x, y + 1, z - 1)),
+    ))
+    rules = NavigationRules(
+        prefer_adjacent_edit=True, max_digs=2, max_placements=0,
+        dig_blocks=("minecraft:dirt",), allow_swimming=False,
+        allow_sprinting=False, allow_parkour=False,
+    )
+    return await bot.plan_navigation_async(goal, rules=rules)
+```
+
+Each alternative must be one cardinal step away and at most one block
+higher or lower. For a dry launch with digging enabled and no passage
+actions, the local search tries each distinct open step in caller order.
+It then tries authorized digs in the same order. An earlier feasible cut
+can cost more than a later one. All probes and any fallback to the regular
+planner share the expansion limit and deadline. A fallback may take a
+longer route. Inspect `plan.nodes` if only one step is acceptable.
+
+The returned `plan.goal` retains the original alternatives. A found plan's
+`endpoint` identifies the selected landing. Previewing sends no input.
+
 ### Follow a route
 
 Ordinary execution starts from the actual stance, checks movement against current
@@ -500,7 +532,7 @@ game mode and server permissions.
 | `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
 | `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. For `FootGoal`, `XZGoal`, `BoxGoal` and `NearXZGoal`, a target wholly beyond the window on exactly one horizontal axis can use an observed level prefix with a verified exit. Other searches use the complete planner. |
-| `prefer_adjacent_edit` | `False` | Prefer a fully proved adjacent exact `FootGoal` dig before global search, for dry ordinary axis steps without placements or special traversal. This selects a feasible edit, not a globally least-cost route. If unproved, use the regular planner. |
+| `prefer_adjacent_edit` | `False` | For a `FootGoal` or a flat `AnyGoal` of adjacent feet cells, try open steps before local digs. See [adjacent alternatives](#adjacent-alternatives). |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
 | `detour_heuristic_weight` | `3.0` | For a dry cross-window detour, favor reaching the goal before the search budget runs out. Use `1.0` for unweighted search. Higher values can select longer paths. |

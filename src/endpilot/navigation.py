@@ -460,6 +460,8 @@ class NavigationRules:
     including gradual submerged approaches to a dry rise.
     An observed route without edits takes priority over an edited route,
     unless prefer_adjacent_edit explicitly selects a verified local dig.
+    For adjacent FootGoal alternatives, this preference tries open steps
+    first, then dig steps, in the supplied order within each group.
     edit_heuristic_weight above one prioritizes progress during edit search
     and may return a more expensive route. It never changes action costs.
     detour_heuristic_weight makes the same tradeoff only in the fallback

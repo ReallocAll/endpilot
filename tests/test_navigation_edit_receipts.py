@@ -5,7 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock, patch
 from types import SimpleNamespace as NS
 
-from endpilot import Client, FootGoal, NavigationRules
+from endpilot import AnyGoal, Client, FootGoal, NavigationRules
 from endpilot._navigation_interactions import NavigationInteractions
 from endpilot._route_edits import EditAttempt
 from endpilot import _navigation_edits
@@ -21,6 +21,74 @@ class EditReceipts(IsolatedAsyncioTestCase):
     bot, peer, connect, task, applied = (core.CoreContracts.bot,core.CoreContracts.peer,
         core.CoreContracts.connect,core.CoreContracts.task,core.CoreContracts.applied)
     play, block, slot = core.CoreContracts.play,core.CoreContracts.block,core.CoreContracts.slot
+
+    def adjacent_uphill_fixture(self, *, open_side=None, protected=()):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Adjacent", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        candidates = ((1, 67, 0), (-1, 67, 0))
+        for x, y, z in candidates:
+            put_block(blocks, (x, y - 1, z, 0), stone)
+            if (x, y, z) != open_side:
+                put_block(blocks, (x, y, z, 0), dirt)
+        rules = replace(RULES, search_radius=2, vertical_radius=2, max_expansions=12,
+                        max_digs=2, max_placements=0, dig_blocks=("minecraft:dirt",),
+                        protected_digs=tuple(protected), prefer_adjacent_edit=True)
+        return actor, bot, candidates, rules
+
+    def test_adjacent_any_goal_skips_protected_and_keeps_shared_budget(self):
+        first, second = (1, 67, 0), (-1, 67, 0)
+        actor, bot, _, rules = self.adjacent_uphill_fixture(protected=(first,))
+        goal = AnyGoal((FootGoal(first), FootGoal(second)))
+        stock = _NavigationEditResources(can_dig=lambda _: True)
+        with (patch.object(NavigationInteractions, "resources", return_value=stock),
+              patch.object(actor, "_send_typed_input") as send):
+            plan = bot.plan_navigation(goal, rules=rules)
+        send.assert_not_called()
+        self.assertEqual(plan.status, "found")
+        self.assertEqual(plan.goal, goal)
+        self.assertEqual(plan.nodes, ((0, 66, 0), second))
+        self.assertEqual([(edit.kind, edit.position) for edit in plan.edits], [("dig", second)])
+        self.assertLessEqual(plan.expanded, rules.max_expansions)
+        self.assertGreaterEqual(plan.expanded, 2)
+
+    def test_adjacent_any_goal_prefers_open_sibling_before_dig(self):
+        second = (-1, 67, 0)
+        actor, bot, candidates, rules = self.adjacent_uphill_fixture(open_side=second)
+        goal = AnyGoal(tuple(FootGoal(cell) for cell in candidates))
+        stock = _NavigationEditResources(can_dig=lambda _: True)
+        with (patch.object(NavigationInteractions, "resources", return_value=stock),
+              patch.object(actor, "_send_typed_input") as send):
+            plan = bot.plan_navigation(goal, rules=rules)
+        send.assert_not_called()
+        self.assertEqual(plan.status, "found")
+        self.assertEqual(plan.goal, goal)
+        self.assertEqual(plan.nodes, ((0, 66, 0), second))
+        self.assertEqual(plan.edits, ())
+        self.assertLessEqual(plan.expanded, rules.max_expansions)
+
+    def test_adjacent_any_goal_tie_order_and_budget(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                actor, bot, candidates, rules = self.adjacent_uphill_fixture()
+                if reverse:
+                    candidates = candidates[::-1]
+                goal = AnyGoal(tuple(FootGoal(cell) for cell in candidates))
+                stock = _NavigationEditResources(can_dig=lambda _: True)
+                with (patch.object(NavigationInteractions, "resources", return_value=stock),
+                      patch.object(actor, "_send_typed_input") as send):
+                    small = bot.plan_navigation(goal, rules=replace(rules, max_expansions=1))
+                    plan = bot.plan_navigation(goal, rules=rules)
+                send.assert_not_called()
+                self.assertEqual(small.status, "budget")
+                self.assertLessEqual(small.expanded, 1)
+                self.assertEqual(plan.status, "found")
+                self.assertEqual(plan.goal, goal)
+                self.assertEqual(plan.nodes, ((0, 66, 0), candidates[0]))
+                self.assertEqual([(edit.kind, edit.position) for edit in plan.edits], [("dig", candidates[0])])
+                self.assertLessEqual(plan.expanded, rules.max_expansions)
 
     def test_edit_prefilters_only_a_definitely_blocked_final_edge(self):
         actor, blocks = RegionNativeModel().fixture(2225)
