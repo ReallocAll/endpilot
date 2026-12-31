@@ -666,6 +666,11 @@ Do not retry movement or continue an interaction based on that count when
 release is unconfirmed. The block-interaction MCP movement outcome also
 reports the reason and this flag. Mining release evidence is separate.
 
+When a one-block descent would normally require space to run past the
+landing, the bot can also check a shorter motion from its actual stopped
+position. This requires a verified trajectory that stops on the landing
+itself. Unknown support or clearance along that trajectory still blocks it.
+
 A grounded position correction during a supported drop can invalidate
 the planned landing. If the correction matches the last confirmed movement
 input and the new terrain supports a safe stop, navigation can brake

@@ -25,7 +25,6 @@ from .simulation import (
     _AIR_FRICTION,
     _GROUND_FRICTION,
     _manual_acceleration,
-    _OrdinaryEdge,
 )
 
 from heapq import heappop, heappush
@@ -450,15 +449,12 @@ class StandingSearch:
         else:
             result = graph.edge(source, destination, bounded=bounded, ascent_start=self.launch.ascent_start if first else None,
                                 tread_origin=tread_origin, ordinary_start=self.launch.ordinary_start if first else None)
-        if (result is None and first and self.launch.supported_drop_start is not None
-                and graph.edge(source, destination, bounded=bounded, allow_ordinary=False) is False):
+        if result is None and first and self.launch.supported_drop_start is not None:
             # Search the same actual dry launch used by the live drop executor;
             # a centered hypothetical pose cannot permit the first descent.
             start = self.launch.supported_drop_start(source, destination)
-            if start is not None:
-                edge = graph.ordinary_edge(source, destination, start=start, supported_launch=True)
-                if isinstance(edge, _OrdinaryEdge) and edge.kind in ("drop", "jump"):
-                    result = True
+            if graph.supported_drop_candidate(source, destination, start, bounded=bounded):
+                result = True
         if result is True and self.launch.defer_walk_edge is not None and self.launch.defer_walk_edge(graph, source, destination):
             return None
         return result

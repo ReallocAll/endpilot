@@ -295,8 +295,8 @@ async def ordinary_departure(run, landing):
     edge = run.world.graph.ordinary_edge(run.cursor.anchor, landing, start=run.world.ordinary_departure)
     drop_departure = None
     if (edge is None
-            and run.world.graph.edge(run.cursor.anchor, landing, allow_ordinary=False) is False
-            and run.actor._navigation_supported_drop_start(run.world.blocks, run.cursor.anchor, landing) is not None):
+            and (start := run.actor._navigation_supported_drop_start(run.world.blocks, run.cursor.anchor, landing)) is not None
+            and run.world.graph.supported_drop_candidate(run.cursor.anchor, landing, start)):
         if await run.travel.pacing.finish():
             return RECHECK
         if run.controls.release_input:

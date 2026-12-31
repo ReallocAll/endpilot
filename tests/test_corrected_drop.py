@@ -10,6 +10,49 @@ from native_ground import RULES, RegionNativeModel, put_block
 
 
 class CorrectedDrop(IsolatedAsyncioTestCase):
+    async def test_released_drop_stops_on_the_bank_before_an_unproved_runout(self):
+        from endpilot import NearXZGoal
+        from native_ground import forget_block
+
+        actor, blocks = RegionNativeModel().fixture(2193)
+        actor._reports.observed_ground = None
+        bot = Client("Canopy", protocol=2193)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        def put(cell, name):
+            put_block(blocks, (*cell, 0), _hashes_for_name("minecraft:" + name, protocol=2193)[0])
+
+        for x in (1, 2):
+            put((x, 65, 0), "air")
+        put((2, 64, 0), "vine")
+        put((1, 64, 0), "jungle_leaves")
+        put((0, 65, 0), "jungle_leaves")
+        goal = NearXZGoal((1, 0), radius=0.)
+        rules = replace(RULES, vertical_radius=2, search_radius=3)
+        submissions = []
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            submissions.append(packet)
+
+        actor._send_typed_input = send
+        self.assertIsNone(blocks.terrain.descent_landing((2, 65, 0), runout=True))
+        self.assertEqual(bot.plan_navigation(goal, rules=rules).nodes, ((0,66,0), (1,65,0)))
+        self.assertNotEqual(bot.plan_navigation(goal, rules=RULES).status, "found")
+        for name in ("ladder", "wooden_door"):
+            put((1,65,0), name)
+            self.assertNotEqual(bot.plan_navigation(goal, rules=rules).status, "found")
+        put((1,65,0), "air")
+        forget_block(blocks, (1,65,0,1))
+        self.assertNotEqual(bot.plan_navigation(goal, rules=rules).status, "found")
+        put_block(blocks, (1,65,0,1), _hashes_for_name("minecraft:water", protocol=2193)[0])
+        self.assertNotEqual(bot.plan_navigation(goal, rules=rules).status, "found")
+        put_block(blocks, (1,65,0,1), _hashes_for_name("minecraft:air", protocol=2193)[0])
+        result = await bot.navigate(goal, rules=rules, ticks=60, timeout=4)
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(result.stand_position, (1,65,0))
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertTrue(submissions)
+
     def test_neutral_input_during_pending_drop_is_not_rest(self):
         actor, blocks = RegionNativeModel().fixture(protocol=2193)
         bot = Client("EndWright", protocol=2193)

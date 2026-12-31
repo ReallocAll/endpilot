@@ -617,6 +617,21 @@ class _StandingGraph(GraphEdits):
         ordinary = self.ordinary_edge(source, destination, start=ordinary_start)
         return True if isinstance(ordinary, _OrdinaryEdge) else None if descent is None else ordinary
 
+    def supported_drop_candidate(self, source, destination, start, *, bounded=True):
+        """A short simulated landing can avoid an unproved longer runout."""
+        if (start is None or not self._min_y <= destination[1] <= self._max_y
+                or bounded and not self._in_horizontal_bounds(destination)):
+            return False
+        base = self.edge(source, destination, bounded=bounded, allow_ordinary=False)
+        if base is None:
+            # Repeat full admission from the actual pose. Only a verified
+            # ordinary trajectory can resolve an unknown longer descent.
+            return self.edge(source, destination, bounded=bounded, ordinary_start=start) is True
+        if base is True:
+            return False
+        edge = self.ordinary_edge(source, destination, start=start, supported_launch=True)
+        return isinstance(edge, _OrdinaryEdge) and edge.kind in ("drop", "jump")
+
     def _descent_edge(self, source, destination, bounded, check_descent_source):
         buffer = _runout(source, destination)
         buffer_in_bounds = not bounded or self.in_bounds(buffer)

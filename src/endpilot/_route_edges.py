@@ -11,7 +11,6 @@ if TYPE_CHECKING:
     import asyncio
     from .movement import Movement
 from ._route_footing import SurfaceChecks
-from .simulation import _OrdinaryEdge
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -122,22 +121,14 @@ class RouteEdges:
             ordinary_start=self.world.ordinary_departure if live_departure else None,
             allow_parkour=self.allows_parkour(),
         )
-        if (
-            ordinary is None
-            and live_departure
-
-            and self.world.graph.edge(source, destination, allow_ordinary=False)
-            is False
-        ):
+        if ordinary is None and live_departure:
             # Revalidate the live dry launch instead of using the old spawn
             # report or the fictional centered start used for future edges.
             launch = self.actor._navigation_supported_drop_start(
                 self.world.blocks, source, destination
             )
-            if launch is not None:
-                edge = self.world.graph.ordinary_edge(source, destination, start=launch, supported_launch=True)
-                if isinstance(edge, _OrdinaryEdge) and edge.kind in ("drop", "jump"):
-                    return True
+            if self.world.graph.supported_drop_candidate(source, destination, launch):
+                return True
         if ordinary is not True and self.parkour_chain(source, destination) is not None:
             return True
         return ordinary
