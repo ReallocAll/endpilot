@@ -473,6 +473,7 @@ class NavigationRules:
     and may return a more expensive route. It never changes action costs.
     detour_heuristic_weight makes the same tradeoff only in the fallback
     search for a complete dry path around an obstacle across windows.
+    It governs both the walk-only pass and the retry with permitted edits.
     None edit limits impose no caller cap. A zero limit or an empty digging
     allowlist disables the corresponding action. Protected block positions
     cannot be dug. Default support materials are dirt and cobblestone. Use

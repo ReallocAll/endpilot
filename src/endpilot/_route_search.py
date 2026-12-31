@@ -316,14 +316,16 @@ class RouteSearch:
             and isinstance(current_goal.goal, _CellGoal)
             and not self.world.rules.pressure_passages
         ):
-            # Preserve the first chance to prove an authorized edit route.
-            # If it cannot advance, capability alone must not rule out a
-            # complete dry detour. The proof receives no edit resources.
+            # Preserve an intact detour before exploring terrain changes.
+            # A mixed route must also reach the goal in the projected world
+            # before we can walk away from it. Both passes share one budget.
             proof = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False, detour=True)
+            if can_edit and proof.status not in ("found", "budget"):
+                proof = yield from plan_from_current(handoffs=handoffs, require_edit=False, detour=True)
             if proof.status in ("found", "budget"):
                 plan = proof
         full_detour = (plan if handoffs and handoffs[0].detour and plan.status == "found"
-                       and not plan.edits and not plan.passages and isinstance(plan.goal, _CellGoal) else None)
+                       and handoffs[0].before_edit and not plan.passages and isinstance(plan.goal, _CellGoal) else None)
         plan, expected_eye = self.window_prefix(plan, handoffs, current, start_eye)
         # Publish the call's permissions, including other dimensions. Searches
         # account for spent edits separately, for the lifetime of this action.
@@ -413,8 +415,9 @@ class RouteSearch:
             detour = None
             if full_detour is not None:
                 detour = DetourPath(replace(full_detour, rules=self.plan_rules), terrain_reads,
-                                    route_capabilities(self.actor, self.world))
-            activation = terrain_reads if staged_window is not None else None
+                                    route_capabilities(self.actor, self.world),
+                                    (resources.stamp, launch.placements) if full_detour.edits else None)
+            activation = terrain_reads if staged_window is not None or (detour and detour.edit_proof) else None
             if not self.target.instances and (plan.status == "found" or (
                     forecast is not None and plan.status == "partial")):
                 if initial is not None and not (plan.edits or plan.passages or handoffs or full_detour

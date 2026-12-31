@@ -152,12 +152,20 @@ This does not replay actions or replenish the search budget. An off-route
 correction or a blocked remaining path can still require a new search.
 
 When a local search runs out of range, reaching a fixed cell or region
-can require walking away from the target first. The fallback searches for a complete dry route
-before taking its first segment. Swimming, digging, placing blocks and
-opening doors can stay enabled. If the authorized search still runs out
-of range, the dry fallback uses the remaining budget without changing
-terrain or opening doors. Configured pressure-plate passages still
-exclude this fallback. Search charges all segments to the same expansion budget. A later segment that can
+can require walking away from the target first. Before taking that turn,
+the planner looks for a complete dry detour that leaves terrain intact.
+If it finds none and budget remains, it can search again with permitted
+digs and placements. Both searches use `detour_heuristic_weight` and share
+the action's expansion budget. Neither uses swimming or door clicks.
+Configured pressure-plate passages exclude this fallback.
+
+On a route that requires edits, the bot can reuse walking segments up to
+the window containing the first edit. It checks terrain, resources and
+placement clearance at handoffs, then replans the edit from the current
+stance. A proposed edit in a later window does not appear in the walking
+segment's `edits`. Check `edit_receipts` for actual submissions.
+
+A later segment that can
 reuse the original search, including a segment with a rise or drop, reports
 `reused=True`, zero new expansions and the cost of that segment.
 The bot checks its actual footing at departure and the route guard sees
@@ -578,7 +586,7 @@ game mode and server permissions.
 | `prefer_adjacent_edit` | `False` | For a `FootGoal` or a flat `AnyGoal` of adjacent feet cells, try open steps before local digs. See [adjacent alternatives](#adjacent-alternatives). |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
-| `detour_heuristic_weight` | `3.0` | For a dry cross-window detour, favor reaching the goal before the search budget runs out. Use `1.0` for unweighted search. Higher values can select longer paths. |
+| `detour_heuristic_weight` | `3.0` | For cross-window detours with or without terrain edits, favor reaching the goal before the search budget runs out. Use `1.0` for unweighted search. Higher values can select longer paths. |
 | `edit_heuristic_weight` | `1.0` | During edit search, multiply the estimated remaining travel cost by this finite number (at least 1). Larger values favor progress under a tight search budget but may spend more materials or choose a costlier path. Reported cost, permissions and the ordinary route pass stay unchanged. |
 | `allow_tower` | `True` | Permit verified same-column jump placement on 2193, 2225 and 2259. Protocols 2193 and 2259 require a readable block palette. Without a ground report the bot needs current centered dry support at rest. An explicit airborne report blocks launch. The bot jumps, holds sneak for the placement click to avoid opening usable supports, then releases sneak during landing. Setting `False` still allows adjacent placements. |
 | `max_digs`, `max_placements` | `None` | Independent edit limits for the call. `None` means no caller-specified count limit. `0` prohibits that edit. |

@@ -5,7 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock, patch
 from types import SimpleNamespace as NS
 
-from endpilot import AnyGoal, Client, FootGoal, NavigationRules
+from endpilot import AnyGoal, BoxGoal, Client, FootGoal, NavigationRules
 from endpilot._navigation_interactions import NavigationInteractions
 from endpilot._navigation_search import _OrdinaryPlanEdgeMemo
 from endpilot._route_edits import EditAttempt
@@ -333,6 +333,89 @@ class EditReceipts(IsolatedAsyncioTestCase):
                 self.assertFalse(owner.edits.edit_submitted)
                 actor._navigation_placement_boxes.assert_called_once_with(
                     owner.world.blocks,unresolved_near=(1,64,0))
+
+    async def test_backward_detour_to_a_dig(self):
+        await self.mixed_detour("dig")
+
+    async def test_backward_detour_to_a_support_placement(self):
+        await self.mixed_detour("place")
+
+    async def test_backward_detour_loses_its_edit_before_launch(self):
+        await self.mixed_detour("dig", invalidate=True)
+
+    async def mixed_detour(self, kind, *, invalidate=False):
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            bot, wire = await self.play(protocol=2259)
+        b = self.b
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        dig = kind == "dig"
+        target = (0, 100 if dig else 99, 0)
+        goal = FootGoal((2, 100, 0)) if dig else BoxGoal((0, 100, 0), (0, 100, 0))
+
+        def stack(count):
+            return b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=0,
+                item=b.SerializedNetworkItemStackDescriptor(id=core.DIRT, stack_size=count, net_id_variant=7))
+
+        # Start at (-3,100,3). The only way out leads west, then north
+        # around the wall. The edit is on the eastbound return corridor.
+        def block(x, y, z):
+            if (x, y, z) == target:
+                return dirt if dig else HASHED_AIR_RUNTIME_ID
+            corridor = (z == 3 and -6 <= x <= -3 or x == -6 and 0 <= z <= 3 or z == 0 and -6 <= x <= 2)
+            return HASHED_AIR_RUNTIME_ID if y == 98 or (y > 99 and corridor) else stone
+
+        if not dig:
+            await self.applied(bot, wire, stack(2))
+        await self.applied(bot, wire,
+            *(self.block((x, y, z), block(x, y, z) if layer == 0 else HASHED_AIR_RUNTIME_ID, layer=layer)
+              for x in range(-7, 4) for z in range(-1, 5) for y in range(98, 104) for layer in (0, 1)),
+            b.UpdateAbilitiesPacket(data=b.SerializedAbilitiesData(
+                target_player=core.PLAYER, layers=[b.SerializedAbilitiesData.SerializedLayer(
+                    abilities_set=1 << int(b.AbilitiesIndex.WALK_SPEED), ability_values=0, walk_speed=.1)])))
+        rules = NavigationRules(search_radius=2, vertical_radius=0, max_expansions=128,
+                                max_digs=int(dig), max_placements=int(not dig), dig_blocks=("minecraft:dirt",),
+                                support_block="minecraft:dirt", allow_swimming=False,
+                                allow_parkour=False, allow_sprinting=False)
+        plans, submissions, xs = [], [], []
+
+        def adopted(plan):
+            plans.append(plan)
+            if invalidate and len(plans) == 1:
+                bot._live.blocks._on_packet(wire.protocol.encode(self.block(target, stone)))
+
+        async def confirm(packet):
+            if isinstance(packet, b.InventoryTransactionPacket):
+                submissions.append(("place", min(xs)))
+                await self.applied(bot, wire, self.block(target, dirt), stack(1))
+            if isinstance(packet, b.PlayerAuthInputPacket):
+                xs.append(packet.pos.x)
+                if ("START_DESTROY_BLOCK", target) in core.block_changes(packet):
+                    submissions.append(("dig", min(xs)))
+                    await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID))
+
+        wire.on_send = confirm
+        result = await bot.navigate(goal, rules=rules, ticks=240, timeout=22, on_plan=adopted)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertLessEqual(result.expanded, rules.max_expansions)
+        self.assertEqual(plans[0].endpoint, (-5, 100, 3))
+        self.assertFalse(plans[0].edits)
+        if invalidate:
+            self.assertFalse(result.arrived)
+            self.assertFalse(result.movement_attempted)
+            self.assertFalse(submissions or result.edit_receipts)
+            return
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(result.stand_position, (2 if dig else 0, 100, 0))
+        self.assertLessEqual(result.budget_ticks_charged, 240)
+        (submitted, west), = submissions
+        self.assertEqual(submitted, kind)
+        self.assertLess(west, -5)
+        self.assertEqual([(r.edit.kind, r.edit.position, r.effect) for r in result.edit_receipts],
+                         [(kind, target, "confirmed")])
+        self.assertTrue(any(plan.reused and plan.status == "partial" for plan in plans))
+        self.assertTrue(all(not plan.edits and plan.expanded == 0 for plan in plans if plan.reused))
+        self.assertTrue(any(plan.edits and not plan.reused for plan in plans))
 
     async def test_two_digs_preserve_partial_effects_on_stop_and_cancellation(self):
         for ending in ("stop", "cancel", "cancel_after_effect"):

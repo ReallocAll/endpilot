@@ -91,15 +91,21 @@ class DetourPath:
     plan: NavigationPlan
     reads: "TerrainProof"
     capabilities: tuple
+    edit_proof: tuple | None = None
 
     def after(self, handoffs, graph: "_StandingGraph") -> RouteCandidate | None:
         passed, *remaining = handoffs
+        # The first window containing an edit needs a fresh plan from the
+        # actual stance. A walk-only recheck cannot prove a future edit.
+        if self.plan.edits and (not remaining or not remaining[0].before_edit
+                                or self.edit_proof is None or not self.reads.current):
+            return None
         start = len(self.plan.nodes) - passed.remaining_nodes - 1
         end = -remaining[0].remaining_nodes if remaining else None
         cost = remaining[0].prefix_cost if remaining else self.plan.cost
         segment = replace(
             self.plan, start=passed.stance, nodes=self.plan.nodes[start:end],
-            cost=cost - passed.prefix_cost, expanded=0, reused=True,
+            cost=cost - passed.prefix_cost, expanded=0, reused=True, edits=(),
             status="partial" if remaining else "found",
             matches=() if remaining else self.plan.matches,
         )

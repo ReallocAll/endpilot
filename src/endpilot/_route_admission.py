@@ -433,7 +433,8 @@ async def resolve_goal(run: NavigationRun, step: RouteStep):
         if run.cursor.partial:
             if run.cursor.terrain_prefix or run.partial_advances(run.cursor.current_goal, step.current):
                 if run.cursor.handoffs:
-                    if not run.handoff_open(run.cursor.handoffs[0]):
+                    if (not run.detour_current(run.cursor.active.candidate.detour)
+                            or not run.handoff_open(run.cursor.handoffs[0])):
                         run.invalidate("edge_unavailable")
                         return RECHECK
                     run.edits.resume_handoffs = run.cursor.handoffs[1:]

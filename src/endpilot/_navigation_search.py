@@ -330,9 +330,9 @@ class StandingSearch:
         self.preferred_exits = None
         if self.prove_across_windows:
             assert self.window.window_origins is not None
-            # Detour proof is strictly verified, with no hypothetical edits
-            # or passages. It shares the existing proof's total search budget.
-            if self.window.detour and (self.can_edit or self.can_use_passages or self.water or self.window.require_edit):
+            # A detour can include priced edits, but its window crossings
+            # must still be confirmed walking edges, never speculative terrain.
+            if self.window.detour and (self.can_use_passages or self.water or self.window.require_edit):
                 return NavigationPlan(*self.args, "unreachable")
             self.proof_metric = self.graph._window_metric(self.goal, start=self.start)
             if ((self.window.require_edit and not self.can_edit) or self.stance is not True

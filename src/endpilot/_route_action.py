@@ -362,6 +362,16 @@ class NavigationRun:
             return
         self.window_continuation = candidate, route_capabilities(self.actor, self.world)
 
+    def detour_current(self, path, resources=None):
+        if path is None or path.edit_proof is None:
+            return True
+        # Resource and occupancy evidence travels across windows. The launch
+        # pose does not: each segment checks its own departure.
+        expected, placements = path.edit_proof
+        if resources is None:
+            resources = self.planner.edit_resources(self.planner.search_rules(), None)
+        return path.reads.current and resources.stamp == expected and placements.current()
+
     def advance_detour(self):
         candidate = self.cursor.active.candidate
         path = candidate.detour
@@ -369,7 +379,7 @@ class NavigationRun:
             segment = path.after(candidate.handoffs, self.world.graph)
             self.window_continuation = (segment, path.capabilities) if segment is not None else None
 
-    def take_window(self, current, goal, *, rolling=False) -> RouteCandidate | None:
+    def take_window(self, current, goal, *, resources=None, rolling=False) -> RouteCandidate | None:
         saved, self.window_continuation = self.window_continuation, None
         if saved is None:
             return None
@@ -380,6 +390,8 @@ class NavigationRun:
                 or self.world.graph.origin != current or plan.dimension_id != self.world.dimension
                 or not candidate.activation_reads.current
                 or capabilities != route_capabilities(self.actor, self.world)):
+            return None
+        if not self.detour_current(candidate.detour, resources):
             return None
         # A rolling exit has already entered the second cell. It cannot
         # re-evaluate departure from the old stance or start a new jump.
@@ -497,7 +509,7 @@ class NavigationRun:
                                                     entry_edge=entry_edge, offset_tread=offset_tread)
         hint, self.edits.route_hint = self.edits.route_hint, None
         if proof is None and start_confirmed and entry_edge is None and not offset_tread:
-            proof = self.take_window(current, goal)
+            proof = self.take_window(current, goal, resources=resources)
             if (proof is None and hint is not None and start_eye is not None
                     and self.walk_recovery.search_filter is None and not self.has_passage_permissions):
                 proof = self.planner.route_after_edit(hint, current, goal, bounds, start_eye, self._used_ascents, resources)
@@ -657,6 +669,8 @@ class NavigationRun:
         current = _RouteActivationStamp.capture(self.actor, self.world.blocks)
         if (reason := stamp.changed_reason(current, active.candidate.activation_reads)):
             return reason
+        if not self.detour_current(active.candidate.detour):
+            return "edge_unavailable"
         if points and self.planner.resolve_search_goal(goal.goal).moving_points() != points:
             return "goal_unmatched"
         return None
