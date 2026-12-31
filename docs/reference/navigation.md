@@ -890,6 +890,13 @@ a complete route. Partial routes use only steps without digs or placements.
 Use `"adjacent"` to try a local step or dig first. These policies always
 respect the configured edit permissions.
 
+To prefer dry detours while keeping swimming available, set
+`NavigationRules(costs=NavigationCosts(water_penalty=0.5))`. A crossing
+then costs `walk + 0.5` per horizontal block, including the approach and
+exit in that edge. The default penalty is zero. This changes how the
+search ranks routes within a window. It does not change air requirements,
+tick budgets or the choice to accept an early feasible window exit.
+
 Each dig costs `dig + dig_tick * estimated_ticks`. The default rate
 values four mining ticks as one walk. Set `dig_tick=0` for fixed dig
 prices. The estimate uses vanilla hardness, the fastest eligible observed

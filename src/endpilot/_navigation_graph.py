@@ -321,6 +321,13 @@ class _StandingGraph(GraphEdits):
         return (abs(cell[0] - self.origin[0]) <= self.rules.search_radius
                 and abs(cell[2] - self.origin[2]) <= self.rules.search_radius)
 
+    def water_distance(self, source: Cell, landing: Cell) -> int:
+        """Price the physical crossing even when a handoff recenters the window."""
+        span = _water_crossing_span(source, landing)
+        if span is None or not isinstance(self._water_shore(source, landing, span, bounded=False), _WaterShore):
+            return 0
+        return span
+
     def _water_shore(self, source: Cell, landing: Cell, span: int, *, bounded: bool = True):
         if not self.allow_water:
             return False

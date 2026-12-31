@@ -403,7 +403,7 @@ class NavigationCosts:
     Digging adds dig_tick for each estimated mining tick. Set it to zero for fixed costs.
     A gap jump costs two walks. A dry ledge drop costs one downward step per block.
     A ladder traversal costs one upward or downward step per rung.
-    A water crossing costs one walk per column of horizontal displacement.
+    A water crossing costs walk + water_penalty per column of horizontal displacement.
     """
 
     walk: float = 1.0
@@ -412,12 +412,14 @@ class NavigationCosts:
     dig: float = 8.0
     place: float = 4.0
     dig_tick: float = 0.25
+    water_penalty: float = 0.0
 
     def __post_init__(self):
-        rate = float(self.dig_tick)
-        if not math.isfinite(rate) or rate < 0:
-            raise ValueError("dig_tick must be finite and nonnegative")
-        object.__setattr__(self, "dig_tick", rate)
+        for name in ("dig_tick", "water_penalty"):
+            rate = float(getattr(self, name))
+            if not math.isfinite(rate) or rate < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+            object.__setattr__(self, name, rate)
         for name in ("walk", "up", "down", "dig", "place"):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0:
@@ -483,7 +485,7 @@ class NavigationRules:
     Goal navigation can advance its horizontal search window after confirmed progress.
     The vertical bounds remain relative to the initial feet height.
     max_expansions also sets a separate limit on entity visibility ray cells.
-    Fully observed dry routes and permitted water crossings use the same costs.
+    By default walking and crossing water have the same cost per column.
     Swimming supports calibrated orthogonal crossings with supported banks,
     including gradual submerged approaches to a dry rise.
     By default an observed route without edits takes priority. The cost

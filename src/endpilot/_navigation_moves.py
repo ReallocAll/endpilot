@@ -16,6 +16,7 @@ class MoveSet:
     def __init__(self, graph, *, offset_tread, dig_ticks):
         costs = graph.rules.costs
         self.walk = walk = Fraction(costs.walk)
+        self.water_penalty = Fraction(costs.water_penalty)
         self.up = up = Fraction(costs.up)
         self.down = down = Fraction(costs.down)
         self.place = Fraction(costs.place)

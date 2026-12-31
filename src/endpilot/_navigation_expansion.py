@@ -314,6 +314,8 @@ class SearchPass:
                 next_state = (neighbor, edits, origin) if self.using_states else neighbor
                 if stride == 1 and graph._parkour_chains is not None and dy:
                     cost = self.search.moves.price_landing(graph, cell, neighbor, cost)
+                if stride > 1 and graph.allow_water and self.search.moves.water_penalty:
+                    cost += self.search.moves.water_penalty * graph.water_distance(cell, neighbor)
                 if self.search.graph.rules._ordinary_steps_only:
                     extra = graph._region_step_cost(cell, neighbor)
                     if extra is None:

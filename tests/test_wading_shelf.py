@@ -5,7 +5,7 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from endpilot import Client, FootGoal
+from endpilot import Client, FootGoal, NavigationCosts
 from endpilot._route_water import WadingCrossing
 from endpilot._route_search import RouteSearch
 from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
@@ -17,6 +17,24 @@ LANDING = (13, 66, 0)
 
 
 class CorrectedWadingShelf(IsolatedAsyncioTestCase):
+    def test_water_penalty_prefers_the_longer_dry_route(self):
+        bot, _, blocks, air, stone = self.channel(continuation=True)
+        for x in range(LANDING[0] + 1):
+            put_block(blocks, (x, 65, 1, 0), stone)
+            for y in (65, 66, 67):
+                put_block(blocks, (x, y, 1, 1), air)
+            for y in (66, 67):
+                put_block(blocks, (x, y, 1, 0), air)
+        rules = replace(RULES, search_radius=15, allow_swimming=True)
+        goal = FootGoal(LANDING)
+
+        direct = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((direct.status, direct.nodes, direct.cost), ("found", (SOURCE, LANDING), 13))
+
+        detour = bot.plan_navigation(goal, rules=replace(rules, costs=NavigationCosts(water_penalty=2.)))
+        self.assertEqual((detour.status, detour.endpoint, detour.cost), ("found", LANDING, 15))
+        self.assertTrue(any(cell[2] != 0 for cell in detour.nodes))
+
     async def test_approach_jump_retries_only_from_current_safe_shelf(self):
         for response in ("grounded_shelf", "stale_initial", "stale_air", "outside_lane", "changed_support"):
             with self.subTest(response=response):
