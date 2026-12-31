@@ -621,8 +621,9 @@ class BlockActions:
 
         Return the evidence available when the attempt ends. Collection
         requires a matching drop, pickup by this player and a confirmed main
-        inventory increase. The approach uses the given moving-frame budget
-        and search radius. One timeout covers approach, equipment, break
+        inventory increase. Approach and active pickup share ticks, including
+        charged neutral input. With no ticks left, the player can still
+        receive a pickup. One timeout covers approach, equipment, break
         and active pickup. Required release can outlast it. prefer_current
         first tries a proved fixed stance. For multiple drops it can then
         walk up to two dry edges toward the cleared cell within the remaining ticks.

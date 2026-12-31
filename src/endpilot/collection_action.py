@@ -648,6 +648,19 @@ class _BlockAttempt:
             if unsubscribe is not None:
                 unsubscribe()
 
+    def _pickup_allowance(self) -> int:
+        """Share the block approach budget across all subsequent pickup movement."""
+        approach = self.evidence.approach
+        if self.fixed is not None or approach is None:
+            return 0
+        if approach.source == "current_stance":
+            return int(self.ticks)
+        # Moving frames omit neutral input and uncertain handoffs.
+        route = approach.navigation_result
+        if route is None or route.charged_ticks is None:
+            return 0
+        return max(0, int(self.ticks) - route.charged_ticks)
+
     async def _approach_drop_origin(self, observation, ticks, deadline):
         """Approach a group before its members scatter, using at most two dry edges."""
         target = self.evidence.position
@@ -766,13 +779,7 @@ class _BlockAttempt:
             followed = set()
             landing_until = None
             pickup_moved = False
-            remaining_follow_ticks = 0 if self.fixed else 120
-            if not self.fixed and self.prefer_current:
-                # A confirmed movement count excludes neutral frames and
-                # uncertain handoffs. Only the actual ledger can grant a suffix.
-                route = self.evidence.approach.navigation_result
-                spent = 0 if route is None else route.charged_ticks
-                remaining_follow_ticks = 0 if spent is None else min(120, max(0, int(self.ticks) - spent))
+            remaining_follow_ticks = self._pickup_allowance()
             while True:
                 if observation.batch_pending:
                     if not await self._wait_for_pickup_change(observation, pickup_deadline):

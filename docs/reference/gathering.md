@@ -292,6 +292,13 @@ high-level collection experiment above is 2259 only.
 
 ## Collect scattered drops from one block
 
+For each block, `ticks` covers both the approach to the block and movement
+to pick up its drops. For example, an approach charged 50 ticks out of 240
+leaves 190 for pickup. A block mined from the current stance leaves all
+240 available. With no ticks left, the bot can still observe a pickup
+without walking. The timeout continues to apply. Separate tool refill and
+storage trips retain their own movement budgets.
+
 For a reachable block that can yield several items, start beside it.
 Use `prefer_current=True` to try breaking it from the current stance.
 After a confirmed break with multiple live drops the bot can step toward

@@ -342,6 +342,71 @@ class Round4Peer(IsolatedAsyncioTestCase):
                 self.assertFalse(result.pickup_confirmed)
                 self.assertEqual(bot.inventory_count(21), 0)
 
+    async def test_prefer_current_pickup_receives_full_unspent_ticks(self):
+        bot, wire, target = await self.make_current()
+        movement = bot._live.movement
+        following = asyncio.Event()
+        observed_ticks = []
+
+        async def follow(*args, **kwargs):
+            observed_ticks.append(kwargs["ticks"])
+            following.set()
+            await asyncio.Future()
+
+        with patch.object(movement, "_approach_drop", side_effect=follow):
+            pending = self.task(bot.collect_block(target, prefer_current=True, ticks=240, timeout=1.5))
+            await self.start_break(wire, target)
+            drop = self.drop(position=(-1.5, 100.125, 4.5))
+            drop.item = self.b.SerializedNetworkItemStackDescriptor(id=21, stack_size=1)
+            await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID), drop)
+            await asyncio.wait_for(following.wait(), 1)
+            result = await asyncio.wait_for(pending, 3)
+
+        self.assertIs(result.mining_start_submitted, True)
+        self.assertTrue(result.block_after.is_air)
+        self.assertFalse(result.pickup_confirmed)
+        self.assertEqual(bot.inventory_count(21), 0)
+        self.assertEqual(observed_ticks, [240])
+
+    async def test_routed_pickup_uses_only_known_remaining_ticks(self):
+        from dataclasses import replace
+
+        for charged in (7, None):
+            with self.subTest(charged=charged):
+                bot, wire, target = await self.make_current()
+                movement = bot._live.movement
+                navigate = movement._navigate_goal
+                observed_ticks, routes = [], []
+                following = asyncio.Event()
+
+                async def route(*args, **kwargs):
+                    actual = await navigate(*args, **kwargs)
+                    self.assertTrue(actual.arrived, actual)
+                    routes.append(actual)
+                    return replace(actual, charged_ticks=charged)
+
+                async def follow(*args, **kwargs):
+                    observed_ticks.append(kwargs["ticks"])
+                    following.set()
+                    await asyncio.Future()
+
+                with patch.object(movement, "_navigate_goal", side_effect=route), patch.object(
+                    movement, "_approach_drop", side_effect=follow
+                ):
+                    pending = self.task(bot.collect_block(target, prefer_current=False, ticks=240, timeout=1.5))
+                    await self.start_break(wire, target)
+                    drop = self.drop(position=(-1.5, 100.125, 4.5))
+                    drop.item = self.b.SerializedNetworkItemStackDescriptor(id=21, stack_size=1)
+                    await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID), drop)
+                    if charged is not None:
+                        await asyncio.wait_for(following.wait(), 1)
+                    result = await asyncio.wait_for(pending, 3)
+                self.assertEqual(len(routes), 1)
+                self.assertEqual(observed_ticks, [233] if charged is not None else [])
+                self.assertTrue(result.block_after.is_air)
+                self.assertFalse(result.pickup_confirmed)
+                self.assertEqual(bot.inventory_count(21), 0)
+
     async def test_old_pickup_release_cannot_confirm_current_collection_owner(self):
         from endpilot.collection_receipts import BlockCollection, _CollectionObservation
         bot, _, target = await self.make_current()
