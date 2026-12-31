@@ -497,8 +497,8 @@ class EditReceipts(IsolatedAsyncioTestCase):
         self.assertTrue(all(not plan.edits and plan.expanded == 0 for plan in plans if plan.reused))
         self.assertTrue(any(plan.edits and not plan.reused for plan in plans))
 
-    async def test_two_digs_preserve_partial_effects_on_stop_and_cancellation(self):
-        for ending in ("stop", "cancel", "cancel_after_effect"):
+    async def test_two_digs_preserve_partial_effects_on_interruption(self):
+        for ending in ("stop", "cancel", "cancel_after_effect", "no_update", "replaced"):
             with self.subTest(ending=ending):
                 bot, wire = await core.CoreContracts.pickup_world(self)
                 dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
@@ -521,6 +521,9 @@ class EditReceipts(IsolatedAsyncioTestCase):
                             if len(started) == 1 or ending == "cancel_after_effect":
                                 await self.applied(bot, wire, self.block(pos, HASHED_AIR_RUNTIME_ID))
                             else:
+                                if ending == "replaced":
+                                    stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                                    await self.applied(bot, wire, self.block(pos, stone))
                                 second.set()
                         if (ending == "cancel_after_effect" and len(started) == 2
                                 and action == "STOP_DESTROY_BLOCK"):
@@ -528,10 +531,18 @@ class EditReceipts(IsolatedAsyncioTestCase):
                             await finish_release.wait()
 
                 wire.on_send = observe
-                nav = asyncio.create_task(bot.navigate(FootGoal(target), rules=rules, ticks=80, timeout=5))
+                ticks = 8 if ending == "no_update" else 80
+                nav = asyncio.create_task(bot.navigate(FootGoal(target), rules=rules, ticks=ticks, timeout=5))
                 try:
                     await asyncio.wait_for(second.wait(), timeout=4)
-                    if ending != "stop":
+                    if ending in ("no_update", "replaced"):
+                        result = await nav
+                        reason = "mining_timeout" if ending == "no_update" else "mining_conditions_changed"
+                        self.assertEqual((result.status, result.reason), ("unknown", reason))
+                        self.assertIsNone(result.release_failure)
+                        self.assertTrue(result.edit_effect_unconfirmed)
+                        receipts = result.edit_receipts
+                    elif ending != "stop":
                         nav.cancel()
                         finish_release.set()
                         try:

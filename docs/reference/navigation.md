@@ -917,6 +917,13 @@ with `unknown`. A known denial on an otherwise viable route can return
 operation can report a reason such as `inventory_move:ERROR` or
 `inventory_swap:ERROR`.
 
+A submitted dig can end with `unknown` and `mining_timeout` when time
+or input ticks run out before a matching update, or
+`mining_conditions_changed` when the live stance, tool or target checks
+fail during mining. Read `edit_receipts` in order. Earlier confirmed
+breaks still count. A released input does not settle an unconfirmed
+break, so reconcile that block before considering another action.
+
 If the mining release entered submission but remains unconfirmed, the
 navigation result has `mining_release_unconfirmed=True` and, if that
 attempt already accepted its matching update, a historical

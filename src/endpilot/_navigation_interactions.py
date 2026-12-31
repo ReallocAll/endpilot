@@ -557,6 +557,13 @@ class _EditInteraction:
                 self.control.record_confirmed_effect()
             if getattr(error, "mining_release_unconfirmed", False) is True:
                 self.control.record_mining_release(receipt)
+            elif self.submitted and receipt is None:
+                # A released control says nothing about the server-side effect.
+                # Keep the outstanding receipt and explain why observation ended.
+                if isinstance(error, TimeoutError):
+                    return "unknown", "mining_timeout"
+                if isinstance(error, MiningFaceUnavailable):
+                    return "unknown", "mining_conditions_changed"
             raise
         self.control.record_confirmed_effect()
         return "confirmed" if self.blocks._navigation_dig_complete(self.dig_target) else "unknown"
