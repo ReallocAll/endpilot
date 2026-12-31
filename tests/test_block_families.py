@@ -83,7 +83,7 @@ class BlockFamilies(unittest.TestCase):
                 self.assertFalse(unknown)
                 self.assertAlmostEqual(bounds[0], expected, places=5)
 
-    def test_2225_small_flower_clearance_requires_dry_observed_layers(self):
+    def test_2225_fern_and_small_flower_clearance_requires_dry_observed_layers(self):
         from endpilot.block_data import _hashes_for_name
         from native_ground import forget_block
 
@@ -92,7 +92,7 @@ class BlockFamilies(unittest.TestCase):
         def put(layer, name):
             put_block(blocks, (*pos, layer), _hashes_for_name("minecraft:" + name)[0])
 
-        for name in ("allium", "azure_bluet", "blue_orchid", "cornflower", "dandelion",
+        for name in ("allium", "azure_bluet", "blue_orchid", "cornflower", "dandelion", "fern",
                      "lily_of_the_valley", "orange_tulip", "oxeye_daisy", "pink_tulip",
                      "poppy", "red_tulip", "white_tulip"):
             with self.subTest(name=name):

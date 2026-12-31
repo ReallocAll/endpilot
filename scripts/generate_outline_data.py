@@ -243,6 +243,7 @@ _SMALL_FLOWERS = {"minecraft:" + name for name in (
 def _dry_builtin_collisions(rows):
     empty = {
         "minecraft:short_grass": {},
+        "minecraft:fern": {},
         **{name: {} for name in _SMALL_FLOWERS},
         "minecraft:rail": {"rail_direction": ("int", 0)},
     }

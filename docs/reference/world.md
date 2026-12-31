@@ -175,7 +175,7 @@ carpet yield `None`.
 
 For protocol 2225, the pinned palette supplies a full cube for all four
 persistent and update bit combinations in each of 14 leaf families.
-The twelve small flowers in the palette's fertilize-area family, including
+Ferns and the twelve small flowers in the fertilize-area family, including
 all four tulips, have empty body collision. They still have a selection
 outline. The additional dry shapes require observed air in the secondary layer.
 A dry center cell alone does not prove support when the player's footprint
