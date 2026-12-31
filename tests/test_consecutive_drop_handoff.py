@@ -6,16 +6,17 @@ from unittest.mock import patch
 from endpilot import Client, FootGoal
 from endpilot._route_action import NavigationRun
 from endpilot.block_data import _hashes_for_name
-from native_ground import RegionNativeModel, RULES, put_block
+from native_ground import RegionNativeModel, RULES, forget_block, put_block
 
 
 class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
     async def test_next_drop_stays_bound_to_the_lower_supported_pose_and_runout(self):
-        for changed_runout in (False, True):
-            with self.subTest(changed_runout=changed_runout):
-                await self.observe_departure(changed_runout)
+        for ground in (None, True):
+            for change in ("cancel", "runout", "airborne", "unknown_layer"):
+                with self.subTest(ground=ground, change=change):
+                    await self.observe_departure(ground, change)
 
-    async def observe_departure(self, changed_runout):
+    async def observe_departure(self, ground, change):
         actor, blocks = RegionNativeModel().fixture(2225)
         bot = Client("EndPilot", protocol=2225)
         bot._live.movement, bot._live.blocks = actor, blocks
@@ -32,7 +33,7 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
                 for y in range(60, 66):
                     put_block(blocks, (x, y, z, 0), stone if y <= top else air)
                     put_block(blocks, (x, y, z, 1), air)
-        actor._reports.observed_ground = None
+        actor._reports.observed_ground = ground
         original_pose = actor.position_observation
         rules = replace(RULES, vertical_radius=5, prefer_feasible_ordinary=True)
         departures = []
@@ -46,7 +47,7 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
             if target is not None and target[0] == 61:
                 dropping = True
                 departures.append(actor.input_position)
-                if not changed_runout:
+                if change == "cancel":
                     actor._request_motion_stop(actor._active_done)
             try:
                 return await send_input(run, intent, **kwargs)
@@ -54,8 +55,13 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
                 dropping = False
 
         async def send(packet, before_send=None):
-            if dropping and changed_runout:
-                put_block(blocks, (6, 60, 0, 0), air)
+            if dropping:
+                if change == "runout":
+                    put_block(blocks, (6, 60, 0, 0), air)
+                elif change == "airborne":
+                    actor._reports.observed_ground = False
+                elif change == "unknown_layer":
+                    forget_block(blocks, (3, 62, 0, 1))
             if before_send:
                 before_send()
             if dropping:
@@ -71,4 +77,5 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
         self.assertEqual(result.frames, 15)
         self.assertFalse(result.arrived)
         self.assertFalse(result.input_release_unconfirmed)
-        self.assertAlmostEqual(bot.stationary_supported_feet()[1], 63., delta=.001)
+        if change in ("cancel", "runout"):
+            self.assertAlmostEqual(bot.stationary_supported_feet()[1], 63., delta=.001)

@@ -459,10 +459,10 @@ async def descend_stone_ledge(owner, source, landing):
                 if not owner.budget.fits(_STONE_DROP_MIN_TICKS):
                     return owner.outcome("budget")
                 observed = owner.actor.position
-                # Without a ground report, use the current navigation-owned
-                # stopped stance instead of the old report's coordinates.
+                # A prior ground bit can outlive its coordinates. Prefer the
+                # current navigation-owned stance on a verified dry support.
                 def stopped_support():
-                    if (owner.reports.observed_ground is None and owner.actor.input_position is not None
+                    if (owner.reports.observed_ground is not False and owner.actor.input_position is not None
                             and owner.actor._foot_cell(owner.actor.input_position) == source):
                         return owner.actor._supported_stationary_input(owner.world.blocks, owner="navigation")
 
