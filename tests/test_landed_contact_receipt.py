@@ -62,9 +62,6 @@ class LandedContactReceipt(IsolatedAsyncioTestCase):
             # A caller hook can itself end or replace the active session.
             stream = bot.observe_stances(timeout=1, before_sample=rejoin)
             self.assertEqual([item async for item in stream], [])
-            bot._live.owned_dry_session = SimpleNamespace(allows_ordinary_input=lambda: False)
-            self.assertIsNone(bot.stance_snapshot())
-            self.assertEqual([item async for item in bot.observe_stances(timeout=1)], [])
             send.assert_not_called()
 
     async def test_old_airborne_report_does_not_lose_valid_contact_on_neutral_mining(self):

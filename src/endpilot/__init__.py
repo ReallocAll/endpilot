@@ -61,9 +61,9 @@ from ._navigation_attempt import NavigationAttempt, NavigationProposal, Navigati
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
     BlockPlacementGoal, BlockPlacementMatch, BlockRef, BoxGoal, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationCosts,
-    NavigationEdit, NavigationEditReceipt, NavigationEvent, NavigationFrontierSummary, NavigationGoal, NavigationObservation, NavigationPassage, NavigationPlan, NavigationPlanFailure, NavigationRegion, NavigationResult, NavigationRules, NavigationStart,
-    NavigationTerrainUpdate, NearGoal,
-    NearXZGoal, XZGoal, YGoal,
+    NavigationEdit, NavigationEditReceipt, NavigationEvent, NavigationGoal, NavigationPassage, NavigationPlan, NavigationRegion,
+    NavigationResult, NavigationRules,
+    NearGoal, NearXZGoal, XZGoal, YGoal,
 )
 from .placement import BoatPlacementResult, EntityPlacementResult, PlacementInventoryChange, PlacementResult, WaterBucketFillResult
 from .player_state import DeathEvent, ExperienceBalance, GlideBoostEvent, PlayerAbilities, PlayerEffect, PlayerVitals
@@ -232,13 +232,8 @@ __all__ = [
     "NavigationAttempt",
     "NavigationProposal",
     "NavigationRouteView",
-    "NavigationPlanFailure",
-    "NavigationFrontierSummary",
     "NavigationRegion",
     "NavigationResult",
-    "NavigationStart",
-    "NavigationObservation",
-    "NavigationTerrainUpdate",
     "NavigationRules",
     "NavigationTarget",
     "NearGoal",

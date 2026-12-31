@@ -165,7 +165,6 @@ class SessionOwner:
         terrain_storage: TerrainStorage | None = None, on_resource_packs: PackDecisionHandler | None = None,
         credential_provider: BedrockCredentialProvider | None = None,
         on_world_start: Callable[[WorldStart], bool | None] | None = None,
-        experimental_dry_navigation: bool = False,
     ) -> None:
         """Join on one already-connected message transport and own it through teardown.
 
@@ -173,16 +172,7 @@ class SessionOwner:
         synchronous validation succeeds. Keep the transport at the point before
         the first Bedrock message. The logical address is used verbatim in login.
         Credential acquisition precedes the game handshake deadline.
-        Experimental dry navigation is opt-in (default off), for an explicit
-        offline protocol 2225 test session. It does not confirm arrival.
         """
-        if type(experimental_dry_navigation) is not bool:
-            raise TypeError("experimental dry navigation flag must be a bool")
-        if experimental_dry_navigation and (
-                self._auto_protocol or self.protocol.number != 2225 or self._input_source is not None
-                or self._on_input_sent is not None or self._auto_respawn or credential_provider is not None
-                or terrain_storage is not None or load_announced_terrain):
-            raise ValueError("owned dry navigation needs an explicit ordinary offline p2225 test session")
         if not isinstance(server_address, str):
             raise TypeError("server_address must be a string")
         if not server_address:
@@ -195,7 +185,7 @@ class SessionOwner:
             load_screen=load_screen, retain_initial_chunks=retain_initial_chunks,
             load_announced_terrain=load_announced_terrain, terrain_storage=terrain_storage,
             on_resource_packs=on_resource_packs, on_world_start=on_world_start,
-            _supplied_transport=transport, experimental_dry_navigation=experimental_dry_navigation,
+            _supplied_transport=transport,
         )
 
     @property
@@ -319,10 +309,7 @@ class SessionOwner:
                 self.protocol = session.packets.protocol
             self._session_end_state = session._end_state
             if session.spawned:
-                if self._live.owned_dry_session is not None:
-                    self._publish_spawn("initial")
-                else:
-                    self._live.player_state._start_spawn_observation(self._publish_spawn)
+                self._live.player_state._start_spawn_observation(self._publish_spawn)
             if self._session_end_state is session._end_state:
                 session._set_session_end_observer(self._publish_session_end)
             if self._attempt is attempt:
@@ -862,7 +849,6 @@ class SessionOwner:
         # Detach every feature before calling user-provided close handlers. A
         # reentrant join must never have its new handlers drained by this one.
         retired, self._live = self._live, SessionFeatures()
-        close_component(retired.owned_dry_session)
         movement, player_state, inventory = retired.movement, retired.player_state, retired.inventory
         retired.stop_handlers(close_component)
         # Cancel the input ticker before draining another component can yield to it.

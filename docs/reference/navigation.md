@@ -11,7 +11,7 @@ Client.plan_navigation(goal, *, rules=NavigationRules()) -> NavigationPlan
 Client.plan_navigation_async(goal, *, rules=NavigationRules(), timeout=None) -> NavigationPlan
 Client.navigate(
     goal, *, rules=NavigationRules(), ticks=160, timeout=15,
-    follow=False, on_plan=None, on_event=None,
+    follow=False, on_plan=None, on_event=None, route_guard=None,
 ) -> NavigationResult
 ```
 
@@ -93,7 +93,7 @@ matched stance and face on predicted arrival. Its status is `reached`,
 [chest example](../../examples/approach_chest.py) and
 [container tutorial](../tutorials/containers.md).
 
-## Choose the execution path
+## Execute an ordinary route
 
 Use `Client.navigate()` on a normally joined bot for application routes.
 The default executor rechecks movement and replans as conditions change.
@@ -104,20 +104,13 @@ the landing and the next departure before continuing. The
 [follow example](../../examples/follow_navigation.py), and the MCP
 block-interaction movement tools use this path. The feasible-first
 preference, region costs, and `preserve_ordinary_route=True` select
-policies within that executor, not another input owner.
+policies within that executor.
 
-Only an explicitly enabled experimental dry session
-(`experimental_dry_navigation=True`) uses the
-experimental input owner for `Client.navigate()` or
-`Client.navigate_dry_waypoints()`. Use it for the bounded offline protocol 2225
-tests described below, not as a fallback for ordinary application routes.
-Both paths have a per-call time and frame budget; ordinary execution also
-shares search work across replans. Read the [results](#read-the-result),
-[ordinary stop contract](#stop-a-route), and
-[experimental stop contract](#experimental-dry-navigation-opt-in) before
-continuing. A submitted or predicted endpoint is not an independent
-server-confirmed arrival, and uncertain input release does not authorize
-another action.
+Each call has a time and frame budget. Replanning shares the original
+search budget. Use the [result](#read-the-result) to check arrival and
+release before selecting the next goal or performing an interaction.
+For ordered waypoints, call `Client.navigate()` for each goal in order
+and pass the remaining application time and frame allowances to each call.
 
 For an ordinary grounded route already in motion, execution may stop issuing
 directions shortly before its time limit to leave room for neutral input and
@@ -179,92 +172,6 @@ Regions use a finite world-space center and nonnegative radius. A hard region re
 This first version is restricted to ordinary dry, adjacent route steps without edits, passage actions, swimming, sprinting, parkour, or continuous following. Conflicting rules or following are rejected. It does not select compound multi-cell gap/drop/slab/ladder or open-door traversal routes. A start already inside a hard region is rejected rather than automatically allowing an escape; an application may decide its own separate retreat policy. Empty `step_regions` keeps the ordinary planner unchanged unless `preserve_ordinary_route=True` is selected. In that mode equal-cost routes favor fewer height changes to reduce landing and braking time. The same ordinary step-only search and execution apply without any spatial cost or exclusion. It is useful when an application monitors the graph route supplied to `on_plan`: the SDK does not substitute long direct, corner, or ice shortcuts for those route steps. The option has the same rule restrictions as nonempty regions and disables the optional feasible-first proposal. The feature is currently exposed in the Python SDK, not the MCP navigation options.
 
 Regions describe **planned centerline exposure**, not a physical collision volume, a player's swept body, or the future location/attack range of an actor. Use them as path preferences/exclusions, with application-chosen safety margins. Policies are immutable snapshots; they do not follow entities. When an observed hazard moves or changes, the application can normally stop the current action with `await bot.stop_moving()`, wait for the action and release outcome, and plan again using a new snapshot and the remaining task budget. A partial route is not goal arrival, and no route is proof of safety.
-
-## Experimental dry navigation (opt-in)
-
-An experimental input owner is available only on an explicitly supplied
-message transport, with an explicit protocol 2225 bot in an ordinary offline
-test session:
-
-Use a running, authorized offline BDS test server on localhost that supports
-protocol 2225.
-
-```python
-import asyncio
-
-from endpilot import Client, NearXZGoal
-from endpilot.transport.raknet import connect
-
-
-async def main():
-    bot = Client("Test", protocol=2225)
-    link = await connect("127.0.0.1", 19132)
-    try:
-        await bot.join_transport(
-            link, server_address="127.0.0.1:19132",
-            experimental_dry_navigation=True,
-        )
-        result = await bot.navigate(NearXZGoal((10, 10), 2))
-        print(result)
-    finally:
-        await bot.close()
-
-
-asyncio.run(main())
-```
-
-The default is off. Regular `Client.join()`, CLI and MCP navigation are
-unchanged.
-
-This experiment uses the initial opening once per session. Only `XZGoal`, `FootGoal` and
-`NearXZGoal` with default rules are supported. Following, route callbacks,
-terrain edits and automatic retries by the default executor are not supported. It requires
-the original centered dry opening and current registered terrain, and may
-refuse routes outside its calibrated motion envelope. `ticks` sets the total
-frame budget, not a required number of frames. Each individual movement program
-is still limited to 160 frames even with a larger total budget. Only supported
-multi-stage routes can use more than 160 frames in a call. `navigation_start`
-describes an eligible model opening, not an observed player position.
-`plan_navigation()` is not a preview of this experimental input program.
-
-A fully submitted program returns `unknown/effect_unobserved`. This is
-input completion, not confirmation of arrival. A stock server can accept
-ordinary movement without sending the client a new own-position report;
-absence of a correction is not evidence of arrival. The frame count is the
-number of definite submissions. When the full program ends in a neutral
-frame, `predicted_end_position` is that frame's model eye position in world
-coordinates. It is not a feet position, a server observation, a confirmed
-`stand_position`, or authority to continue moving. It is `None` on a stop
-or another incomplete result. A correction, inconsistent observation,
-uncertain link write or exhausted budget can terminate the action early.
-
-Call `await bot.stop_moving()` to stop new submissions and wait for the
-active experimental action to end. An already entered link write is not
-cancelled or retried. Calls from the navigation task, its transport callbacks
-(including their child tasks) or its reader request the stop but return
-without waiting for themselves. The navigation result reports
-`stopped/navigation_stopped` unless an earlier invalidation already supplied
-a reason. The status means no further frames will be submitted by this action,
-not that the player has physically stopped. No extra neutral input is emitted. Stopping before the first call does not consume the original
-opening. Cancellation still propagates to the navigation caller.
-
-## Submit ordered experimental dry waypoints
-
-`Client.navigate_dry_waypoints((first, second, ...), *, ticks=160, timeout=15)`
-is an explicit option for joined experimental dry sessions. Each waypoint is
-a `NearXZGoal`. The sequence shares one original terrain observation, one
-same-height planning window, one input owner and one frame/time budget. It
-proves every leg before sending movement, and starts a later leg only after
-the prior neutral frame is definitely submitted. Stop, correction, invalid
-terrain, session change and uncertain input end the action. It does not
-fall back to ordinary navigation.
-
-A complete submission remains `unknown/effect_unobserved`. Its
-`predicted_waypoints` lists the ordered neutral model eye positions; it is
-empty for inconsistent or incomplete submissions. The field does not certify
-arrival, grounding, or control after the action. Use independent
-observation to verify an actual arrival in a test. The ordinary
-`Client.navigate()` API is unchanged.
 
 ## Choose a goal
 
@@ -408,7 +315,10 @@ still prevent placement. Check both the world change and item consumption.
 
 With an already connected `bot` and the block selected in Survival,
 navigate to an aiming stance and use the returned match in the separate
-placement call.
+placement call. `place_block()` checks the current target and clicked block before
+clicking. Its result reports submission, the observed world change and the
+selected slot change separately. If the click may have been submitted and
+its effect is uncertain, check the destination and inventory before retrying.
 
 With no explicit distance, `BlockPlacementGoal` uses
 `bot.ordinary_placement_selection_range`: 6.7 in observed Survival on
@@ -424,13 +334,14 @@ from endpilot import BlockPlacementGoal, NavigationRules
 
 goal = BlockPlacementGoal((10, 220, 8))
 route = await bot.navigate(goal, rules=NavigationRules(max_digs=0, max_placements=0))
-if route.status == "reached":
-    hit, = route.matches
+if route.arrived and route.matches:
+    hit = route.matches[0]
     placement = await bot.place_block(
         against=hit.position, face=hit.face, click_pos=hit.click_pos,
         expected_block_name="minecraft:stone",
     )
-    print(hit.destination, placement.reason, placement.world_change)
+    print(hit.destination, placement.reason,
+          placement.world_change, placement.inventory_change)
 ```
 
 See [placement results and server observations](testing.md#place-a-block).
@@ -453,8 +364,8 @@ result = await bot.navigate(NearXZGoal((10, 10), 1), rules=rules,
 
 The preference is available for an eligible observed ordinary stance and
 search without terrain edits, swimming or authorized passage operations.
-It does not enable experimental dry navigation. Other goal types and
-searches outside the proposal's applicability use the complete planner.
+Other goal types and searches outside the proposal's applicability use
+the complete planner.
 The default remains `False`: the exact planner and ordinary default rules
 are unchanged by this opt-in. The preference may choose a valid route with
 higher cost than the exact planner; it is not a shortest-path guarantee.
@@ -705,30 +616,6 @@ The bot can use ordinary walking when food is unknown or six or less, or when
 a turn or approach needs less speed. Ladder routes need observed rungs with
 dry full-block backing, clearance on the approach and dry footing on exit.
 
-## Read an original navigation start
-
-When an owned dry navigation has an unused, valid original server opening,
-`bot.navigation_start` returns a `NavigationStart` containing its centered
-model `cell`. It can be used to calculate the requested goal and planning
-bounds without acquiring ordinary input. In other cases it returns `None`.
-
-This is not an observation of current physical feet, ground contact, or
-arrival. Do not use it in place of `position_observation` or as proof that
-another movement or interaction can execute. It becomes unavailable once
-the owned navigation is used or its original session is invalidated.
-
-After an experimental navigation returns, `bot.navigation_observation`
-may expose a `NavigationObservation` for an original, grounded server
-`MovePlayer` report matching its final definite input tick. It contains
-the raw server `position` (not computed feet), session-local `sequence`,
-`client_tick`, `source="MovePlayer"`, and `on_ground=True`. It returns
-`None` when no such current report is available or its proof has been
-invalidated or consumed by ordinary input. Reading it does not wait,
-send input, resume ordinary control, or consume the report. Use this
-property to inspect the report without the ordinary-control handoff.
-It is not a history, an arrival or rest guarantee, or a new navigation opening;
-the original `NavigationResult` remains unchanged.
-
 ## Read the result
 
 | Status | Where it appears | Meaning |
@@ -797,33 +684,10 @@ input and the new terrain supports a safe stop, navigation can brake
 with neutral input and plan again. The correction alone never proves
 arrival. A stale correction or missing support cannot authorize this recovery.
 
-In an owned dry navigation, a result with `status="unknown"` and
-`reason="effect_unobserved"` means the complete nominal motion program was
-submitted without a known interruption, but its actual effect was not
-confirmed. The ordinary server need not send a final position report.
-Here `frames` counts definite local input submissions, including neutral
-stopping frames; it is not a count of server-confirmed movement frames.
-Other refusal reasons may follow a partially submitted program, so a
-positive frame count alone does not establish completion.
-
-For a `NearXZGoal`, the nominal program can finish at a column within the
-requested radius rather than at its center. Do not infer arrival or
-`stand_position` from that model endpoint, or treat `effect_unobserved` as
-`reached`. A later ordinary interaction has its own result: a confirmed
-effect proves that interaction, not arrival at the navigation goal.
-
-When present, `plan_failure` describes the final planning refusal, including
-the zero-based stage, phase, cause, and any available role or relevant cell
-position. A `stance_unproven` position is not necessarily obstructed.
-A planning refusal with zero submitted frames has no submitted movement
-program. A failure within the observed window does not establish that no
-route exists elsewhere.
-
 ## Stop a route
 
-With the default executor, call `await bot.stop_moving()`
-while a navigation is active to request a stop
-and wait for release of its input. Await the navigation task to read its
+Call `await bot.stop_moving()` while navigation is active to request a stop
+and wait for its input cleanup. Await the navigation task to read its
 `stopped` result. A route that already completed retains its result. A new
 call begins at the current stance. Cancelling the navigation task interrupts
 the route, releases its input and propagates `asyncio.CancelledError` to its

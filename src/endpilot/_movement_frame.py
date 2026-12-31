@@ -5,7 +5,6 @@ import math
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from time import perf_counter_ns
 from typing import TYPE_CHECKING
 
 from ._movement_prediction import GroundOrigin, GroundDrive, UnsafeDescent, predict_ground
@@ -18,7 +17,6 @@ from ._route_motion import (
     _StraightWalkUnsafe,
     _WalkInterrupted,
 )
-from .client_clock import TICK_PERIOD_NS
 from .compression import PacketConnection
 from .navigation import (
     Point,
@@ -131,8 +129,6 @@ class FrameWriter:
         await self._send_typed_input(packet, before_send=handoff)
         if receipt.tick is None:
             raise RuntimeError("transport skipped input admission")
-        if self._owned_dry is not None:
-            self._last_input_ns = perf_counter_ns()
         receipt.complete(submission)
 
     async def _send_input(self, intent: FrameIntent) -> int:
@@ -211,10 +207,6 @@ async def _capture(self, intent: FrameIntent):
     frame.predict_grounded = intent.ground.predict_grounded
     frame.sneak_changed = intent.steering.sneak_changed
     self._require_input()
-    if self._owned_dry is not None:
-        while (remaining := self._last_input_ns + TICK_PERIOD_NS - perf_counter_ns()) > 0:
-            await asyncio.sleep(remaining / 1_000_000_000)
-            self._require_input()
     release_before = self._motion.unconfirmed_ground_release_tick
     respawn_idle = (intent.manual.idle_fall and intent.manual.manual_input and intent.manual.control_update is None and frame.ordinary_step is None
                     and not (frame.hold_position or intent.steering.forward or intent.steering.backward or intent.steering.strafe or frame.jump_pressed or any(frame.move_vector or ()))

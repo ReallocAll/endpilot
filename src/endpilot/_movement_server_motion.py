@@ -320,8 +320,6 @@ class ServerMotion:
 
     async def wait_for_position_sync(self, timeout: float | None = 15) -> tuple[float, float, float]:
         """Wait for a server position, or fail promptly if the stream is lost."""
-        if self._owned_dry is not None and not self._owned_dry.allows_ordinary_input():
-            raise PermissionError("owned navigation requires a current observed pose")
         reader = getattr(self.packets, "_reader_task", None)
         async with asyncio.timeout(timeout):
             while not self._updated.is_set():

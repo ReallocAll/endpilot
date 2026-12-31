@@ -60,8 +60,6 @@ class Movement(FrameWriter, PoseEvidence, ServerMotion, StationaryInput, Facing,
         self._on_input_clock_failure = _on_input_clock_failure
         self._input_source = input_source
         self._input_owner = None
-        self._owned_dry = None
-        self._last_input_ns = 0
         self._prediction_enabled = prediction_enabled
         self._on_input_sent = on_input_sent
         self._gap_jump_allowed = _gap_jump_allowed
@@ -166,14 +164,11 @@ class Movement(FrameWriter, PoseEvidence, ServerMotion, StationaryInput, Facing,
     @property
     def _can_send_input(self) -> bool:
         return (self._positions.input_origin is not None and not self._closing
-                and not self._changing_dimension and not self._respawn_pending
-                and (self._owned_dry is None or self._owned_dry.allows_ordinary_input()))
+                and not self._changing_dimension and not self._respawn_pending)
 
     def _require_input(self) -> None:
         if self._closing:
             raise ConnectionError("movement is closed")
-        if self._owned_dry is not None and not self._owned_dry.allows_ordinary_input():
-            raise PermissionError("owned navigation requires a current observed pose")
         if self._changing_dimension:
             raise RuntimeError("player input is unavailable during a dimension transition")
         if self._respawn_pending:
@@ -186,7 +181,6 @@ class Movement(FrameWriter, PoseEvidence, ServerMotion, StationaryInput, Facing,
             last_tick = await self._clock.wait_until_tick(last_tick + 1)
             deadline_ns = self._clock.deadline_ns
             if (self._changing_dimension or self._respawn_pending or deadline_ns < eligible_ns
-                    or (self._owned_dry is not None and not self._owned_dry.allows_ordinary_input())
                     or (not self._updated.is_set() and not self._vehicles.controls_boat)):
                 continue
             waited_for_action = self._action_lock.locked()
@@ -195,7 +189,6 @@ class Movement(FrameWriter, PoseEvidence, ServerMotion, StationaryInput, Facing,
                 if self._closing or (reader is not None and reader.cancelled()):
                     return
                 if (self._changing_dimension or self._respawn_pending
-                        or (self._owned_dry is not None and not self._owned_dry.allows_ordinary_input())
                         or (self._vehicles.active_boat() is None and not self._updated.is_set())):
                     continue
                 eligible_ns = _skip_expired_input_slots(deadline_ns, perf_counter_ns())

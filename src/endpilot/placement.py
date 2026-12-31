@@ -338,10 +338,6 @@ def _covered_sniffer_spawn(
     return spawn_x, spawn_y, spawn_z
 
 
-class _PlacementInputStopped(Exception):
-    """The owned placement lane can no longer safely advance."""
-
-
 class _Placement:
     """One click and its observation interval, independent of the effect being sought."""
 
@@ -381,15 +377,14 @@ class _Placement:
             raise _PreconditionChanged
         self.submitted = None
 
-    async def send(self, click, *, synchronize=True):
-        if synchronize:
-            try:
-                await self.movement.wait_for_position_sync(timeout=None)
-            except ConnectionError:
-                return "disconnected"
-            if self.movement.input_position is None:
-                self.precondition = "input_position"
-                return "precondition_failed"
+    async def send(self, click):
+        try:
+            await self.movement.wait_for_position_sync(timeout=None)
+        except ConnectionError:
+            return "disconnected"
+        if self.movement.input_position is None:
+            self.precondition = "input_position"
+            return "precondition_failed"
         try:
             await click()
         except _BlockUseOutOfRange:
@@ -397,8 +392,6 @@ class _Placement:
             return "precondition_failed"
         except _PreconditionChanged:
             return "precondition_failed"
-        except _PlacementInputStopped:
-            raise
         except Exception:
             if self.submitted is not False:
                 return "send_failed"
@@ -441,8 +434,6 @@ class _Placement:
                                 if not finished.done():
                                     await advance()
                         return result(await finished)
-                except _PlacementInputStopped as error:
-                    return result(error.args[0])
                 except TimeoutError:
                     return result("timed_out")
                 finally:
@@ -506,8 +497,6 @@ async def observe_placement(
     timeout: float = 15,
     _validate_click: Callable[[], bool] | None = None,
     _advance: Callable[[], Awaitable[int]] | None = None,
-    _owned_click=None,
-    _owned_advance=None,
     _anchor_input=False,
 ) -> PlacementResult:
     """Send one click, then wait for both observations or an observation boundary."""
@@ -599,10 +588,6 @@ async def observe_placement(
 
     def on_block(change: BlockChange) -> None:
         nonlocal world_change
-        if _owned_click is not None:
-            active = packets._original_dispatch
-            if active is None or packets._original_ingress(active[0]) is None:
-                return
         if not debit.receiving or world_change is not None:
             return
         if replace:
@@ -615,8 +600,6 @@ async def observe_placement(
             finish_if_observed()
 
     def on_inventory(change):
-        if _owned_click is not None and packets._original_dispatch is None:
-            return
         if debit.observe(change):
             finish_if_observed()
 
@@ -639,13 +622,10 @@ async def observe_placement(
         action.begin()
 
     async def click():
-        if _owned_click is None:
-            await containers.click_block(against, blocks, face=face, click_pos=click_pos, _before_send=before_send)
-        else:
-            await _owned_click(before_send)
+        await containers.click_block(against, blocks, face=face, click_pos=click_pos, _before_send=before_send)
 
     async def submit():
-        failure = await action.send(click, synchronize=_owned_click is None)
+        failure = await action.send(click)
         if failure is None:
             debit.sent()
             finish_if_observed()
@@ -654,10 +634,7 @@ async def observe_placement(
     with ExitStack() as subscriptions:
         subscriptions.callback(inventory.subscribe_inventory_changes(on_inventory, slot=slot))
         subscriptions.callback(blocks.subscribe_block_changes(on_block, dimension_id=dimension, position=target, layer=0))
-        return await action.run(
-            submit, timeout, result,
-            advance=_advance if _owned_advance is None else lambda: _owned_advance(action.finished.done),
-        )
+        return await action.run(submit, timeout, result, advance=_advance)
 
 
 async def observe_water_bucket_fill(

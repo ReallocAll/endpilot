@@ -26,11 +26,10 @@ When a credential provider initiates close, that call waits for the link to
 close so the provider can return before session cleanup finishes. A callback
 from an earlier connection leaves a replacement alone.
 
-Joining uses the normal world, pack, timeline, and spawn options.
-The optional `experimental_dry_navigation=True` selects a single-use
-[experimental input owner](navigation.md#experimental-dry-navigation-opt-in)
-for an explicit offline protocol 2225 session; the default remains ordinary
-navigation. With the default `protocol=None`, this entry point uses protocol 2259 and publishes that
+Joining uses the normal world, pack, timeline, and spawn options. A joined
+client can use [navigation](navigation.md#plan-and-execute-a-route) and
+[placement](navigation.md#navigate-to-place-a-block). With the default
+`protocol=None`, this entry point uses protocol 2259 and publishes that
 session's protocol at successful spawn. A supplied RakNet wrapper must
 forward the underlying transport's synchronous `enable_encryption(key)`.
 Use `join_nethernet` for online NetherNet signaling that needs login
@@ -84,8 +83,7 @@ defaults. Request a different radius after spawn with
 `await bot.request_chunk_radius(radius)`.
 
 See [version coverage](compatibility.md) for tested operations. Terrain
-identities depend on the [observed registry](block-data.md), and experimental
-dry navigation still requires a pinned 2225 session. Protocol 2259 also supports
+identities depend on the [observed registry](block-data.md). Protocol 2259 also supports
 [script-owned virtual containers](items.md#use-a-virtual-container).
 Protocol selection does not by itself enable managed chat; see
 [public and managed chat](display.md#public-and-managed-chat) for negotiation

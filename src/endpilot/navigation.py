@@ -18,7 +18,7 @@ from .block_raycast import (
     OutlineObservation, _validate_distance,
 )
 from .blocks import (
-    FACE_OFFSETS, BlockUpdate, BlockState,
+    FACE_OFFSETS, BlockUpdate,
 )
 
 
@@ -725,91 +725,10 @@ class NavigationPlan:
 
 
 @dataclass(frozen=True, slots=True)
-class NavigationTerrainUpdate:
-    """The first watched-cell notice that stopped navigation.
-
-    Before is the applicable planning observation, not necessarily the
-    instant before the notice. After is the state reported by that notice.
-    Unknown states are None; equal states can be re-announced by a server.
-    """
-
-    position: Cell
-    kind: str
-    layer: int | None
-    before: BlockState | None
-    after: BlockState | None
-
-
-@dataclass(frozen=True, slots=True)
-class NavigationFrontierSummary:
-    """Counts of candidate examinations in a refused frontier search.
-
-    Repeated examinations are counted as work, not unique blocks. Missing
-    registered rows include observations excluded by the current dirty fringe.
-    No count identifies an obstacle on every possible route.
-    """
-
-    examined: int
-    stance_unknown: int
-    stance_blocked: int
-    no_next_scope: int
-    searches: int
-    known_no_routes: int
-    registered_missing: int
-
-
-@dataclass(frozen=True, slots=True)
-class NavigationPlanFailure:
-    """Optional evidence about the final owned-frontier refusal.
-
-    Stage is the zero-based observation cut. A position identifies an observed
-    blocker or an owner whose observed row could not prove the stance; an
-    unproven owner is not necessarily blocked. A window
-    diagnosis does not rule out routes outside the selected view.
-    """
-
-    stage: int
-    phase: Literal["opening_stance", "handoff_stance", "frontier_search", "motion_compile"]
-    cause: Literal["missing_observation", "stance_blocked", "stance_unproven",
-                   "no_route_in_observed_window", "geometry_unproven", "candidate_refused"]
-    role: Literal["support", "body", "halo"] | None = None
-    position: Cell | None = None
-    frontier: NavigationFrontierSummary | None = field(default=None, kw_only=True)
-
-
-@dataclass(frozen=True, slots=True)
-class NavigationStart:
-    """Original centered model cell offered to an owned navigation action.
-
-    This is planning information from the original server opening, not an
-    observed current feet position, ground contact, or arrival.
-    """
-
-    cell: Cell
-
-
-@dataclass(frozen=True, slots=True)
-class NavigationObservation:
-    """A current, unconsumed grounded report for the final owned input.
-
-    Position is the original server MovePlayer coordinate, not a computed
-    feet position. This report does not establish arrival or physical rest.
-    """
-
-    position: Point
-    sequence: int
-    client_tick: int
-    source: Literal["MovePlayer"] = field(default="MovePlayer", init=False)
-    on_ground: Literal[True] = field(default=True, init=False)
-
-
-@dataclass(frozen=True, slots=True)
 class NavigationResult:
     """An execution outcome, submitted moving frames and final block faces.
 
-    A rejected terrain edit carries the known denial in reason. The
-    experimental dry executor may provide a model eye position after a
-    full input submission, without an observed arrival. An unconfirmed
+    A rejected terrain edit carries the known denial in reason. An unconfirmed
     mining release can retain the matching historical break receipt from
     this action. That receipt does not establish release or arrival.
     An unconfirmed input release is independent of the primary reason and
@@ -822,12 +741,6 @@ class NavigationResult:
     stand_position: Cell | None = None
     matches: tuple[BlockFaceMatch, ...] = ()
     reason: str | None = None
-    predicted_end_position: Point | None = field(default=None, kw_only=True, compare=False)
-    predicted_waypoints: tuple[Point, ...] = field(default=(), kw_only=True, compare=False)
-    terrain_update: NavigationTerrainUpdate | None = field(
-        default=None, kw_only=True, compare=False, repr=False)
-    plan_failure: NavigationPlanFailure | None = field(
-        default=None, kw_only=True, compare=False, repr=False)
     mining_release_unconfirmed: bool = field(default=False, kw_only=True, compare=False)
     break_receipt: BlockUpdate | None = field(default=None, kw_only=True, compare=False)
     edit_receipts: tuple[NavigationEditReceipt, ...] = field(default=(), kw_only=True, compare=False)
@@ -858,14 +771,10 @@ class NavigationResult:
         return None
 
     @property
-    def prediction_only(self) -> bool:
-        return self.predicted_end_position is not None or bool(self.predicted_waypoints)
-
-    @property
     def arrived(self) -> bool:
         """Route completion with released controls. Interaction still needs a current stance."""
         return (self.status == "reached" and self.reason is None
-                and self.release_failure is None and not self.prediction_only)
+                and self.release_failure is None)
 
     @property
     def stop_reason(self) -> str | None:
@@ -876,7 +785,7 @@ class NavigationResult:
     @property
     def stop_confirmed(self) -> bool:
         """The monitored move stopped or finished with controls released."""
-        return (self.release_failure is None and not self.prediction_only
+        return (self.release_failure is None
                 and self.status in ("stopped", "reached") and self.reason in (None, "navigation_stopped"))
 
     @property
@@ -885,7 +794,7 @@ class NavigationResult:
         if self.release_failure:
             return self.release_failure
         if not self.arrived and (
-            self.prediction_only or self.status == "reached" or self.frames != 0
+            self.status == "reached" or self.frames != 0
             or self.input_attempted is True and self.movement_attempted is not False
             or self.reason in ("input_release_unconfirmed", "effect_unobserved", "prefix_effect_unobserved")
         ):
@@ -897,7 +806,7 @@ class NavigationResult:
         "hold", "arrival", "not_started", "released_budget", "released_stance_refusal"
     ]:
         """Evidence for ordinary movement. Released partial travel permits observation only."""
-        if self.release_failure or self.prediction_only or self.break_receipt is not None:
+        if self.release_failure or self.break_receipt is not None:
             return "hold"
         if self.arrived:
             return "arrival"

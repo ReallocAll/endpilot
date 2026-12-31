@@ -47,8 +47,6 @@ class PoseEvidence:
         self._motion.reset_velocity()
 
     def _require_ground_input(self) -> None:
-        if self._owned_dry is not None:
-            self._require_input()
         if self._entities is not None and self._entities.vehicle() is not None:
             raise RuntimeError("ground movement requires leaving the vehicle")
         if self._awaiting_dismount_pose:

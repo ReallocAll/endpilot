@@ -83,7 +83,6 @@ class SessionFeatures:
     """One opening's components. Deferred callbacks only observe their own opening."""
 
     movement: Movement | None = None
-    owned_dry_session: object | None = None
     inventory: Inventory | None = None
     books: Books | None = None
     item_use: ItemUse | None = None
@@ -166,13 +165,8 @@ class SessionFeatures:
             _on_input_clock_failure=session._stop_clock_after_input_failure,
         )
         self.movement._bind_player_input()
-        if session._owned_dry_capture is not None:
-            from ._navigation_owned_session import OwnedDrySession
-            self.owned_dry_session = OwnedDrySession(session, session._owned_dry_capture, self.movement)
         # Install the dimension hook and action guard before starting PLAY.
         reader = session._start_play_reader()
-        if self.owned_dry_session is not None:
-            self.owned_dry_session.bind_reader(reader)
         if bot._inventory_enabled:
             self.inventory = Inventory(
                 session.packets, session.player_id,

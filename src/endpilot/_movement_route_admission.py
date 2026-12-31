@@ -975,7 +975,7 @@ class RouteAdmission:
                 if (not follow and pickup is None
                         and (rules.max_digs == rules.max_placements == 0
                              or (self._input_attempts == initial_attempts
-                                 and result.break_receipt is None and result.terrain_update is None))
+                                 and result.break_receipt is None))
                         and result.status == "stopped" and result.reason is None
                         and result.release_failure is None
                         and self._stop_requested

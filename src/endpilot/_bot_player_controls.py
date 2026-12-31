@@ -10,16 +10,12 @@ from bedrock_protocol import GameType
 
 from ._navigation_interactions import NavigationInteractions
 from ._navigation_attempt import NavigationAttempt, NavigationBudget, NavigationRouteView
-from .compression import (
-    _current_supplied_callback,
-)
 from .item_user_data import read_item_user_data
 from .movement import (
     BlockApproach, FlightResult, Movement, MovementState, PositionObservation, StanceSnapshot, _Control,
 )
 from .navigation import (
-    NavigationEvent, NavigationGoal, NavigationObservation, NavigationPlan, NavigationResult, NavigationRules,
-    NavigationStart, NearXZGoal,
+    NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules,
 )
 from .simulation import PlayerSimulationState
 from .protocol import _supports_feature
@@ -65,39 +61,18 @@ class PlayerControls:
     @property
     def position(self) -> tuple[float, float, float] | None:
         joined(self._live.movement)
-        if self._live.owned_dry_session is not None and not self._live.owned_dry_session.allows_ordinary_input():
-            return None
         return self._live.movement.position
-
-    @property
-    def navigation_start(self) -> NavigationStart | None:
-        """Original centered model cell for an unused, valid owned navigation.
-
-        Does not expose a current physical pose or grant ordinary movement.
-        """
-        session = self._live.owned_dry_session
-        return None if session is None else session.navigation_start()
-
-    @property
-    def navigation_observation(self) -> NavigationObservation | None:
-        """Read the current unconsumed final-input report without resuming input."""
-        session = self._live.owned_dry_session
-        return None if session is None else session.navigation_observation()
 
     @property
     def position_observation(self) -> PositionObservation | None:
         """Read the last accepted own position report without sending input."""
         joined(self._live.movement)
-        if self._live.owned_dry_session is not None and not self._live.owned_dry_session.allows_ordinary_input():
-            return None
         return self._live.movement.position_observation
 
     @property
     def movement_state(self) -> MovementState:
         """Current predicted motion and inputs, and server grounding, corrections and poses."""
         joined(self._live.movement)
-        if self._live.owned_dry_session is not None and not self._live.owned_dry_session.allows_ordinary_input():
-            raise PermissionError("owned navigation requires a current observed pose")
         return self._live.movement.state
 
     def stationary_supported_feet(self) -> tuple[float, float, float] | None:
@@ -476,20 +451,8 @@ class PlayerControls:
         return await joined(self._live.movement).jump_right(ticks)
 
     async def stop_moving(self) -> None:
-        """Stop active input; experimental navigation does not prove physical rest.
-
-        For an active experimental action, wait for submission to cease.
-        Reentrant calls from that action or its reader request the stop
-        without waiting for their own completion.
-        """
+        """Request an input stop. Physical rest requires a current stance observation."""
         joined(self._live.movement)
-        if self._live.owned_dry_session is not None:
-            callback = _current_supplied_callback(self)
-            supplied = self._attempt.supplied if self._attempt is not None else None
-            if callback is not None and (callback.transport() is not supplied or callback.finished.is_set()):
-                return
-            if await self._live.owned_dry_session.stop(wait=callback is None):
-                return
         await self._live.movement.stop_moving()
 
     async def follow_entity(self, runtime_id: int, *, ticks: int = 80,
@@ -537,8 +500,6 @@ class PlayerControls:
         by this attempt can execute, and its search cost is charged once.
         """
         joined(self._live.movement, self._live.blocks)
-        if self._live.owned_dry_session is not None:
-            raise RuntimeError("owned dry navigation does not accept prepared ordinary routes")
         return NavigationAttempt(self._live.movement, self._live.blocks, rules=rules, ticks=ticks,
                                  timeout=timeout, guard=guard, interactions=NavigationInteractions(self))
 
@@ -587,29 +548,12 @@ class PlayerControls:
         exception handler. Time spent observing before completion counts
         toward timeout.
         """
-        if self._live.owned_dry_session is not None:
-            if rules != NavigationRules() or follow or on_plan is not None or on_event is not None or route_guard is not None:
-                return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
-            return await self._live.owned_dry_session.navigate(goal, ticks=ticks, timeout=timeout)
         joined(self._live.movement, self._live.blocks)
         return await self._live.movement.navigate(
             self._live.blocks, goal, rules, NavigationBudget.start(ticks, timeout),
             follow=follow, on_plan=on_plan, on_event=on_event,
             route_guard=route_guard, interactions=NavigationInteractions(self),
         )
-
-    async def navigate_dry_waypoints(
-        self, goals: tuple[NearXZGoal, ...], *, ticks: int = 160, timeout: float = 15,
-    ) -> NavigationResult:
-        """Submit an ordered set of local dry goals in one experimental action.
-
-        All legs must fit one observed, same-height window and share the frame
-        budget. Model endpoints are not confirmed arrivals or fresh positions.
-        The ordinary navigation backend is not used as a fallback.
-        """
-        if self._live.owned_dry_session is None:
-            return NavigationResult("unknown", 0, reason="owned_navigation_required")
-        return await self._live.owned_dry_session.navigate(goals, ticks=ticks, timeout=timeout, ordered=True)
 
     def _ability(self, index) -> bool | None:
         player = self._live.player_state

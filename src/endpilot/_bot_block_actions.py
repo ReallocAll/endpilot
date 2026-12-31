@@ -87,7 +87,7 @@ class BlockActions:
 
         def current():
             if (self._live.blocks is not blocks or self._session is not session or self._live.movement is not movement
-                    or self._live.owned_dry_session is not None or self.session_end is not None
+                    or self.session_end is not None
                     or blocks._closed or blocks.dimension_id != dimension
                     or self._live.inventory is not inventory or self._live.containers is not containers):
                 return None
@@ -186,20 +186,13 @@ class BlockActions:
         self._require_inventory_enabled()
         containers, blocks, creative = self._live.containers, self._live.blocks, self._live.creative
         joined(containers, blocks, creative)
-        driver = self._live.owned_dry_session
-        if anchor_input and (driver is not None or replace or click_pos is not None):
+        if anchor_input and (replace or click_pos is not None):
             raise ValueError("anchor_input requires ordinary adjacent center-face placement")
         options = dict(face=face, expected_runtime_id=expected_runtime_id, expected_block_name=expected_block_name,
                        replace=replace, click_pos=click_pos, timeout=timeout)
-        if driver is not None and driver.has_predicted_placement():
-            result = await driver.place_predicted(
-                containers, blocks, creative, against,
-                lambda: not self._navigation_edit_permission_denied("place"), **options)
-        else:
-            result = await observe_placement(
-                containers, blocks, creative, against, **options, _anchor_input=anchor_input,
-                _validate_click=None if driver is None else driver.allows_ordinary_input,
-            )
+        result = await observe_placement(
+            containers, blocks, creative, against, **options, _anchor_input=anchor_input,
+        )
         if self._live.blocks is blocks:
             self._notify_placement_completion(result, self._placement_completion_observers,
                                               "placement completion observer failed")

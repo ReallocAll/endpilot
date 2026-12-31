@@ -30,8 +30,6 @@ class Facing:
         self._rotation = (pitch, yaw)
 
     def set_rotation(self, pitch: float, yaw: float) -> None:
-        if self._owned_dry is not None:
-            self._require_input()
         self._set_facing(*_finite_rotation(pitch, yaw))
 
     async def set_rotation_and_wait(

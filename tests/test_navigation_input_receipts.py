@@ -165,3 +165,97 @@ class NavigationInputReceipts(IsolatedAsyncioTestCase):
         self.assertEqual(result.charged_ticks,result.input_frames_handed_off)
         self.assertIsNone(result.stand_position)
         self.assertAlmostEqual(actor.input_position[0],.5)
+
+    async def test_stop_waits_for_entered_direction_and_neutral_release(self):
+        for lose_release in (False, True):
+            with self.subTest(lose_release=lose_release):
+                actor, _, bot, rules = self.fixture()
+                entered_direction, return_direction = asyncio.Event(), asyncio.Event()
+                entered_release, return_release = asyncio.Event(), asyncio.Event()
+                packets = []
+
+                async def send(packet, before_send=None):
+                    before_send()
+                    packets.append(packet)
+                    if directional(packet):
+                        entered_direction.set()
+                        await return_direction.wait()
+                    else:
+                        entered_release.set()
+                        await return_release.wait()
+
+                goal = FootGoal((3, 66, 0))
+                with patch.object(actor, "_send_typed_input", side_effect=send):
+                    nav = asyncio.create_task(bot.navigate(goal, rules=rules, ticks=8, timeout=1))
+                    stop = None
+                    try:
+                        await asyncio.wait_for(entered_direction.wait(), 1)
+                        stop = asyncio.create_task(bot.stop_moving())
+                        await asyncio.sleep(0)
+                        self.assertFalse(stop.done())
+                        self.assertEqual(len(packets), 1)
+                        return_direction.set()
+                        await asyncio.wait_for(entered_release.wait(), 1)
+                        self.assertFalse(stop.done())
+                        if not lose_release:
+                            return_release.set()
+                        result = await asyncio.wait_for(nav, 2)
+                        await asyncio.wait_for(stop, 1)
+                    finally:
+                        return_direction.set()
+                        return_release.set()
+                        tasks = (nav,) if stop is None else (nav, stop)
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+
+                    self.assertEqual(result.frames, 1)
+                    self.assertEqual(result.movement_frames_handed_off, 1)
+                    self.assertEqual(result.release_frames_handed_off, len(packets) - 1)
+                    self.assertEqual(result.charged_ticks, len(packets))
+                    self.assertEqual(sum(map(directional, packets)), 1)
+                    self.assertIsNone(result.stand_position)
+                    self.assertEqual(result.input_release_unconfirmed, lose_release)
+                    self.assertEqual(result.stop_confirmed, not lose_release)
+
+                    count = len(packets)
+                    if lose_release:
+                        refused = await bot.navigate(goal, rules=rules, ticks=8, timeout=1)
+                        self.assertEqual((refused.reason, refused.charged_ticks),
+                                         ("input_release_unconfirmed", 0))
+                    else:
+                        stopped = await bot.navigate(goal, rules=rules, ticks=8, timeout=1,
+                                                     route_guard=lambda _: False)
+                        self.assertTrue(stopped.stop_confirmed)
+                        self.assertEqual(stopped.charged_ticks, 0)
+                    self.assertEqual(len(packets), count)
+
+    async def test_cancelling_entered_direction_preserves_release_obligation(self):
+        actor, _, bot, rules = self.fixture()
+        entered = asyncio.Event()
+        packets = []
+
+        async def send(packet, before_send=None):
+            before_send()
+            packets.append(packet)
+            if directional(packet):
+                entered.set()
+                await asyncio.Future()
+
+        goal = FootGoal((3, 66, 0))
+        with patch.object(actor, "_send_typed_input", side_effect=send):
+            nav = asyncio.create_task(bot.navigate(goal, rules=rules, ticks=8, timeout=2))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+            finally:
+                nav.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await nav
+            self.assertEqual(sum(map(directional, packets)), 1)
+            self.assertIsNone(bot.stationary_supported_feet())
+            count = len(packets)
+            refused = await bot.navigate(goal, rules=rules, ticks=8, timeout=1)
+            self.assertTrue(refused.input_release_unconfirmed)
+            self.assertEqual((refused.charged_ticks, refused.frames), (0, 0))
+            self.assertEqual(len(packets), count)
