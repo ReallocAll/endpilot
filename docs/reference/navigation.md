@@ -264,10 +264,11 @@ cell is blocked. It uses spare time between inputs and resumes the same
 search at the boundary if necessary. This preview
 cannot send movement or edit blocks. It shares the action's expansion
 budget, including work discarded after a terrain change. Corrections
-and changed movement abilities can invalidate the preview. A level
-walk can survive changes on discarded branches, including a partial
-route with a verified exit. The bot still checks the crossing at the
-boundary and rechecks the selected route.
+and changed movement abilities can invalidate the preview. For level
+steps, single-block rises and drops, and verified swims, changes on
+discarded branches need not invalidate the selected preview. A swim
+still depends on the water lane, the bank and room to stop. The bot
+rechecks the actual departure before continuing.
 
 With `preserve_ordinary_route` or `step_regions`, the bot can preview
 the next window while executing the selected steps. It still stops at

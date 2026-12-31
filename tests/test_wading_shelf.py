@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from endpilot import Client, FootGoal
 from endpilot._route_water import WadingCrossing
+from endpilot._route_search import RouteSearch
 from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
 from native_ground import RULES, RegionNativeModel, put_block
 
@@ -59,6 +60,43 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                     plan, = plans
                     self.assertEqual((plan.status, plan.endpoint), ("partial", SOURCE))
                     self.assertEqual(result.status, "stopped")
+
+    async def test_forecast_keeps_water_and_runout_but_not_discarded_branches(self):
+        for cell in ((0, 66, 7), (6, 65, 0), (14, 66, 0)):
+            with self.subTest(cell=cell):
+                bot, actor, blocks, _, stone = self.channel(continuation=True)
+                actor._positions.observe((-2.5, 67.62, .5), "Respawn")
+                actor._positions.set_origin(actor.position)
+                rules = replace(RULES, search_radius=14, max_expansions=12,
+                                allow_swimming=True, prefer_feasible_ordinary=True)
+                original = RouteSearch.live_steps
+                plans, previews = [], []
+
+                def update(search, *args, **kwargs):
+                    candidate = yield from original(search, *args, **kwargs)
+                    if kwargs.get("forecast") is not None:
+                        previews.append(candidate.plan)
+                        put_block(blocks, (*cell, 0), stone)
+                    return candidate
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                def guard(view):
+                    return not (view.phase == "adopted" and len(plans) > 1)
+
+                with patch.object(RouteSearch, "live_steps", update), patch.object(actor, "_send_typed_input", send):
+                    result = await bot.navigate(FootGoal((15, 66, 0)), rules=rules, ticks=220, timeout=20,
+                                                on_plan=plans.append, route_guard=guard)
+                preview, = previews
+                self.assertEqual(result.expanded, plans[0].expanded + preview.expanded)
+                if cell[2]:
+                    self.assertIs(plans[1], preview)
+                    self.assertEqual(result.status, "stopped")
+                else:
+                    self.assertEqual(len(plans), 1)
+                    self.assertEqual(result.status, "budget")
 
     def channel(self, *, continuation):
         actor, blocks = RegionNativeModel().fixture(protocol=2259)

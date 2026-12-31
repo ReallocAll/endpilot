@@ -22,9 +22,9 @@ from ._route_state import (
     EditState,
     RouteTarget, RouteWorld,
 )
-from .terrain import _WadingShore
+from .terrain import _RoofedWaterShore, _WadingShore
 from .navigation import Cell, NavigationRules, _matches_by_cell
-from ._navigation_goals import PlacementProbe, _VisibilityScanBudget
+from ._navigation_goals import PlacementProbe, _VisibilityScanBudget, _water_crossing_span
 from ._navigation_edits import _TerrainFrontier
 
 
@@ -114,6 +114,17 @@ class RouteSearch:
             shallow = shore.depths.count(1) + shore.depths.count(2)
             reserve = 80 + 9 * shallow + 5 * shore.depths.count(3)
         return self.budget.fits(reserve)
+
+    def forecast_step(self, graph, source, landing):
+        """A forecast has centered starts without live contact or velocity hooks."""
+        if abs(source[0] - landing[0]) + abs(source[2] - landing[2]) == 1:
+            return abs(source[1] - landing[1]) == 1
+        # Ambiguous compound moves retain the full search proof.
+        span = _water_crossing_span(source, landing)
+        if span is None or graph.parkour_edge(source, landing) is not False:
+            return False
+        shore = graph._water_shore(source, landing, span)
+        return isinstance(shore, (tuple, _RoofedWaterShore, _WadingShore)) and self.water_entry_fits(shore)
 
     def resolve_search_goal(self, target, *, track_terrain=False):
         if self.target.pickup is not None:
@@ -471,10 +482,10 @@ class RouteSearch:
                 if initial is not None and not (plan.passages or candidate.handoffs or full_detour
                                                 or candidate.descent_certificate or candidate.expected_eye is not None):
                     if not plan.edits:
-                        # For a non-level leg retain the full search dependencies.
-                        # A packet outside them cannot invalidate the launch.
                         activation = selected_walk_reads(
-                            planning_graph, latest_goal, plan, initial, terrain_reads, self.budget.expired) or terrain_reads
+                            planning_graph, latest_goal, plan, initial, terrain_reads, self.budget.expired,
+                            forecast_step=self.forecast_step if forecast is not None else None,
+                        ) or terrain_reads
                     elif (plan.rules.edit_policy == "cost" and proof and not ignore_permissions
                           and terrain_reads.current and not planning_graph.shared_passages
                           and self.target.preferred_goal is None):

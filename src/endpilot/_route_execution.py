@@ -22,8 +22,8 @@ if TYPE_CHECKING:
     from ._navigation_edits import _TerrainFrontier
 
 
-def selected_walk_reads(graph, goal, plan, initial, searched, expired):
-    """Narrow a current search to the launch and a proved dry walk.
+def selected_walk_reads(graph, goal, plan, initial, searched, expired, *, forecast_step=None):
+    """Narrow a current search to the launch and the selected route.
 
     Never rebuild a stale proof from the latest blocks. Even a change
     followed by a reversal during planning must remain visible.
@@ -35,8 +35,12 @@ def selected_walk_reads(graph, goal, plan, initial, searched, expired):
         if not blocks.terrain.cruise_stance(plan.start):
             return None
         for a, b in pairwise(plan.nodes):
-            if (expired() or a[1] != b[1] or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1
-                    or not blocks.terrain.cruise_stance(b) or graph.edge(a, b) is not True):
+            if expired() or not blocks.terrain.cruise_stance(b):
+                return None
+            level = a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+            if not level and (forecast_step is None or not forecast_step(graph, a, b)):
+                return None
+            if graph.edge(a, b) is not True:
                 return None
         if plan.status == "partial":
             # The next search starts here. Preserve evidence for progress and
