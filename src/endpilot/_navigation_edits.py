@@ -270,7 +270,7 @@ class GraphEdits:
                 supports.append((support, count))
         return tuple(supports)
 
-    def _clearance_digs(self, blocks, source, edits, clearance, can_dig):
+    def _clearance_digs(self, blocks, source, edits, clearance, can_dig, *, headroom=None):
         """Collect authorized breaks, counting linked block parts as one action."""
         confirmed = True
         digs = {}
@@ -279,7 +279,7 @@ class GraphEdits:
         dig_materials = self.rules.dig_blocks
         protected = self.rules._resolve_dimensions(blocks.dimension_id).protected_digs if self.rules.protected_digs else ()
         for position, vegetation in clearance:
-            clear = blocks.terrain.stance_clearance(position, allow_vegetation=vegetation)
+            clear = blocks.terrain.stance_clearance(position, allow_vegetation=vegetation, headroom=position == headroom)
             if clear is not False:
                 continue
             target = blocks._navigation_dig_target(position)
@@ -416,7 +416,8 @@ class GraphEdits:
         floor = (x, y - 1, z)
         source_floor = (sx, sy - 1, sz)
         stance_evidence = [
-            blocks.terrain.flat_stance(source, allow_vegetation=descending),
+            (blocks.terrain._ordinary_stance(source) if rising
+             else blocks.terrain.flat_stance(source, allow_vegetation=descending)),
             blocks.air(source_floor, layer=1),
             blocks.air(floor, layer=1),
         ]
@@ -443,7 +444,9 @@ class GraphEdits:
             ceiling = (x, y + 2, z)
             if blocks.terrain.ascent_low_roof(ceiling) is not True:
                 clearance.append((ceiling, False))
-        selected = self._clearance_digs(blocks, source, edits, clearance, can_dig)
+        # Match the landing's standing clearance. A known empty shape at
+        # head height needs no break. The projected edge still checks the jump.
+        selected = self._clearance_digs(blocks, source, edits, clearance, can_dig, headroom=(x, y + 1, z))
         if selected is None:
             return None
         digs, known = selected
