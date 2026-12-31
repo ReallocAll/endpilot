@@ -27,7 +27,7 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
         binding = protocol.binding
         actor._navigation_air_supply = lambda: 300
         actor._tick = 177
-        bot = Client("EndWright", protocol=2259)
+        bot = Client("ContractBot", protocol=2259)
         bot._live.movement, bot._live.blocks = actor, blocks
         air, = _hashes_for_name("minecraft:air", protocol=2259)
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)

@@ -1,7 +1,9 @@
 {
-  "forbidden": [
-    "gameplay.",
-    "endwright."
+  "external_modules": [
+    "_endpilot_nethernet", "aiohttp", "aioice", "aiortc", "anyio",
+    "bedrock_protocol", "cramjam", "cryptography", "httpx", "ifaddr",
+    "jwt", "mcp", "mcp_types", "msal", "PIL", "pydantic", "pyrak", "raknet",
+    "pywintypes", "win32api", "win32con", "win32file", "win32security", "winerror"
   ],
   "owners": {
     "_tick": [

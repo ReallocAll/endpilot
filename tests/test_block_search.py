@@ -12,7 +12,7 @@ class BlockSearch(TestCase):
         for protocol in (2225, 2259):
             with self.subTest(protocol=protocol):
                 actor, blocks = RegionNativeModel().fixture(protocol=protocol)
-                bot = Client("EndWright", protocol=protocol)
+                bot = Client("ContractBot", protocol=protocol)
                 bot._live.movement, bot._live.blocks = actor, blocks
                 stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
                 log = _hashes_for_name("minecraft:oak_log", protocol=protocol)[0]

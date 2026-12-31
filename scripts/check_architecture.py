@@ -62,6 +62,9 @@ def check(root, policy):
     if root.name not in modules:
         raise ValueError(f"Missing package {root}")
     graph, sizes, errors = {}, {}, []
+    allowed = None
+    if "external_modules" in policy:
+        allowed = sys.stdlib_module_names.union({root.name}, policy["external_modules"])
     controls = 0
     for name, path in sorted(modules.items()):
         source = path.read_text(encoding="utf-8")
@@ -76,8 +79,11 @@ def check(root, policy):
         package = name if path.name == "__init__.py" else name.rpartition(".")[0]
         deps = set(imports(tree, package))
         graph[name] = deps.intersection(modules) - {name}
+        if allowed is not None:
+            external = {dep.partition(".")[0] for dep in deps}
+            errors.extend(f"{path}: unexpected external module {module}" for module in external - allowed)
         for dep in deps:
-            for prefix in policy["forbidden"]:
+            for prefix in policy.get("forbidden", ()):
                 if (dep + ".").startswith(prefix):
                     errors.append(f"{path}: forbidden dependency {dep}")
         for node in ast.walk(tree):

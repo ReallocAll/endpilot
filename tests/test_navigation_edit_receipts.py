@@ -26,7 +26,7 @@ class EditReceipts(IsolatedAsyncioTestCase):
 
     def check_tower_plan(self, protocol):
         actor, blocks = RegionNativeModel().fixture(protocol)
-        bot = Client("EndWright", protocol=protocol)
+        bot = Client("ContractBot", protocol=protocol)
         bot._live.movement, bot._live.blocks = actor, blocks
         for layer in (0, 1):
             put_block(blocks, (0, 71, 0, layer), HASHED_AIR_RUNTIME_ID)
@@ -58,7 +58,7 @@ class EditReceipts(IsolatedAsyncioTestCase):
 
     def check_adjacent_placement(self, protocol):
         actor, blocks = RegionNativeModel().fixture(protocol)
-        bot = Client("EndWright", protocol=protocol)
+        bot = Client("ContractBot", protocol=protocol)
         bot._live.movement, bot._live.blocks = actor, blocks
         put_block(blocks, (1, 65, 0, 0), HASHED_AIR_RUNTIME_ID)
         rules = NavigationRules(search_radius=1, vertical_radius=1, max_digs=0,

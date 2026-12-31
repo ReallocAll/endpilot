@@ -101,7 +101,7 @@ class CorrectedDrop(IsolatedAsyncioTestCase):
 
     def test_neutral_input_during_pending_drop_is_not_rest(self):
         actor, blocks = RegionNativeModel().fixture(protocol=2193)
-        bot = Client("EndWright", protocol=2193)
+        bot = Client("ContractBot", protocol=2193)
         bot._live.movement, bot._live.blocks = actor, blocks
         protocol = actor.packets.protocol
         binding = protocol.binding
@@ -122,7 +122,7 @@ class CorrectedDrop(IsolatedAsyncioTestCase):
             with self.subTest(correction=correction):
                 actor, blocks = RegionNativeModel().fixture(protocol=2169)
                 actor._reports.observed_ground = None
-                bot = Client("EndWright", protocol=2169)
+                bot = Client("ContractBot", protocol=2169)
                 bot._live.movement, bot._live.blocks = actor, blocks
                 protocol = actor.packets.protocol
                 binding = protocol.binding

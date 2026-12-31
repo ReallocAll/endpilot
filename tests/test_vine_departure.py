@@ -14,7 +14,7 @@ class VineDeparture(IsolatedAsyncioTestCase):
         vine = _hashes_for_name("minecraft:vine", protocol=protocol)[0]
         for y in (66, 67):
             put_block(blocks, (0, y, 0, 0), vine)
-        bot = Client("EndWright", protocol=protocol)
+        bot = Client("ContractBot", protocol=protocol)
         bot._live.movement, bot._live.blocks = actor, blocks
         return bot, blocks, vine
 

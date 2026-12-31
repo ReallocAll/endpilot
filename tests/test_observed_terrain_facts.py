@@ -14,7 +14,7 @@ class TerrainFactContracts(unittest.TestCase):
             with self.subTest(protocol=protocol):
                 actor, blocks = RegionNativeModel().fixture(protocol=protocol)
                 actor._navigation_air_supply = lambda: 300
-                bot = Client("EndWright", protocol=protocol)
+                bot = Client("ContractBot", protocol=protocol)
                 bot._live.movement, bot._live.blocks = actor, blocks
                 air, = _hashes_for_name("minecraft:air", protocol=protocol)
                 stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
