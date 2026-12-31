@@ -270,6 +270,9 @@ geometry. The original owner remains responsible for releasing input.
 If the bot reaches a ledge but cannot establish a safe takeoff, it can
 replan from a supported stop before sending movement input. Search can avoid
 each refused departure while terrain, pose and capabilities stay current.
+If the alternative search leaves a movement-only route unknown, the bot can
+report `unknown` with reason `edge_unavailable` without repeating the same
+takeoff check. A changed observation can reopen that departure.
 For a supported descent, the executor checks the landing and launch again
 after releasing previous input. A missing landing can trigger a new search
 before any drop input is sent.

@@ -656,6 +656,11 @@ async def select_plan(run: NavigationRun, step: RouteStep):
             if (result := await park_outside(run,candidate.follow, step.current)) is not None:
                 return result
             return RECHECK
+        if candidate.refused_launches:
+            if any(run.walk_recovery.probe(run.world.graph, record.edge) is not record
+                   for record in candidate.refused_launches):
+                return RECHECK
+            return run.outcome("unknown", reason="edge_unavailable")
         return run.outcome(plan.status)
 
 

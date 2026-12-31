@@ -15,6 +15,7 @@ from .navigation import (
 if TYPE_CHECKING:
     from .blocks import Blocks
     from ._terrain_proof import TerrainProof
+    from ._route_recovery import _WalkFailure
     from .movement import Movement
     from ._navigation_graph import _StandingGraph
     from ._navigation_goals import _GoalState
@@ -71,6 +72,7 @@ class RouteCandidate:
     activation_reads: "TerrainProof | None" = None
     verified_points: tuple[Point | None, ...] = ()
     detour: "DetourPath | None" = None
+    refused_launches: tuple["_WalkFailure", ...] = ()
 
     @property
     def current_detour_segment(self) -> bool:

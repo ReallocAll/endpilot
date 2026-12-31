@@ -217,6 +217,7 @@ class RouteSearch:
     ):
         before = self.budget.expanded
         used_deferrals = []
+        refused_plan, refusals = None, ()
         can_edit = resources.editable
         preferred = tuple(handoff.stance for handoff in resume) if self.budget.remaining > 0 else ()
         follow_partial = [] if self.target.follow_wake is not None and self.target.pickup is None and not ignore_permissions else None
@@ -224,6 +225,7 @@ class RouteSearch:
         def plan_from_current(
             *, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True, detour=False
         ):
+            nonlocal refused_plan, refusals
             skipped_water = False
             # Limit only the dry proof. Keep collision geometry and all live
             # execution permissions, but do not propose opening a passage.
@@ -280,8 +282,16 @@ class RouteSearch:
                     and not self.budget.expired()
                     and self.budget.expanded < self.world.rules.max_expansions
                 ):
-                    # An advisory deferral cannot establish impossibility or hide the existing
-                    # bounded retry when no checked alternate was found.
+                    # A live launch refusal already tested this departure. A
+                    # second unrestricted search would offer the same input.
+                    # Keep the filtered unknown, including any terrain request.
+                    if (plan.status == "unknown" and not can_edit and not skipped_water
+                            and all(not record.unreported and record.edge[0] == current
+                                    and history.deferred_walk(graph, record.edge) is record
+                                    for record in used_deferrals)):
+                        refused_plan, refusals = plan, tuple(used_deferrals)
+                        return plan
+                    # Provisional footing still gets its unfiltered retry.
                     if handoffs is not None:
                         handoffs.clear()
                     plan = yield from run_plan(handoffs, defer=False)
@@ -352,6 +362,7 @@ class RouteSearch:
                 plan = proof
         full_detour = (plan if handoffs and handoffs[0].detour and plan.status == "found"
                        and handoffs[0].before_edit and not plan.passages and _matches_by_cell(plan.goal) else None)
+        rejected = refusals if plan is refused_plan else ()
         plan, expected_eye = self.window_prefix(plan, handoffs, current, start_eye)
         # Publish the call's permissions, including other dimensions. Searches
         # account for spent edits separately, for the lifetime of this action.
@@ -373,7 +384,9 @@ class RouteSearch:
             if follow_partial and plan.status in ("unknown", "unreachable", "range_limited")
             else None
         )
-        return plan, expected_eye, tuple(handoffs), approach, descent_certificate, full_detour
+        candidate = RouteCandidate(plan, expected_eye=expected_eye, handoffs=tuple(handoffs),
+                                   descent_certificate=descent_certificate, refused_launches=rejected)
+        return candidate, approach, full_detour
 
     def live_steps(
         self, current, current_goal, start_eye, bounds, resources, *, history, staged_window=None,
@@ -420,7 +433,8 @@ class RouteSearch:
                 visibility=self.visibility_standing())
 
         def finish(answer, latest_goal):
-            plan, expected_eye, handoffs, approach, descent_certificate, full_detour = answer
+            candidate, approach, full_detour = answer
+            plan = candidate.plan
             # Each changed sample already passed same_search_matches. Only a
             # complete negative search has no approach or frontier to redirect.
             equivalent_window = (
@@ -453,8 +467,8 @@ class RouteSearch:
             activation = terrain_reads if staged_window is not None or (detour and detour.edit_proof) else None
             if not self.target.instances and (plan.status == "found" or (
                     forecast is not None and plan.status == "partial")):
-                if initial is not None and not (plan.passages or handoffs or full_detour
-                                                or descent_certificate or expected_eye is not None):
+                if initial is not None and not (plan.passages or candidate.handoffs or full_detour
+                                                or candidate.descent_certificate or candidate.expected_eye is not None):
                     if not plan.edits:
                         activation = selected_walk_reads(
                             planning_graph, latest_goal, plan, initial, terrain_reads, self.budget.expired) or activation
@@ -471,9 +485,8 @@ class RouteSearch:
                             proof = (initial, observations, launch.placements)
                 if activation is None and plan.rules._ordinary_steps_only:
                     activation = terrain_reads
-            return RouteCandidate(plan, proof, expected_eye, handoffs, graph=graph, follow=follow, detour=detour,
-                                  descent_certificate=descent_certificate, verified_points=latest_goal.moving_points(),
-                                  activation_reads=activation)
+            return replace(candidate, stamp=proof, graph=graph, follow=follow, detour=detour,
+                           verified_points=latest_goal.moving_points(), activation_reads=activation)
 
         pose = pose_stamp()
         if pose is None:

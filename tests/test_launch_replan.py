@@ -23,7 +23,7 @@ class LaunchReplan(IsolatedAsyncioTestCase):
             for z in range(-7, 8):
                 put_block(blocks, (x, 65, z, 0), air)
         put_block(blocks, (2, 65, 0, 0), ice)
-        if mode == "sealed":
+        if mode in ("sealed", "late_change"):
             for z in (-1, 1):
                 for x in range(-7, 11):
                     for y in range(65, 70):
@@ -39,6 +39,9 @@ class LaunchReplan(IsolatedAsyncioTestCase):
         plans, failures = [], []
 
         def event(record):
+            if (mode == "late_change" and record.kind == "plan" and record.plan.status == "unknown"
+                    and failures):
+                put_block(blocks, (2, 65, 0, 0), stone)
             if record.kind == "invalidated":
                 failures.append(record.reason)
                 if mode == "changed":
@@ -59,7 +62,9 @@ class LaunchReplan(IsolatedAsyncioTestCase):
         self.assertLessEqual(result.expanded, rules.max_expansions)
         self.assertLessEqual(result.budget_ticks_charged, 200)
         if mode == "sealed":
-            self.assertLessEqual(len(plans), 2)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(failures, ["edge_unavailable"])
+            self.assertEqual(result.reason, "edge_unavailable")
         if mode in ("sealed", "deny"):
             self.assertEqual(result.status, "stopped" if mode == "deny" else "unknown", result)
             self.assertAlmostEqual(bot.movement_state.feet_position[0], 2.5, delta=.01)
@@ -68,10 +73,10 @@ class LaunchReplan(IsolatedAsyncioTestCase):
             self.assertTrue(result.arrived, result)
             self.assertEqual(result.stand_position, (5, 65, 0))
             self.assertEqual(len(plans), 2)
-            self.assertEqual(plans[1][1] == (3, 65, 0), mode == "changed")
+            self.assertEqual(plans[1][1] == (3, 65, 0), mode in ("changed", "late_change"))
 
     async def test_launch_replacement(self):
-        for mode in ("mixed", "detour", "sealed", "deny", "changed"):
+        for mode in ("mixed", "detour", "sealed", "deny", "changed", "late_change"):
             with self.subTest(mode=mode):
                 await self.trial(mode)
 
