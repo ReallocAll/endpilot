@@ -199,12 +199,13 @@ class RouteSearch:
             *, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True, detour=False
         ):
             skipped_water = False
-            # A dry fallback may still help a swimmer. Limit this search,
-            # leaving the execution graph and all subsequent searches intact.
+            # Limit only the dry proof. Keep collision geometry and all live
+            # execution permissions, but do not propose opening a passage.
             graph = planning_graph
-            if detour and graph.allow_water:
+            if detour:
                 graph = graph._with_origin(graph.origin)
                 graph.allow_water = False
+                graph.rules = replace(graph.rules, allow_open_doors=False, open_passages=())
 
             def filter_water(shore):
                 nonlocal skipped_water
@@ -291,27 +292,6 @@ class RouteSearch:
             plan = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False)
         if plan is None or plan.status not in ("found", "budget"):
             plan = yield from plan_from_current()
-        if (
-            plan.status == "range_limited"
-            and self.world.window_origins is not None
-            and origins is self.world.window_origins
-            and not ignore_permissions
-            and self.budget.remaining > 0
-            and self.budget.expanded < self.world.rules.max_expansions
-            and not self.budget.expired()
-            and isinstance(current_goal.goal, _CellGoal)
-            and not can_edit
-            and not (
-                self.world.rules.allow_open_doors
-                or self.world.rules.open_passages
-                or self.world.rules.pressure_passages
-            )
-        ):
-            # range_limited proves at least one usable clipped edge. Try
-            # one complete verified detour using the remaining allowance.
-            proof = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False, detour=True)
-            if proof.status in ("found", "budget"):
-                plan = proof
         if preferred and can_edit and plan.status not in ("found", "budget"):
             proof = yield from plan_from_current(handoffs=handoffs, preferred_handoffs=preferred, require_edit=False)
             if proof.status in ("found", "budget"):
@@ -324,6 +304,23 @@ class RouteSearch:
         ):
             proof = yield from plan_from_current(handoffs=handoffs)
             if proof.status in ("found", "budget", "unknown"):
+                plan = proof
+        if (
+            plan.status == "range_limited"
+            and self.world.window_origins is not None
+            and origins is self.world.window_origins
+            and not ignore_permissions
+            and self.budget.remaining > 0
+            and self.budget.expanded < self.world.rules.max_expansions
+            and not self.budget.expired()
+            and isinstance(current_goal.goal, _CellGoal)
+            and not self.world.rules.pressure_passages
+        ):
+            # Preserve the first chance to prove an authorized edit route.
+            # If it cannot advance, capability alone must not rule out a
+            # complete dry detour. The proof receives no edit resources.
+            proof = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False, detour=True)
+            if proof.status in ("found", "budget"):
                 plan = proof
         full_detour = (plan if handoffs and handoffs[0].detour and plan.status == "found"
                        and not plan.edits and not plan.passages and isinstance(plan.goal, _CellGoal) else None)

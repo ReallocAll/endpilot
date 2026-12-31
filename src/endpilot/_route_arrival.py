@@ -204,7 +204,9 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     if owner.cursor.action is not None:
         if not _current_edit_approach(owner, active, source, landing):
             return False
-    elif (suffix is None and not terminal) or (not block_face and (owner.world.rules.max_digs or owner.world.rules.max_placements)):
+    elif suffix is None and not terminal:
+        # Both witnesses exclude edits and passages from this plan. Unused
+        # edit permissions do not invalidate an observed walk after a rise.
         return False
     if block_face or interaction:
         # Permission to edit does not make this observed route an

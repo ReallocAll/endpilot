@@ -2,9 +2,12 @@
 from dataclasses import replace
 from fractions import Fraction
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from endpilot import BoxGoal, Client, FootGoal
 from endpilot._navigation_edits import _WindowHandoff
+from endpilot._navigation_interactions import NavigationInteractions
+from endpilot._route_contracts import _NavigationEditResources
 from endpilot._route_execution import DetourPath
 from endpilot.navigation import NavigationPlan
 from endpilot.block_data import _hashes_for_name
@@ -18,7 +21,14 @@ class WindowDetour(IsolatedAsyncioTestCase):
     async def test_detour_can_leave_an_enclosure_for_a_region(self):
         await self.enclosure(BoxGoal((15, 66, 0), (17, 68, 0)))
 
-    async def enclosure(self, goal):
+    async def test_unused_dig_and_door_permissions_keep_the_dry_detour_across_a_rise(self):
+        resources = _NavigationEditResources(can_dig=lambda _: True)
+        with patch.object(NavigationInteractions, "resources", return_value=resources) as stock:
+            await self.enclosure(BoxGoal((15, 66, 0), (17, 68, 0)), max_digs=1,
+                                 dig_blocks=("minecraft:dirt",), allow_open_doors=True)
+        stock.assert_called()
+
+    async def enclosure(self, goal, **permissions):
         actor, blocks = RegionNativeModel().fixture(2259)
         bot = Client("Walker", protocol=2259)
         bot._live.movement, bot._live.blocks = actor, blocks
@@ -48,7 +58,7 @@ class WindowDetour(IsolatedAsyncioTestCase):
 
         actor._send_typed_input = send
         rules = replace(RULES, search_radius=3, vertical_radius=1, max_expansions=6000,
-                        allow_swimming=True, costs=replace(RULES.costs, up=2))
+                        allow_swimming=True, costs=replace(RULES.costs, up=2), **permissions)
         plans = []
         result = await bot.navigate(goal, rules=rules, ticks=400, timeout=50, on_plan=plans.append)
         self.assertTrue(result.arrived, result)
@@ -58,6 +68,9 @@ class WindowDetour(IsolatedAsyncioTestCase):
         self.assertEqual(plans[0].status, "partial")
         self.assertLess(plans[0].endpoint[0], 0)
         self.assertFalse(result.edit_receipts)
+        self.assertTrue(all(not plan.edits and not plan.passages for plan in plans))
+        self.assertTrue(all(plan.rules.allow_open_doors == rules.allow_open_doors
+                            and plan.rules.max_digs == rules.max_digs for plan in plans))
         self.assertGreater(len(plans), 1)
         self.assertEqual(plans[0].expanded, result.expanded)
         for previous, segment in zip(plans, plans[1:]):

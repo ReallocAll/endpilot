@@ -153,8 +153,11 @@ correction or a blocked remaining path can still require a new search.
 
 When a local search runs out of range, reaching a fixed cell or region
 can require walking away from the target first. The fallback searches for a complete dry route
-before taking its first segment. Swimming can stay enabled. Search charges
-all segments to the same expansion budget. A later segment that can
+before taking its first segment. Swimming, digging, placing blocks and
+opening doors can stay enabled. If the authorized search still runs out
+of range, the dry fallback uses the remaining budget without changing
+terrain or opening doors. Configured pressure-plate passages still
+exclude this fallback. Search charges all segments to the same expansion budget. A later segment that can
 reuse the original search, including a segment with a rise or drop, reports
 `reused=True`, zero new expansions and the cost of that segment.
 The bot checks its actual footing at departure and the route guard sees
