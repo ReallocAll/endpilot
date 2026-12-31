@@ -598,3 +598,11 @@ input release. BDS `querytarget` reported landing X values of -86.5041
 and -82.4959 at Z 264.5, within 0.001 blocks of prediction. The server
 checks establish the endpoints. The client recorded the chosen edges.
 This controlled crossing does not verify a second jump without settling.
+
+In a separate controlled 2259 run with the same trench, the goal was one
+block beyond the landing and one block lower. Before replay support,
+`prepare()` found the jump and the cut but reported `unsupported_edit_replay`.
+On a fresh copy of the setup, `execute(allow_edits=True)` completed both
+in 25 movement frames. The proposal and result both reported 152 expansions.
+One grass block break was confirmed, with no pending mining or movement
+release. BDS reported X/Z (-87.4904, 264.5) and protocol Y 71.6200.

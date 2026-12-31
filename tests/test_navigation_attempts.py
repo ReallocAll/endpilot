@@ -320,6 +320,19 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
     async def test_prepared_ledge_before_dig_reuses_search_cost_and_honors_veto(self):
         await self.check_stride_before_dig(drop=True)
 
+    async def test_prepared_sprint_before_dig_prices_the_first_drop_and_honors_veto(self):
+        actor, blocks, bot, _, _ = self.fixture()
+        actor._navigation_hunger = lambda: 20
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        for x in (3, 4, 5):
+            region.put_block(blocks, (x, 65, 0, 0), air)
+        target = (7, 65, 0)
+        grass, = _hashes_for_name("minecraft:grass_block", protocol=2259)
+        region.put_block(blocks, (*target, 0), grass)
+        rules = replace(region.RULES, allow_parkour=True, allow_sprinting=True, vertical_radius=2,
+                        max_digs=1, dig_blocks=("minecraft:grass_block",), edit_policy="cost")
+        await self.check_prepared_dig(bot, rules, FootGoal(target), target, ((0, 66, 0), (6, 66, 0)))
+
     async def check_stride_before_dig(self, *, drop):
         actor, blocks, bot, _, _ = self.fixture()
         air, = _hashes_for_name("minecraft:air", protocol=2259)
@@ -340,13 +353,16 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         target = (3, 66, 0)
         region.put_block(blocks, (*target, 0), dirt)
         rules = replace(region.RULES, vertical_radius=2 if drop else 0, max_digs=1, dig_blocks=("minecraft:dirt",))
+        start = ((0, 68, 0), (1, 66, 0)) if drop else ((0, 66, 0),)
+        await self.check_prepared_dig(bot, rules, BoxGoal(target, (3, 66, 1)), target, (*start, (2, 66, 0)))
+
+    async def check_prepared_dig(self, bot, rules, goal, target, approach):
         with patch.object(NavigationInteractions, "resources",
                           return_value=_NavigationEditResources(can_dig=lambda _: True)):
             attempt = bot.navigation_attempt(rules=rules)
-            proposal = await attempt.prepare(BoxGoal(target, (3, 66, 1)))
+            proposal = await attempt.prepare(goal)
         self.assertEqual(proposal.plan.status, "found")
-        start = ((0, 68, 0), (1, 66, 0)) if drop else ((0, 66, 0),)
-        self.assertEqual(proposal.plan.nodes, (*start, (2, 66, 0), target))
+        self.assertEqual(proposal.plan.nodes, (*approach, target))
         self.assertEqual([edit.position for edit in proposal.plan.edits], [target])
         self.assertFalse(proposal.executable)
         self.assertTrue(proposal.can_execute_with_edits)

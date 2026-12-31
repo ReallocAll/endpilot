@@ -152,9 +152,14 @@ initial search once and shares the remaining budget with replans.
 A prepared edit route can combine ordinary cardinal steps, a jump across
 a one-block gap, permitted dry ledge drops and planned jump placements.
 Replay uses the same movement costs as search. Digging and bridging still
-require an adjacent step with at most one block of height change. Longer
-parkour flights on edited routes remain preview-only for
-`NavigationAttempt.execute()`.
+require an adjacent step with at most one block of height change.
+
+Before the first edit, `NavigationAttempt.execute()` can also replay a
+straight sprint jump across three missing floor blocks on 2225 and 2259.
+The runway, landing and braking space must already exist. A jump can
+land beside the block to dig. A planned placement cannot supply its
+landing. Connected jumps that carry momentum between launches remain
+preview-only on edited routes.
 Live replay still checks support, departure and edit resources before any
 input. Inspect the result and its receipts before deciding whether another
 action is safe.

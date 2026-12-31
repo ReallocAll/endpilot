@@ -56,7 +56,7 @@ class MoveSet:
     def tower_edges(edits):
         return {(edit.stance, landing) for edit in edits if (landing := edit._tower_landing) is not None}
 
-    def dry_price(self, source, destination):
+    def dry_price(self, graph, source, destination):
         """Price a fixed dry stride from the same candidates offered to search."""
         dx = abs(destination[0] - source[0])
         dz = abs(destination[2] - source[2])
@@ -65,8 +65,11 @@ class MoveSet:
         if dx and dz:
             return None
         if span == 1 and dy in self.adjacent:
-            return self.adjacent[dy]
-        # Exclude strides needing additional flight, ladder, slab or water evidence.
+            return self.price_landing(graph, source, destination, self.adjacent[dy])
+        # Only a straight jump has a complete runway and landing proof
+        # recoverable from one edge. Momentum chains need more than nodes.
+        if span == _PARKOUR_STRIDE and not dy and graph.parkour_edge(source, destination) is True:
+            return span * self.walk
         return next((cost for rise, stride, cost in self.entry + self.ledges
                      if rise == dy and stride == span), None)
 

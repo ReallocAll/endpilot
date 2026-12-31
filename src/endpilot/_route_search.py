@@ -478,7 +478,7 @@ class RouteSearch:
                         # Rank alternatives once. Retain only dependencies of the
                         # selected itinerary if it reproduces the original price.
                         with self.world.blocks._track_navigation_terrain(initial):
-                            price = self.fixed_route_cost(planning_graph._for_edit_pass(), latest_goal,
+                            price = self.fixed_route_cost(planning_graph, latest_goal,
                                                           launch, available, plan.nodes, plan.edits)
                         if price is not None and price == plan.cost and initial.current:
                             activation = initial
@@ -603,9 +603,9 @@ class RouteSearch:
         if len(nodes) < 2:
             return None
         suffix = replace(plan, start=current, nodes=nodes, edits=remaining, expanded=0)
-        return self.replay_route(suffix, goal, bounds, start_eye, used_ascents, resources)
+        return self.replay_route(suffix, goal, bounds, start_eye, used_ascents, resources, after_edit=True)
 
-    def replay_route(self, plan, goal, bounds, start_eye, used_ascents, resources):
+    def replay_route(self, plan, goal, bounds, start_eye, used_ascents, resources, *, after_edit=False):
         """Rebuild either an entire prepared edit route or a confirmed edit's suffix."""
         world = self.world
         current, nodes, remaining = plan.start, plan.nodes, plan.edits
@@ -613,7 +613,9 @@ class RouteSearch:
         with world.blocks._track_navigation_terrain(reads):
             # Reprice the fixed suffix under the same moves as the original
             # edit pass. A new search still gets all current capabilities.
-            graph = self.actor._navigation_graph(world.blocks, world.start, bounds)._for_edit_pass()
+            graph = self.actor._navigation_graph(world.blocks, world.start, bounds)
+            if after_edit:
+                graph = graph._for_edit_pass()
             graph.origin = world.graph.origin
             if not graph.in_bounds(current):
                 return None

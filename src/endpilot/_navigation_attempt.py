@@ -64,8 +64,11 @@ class _RouteEvidence:
         if plan.edits:
             moves = MoveSet(graph, offset_tread=False, dig_ticks=None)
             towers = moves.tower_edges(plan.edits)
-            if any((a, b) not in towers and moves.dry_price(a, b) is None for a, b in pairwise(plan.nodes)):
-                return NavigationProposal(plan, None, "unsupported_edit_replay")
+            for a, b in pairwise(plan.nodes):
+                if a == plan.edits[0].stance:
+                    graph = graph._for_edit_pass()
+                if (a, b) not in towers and moves.dry_price(graph, a, b) is None:
+                    return NavigationProposal(plan, None, "unsupported_edit_replay")
         failure = self.invalidated_by(actor, self.blocks, rules, phase="prepared", plan=plan)
         if failure is None:
             return NavigationProposal(plan, self)

@@ -136,32 +136,33 @@ class StandingSearch:
             return None
         towers = self.moves.tower_edges(expected)
         graph, edits = self.graph, _NO_EDITS
+        edited_graph = graph._for_edit_pass()
         offset, cost = 0, Fraction()
         for index, (a, b) in enumerate(pairwise(nodes)):
             if self.timed_out() or graph.check_goal(self.goal, a)[0] is not False:
                 return None
             first = index == 0
             if (a, b) in towers:
-                tower = self.tower_step(self.graph, graph, a, edits, first=first)
+                tower = self.tower_step(edited_graph, graph, a, edits, first=first)
                 if tower is None:
                     return None
                 edits, actions, confirmed = tower
                 if not confirmed or actions != expected[offset:offset + len(actions)]:
                     return None
-                graph = self.graph._with_edits(edits, self.support)
+                graph = edited_graph._with_edits(edits, self.support)
                 offset += len(actions)
                 cost += self.moves.tower_price(actions)
                 continue
             dy = b[1] - a[1]
-            price = self.moves.dry_price(a, b)
-            if price is None or dy and (graph.allow_parkour or (a, b) in self.launch.used_ascents):
+            price = self.moves.dry_price(graph, a, b)
+            if price is None or dy and (a, b) in self.launch.used_ascents:
                 return None
             edge = self.walk_edge(graph, a, b, first=first)
             if offset < len(expected) and expected[offset].stance == a:
                 if (edge is not False or not self.can_edit or dy == -1 and not self.dig_enabled
                         or abs(dy) > 1 or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1):
                     return None
-                result = self.graph._edit_step(
+                result = edited_graph._edit_step(
                     graph, a, b, edits, self.support, self.launch.start_eye if first else None,
                     self.resources.can_dig, self.place_count, self.launch.ascent_start if first else None,
                     self.launch.placements, expected=expected[offset:],
@@ -173,7 +174,7 @@ class StandingSearch:
                     return None
                 offset += len(actions)
                 cost += sum(self.moves.edit_price(action) for action in actions)
-                graph = self.graph._with_edits(edits, self.support)
+                graph = edited_graph._with_edits(edits, self.support)
                 edge = self.walk_edge(graph, a, b, first=first)
             if edge is not True or not graph.blocks.terrain.cruise_stance(b):
                 return None
@@ -524,7 +525,8 @@ class StandingSearch:
             return None
         if self.timed_out():
             return self.budget_result()
-        cost = self.moves.adjacent[dy] + sum(self.moves.edit_price(action) for action in actions)
+        cost = self.moves.price_landing(self.graph, self.start, cell, self.moves.adjacent[dy])
+        cost += sum(self.moves.edit_price(action) for action in actions)
         return NavigationPlan(*self.args, "found", (self.start, cell), faces, cost, self.expanded, actions)
 
 
