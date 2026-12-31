@@ -8,6 +8,7 @@ import asyncio
 import math
 
 from ._route_state import CONTROL_RELEASE
+from ._route_direct import preview_window
 
 from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering
 
@@ -918,7 +919,15 @@ class WadingCrossing:
                     self.wet_ticks += 1
                 elif self.phase == "stop":
                     self.settled += 1
-                await asyncio.sleep(0.05)
+                if (self.owner.cursor.partial and self.phase in ("shelf", "shelf_approach", "air", "stop")
+                        and self.owner.actor._standard_ground_motion(self.owner.world.blocks)):
+                    pacing = self.owner.travel.pacing
+                    pacing.book_next(pacing.slot())
+                    if pacing.has_slack(self.owner.planner.slice_ns):
+                        preview_window(self.owner, landing=self.landing)
+                    await pacing.finish()
+                else:
+                    await asyncio.sleep(0.05)
         except _StraightWalkUnsafe:
             return self.owner.abandon("unknown", "position_changed")
         finally:

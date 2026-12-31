@@ -240,6 +240,11 @@ On a straight, level approach the bot can continue without stopping
 when the sphere also excludes the exit and braking area. Otherwise it
 checks its actual feet at the boundary before continuing.
 
+When leaving a wading crossing, the bot can use the time between inputs
+to plan from the next dry window boundary. This shares the navigation
+call's search budget. The bot still checks the landing and remaining
+route before adopting the forecast. A blocked exit can force a new search.
+
 For block interaction and placement goals, the bot can also plan ahead
 when every possible click is beyond the current window. This includes
 `AnyGoal` alternatives made up of these two goal types. On a straight,

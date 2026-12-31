@@ -230,6 +230,13 @@ braking once the whole moving footprint has dry support. On the upper bank,
 a corrected center can still leave the rear footprint over water. Finish
 that stride before handing off to dry movement.
 
+[Baritone excludes the running movement from its lookahead threshold](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L225-L231).
+During a wading exit, the water driver can advance the cursor's existing
+window search between inputs once ordinary motion is available. The
+crossing owns the edge to the bank. Only the dry suffix determines
+forecast eligibility. The forecast starts at the future window boundary
+and cannot take control until the normal landing and handoff checks pass.
+
 A single right-angle swim remains one bank-to-bank edge. The turn
 column and direction order belong to the selected crossing. Keep the
 turn in `NavigationPlan.water_turns` for inspection and check it before

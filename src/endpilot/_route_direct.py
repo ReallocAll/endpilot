@@ -46,7 +46,7 @@ def direct_window_clear(owner, level, start, end, next_window):
         in_bounds=lambda cell: owner.world.graph.in_bounds(cell) or next_window.in_bounds(cell),
     )
 
-def _window_stance(owner, *, preview):
+def _window_stance(owner, *, preview, landing=None):
     """A forecast may look beyond dry steps. Only level approaches can roll across."""
     cursor = owner.cursor
     if not cursor.partial or not cursor.route:
@@ -66,7 +66,16 @@ def _window_stance(owner, *, preview):
     stance = cursor.route[-1]
     if stance != cursor.plan.endpoint:
         return None
-    nodes = (cursor.anchor, *cursor.route)
+    if landing is not None:
+        # The active transition owns the first edge. Forecast only from
+        # its observed dry bank, never from the current in-water pose.
+        if cursor.route[0] != landing:
+            return None
+        nodes = cursor.route
+        if len(nodes) == 1:
+            return stance if owner.world.blocks.terrain.cruise_stance(stance) else None
+    else:
+        nodes = (cursor.anchor, *cursor.route)
     if preview:
         return stance if owner.world.graph.dry_steps(nodes, level=False) else None
     if owner.world.direct_corridor(nodes):
@@ -124,7 +133,7 @@ def approach_stamp(owner):
     return owner.reports.last_correction_tick, owner.reports.correction_count
 
 
-def preview_window(owner):
+def preview_window(owner, *, landing=None):
     cursor = owner.cursor
     if cursor.preview is not None:
         if owner.expired() or not cursor.preview.current(owner, for_stop=True):
@@ -136,7 +145,7 @@ def preview_window(owner):
             or owner.budget.expanded >= owner.world.rules.max_expansions
             or owner.walk_recovery.search_filter is not None):
         return
-    if (stance := _window_stance(owner, preview=True)) is None:
+    if (stance := _window_stance(owner, preview=True, landing=landing)) is None:
         return
     if stance in owner.world.window_origins or not owner.partial_advances(cursor.current_goal, stance):
         return

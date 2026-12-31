@@ -431,7 +431,17 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
             return not (veto and water_completed and view.phase == "executing")
 
         goal = (15, 66, 0) if continuation else LANDING
-        with patch.object(WadingCrossing, "drive", at_swim_exit), patch.object(actor, "_send_typed_input", wire):
+        forecasts = []
+        original = RouteSearch.live_steps
+
+        def record(search, *args, **kwargs):
+            candidate = yield from original(search, *args, **kwargs)
+            if kwargs.get("forecast") is not None and not water_completed:
+                forecasts.append(candidate.plan)
+            return candidate
+
+        with (patch.object(WadingCrossing, "drive", at_swim_exit), patch.object(actor, "_send_typed_input", wire),
+              patch.object(RouteSearch, "live_steps", record)):
             result = await bot.navigate(FootGoal(goal), rules=rules, ticks=220, timeout=20,
                                         on_plan=plans.append, on_event=on_event, route_guard=guard)
 
@@ -471,6 +481,11 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
             self.assertEqual(result.stand_position, goal)
             if windowed:
                 self.assertEqual(plans[0].status, "partial")
+                predicted, = forecasts
+                if changed:
+                    self.assertNotIn(predicted, plans)
+                else:
+                    self.assertIs(plans[1], predicted)
                 self.assertEqual(plans[0].nodes, (SOURCE, LANDING, (14, 66, 0)))
                 self.assertLessEqual(result.expanded, rules.max_expansions)
                 self.assertEqual(plans[-1].status, "found")
