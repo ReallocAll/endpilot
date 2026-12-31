@@ -302,9 +302,10 @@ merge into several stacks. Dropping an item requires an explicit action.
 `Bot` binds its domain handles to one `Client`. A handle may outlive a
 connection, so read live slots, position and actors at access time. Keep
 transport hooks and action evidence on Client. The MCP lifecycle owns that
-same type of client. PlayerActions shares the movement slot across walks,
-feet goals and interaction goals. The terminal poll consumes the slot.
-
+same type of client. PlayerActions owns a single navigation slot.
+Its terminal receipt is retained until replacement or disconnect.
+The trusted Python console binds the same Client for the connection lifetime.
+Each cell scopes its own output, child tasks and subscriptions.
 
 Python and MCP share the same Client. Keep route search, input release and effect
 correlation here. For example, `collect_and_store` tracks supplied targets,

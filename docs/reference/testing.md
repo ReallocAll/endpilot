@@ -255,21 +255,10 @@ result = await bot.place_block(
 A replacement request without that observation or a default request on known
 short grass returns `precondition_failed` before sending a click.
 
-The MCP tool `get_block(x, y, z, layer=0)` reads the cache without
-requesting terrain. The result shows `observed: false` for unknown blocks and
-`is_air: true` for observed air. Use the MCP tool
-`place_block(x, y, z, expected_runtime_id, face=1, click_pos=None, timeout=15)`
-to attempt placement. Its coordinates identify the support block.
-
-The Python and MCP results include the local submission state and reason.
-`world_change` and `inventory_change` report independent observations without
-attributing the changes to a player. The MCP inventory snapshots include
-`user_data_hex`. A client that abandons an in-flight call may miss its progress.
-
-For lower-level MCP input, use `watch_block_update` before the server updates the
-support, then `wait_for_block_update` to record that update. Call `place_against` with
-the support coordinates. The returned tick confirms input submission. Check
-the target block or server state to verify placement.
+In MCP, read `blocks(positions=[[x,y,z]])` and check `observed` before
+interpreting `is_air`. Use the same placement call in `python_repl`.
+Inspect `world_change` and `inventory_change` separately. Either can be
+observed without knowing which player caused it.
 
 ## Place an entity
 
@@ -489,25 +478,20 @@ position. Use `place_entity` to require the oak `VARIANT` on that spawn.
 
 ### Place entities from MCP scripts
 
-Connect a resident player over stdio and start an async `main(bot, ...)` with
-`run_script`. The script's `bot` supports `await bot.place_entity(position)`,
+In `python_repl`, the resident `bot` supports `await bot.place_entity(position)`,
 `await bot.place_oak_boat(position)`, and
 `bot.subscribe_entity_placement_completions(callback, include_creative=True)`.
 Omit `include_creative` to receive only Survival completions. Use
-`get_script_status` to read the script result. The action reply and subscription
+`python_status` to read the script result. The action reply and subscription
 callback receive separate snapshots with the placement reason, spawn and
 inventory observations, including `unchanged_stack_report` when available.
-Snapshot fields are accessible by attribute. Native mode returns the SDK
-item records with `user_data_buffer` bytes; worker mode also exposes the
-session item name, hex string and local bytes view.
+Read SDK item records by attribute.
 [Item snapshots in MCP scripts](items.md#read-item-snapshots-in-mcp-scripts)
 
-Worker notifications are queued, so keep the script running for callbacks it
-needs to receive. Native callbacks run on the Client's event loop in receive
+Keep the cell running to receive callbacks on the Client event loop in receive
 order. A synchronous callback observes only completed local action calls.
 Use `subscribe_entity_lifecycle` to observe other spawns. Call the returned
-function to unsubscribe. Native subscriptions are released when the run
-settles; script stop and player reconnect also release subscriptions.
+function to unsubscribe. Cell exit also releases scoped subscriptions.
 
 ## Observe and answer forms
 

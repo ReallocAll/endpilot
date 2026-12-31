@@ -3,7 +3,6 @@ import asyncio
 from unittest import IsolatedAsyncioTestCase
 
 from endpilot import Client
-from endpilot._mcp_scripts import _snapshot
 from endpilot.containers import Containers
 from endpilot.inventory import Inventory
 from endpilot.protocol import Protocol
@@ -109,7 +108,7 @@ class VirtualContainers(IsolatedAsyncioTestCase):
         self.open()
         window = await pending
         self.assertEqual((window.container_id, window.session_id, window.title, window.position), (2, 780, "Workshop", None))
-        self.assertEqual(_snapshot("open_window", window, None)["fields"]["session_id"], 780)
+        self.assertEqual(window.session_id, 780)
         self.assertTrue(self.wire.sent.empty())  # Successful open sends no acknowledgement.
         self.assertEqual([item.stack_size for item in (await self.bot.wait_for_container_slots()).values()], [5, 0, 0])
 
@@ -169,7 +168,7 @@ class VirtualContainers(IsolatedAsyncioTestCase):
         self.assertEqual((sent.session_id, sent.kind.name, sent.cause.name), (781, "CLOSED", "SERVER_REQUESTED"))
         self.close(781, "CONFIRMED", "UNKNOWN")
         verdict = await waiting
-        self.assertEqual(_snapshot("wait_for_container_close", verdict, None)["fields"]["kind"], "CONFIRMED")
+        self.assertEqual(verdict.kind.name, "CONFIRMED")
         self.assertIsNone(self.bot.open_window)
 
 

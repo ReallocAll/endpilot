@@ -361,7 +361,7 @@ crossing can also keep that route when the landing still supports the next
 step. A new position report at the landing can require a fresh search. The
 [furnace tutorial](../tutorials/navigation.md),
 [follow example](../../examples/follow_navigation.py), and the MCP
-block-interaction movement tools use this path. The feasible-first
+`navigate` tool use this path. The feasible-first
 preference, region costs, and `preserve_ordinary_route=True` select
 policies within that executor.
 
@@ -809,25 +809,8 @@ a numeric dimension ID to keep a permission or exclusion tied to that
 dimension. Each pressure-passage pair must refer to one dimension, and each
 door can have one linked plate.
 
-The MCP `plan_block_interaction` and `start_block_interaction` tools take
-the same permission fields in a `rules` object and the search limits as
-top-level arguments. Use `"all_actions": true` in `rules` to start from
-`NavigationRules.all_actions()`. JSON coordinates use `[x, y, z]` or
-`{"dimension": "...", "pos": [x, y, z]}`. A pressure pair contains the
-plate followed by its door. To prevent edits along the route to the
-tutorial's furnace, pass these tool arguments.
-
-```json
-{
-  "x": 9,
-  "y": 221,
-  "z": 8,
-  "rules": {"max_digs": 0, "max_placements": 0}
-}
-```
-
-Read the movement outcome with `get_walk_status` after
-`start_block_interaction`. Use the final match for a separate interaction.
+For interaction goals in MCP, use the same SDK calls in `python_repl`.
+Inspect the final match before submitting the separate interaction.
 
 ### Protect the blocks underfoot
 
@@ -1102,7 +1085,7 @@ submission have no receipt. When task cancellation raises `CancelledError`,
 inspect its `navigation_edit_receipts` attribute when present.
 
 For an active MCP session, read `edit_receipts` from the terminal
-`get_walk_status` or `stop_walk` response. A cancelled task can have
+`status().movement` or `stop_movement` response. A cancelled task can have
 unknown history (`null`). Disconnecting clears the movement slot. If you
 lose the result, inspect the world and inventory before retrying.
 
@@ -1112,8 +1095,7 @@ when no reason is present, the result reports `input_release_unconfirmed`.
 A zero `frames` count is not a receipt that nothing entered the transport:
 a deadline can interrupt the first directional send before its await returns.
 Do not retry movement or continue an interaction based on that count when
-release is unconfirmed. The block-interaction MCP movement outcome also
-reports the reason and this flag. Mining release evidence is separate.
+release is unconfirmed. Mining release evidence is separate.
 
 When a one-block descent would normally require space to run past the
 landing, the bot can also check a shorter motion from its actual stopped
@@ -1237,21 +1219,11 @@ await asyncio.gather(follow, return_exceptions=True)
 ### MCP
 
 [Start the MCP server and connect a player](testing.md#run-the-mcp-server).
-Use the checkout as the MCP server's working directory and call
-`run_script` with these arguments. Omitting `mode` selects native execution on
-the Client's event loop.
+Run from the checkout and send this cell to `python_repl` with `wait_seconds=0`.
 
-```json
-{
-  "path": "examples/follow_navigation.py",
-  "args": {"entity_type": "minecraft:villager_v2", "radius": 2}
-}
+```python
+from examples.follow_navigation import main
+await main(bot, player="Runner")
 ```
 
-To choose a named player, use `"args": {"player": "Runner"}`. Native scripts
-resolve relative paths from the server's working directory but do not change
-the working directory or add the script directory to `sys.path`; use
-`Path(__file__).parent` for adjacent files. Pass `"mode": "worker"` when the
-script needs sibling imports. Pass the returned `run_id` to `get_script_status`
-to read output or `stop_script` to cancel. Use the same connection for
-subsequent actions.
+Read `python_status` or call `python_stop` with the returned run ID.

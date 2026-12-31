@@ -479,9 +479,8 @@ The immutable `BlockRaycastResult` uses the SDK's cached selection outlines.
 A `hit` provides the first block surface, face, local point and distance.
 A `miss` means the cached geometry clears the full segment. An unsupported
 or unobserved entity pose, or insufficient terrain data, yields `unknown`.
-Scripts started with `run_script` can call the same query and read the
-result fields by attribute. Native mode returns the SDK result; worker mode
-returns an attribute snapshot.
+Scripts started with `python_repl` can call the same query and read the
+result fields by attribute.
 Scripts can also call `bot.observed_entity_geometry(runtime_id)` to read
 the entity, its position reference, reported pose and supported world box.
 The box is represented by two coordinate lists. Unobserved fields retain
@@ -808,13 +807,7 @@ other actors. Players without known feet are skipped. An optional predicate
 filters the candidates, and ties use the smaller `entity_id`. The query returns
 `None` if the local feet are unknown or no candidate matches.
 
-In native `run_script` mode, both `bot.nearest_entity()` and
-`bot.nearest_player()` accept the SDK's synchronous `match` callback on the
-actual Client. In worker mode, the callback receives a detached snapshot and
-can call other synchronous Client reads. The live query rechecks each match
-after its callback and picks the nearest remaining match when the scan
-finishes. A dimension change ends the scan. The worker proxy bounds the
-number of observed entities retained by each scan.
+In `python_repl`, entity queries accept the same Python predicates as the SDK.
 
 `bot.entity_at_cursor(max_distance=3.5, source="head")` reads the bot's current
 view ray from the cache. The default `"head"` keeps the existing observed

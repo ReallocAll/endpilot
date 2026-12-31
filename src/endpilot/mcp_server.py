@@ -2,12 +2,13 @@
 
 import argparse
 import asyncio
+import inspect
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from functools import wraps
-import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit
@@ -15,12 +16,12 @@ from urllib.parse import urlsplit
 from ._join_address import _parse_join_address
 from ._join_failure import JoinFailureDetails, _join_failure_code, _symbol_code
 from ._mcp_accounts import AccountError, MCPAccounts
-from ._skin_source import _SkinSourceError, _load_skin_source
+from ._mcp_actions import Events, PlayerActions
+from ._mcp_scripts import MCPScripts, Wait
+from ._skin_source import _load_skin_source, _SkinSourceError
 from .authentication import DEFAULT_LOCALE, _identity_uuid, _validate_locale
-from .blocks import BlockUpdate
-from ._mcp_actions import PlayerActions, _MovementAction
-from .client import Client
 from .chat import ManagedChatSigner, ManagedChatVerifier
+from .client import Client
 from .login import LoginRefused, SessionEnd, _AdvertisedProtocolError
 from .protocol import _supports_feature
 from .resource_packs import ResourcePackDecision, ResourcePackError
@@ -36,17 +37,23 @@ _JOIN_ADDRESS_HELP = (
     "Use host:port (or [IPv6]:port), https://host:port or http://host:port for NetherNet signaling, "
     "or raknet://host:port for RakNet."
 )
-_JOIN_TRANSPORTS = {"nethernet_https": "NetherNet HTTPS", "nethernet_http": "NetherNet HTTP", "raknet": "RakNet"}
+_JOIN_TRANSPORTS = {
+    "nethernet_https": "NetherNet HTTPS",
+    "nethernet_http": "NetherNet HTTP",
+    "raknet": "RakNet",
+}
 _EXPLICIT_TRANSPORTS = {"https": "nethernet_https", "http": "nethernet_http", "raknet": "raknet"}
 _XBOX_JOIN_HELP = (
-    "account_list to find a remembered Xbox XUID, then call switch_account(xuid=...) for this server "
-    "or connect(url=..., xuid=...)."
+    "status(accounts=True) to find a remembered Xbox XUID, then disconnect "
+    "and connect(address=..., account=...)."
 )
 _XBOX_PROTOCOL_HELP = "Xbox login requires Bedrock protocol 2225 or 2259."
 
 
 def _validate_offline_identity_fields(
-    xuid: str | None, offline_uuid: str | None, offline_self_signed_id: str | None,
+    xuid: str | None,
+    offline_uuid: str | None,
+    offline_self_signed_id: str | None,
 ) -> None:
     if xuid is not None and (offline_uuid is not None or offline_self_signed_id is not None):
         raise ValueError("offline_uuid and offline_self_signed_id cannot be used with xuid")
@@ -79,10 +86,12 @@ class _ConnectionTarget:
             try:
                 from .xbox._cache import _valid_xuid
             except ImportError:
-                raise AccountError("Xbox dependencies are unavailable. Check the EndPilot installation.") from None
+                raise AccountError(
+                    "Xbox dependencies are unavailable. Check the EndPilot installation."
+                ) from None
 
             if not _valid_xuid(self.xuid):
-                raise ValueError("use an Xbox XUID from account_list")
+                raise ValueError("use an Xbox XUID from status(accounts=True)")
 
 
 class _JoinAttempt(TypedDict):
@@ -115,8 +124,13 @@ class _JoinError(RuntimeError):
         self.attempts = attempts
 
 
-def _join_diagnostic(error: Exception, details: JoinFailureDetails | None, scheme: str | None,
-                     target: _ConnectionTarget, reason_name: str | None) -> str:
+def _join_diagnostic(
+    error: Exception,
+    details: JoinFailureDetails | None,
+    scheme: str | None,
+    target: _ConnectionTarget,
+    reason_name: str | None,
+) -> str:
     if isinstance(error, _AdvertisedProtocolError):
         return str(error)
     if isinstance(error, ModuleNotFoundError):
@@ -158,27 +172,34 @@ def _join_diagnostic(error: Exception, details: JoinFailureDetails | None, schem
                 "tls_certificate_verification": " because TLS certificate verification failed",
                 "tls_handshake": " during the TLS handshake",
             }.get(details.reason, "")
-            if details.code_source == "http_status" and type(details.code) is int and 100 <= details.code <= 599:
+            if (
+                details.code_source == "http_status"
+                and type(details.code) is int
+                and 100 <= details.code <= 599
+            ):
                 cause = f" (HTTP {details.code})"
             message = f"{transport or 'NetherNet'} signaling {phase} failed{cause}. Check the server's signaling URL."
-            if (transport == "NetherNet HTTPS" and details.reason != "tls_certificate_verification"
-                    and not (details.code_source == "http_status" and details.code in (401, 403))):
-                message += " If the server operator confirms HTTP signaling, use an explicit http://host:port URL."
+            if (
+                transport == "NetherNet HTTPS"
+                and details.reason != "tls_certificate_verification"
+                and not (details.code_source == "http_status" and details.code in (401, 403))
+            ):
+                message += (
+                    " If the server operator confirms HTTP signaling, use an explicit http://host:port URL."
+                )
             return message
         if stage == "transport_send":
             return f"Transport send failed{over}. Check the server connection before retrying."
         if stage in ("transport_discovery", "transport_connect"):
             phase = "discovery" if stage == "transport_discovery" else "connection"
-            return f"Transport {phase} failed{over}. Confirm the address and transport with the server operator."
+            return (
+                f"Transport {phase} failed{over}. Confirm the address and transport with the server operator."
+            )
         if stage in ("protocol_selection", "network_settings_send", "network_settings_wait", "login"):
             phase = "login" if stage == "login" else "negotiation"
             return f"Bedrock {phase} did not complete{over}. Check the server's Bedrock settings and compatibility."
     join = f"{transport} join" if transport else "join"
     return f"The {join} failed at an unknown stage. Confirm the server address and transport."
-
-
-class _ShutdownReply(TypedDict):
-    shutdown: Literal[True]
 
 
 class _SessionStatus(TypedDict):
@@ -190,17 +211,6 @@ class _SessionStatus(TypedDict):
     player_id: int | None
     last_end: SessionEnd | None
     last_join_failure: _JoinFailure | None
-
-
-class _Chat(TypedDict):
-    author: str | None
-    message: str | None
-    kind: str
-    translation_key: str | None
-    params: tuple[str, ...] | None
-    raw_message: str | None
-    successful: bool | None
-    managed_chat: dict[str, str | None] | None
 
 
 class _Joined(TypedDict):
@@ -220,18 +230,25 @@ class _Disconnected(TypedDict):
 
 class MCPPlayer(PlayerActions):
     def __init__(
-        self, *, chat_languages: Mapping[str, bytes] | None = None,
-        managed_chat_signer: ManagedChatSigner | None = None, managed_chat_verifier: ManagedChatVerifier | None = None,
+        self,
+        *,
+        chat_languages: Mapping[str, bytes] | None = None,
+        managed_chat_signer: ManagedChatSigner | None = None,
+        managed_chat_verifier: ManagedChatVerifier | None = None,
     ):
         self.bot: Client | None = None
         self._bot_loop: asyncio.AbstractEventLoop | None = None
         self._chat_languages = dict(chat_languages or {})
         self._managed_chat_signer = managed_chat_signer
         self._managed_chat_verifier = managed_chat_verifier
-        self._pending: dict[tuple[tuple[int, int, int], int], asyncio.Task[BlockUpdate]] = {}
-        self._observed: dict[tuple[tuple[int, int, int], int], BlockUpdate] = {}
-        self._reading: set[asyncio.Task] = set()
-        self._movement: _MovementAction | None = None
+        self._movement = self._receipt = None
+        self.bindings = {}
+        self.on_join = []
+        self.extension_busy = lambda: False
+        self.task_summary = lambda: None
+        self.sdk_types = {"bot": Client}
+        self.history = Events()
+        self.scripts = MCPScripts(self)
         self._actions: set[asyncio.Future[None]] = set()
         self._lifecycle = asyncio.Lock()
         self._transferring = False
@@ -243,6 +260,8 @@ class MCPPlayer(PlayerActions):
         self._join_failure: _JoinFailure | None = None
         self._connection_cleanups: list[Callable[[], Awaitable[None]]] = []
         self._accounts = MCPAccounts()
+        self.add_connection_cleanup(self.scripts.close)
+        self.add_connection_cleanup(self.history.detach)
 
     def connected_bot(self) -> Client:
         """Borrow the current Client for a tool call without taking ownership."""
@@ -262,18 +281,58 @@ class MCPPlayer(PlayerActions):
             pending.remove(settled)
             settled.set_result(None)
 
-    async def send_chat(self, message: str) -> _Submitted:
-        """Submit public player chat. Success does not confirm server delivery."""
+    async def chat(self, message: str) -> _Submitted:
+        """Submit chat or a slash command. Submission alone does not confirm delivery."""
         with self._connection_action() as bot:
-            await bot.send_chat(message)
+            if message.startswith("/"):
+                await bot.send_command(message)
+            else:
+                await bot.send_chat(message)
         return {"submitted": True}
 
-    async def wait_for_chat(self, author: str | None = None, timeout: float = 15) -> _Chat:
-        """Wait for the next public player chat, with managed room and trust metadata when present."""
-        if not 0 < timeout <= 60:
-            raise ValueError("timeout must be greater than 0 and at most 60 seconds")
-        bot = self.connected_bot()
-        return asdict(await bot.wait_for_chat(author=author, timeout=timeout))
+    async def status(
+        self, wait_seconds: Wait = 0, accounts: bool = False, authorization_id: str | None = None
+    ) -> dict[str, Any]:
+        """Session, current or last movement receipt, Python runs and optional task. Wait only for movement.
+        Set accounts to list Xbox identities or supply authorization_id to check a device login."""
+        movement = await self.movement_status(wait_seconds)
+        result = dict(
+            await self.get_session_status(),
+            movement=movement,
+            python=self.scripts.summary(),
+            task=self.task_summary(),
+            event_cursor=self.history.cursor,
+        )
+        if result["state"] == "connected":
+            bounds = self.bot.dimension_bounds
+            result["dimension"] = bounds.dimension_id if bounds else None
+        if accounts:
+            result["accounts"] = await self._accounts.account_list()
+        if authorization_id:
+            result["authorization"] = await self._accounts.account_authorization_status(authorization_id)
+        return result
+
+    def inspect_sdk(
+        self, query: str = "", name: str | None = None, root: str = "bot", offset: int = 0
+    ) -> dict[str, Any]:
+        """Search installed public Python members by name, or get an exact signature and docs. Works offline."""
+        if root not in self.sdk_types or offset < 0:
+            raise ValueError(f"choose {list(self.sdk_types)} and a nonnegative offset")
+        owner = self.sdk_types[root]
+        names = sorted(n for n in dir(owner) if not n.startswith("_"))
+        if not name:
+            hits = [n for n in names if query.casefold() in n.casefold()]
+            return dict(root=root, members=hits[offset : offset + 40], total=len(hits))
+        if name not in names:
+            raise ValueError("unknown public member")
+        member = inspect.getattr_static(owner, name)
+        return dict(
+            root=root,
+            name=name,
+            signature=str(inspect.signature(member)) if inspect.isfunction(member) else None,
+            asynchronous=inspect.iscoroutinefunction(member),
+            documentation=inspect.getdoc(member),
+        )
 
     def add_connection_cleanup(self, cleanup: Callable[[], Awaitable[None]]) -> None:
         """Register cleanup to run before the current Client is closed or handed off."""
@@ -319,16 +378,30 @@ class MCPPlayer(PlayerActions):
         name = None if target is None else target.name
         if state == "connected" and target is not None and target.xuid is not None:
             name = bot.identity.name
-        return {"state": state, "server": server, "name": name,
-                "xuid": None if target is None else target.xuid,
-                "protocol": bot.protocol.number if bot is not None else (target.protocol if target else None),
-                "player_id": bot.player_id if state == "connected" else None,
-                "last_end": end or self._last_end, "last_join_failure": self._join_failure}
+        return {
+            "state": state,
+            "server": server,
+            "name": name,
+            "xuid": None if target is None else target.xuid,
+            "protocol": bot.protocol.number if bot is not None else (target.protocol if target else None),
+            "player_id": bot.player_id if state == "connected" else None,
+            "last_end": end or self._last_end,
+            "last_join_failure": self._join_failure,
+        }
 
-    async def connect(self, url: str, name: str = "EndPilot", xuid: str | None = None, *,
-                      accept_resource_packs: bool = False, locale: str = DEFAULT_LOCALE,
-                      protocol: int | None = None, skin_path: str | None = None,
-                      offline_uuid: str | None = None, offline_self_signed_id: str | None = None) -> _Joined:
+    async def connect(
+        self,
+        url: str,
+        name: str = "EndPilot",
+        xuid: str | None = None,
+        *,
+        accept_resource_packs: bool = False,
+        locale: str = DEFAULT_LOCALE,
+        protocol: int | None = None,
+        skin_path: str | None = None,
+        offline_uuid: str | None = None,
+        offline_self_signed_id: str | None = None,
+    ) -> _Joined:
         """Join using the advertised protocol or an explicit override."""
         if type(accept_resource_packs) is not bool:
             raise TypeError("accept_resource_packs must be a boolean")
@@ -340,10 +413,21 @@ class MCPPlayer(PlayerActions):
             if self.bot is not None and self.bot.session_end is None:
                 raise RuntimeError("a player is already connected")
             target = _ConnectionTarget(
-                url, name, xuid, accept_resource_packs=accept_resource_packs, locale=locale,
-                protocol=protocol, skin_path=skin_path, offline_uuid=offline_uuid,
+                url,
+                name,
+                xuid,
+                accept_resource_packs=accept_resource_packs,
+                locale=locale,
+                protocol=protocol,
+                skin_path=skin_path if xuid is None else None,
+                offline_uuid=offline_uuid,
                 offline_self_signed_id=offline_self_signed_id,
             )
+            if xuid is not None and skin_path is not None:
+                if skin_path:
+                    await self._accounts.account_skin_set(skin_path, xuid=xuid)
+                else:
+                    await self._accounts.account_skin_clear(xuid=xuid)
             return await self._replace_connection(target)
 
     async def reconnect(self) -> _Joined:
@@ -361,10 +445,16 @@ class MCPPlayer(PlayerActions):
             skin_path = target.skin_path if preserve_offline_identity else None
             offline_uuid = target.offline_uuid if preserve_offline_identity else None
             offline_self_signed_id = target.offline_self_signed_id if preserve_offline_identity else None
-            return await self._replace_connection(replace(
-                target, xuid=xuid, name=name, skin_path=skin_path, offline_uuid=offline_uuid,
-                offline_self_signed_id=offline_self_signed_id,
-            ))
+            return await self._replace_connection(
+                replace(
+                    target,
+                    xuid=xuid,
+                    name=name,
+                    skin_path=skin_path,
+                    offline_uuid=offline_uuid,
+                    offline_self_signed_id=offline_self_signed_id,
+                )
+            )
 
     @asynccontextmanager
     async def _admit_target(self) -> AsyncIterator[_ConnectionTarget]:
@@ -379,7 +469,9 @@ class MCPPlayer(PlayerActions):
             yield target
 
     async def _replace_connection(self, target: _ConnectionTarget) -> dict:
-        skin = None if target.skin_path is None else await asyncio.to_thread(_load_skin_source, target.skin_path)
+        skin = (
+            None if target.skin_path is None else await asyncio.to_thread(_load_skin_source, target.skin_path)
+        )
         if self.bot is not None:
             await self._disconnect_owned(self.bot)
         return await self._join(target, skin)
@@ -406,8 +498,12 @@ class MCPPlayer(PlayerActions):
                     endpoint = _parse_join_address(url)
                     scheme = endpoint.scheme
             except ValueError:
-                self._join_failure = {"error_type": "ValueError", "reason_name": "INVALID_ADDRESS", "message": None,
-                                      "diagnostic": _JOIN_ADDRESS_HELP}
+                self._join_failure = {
+                    "error_type": "ValueError",
+                    "reason_name": "INVALID_ADDRESS",
+                    "message": None,
+                    "diagnostic": _JOIN_ADDRESS_HELP,
+                }
                 raise ValueError(_JOIN_ADDRESS_HELP) from None
 
             self._target = target
@@ -449,8 +545,11 @@ class MCPPlayer(PlayerActions):
                 reason_name = reason.name if isinstance(reason, Enum) else None
                 metadata = getattr(error, "join_failure", None)
                 details = metadata if isinstance(metadata, JoinFailureDetails) else None
-                if (reason_name is None and details is not None
-                        and details.code_source in ("raknet_result", "nethernet_session_error")):
+                if (
+                    reason_name is None
+                    and details is not None
+                    and details.code_source in ("raknet_result", "nethernet_session_error")
+                ):
                     reason_name = _symbol_code(details.code)
                 message = None
                 if isinstance(error, _AdvertisedProtocolError):
@@ -458,8 +557,12 @@ class MCPPlayer(PlayerActions):
                 elif isinstance(error, LoginRefused):
                     reason_name = error.reason_name
                     # A refusal can reflect any part of a full signaling URL.
-                    if not address.netloc or (address.username is None and address.path in ("", "/")
-                                              and "?" not in url and "#" not in url):
+                    if not address.netloc or (
+                        address.username is None
+                        and address.path in ("", "/")
+                        and "?" not in url
+                        and "#" not in url
+                    ):
                         message = error.server_message
                 elif isinstance(error, AccountError):
                     message = str(error)
@@ -475,8 +578,12 @@ class MCPPlayer(PlayerActions):
                     code = _join_failure_code(details)
                     if code is not None:
                         diagnostic += f" [{code}]"
-                self._join_failure = {"error_type": type(error).__name__, "reason_name": reason_name,
-                                      "message": message, "diagnostic": diagnostic}
+                self._join_failure = {
+                    "error_type": type(error).__name__,
+                    "reason_name": reason_name,
+                    "message": message,
+                    "diagnostic": diagnostic,
+                }
                 attempts = getattr(error, "join_attempts", ()) or ((details,) if details is not None else ())
                 if attempts:
                     self._join_failure["attempts"] = [asdict(attempt) for attempt in attempts]
@@ -488,14 +595,28 @@ class MCPPlayer(PlayerActions):
                 notice = None if isinstance(error, LoginRefused) else message
                 detail = ": ".join(part for part in (type(error).__name__, reason_name, notice) if part)
                 suffix = "" if diagnostic == notice else f". {diagnostic}"
-                raise _JoinError(f"Join failed ({detail}){suffix}", attempts=self._join_failure.get("attempts")) from None
+                raise _JoinError(
+                    f"Join failed ({detail}){suffix}", attempts=self._join_failure.get("attempts")
+                ) from None
             self.bot = bot
             self._bot_loop = asyncio.get_running_loop()
             self._actions = set()
+            self._movement = self._receipt = None
+            try:
+                self.history.attach(bot)
+                for hook in self.on_join:
+                    hook(bot)
+            except BaseException:
+                await self._finish_cleanup(self._disconnect_owned(bot))
+                raise
             self._session_watch = asyncio.create_task(self._watch_session_end(bot))
             transport = bot._session._transport_name if scheme is None else _EXPLICIT_TRANSPORTS[scheme]
-            return {"name": target.name if target.xuid is None else bot.identity.name,
-                    "player_id": bot.player_id, "transport": transport, "protocol": bot.protocol.number}
+            return {
+                "name": target.name if target.xuid is None else bot.identity.name,
+                "player_id": bot.player_id,
+                "transport": transport,
+                "protocol": bot.protocol.number,
+            }
         finally:
             self._joining = False
 
@@ -516,14 +637,17 @@ class MCPPlayer(PlayerActions):
         finally:
             self._last_end = bot.session_end
 
+    def _clear_session(self):
+        self.bindings.clear()
+        self._movement = self._receipt = None
+
     async def _drain_connection(self, bot: Client, *, disconnect: bool) -> None:
         async with AsyncExitStack() as stack:
             if disconnect:
                 stack.push_async_callback(self._close_bot, bot)
-            stack.push_async_callback(self._cancel_block_watchers)
-            if self._movement is not None:
-                stop = self._cancel_movement if disconnect else self._stop_movement
-                stack.push_async_callback(stop, self._movement)
+            stack.callback(self._clear_session)
+            if self.moving:
+                stack.push_async_callback(self._cancel_movement)
             # The stack unwinds in reverse, so extension cleanup runs in registration order.
             for cleanup in reversed(self._connection_cleanups):
                 stack.push_async_callback(cleanup)
@@ -600,6 +724,8 @@ class MCPPlayer(PlayerActions):
 
 def create_server(
     *extensions: Callable[["MCPServer", MCPPlayer], None],
+    tools_for=None,
+    server_name="EndPilot",
     chat_languages: Mapping[str, bytes] | None = None,
     managed_chat_signer: ManagedChatSigner | None = None,
     managed_chat_verifier: ManagedChatVerifier | None = None,
@@ -611,187 +737,135 @@ def create_server(
     from mcp_types import CallToolResult, TextContent
     from pydantic import ConfigDict, StrictBool, StrictInt, StrictStr, create_model
 
-    from ._mcp_scripts import MCPScripts
-
     player = MCPPlayer(
-        chat_languages=chat_languages, managed_chat_signer=managed_chat_signer,
+        chat_languages=chat_languages,
+        managed_chat_signer=managed_chat_signer,
         managed_chat_verifier=managed_chat_verifier,
     )
-    scripts = MCPScripts(player)
-    player.add_connection_cleanup(scripts.close)
-    navigation_tools = []
-    for action in (player.plan_block_interaction, player.start_block_interaction, player.navigate_to,
-                   player.mine_block, player.equip_item, player.open_container, player.close_container):
-        tool = Tool.from_function(action)
-        # A misplaced permission must be rejected before MCP drops extra arguments.
-        model = tool.fn_metadata.arg_model
-        strict_model = create_model(model.__name__, __base__=model, __config__=ConfigDict(extra="forbid"))
-        tool.fn_metadata.arg_model = strict_model
-        tool.parameters = strict_model.model_json_schema(by_alias=True)
-        navigation_tools.append(tool)
-    server = MCPServer("EndPilot", lifespan=player.lifespan, tools=navigation_tools)
 
-    async def connect(url: str, name: str = "EndPilot", xuid: str | None = None, *,
-                      accept_resource_packs: StrictBool = False, locale: str = DEFAULT_LOCALE,
-                      protocol: StrictInt | None = None, skin_path: str | None = None,
-                      offline_uuid: StrictStr | None = None,
-                      offline_self_signed_id: StrictStr | None = None) -> _Joined:
-        """Join a Bedrock server. Use xuid for a remembered Xbox account.
-
-        Use host:port (or [IPv6]:port) to try NetherNet HTTPS, NetherNet HTTP,
-        then RakNet under the SDK's connection rules. Use https://host:port,
-        http://host:port, or raknet://host:port to select just that transport.
-        A port number alone does not identify the transport.
-        The result includes the transport used. A failed join reports the attempted transports in order.
-
-        Set accept_resource_packs to true to download and verify the server's resource packs.
-        Set locale to the Bedrock language code for this connection.
-        Omit protocol to read the server advertisement on each join (start at 2259 if absent).
-        Pass an integer to pin a protocol. The result reports the protocol used.
-        Xbox login supports 2225 and 2259.
-        Set skin_path to a host-local PNG, single-entry .mcpack, or single-entry skin-pack
-        directory for offline login. Use account_skin_set for a remembered Xbox account.
-        Pass offline_uuid and offline_self_signed_id together to keep an offline player's
-        UUID and self-signed device ID stable. They are identity declarations, not credentials.
-        """
-        try:
-            _validate_locale(locale)
-            _validate_offline_identity_fields(xuid, offline_uuid, offline_self_signed_id)
-        except ValueError as error:
-            raise ToolError(str(error)) from None
+    async def connect(
+        address: str | None = None,
+        name: str = "EndPilot",
+        account: str | None = None,
+        *,
+        accept_resource_packs: StrictBool = False,
+        locale: str = DEFAULT_LOCALE,
+        protocol: StrictInt | None = None,
+        skin: str | None = None,
+        offline_uuid: StrictStr | None = None,
+        offline_self_signed_id: StrictStr | None = None,
+        authorize: StrictBool = False,
+        cancel_authorization: str | None = None,
+    ) -> dict[str, Any]:
+        """Join host:port or an explicit raknet://, http:// or https:// address. No arguments rejoins.
+        account selects a remembered Xbox gamertag or XUID. skin is a local PNG or mcpack (saved for Xbox).
+        authorize alone starts device sign-in. Poll status(authorization_id=...) or cancel by ID."""
+        options = (account, skin, offline_uuid, offline_self_signed_id, protocol)
+        if address is None:
+            if (
+                any(v is not None for v in options)
+                or name != "EndPilot"
+                or accept_resource_packs
+                or locale != DEFAULT_LOCALE
+            ):
+                raise ValueError("provide address when changing connection options")
+            if authorize and cancel_authorization is not None:
+                raise ValueError("choose one authorization operation")
+            if authorize:
+                return await player._accounts.account_add()
+            if cancel_authorization is not None:
+                return await player._accounts.account_authorization_cancel(cancel_authorization)
+            return await player.reconnect()
+        if authorize or cancel_authorization is not None:
+            raise ValueError("authorize separately before joining")
+        xuid = None
+        if account is not None:
+            matches = [
+                item
+                for item in await player._accounts.account_list()
+                if item["xuid"]
+                and (item["xuid"] == account or (item["gamertag"] or "").casefold() == account.casefold())
+            ]
+            if len(matches) != 1:
+                raise AccountError(
+                    "Choose a unique XUID from status(accounts=True) or use connect(authorize=True)"
+                )
+            xuid = matches[0]["xuid"]
         return await player.connect(
-            url, name, xuid, accept_resource_packs=accept_resource_packs, locale=locale,
-            protocol=protocol, skin_path=skin_path, offline_uuid=offline_uuid,
+            address,
+            name,
+            xuid,
+            accept_resource_packs=accept_resource_packs,
+            locale=locale,
+            protocol=protocol,
+            skin_path=skin,
+            offline_uuid=offline_uuid,
             offline_self_signed_id=offline_self_signed_id,
         )
 
-    def register_join(tool):
+    def report_errors(tool):
         @wraps(tool)
         async def report_failure(*args, **kwargs):
             try:
                 return await tool(*args, **kwargs)
-            except (_JoinError, AccountError, _SkinSourceError) as error:
+            except (_JoinError, AccountError, _SkinSourceError, ValueError, RuntimeError) as error:
                 if isinstance(error, _JoinError) and error.attempts:
                     text = f"Error executing tool {tool.__name__}: {error}"
-                    return CallToolResult(content=[TextContent(type="text", text=text)],
-                                          structured_content={"attempts": error.attempts}, is_error=True)
+                    return CallToolResult(
+                        content=[TextContent(type="text", text=text)],
+                        structured_content={"attempts": error.attempts},
+                        is_error=True,
+                    )
                 raise ToolError(str(error)) from None
 
-        server.tool()(report_failure)
+        return report_failure
 
-    register_join(connect)
-    server.tool()(player.get_session_status)
-    server.tool()(player.get_player_state)
-    server.tool()(player.get_inventory)
-    server.tool()(player.get_entities)
-    server.tool()(player.find_blocks)
-    server.tool()(player.send_chat)
-    server.tool()(player.wait_for_chat)
-    register_join(player.reconnect)
-    register_join(player.switch_account)
-    server.tool()(player.set_armor_hidden)
-    server.tool()(player.watch_block_update)
-    server.tool()(player.wait_for_block_update)
-    server.tool()(player.place_against)
-    server.tool()(player.start_walk)
-    server.tool()(player.get_walk_status)
-    server.tool()(player.stop_walk)
-    server.tool()(player.disconnect)
-    server.tool()(player.get_block)
-    server.tool()(player.observe_blocks)
-    server.tool()(player.place_block)
-    server.tool()(player.request_sub_chunk)
-    player._accounts.register(server)
-    scripts.register(server)
+    scripts = player.scripts
+    functions = [
+        connect,
+        player.disconnect,
+        player.status,
+        player.observe,
+        player.entities,
+        player.inventory,
+        player.blocks,
+        player.history.events,
+        player.chat,
+        player.navigate,
+        player.stop_movement,
+        scripts.python_repl,
+        scripts.python_status,
+        scripts.python_stop,
+        player.inspect_sdk,
+    ]
+    if tools_for:
+        functions.extend(tools_for(player))
+    tools = []
+    for function in functions:
+        tool = Tool.from_function(
+            report_errors(function) if inspect.iscoroutinefunction(function) else function
+        )
+        model = tool.fn_metadata.arg_model
+        strict = create_model(model.__name__, __base__=model, __config__=ConfigDict(extra="forbid"))
+        tool.fn_metadata.arg_model = strict
+        tool.parameters = strict.model_json_schema(by_alias=True)
+        tools.append(tool)
+    server = MCPServer(server_name, lifespan=player.lifespan, tools=tools)
     for register_tools in extensions:
         register_tools(server, player)
     return server
 
 
-async def _run_stdio(*, chat_languages: Mapping[str, bytes] | None = None) -> None:
-    import sys
-
-    from anyio import wrap_file
-    from mcp.server import stdio
-    from mcp.server.mcpserver import Context
-    from mcp.server.mcpserver.exceptions import ToolError
-    from mcp_types import JSONRPCError, JSONRPCRequest, JSONRPCResponse, jsonrpc_message_adapter
-    from pydantic import ValidationError
-
-    class Stdio:
-        def __init__(self, stdin, stdout):
-            self.stdin = stdin
-            self.stdout = stdout
-            self.pending_id: int | str | None = None
-            self.flushing: bool | None = None
-            self.flushed = asyncio.Event()
-            self.stopping = False
-
-        async def __aiter__(self) -> AsyncIterator[str]:
-            async for line in self.stdin:
-                try:
-                    request = jsonrpc_message_adapter.validate_json(line, by_name=False)
-                except ValidationError:
-                    request = None  # Leave parse errors to the SDK.
-                if (isinstance(request, JSONRPCRequest) and request.method == "tools/call"
-                        and (request.params or {}).get("name") == "shutdown"):
-                    self.pending_id = request.id
-                yield line
-                if self.pending_id is not None:
-                    # A pending physical readline cannot be interrupted by an MCP reply.
-                    await self.flushed.wait()
-                    if self.stopping:
-                        return  # Let the SDK handle normal input EOF and run its lifespan cleanup.
-                    self.pending_id = None
-                    self.flushed.clear()
-
-        async def write(self, line: str) -> int:
-            if self.pending_id is not None:
-                reply = jsonrpc_message_adapter.validate_json(line, by_name=False)
-                if isinstance(reply, (JSONRPCResponse, JSONRPCError)) and reply.id == self.pending_id:
-                    result = reply.result if isinstance(reply, JSONRPCResponse) else {}
-                    structured = result.get("structuredContent")
-                    self.flushing = (not result.get("isError") and isinstance(structured, dict)
-                                     and structured.get("shutdown") is True)
-            return await self.stdout.write(line)
-
-        async def flush(self) -> None:
-            await self.stdout.flush()
-            if self.flushing is not None:
-                self.stopping = self.flushing
-                self.flushing = None
-                self.flushed.set()
-
-    server = create_server(chat_languages=chat_languages)
-
-    @server.tool()
-    async def shutdown(ctx: Context) -> _ShutdownReply:
-        """Close this stdio server and release the player, scripts and pending authorization."""
-        if (ctx.request_context.params or {}).get("arguments"):
-            raise ToolError("shutdown does not accept arguments")
-        return {"shutdown": True}
-
-    # The SDK claims both descriptors so unrelated reads and prints cannot reach the wire.
-    with ExitStack() as claims:
-        raw_input, restore_input = stdio._claim_fd(0, sys.stdin, "rb", stdio._open_stdin_diversion)
-        if restore_input is not None:
-            claims.callback(restore_input)
-        raw_output, restore_output = stdio._claim_fd(1, sys.stdout, "wb", stdio._open_stdout_diversion)
-        if restore_output is not None:
-            claims.callback(restore_output)
-        streams = Stdio(
-            wrap_file(stdio._UnownedTextWrapper(raw_input, encoding="utf-8", errors="replace")),
-            wrap_file(stdio._UnownedTextWrapper(raw_output, encoding="utf-8")),
-        )
-        kernel = server._lowlevel_server
-        async with stdio.stdio_server(stdin=streams, stdout=streams) as (incoming, outgoing):
-            await kernel.run(incoming, outgoing, kernel.create_initialization_options())
-
-
 def _main() -> None:
     parser = argparse.ArgumentParser(prog="python -m endpilot.mcp_server", description=__doc__)
-    parser.add_argument("--chat-language", nargs=2, action="append", default=[], metavar=("LOCALE", "FILE"),
-                        help="load a local Bedrock language file for this locale (repeatable)")
+    parser.add_argument(
+        "--chat-language",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("LOCALE", "FILE"),
+        help="load a local Bedrock language file for this locale (repeatable)",
+    )
     languages = {}
     for locale, filename in parser.parse_args().chat_language:
         try:
@@ -801,7 +875,7 @@ def _main() -> None:
             parser.error(str(error))
         except OSError as error:
             parser.error(f"could not read chat language file: {error}")
-    asyncio.run(_run_stdio(chat_languages=languages))
+    create_server(chat_languages=languages).run(transport="stdio")
 
 
 if __name__ == "__main__":

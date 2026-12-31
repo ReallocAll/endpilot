@@ -1,11 +1,10 @@
 """MCP tools for the CLI's remembered Xbox accounts."""
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass, field
-from functools import wraps
 import hmac
 import json
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
 from secrets import token_bytes
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 from uuid import uuid4
@@ -18,7 +17,6 @@ from .authentication import BedrockCredentialProvider, _public_key_b64
 from .skin import _SkinModel
 
 if TYPE_CHECKING:
-    from mcp.server.mcpserver import MCPServer
 
     from .client import Client
     from .xbox._cache import AccountRecord, SkinBinding
@@ -84,7 +82,7 @@ def _account_errors():
     except xbox.XboxProfileMismatch:
         raise AccountError("The signed-in Xbox profile differs from the selected account.") from None
     except xbox.XboxReauthenticationRequired:
-        raise AccountError("Xbox authorization is required. Use account_add to authorize the account.") from None
+        raise AccountError("Xbox authorization is required. Use connect(authorize=True) to authorize the account.") from None
     except xbox.XboxAuthorizationUnavailable:
         raise AccountError("Xbox authorization is temporarily unavailable. Try again later.") from None
     except xbox.XboxAccountCacheError:
@@ -122,9 +120,9 @@ def _select_verified_account(
     else:
         matches = records
     if not matches:
-        raise AccountError("No matching verified Xbox account. Use account_list or account_add.")
+        raise AccountError("No matching verified Xbox account. Use status(accounts=True) or connect(authorize=True).")
     if len(matches) != 1:
-        raise AccountError("Multiple verified Xbox accounts match. Specify an XUID from account_list.")
+        raise AccountError("Multiple verified Xbox accounts match. Specify an XUID from status(accounts=True).")
     return matches[0]
 
 
@@ -135,27 +133,6 @@ class MCPAccounts:
         self._authorization: _Authorization | None = None
         self._closed = False
         self._legacy_selector_key = token_bytes(32)
-
-    def register(self, server: "MCPServer") -> None:
-        from mcp.server.mcpserver.exceptions import ToolError
-
-        def register_tool(tool):
-            @wraps(tool)
-            async def report_failure(*args, **kwargs):
-                try:
-                    return await tool(*args, **kwargs)
-                except AccountError as error:
-                    raise ToolError(str(error)) from None
-
-            server.tool()(report_failure)
-
-        register_tool(self.account_list)
-        register_tool(self.account_add)
-        register_tool(self.account_forget)
-        register_tool(self.account_skin_set)
-        register_tool(self.account_skin_clear)
-        register_tool(self.account_authorization_status)
-        register_tool(self.account_authorization_cancel)
 
     def _legacy_selector(self, record: "AccountRecord") -> str:
         # A host-local selector identifies a record without returning its Microsoft account ID.
@@ -187,12 +164,12 @@ class MCPAccounts:
                     selected = next((record for record in records if record.xuid is None
                                      and self._legacy_selector(record) == legacy_selector), None)
                     if selected is None:
-                        raise AccountError("No matching legacy Xbox account. Use account_list.")
+                        raise AccountError("No matching legacy Xbox account. Use status(accounts=True).")
                 elif not records:
                     return {"forgotten": False}
                 elif len(records) > 1:
                     raise AccountError(
-                        "Multiple Xbox accounts are remembered. Use an XUID or legacy selector from account_list.",
+                        "Multiple Xbox accounts are remembered. Use an XUID or legacy selector from status(accounts=True).",
                     )
                 else:
                     selected, = records
@@ -252,8 +229,8 @@ class MCPAccounts:
                     try:
                         bot._skin = selected.skin.load()
                     except _SkinSourceError as error:
-                        raise AccountError("Could not load the saved Xbox skin. Use account_skin_set or "
-                                           f"account_skin_clear. {error}") from None
+                        raise AccountError("Could not load the saved Xbox skin. Pass skin to connect "
+                                           f"(empty to clear). {error}") from None
                 return result
 
         return credentials
@@ -305,7 +282,7 @@ class MCPAccounts:
     def _find_authorization(self, authorization_id: str) -> _Authorization:
         authorization = self._authorization
         if authorization is None or authorization.id != authorization_id:
-            raise AccountError("Unknown Xbox authorization ID. Use the ID returned by account_add.")
+            raise AccountError("Unknown Xbox authorization ID. Use the ID returned by connect(authorize=True).")
         return authorization
 
     @staticmethod

@@ -52,32 +52,13 @@ metadata, inspect the inventory first and use `select_hotbar(slot)`.
 
 ## Read item snapshots in MCP scripts
 
-For `run_script`, `bot.held_item.observed_item` and
-`bot.inventory_slots[slot]` expose item snapshots. Native mode passes the SDK
-records, whose `user_data_buffer` is a Python `bytes` value. Worker mode
-projects them to records where each item keeps its numeric `item_id`,
-including negative IDs, and gains an `item_name` from the connection's item
-registry at projection time. `item_name` is `None` when the registry or that
-entry is unavailable, and earlier snapshots retain their names when the
-registry changes.
-
-In worker mode, `user_data_buffer` and `user_data_hex` both expose the same
-lowercase hex string. The read-only `user_data_bytes` decodes it locally as
-Python `bytes`, so `b"\xff" in item.user_data_bytes` works. An observed empty
-buffer yields `""` or `b""`. An unobserved item has no snapshot.
-`get_script_status` results are JSON in both modes. To return bytes from a
-script, encode them as hex: native code can use `item.user_data_buffer.hex()`,
-and worker code can use `item.user_data_hex` or
-`item.user_data_bytes.hex()`.
-
-The built-in JSON `place_block` tool continues to report its inventory
-change with `user_data_hex` on each observed stack.
+In `python_repl`, use the SDK item records directly. Convert raw item
+data with `item.user_data_buffer.hex()` for a JSON result.
 
 The script Client supports `move_inventory_stack`, `quick_move_window_slot`, `swap_window_slot_with_hotbar`,
 `distribute_cursor`, and `collect_to_cursor` as described in
 [Organize window slots](#organize-window-slots). Quick move, distribution,
-and collection expose `confirmed_count`, ordered `steps` and `stop_reason`;
-worker mode projects the returned verdicts.
+and collection expose `confirmed_count`, ordered `steps` and `stop_reason`.
 On interruption, read confirmed steps from the exception's
 `transfer_progress` when present. Hotbar swap returns the matching verdict
 with its request ID, or `None` for a no-op.
@@ -151,8 +132,7 @@ apply to virtual containers. `close_container` waits for the server
 confirmation; `wait_for_container_close` observes it without asking the server
 to close and returns a typed `VirtualContainerClosePacket` for virtual windows.
 
-These APIs are also available through MCP `run_script`. In worker mode, open
-and closing state use records, and inventory items are snapshots. See the
+The same APIs are available in `python_repl`. See the
 [offline container tests](../../tests/test_virtual_containers.py) for examples of window lifetimes.
 
 ## Move items within a storage window
@@ -176,8 +156,7 @@ move items across multiple stacks. Check `confirmed_count` and
 
 ### Move ranges from MCP scripts
 
-In a script started with `run_script`, call these methods on `bot`. Native
-mode passes the actual Client; worker mode projects the result.
+Call the same methods on `bot` in `python_repl`.
 
 ```python
 async def main(bot):
@@ -212,20 +191,15 @@ untouched. If the animal loses its chest, open a new window and wait for its
 full cargo contents before transferring again.
 
 These methods accept `timeout` and use the SDK's default matching with
-`match=None`. Native mode accepts Python predicate callbacks directly.
-Worker mode rejects them before sending a transfer.
+`match=None`. Python predicate callbacks are supported.
 
 The returned snapshot includes `requested`, `steps`, `confirmed_count`, and
 `stop_reason`. Each ordered step reports its slots, requested quantity,
 confirmed quantity, request ID, and verdict. A `confirmed` value of `None`
 means the amount is unknown. A rejected step can confirm zero. When the SDK
 supplies progress on a timeout or local cancellation, the script can read
-`error.transfer_progress`. If the host's result has already arrived when
-the script cancels the call, the cancellation carries that result. An uncaught
-error reports the snapshot under
-`error.attributes.transfer_progress` in `get_script_status`. Use `stop_script`
-to settle the run. Native stop is cooperative; worker stop force-kills the
-process.
+`error.transfer_progress`. Uncaught errors may include
+`error.attributes.transfer_progress` in `python_status`.
 
 ## Transfer through dispensers, droppers, and powered hoppers
 
@@ -285,7 +259,7 @@ reports the earlier tier. Use the server verdict to confirm an exchange.
 
 ### Trade with a villager from MCP scripts
 
-In a script started with `run_script`, find the trader in
+In a script started with `python_repl`, find the trader in
 `bot.observed_entities` and call `await bot.open_trade(trader.runtime_id)`.
 Read the latest window quote from `bot.trade_offers`. It is `None` when
 there is no current quote. Select an offer from `bot.trade_offers.offers` and use its `recipe_net_id` with
@@ -299,7 +273,7 @@ before submission. A `not_sent` step was blocked before sending, while an
 for observed stock.
 When the SDK attaches progress to a timeout or local cancellation, read
 `error.trade_progress`. If uncaught, it is reported in
-`get_script_status.error.attributes.trade_progress`. Close the window with
+`python_status.error.attributes.trade_progress`. Close the window with
 `await bot.close_container()`.
 
 ## Choose ranges and interpret partial results
@@ -1002,7 +976,7 @@ workbench, and check the returned server verdict before continuing to craft.
 
 ### Query and craft recipes from MCP scripts
 
-In a script started with `run_script`, call `bot.recipes_all(output, grid_size=2)`
+In a script started with `python_repl`, call `bot.recipes_all(output, grid_size=2)`
 for catalog matches and `bot.recipes_for(output, grid_size=2)` for recipes
 with observed materials and crafting access. Both queries return lists of
 recipe snapshots. Use `bot.get_recipe(recipe_id)` to look up a snapshot by
@@ -1104,10 +1078,8 @@ The SDK rechecks the observed mode, window, choices, and required inputs
 before sending. Use the verdict and subsequent item observations to
 confirm the result. The verdict can omit item metadata.
 
-In a script started with `run_script`, use the same staging, choice, and
+In a script started with `python_repl`, use the same staging, choice, and
 selection calls, followed by `await bot.take_enchanting_item(14, destination_slot)`.
-Worker mode projects choices and enchantment groups as lists of snapshots;
-native mode returns the SDK records.
 Use `bot.enchanting_slots[14]` for an observed input and
 `bot.enchanting_slots[15]` for observed lapis. Action replies expose
 `result.name` and `client_request_id.raw_id`. Read the slots again for
@@ -1135,9 +1107,8 @@ submission, cancelling the wait leaves the server request pending and EndPilot
 still applies its matching verdict. Armor trim recipes are available in the
 recipe catalog.
 
-Scripts started with `run_script` can look up the recipe, stage the inputs
-and call `apply_smithing` on `bot`. Native mode passes the actual Client; worker
-mode projects the returned verdict. Read `reply.result.name`
+Scripts started with `python_repl` can look up the recipe, stage the inputs
+and call `apply_smithing` on `bot`. Read `reply.result.name`
 and `reply.client_request_id.raw_id` for the verdict, then
 `bot.inventory_slots[destination]` for the item observation.
 
@@ -1179,9 +1150,8 @@ BDS determines whether the operation succeeds, what it costs, and what items
 remain. Use its verdict and subsequent inventory observations to confirm the
 result.
 
-Scripts started with `run_script` can use `preview_anvil` and `apply_anvil`
-as shown above. Native mode returns the SDK `AnvilPreview`; worker mode
-returns an attribute snapshot or `None`. The apply reply exposes
+Scripts started with `python_repl` can use `preview_anvil` and `apply_anvil`
+as shown above. The apply reply exposes
 `result.name` and
 `client_request_id.raw_id`. Read `inventory_slots[destination_slot]` for
 the resulting item observation.

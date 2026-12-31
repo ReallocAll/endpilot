@@ -1,5 +1,4 @@
 """A usable floor need not accept a standing placement click."""
-import json
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -151,10 +150,3 @@ class PlacementSupport(IsolatedAsyncioTestCase):
             for faces in ((), (-1,), (6,), (True,), (1.0,)):
                 with self.subTest(goal=goal, faces=faces), self.assertRaises(ValueError):
                     goal((0, 66, 0), center_faces=faces)
-
-    def test_script_argument_preserves_center_faces(self):
-        from endpilot._mcp_script_worker import _argument
-        from endpilot._mcp_scripts import _input_record
-
-        goal = BlockPlacementGoal((2, 66, 0), center_faces=(1,))
-        self.assertEqual(_input_record(json.loads(json.dumps(_argument(goal)))), goal)

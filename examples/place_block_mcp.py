@@ -23,25 +23,27 @@ async def run(url: str, name: str, support: tuple[int, int, int]) -> None:
                     raise RuntimeError(f"MCP {tool}: {result.content}")
                 return result.structured_content or json.loads(result.content[0].text)
 
-            await call("connect", url=url, name=name)
+            await call("connect", address=url, name=name)
             try:
                 print(f"Joined as {name}.", flush=True)
                 await asyncio.to_thread(
                     input,
                     f"Put stone in the bot's first hotbar slot and move it within reach of {support}. "
-                    f"Clear {support} and {target}, then press Enter. ",
+                    f"Place stone at {support}, clear {target}, then press Enter. ",
                 )
-                await call("watch_block_update", x=x, y=y, z=z, timeout=60)
-                print(f"Place stone at {support} now. The bot will place another stone block on top.", flush=True)
-                against = await call("wait_for_block_update", x=x, y=y, z=z)
-
-                await call("watch_block_update", x=x, y=y + 1, z=z)
-                submission = await call("place_against", x=x, y=y, z=z, face=1, slot=0)
-                print(f"Placement input submitted at tick {submission['submitted_tick']}.", flush=True)
-                update = await call("wait_for_block_update", x=x, y=y + 1, z=z)
-                print(json.dumps(update), flush=True)
-                if update["runtime_id"] != against["runtime_id"]:
-                    raise RuntimeError(f"The target at {target} did not receive the stone block.")
+                report = await call(
+                    "python_repl",
+                    code=(
+                        "await bot.select_hotbar(0)\n"
+                        f"await bot.place_block({support!r}, face=1, expected_block_name='minecraft:stone')"
+                    ),
+                )
+                while report["state"] == "running":
+                    report = await call("python_status", run_id=report["run_id"], wait_seconds=2)
+                print(json.dumps(report), flush=True)
+                block = (await call("blocks", positions=[target]))["blocks"][0]
+                if report["state"] != "succeeded" or block["name"] != "minecraft:stone":
+                    raise RuntimeError(f"Could not verify stone at {target}.")
             finally:
                 await call("disconnect")
 

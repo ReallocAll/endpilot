@@ -4,8 +4,6 @@ import unittest
 from unittest.mock import patch
 
 from endpilot import Client
-from endpilot._mcp_script_worker import _Channel
-from endpilot._mcp_scripts import _snapshot
 from endpilot.block_data import _lookup_state_ids
 from endpilot.protocol import read_batch, write_batch
 
@@ -132,9 +130,7 @@ class PublicBlockWindowIdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(waiting.done())
         observed = await waiting
         self.assertEqual(observed.stack_size, 2)
-        value = _snapshot("wait_for_container_item", observed, bot.item_registry)
-        projected = _Channel.reply({"value": value}, "wait_for_container_item")
-        self.assertEqual((projected.item_id, projected.count, projected.user_data_bytes), (265, 2, b""))
+        self.assertEqual((observed.id, observed.stack_size), (265, 2))
         self.assertEqual((await bot.wait_for_container_item(2, 265, timeout=0)).id, 265)
         with self.assertRaises(TimeoutError):
             await bot.wait_for_container_item(2, 265, count=3, timeout=0)

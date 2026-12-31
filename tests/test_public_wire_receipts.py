@@ -1,17 +1,13 @@
 """SDK contracts exercised through public Client calls and a local message peer."""
 
 import asyncio
-import base64
 from dataclasses import replace
-import json
-import struct
 import unittest
 from unittest.mock import patch
 
 from endpilot import Client, MiningAborted, MiningTarget
 from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID
-from endpilot.authentication import OfflineIdentity
-from endpilot.protocol import Protocol, RawPacket, read_batch, write_batch
+from endpilot.protocol import RawPacket, read_batch, write_batch
 
 PLAYER = 7
 TARGET = (-2, 100, 3)
@@ -818,17 +814,18 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         players = []
         server = create_server(lambda server, player: players.append(player))
         with patch.object(players[0], "connected_bot", return_value=bot):
-            state = (await server.call_tool("get_player_state", {"overview": True})).structured_content
-        overview = state["overview"]
-        self.assertEqual(overview["nearest_entity"]["runtime_id"], 192)
-        self.assertEqual(overview["nearest_entity"]["entity_id"], bot.nearest_entity().entity_id)
-        self.assertIsNone(overview["nearest_entity"]["navigation_feet"])
+            state = (await server.call_tool("observe", {"details": True})).structured_content
+            items = (await server.call_tool("inventory", {})).structured_content["items"]
+        overview = state
+        self.assertEqual(overview["nearby"][0]["runtime_id"], 192)
+        self.assertEqual(overview["nearby"][0]["entity_id"], bot.nearest_entity().entity_id)
+        self.assertIsNone(overview["nearby"][0]["navigation_feet"])
         self.assertEqual(tuple(overview["feet_cell"]), (2, 100, 3))
         self.assertEqual(overview["observed_slots"], len(bot.inventory_slots))
-        self.assertEqual({item["slot"] for item in overview["items"]},
+        self.assertEqual({item["slot"] for item in items},
                          {index for index, item in bot.inventory_slots.items() if item.id})
         self.assertEqual(tuple(state["feet_position"]), bot.feet_position)
-        self.assertEqual(tuple(state["position"]), original)
+        self.assertEqual(tuple(state["server_position"]), original)
         self.assertEqual(state["position_sequence"], bot.position_observation.sequence)
 
     async def test_counted_collection_replaces_only_a_settled_lost_drop(self):
@@ -972,5 +969,3 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         await self.applied(bot, wire, self.block(TARGET, HASHED_AIR_RUNTIME_ID))
         self.assertEqual(await asyncio.wait_for(mining, 1), BlockUpdate(TARGET, HASHED_AIR_RUNTIME_ID, 0))
         await bot.close()
-
-

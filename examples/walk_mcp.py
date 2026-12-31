@@ -21,28 +21,25 @@ async def main(url: str):
                     raise RuntimeError(f"MCP {tool}: {result.content}")
                 return result.structured_content or json.loads(result.content[0].text)
 
-            await call("connect", url=url, name="Knight")
+            await call("connect", address=url, name="Knight")
             try:
                 print("Joined as Knight.", flush=True)
                 await asyncio.to_thread(
                     input, "Move Knight to level ground facing a clear path, then press Enter to walk. ",
                 )
-                await call("start_walk", ticks=160)
+                walk = await call("python_repl", code="await bot.walk_forward(160)", wait_seconds=0)
                 await asyncio.sleep(0.1)
-                status = await call("get_walk_status")
+                status = await call("python_status", run_id=walk["run_id"])
                 print("mcp_walk_status=" + json.dumps(status), flush=True)
                 if status["state"] == "running":
                     await asyncio.to_thread(input, "Press Enter to stop the walk early. ")
-                    stopped = await call("stop_walk")
+                    stopped = await call("python_stop", run_id=walk["run_id"])
                     print("mcp_walk_result=" + json.dumps(stopped), flush=True)
                 await asyncio.to_thread(input, "Press Enter to start a short walk with the same connection. ")
-                await call("start_walk", ticks=12)
-                while True:
-                    resumed = await call("get_walk_status")
-                    if resumed["state"] == "finished":
-                        break
-                    await asyncio.sleep(0.05)
-                assert resumed["submitted_frames"] == 12
+                resumed = await call("python_repl", code="await bot.walk_forward(12)")
+                while resumed["state"] == "running":
+                    resumed = await call("python_status", run_id=resumed["run_id"], wait_seconds=2)
+                assert resumed["result"] == 12, resumed
                 print("mcp_walk_resumed=" + json.dumps(resumed), flush=True)
             finally:
                 await call("disconnect")
