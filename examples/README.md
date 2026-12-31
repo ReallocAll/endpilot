@@ -157,7 +157,7 @@ For movement input examples, start the bot on level ground with room to move.
 | [`craft_recipe.py`](craft_recipe.py) | `URL [--store]` | Give the bot the material for the advertised inventory recipe. Prepare a chest if storing the output. |
 | [`craft_grid.py`](craft_grid.py) | `URL` | Give the bot the material for the advertised player-grid recipe. |
 | [`craft_pickaxe.py`](craft_pickaxe.py) | `URL [--equip] [--store]` | Prepare a reachable crafting table, three planks and two sticks. Prepare a chest if storing the pickaxe. |
-| [`craft_workbench.py`](craft_workbench.py) | `URL [--times N]` | Prepare a reachable crafting table and nine iron ingots per craft. |
+| [`craft_workbench.py`](craft_workbench.py) | `URL --table X Y Z [--face N]` | Start within reach of the table with nine iron ingots in one stack and an empty output slot. |
 | [`smelt_furnace.py`](smelt_furnace.py) | `URL [--furnace X Y Z] [--store]` | Prepare one raw iron and one coal. Place a furnace as prompted and use a chest for optional storage. |
 
 ### MCP

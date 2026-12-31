@@ -1057,6 +1057,16 @@ a write or an unconfirmed write, reconcile the inventory and window before
 making another request. The helper never retries, returns ingredients, or
 closes the window. The caller still owns [window cleanup](#close-an-owned-window).
 
+The [workbench example](../../examples/craft_workbench.py) crafts one iron
+block. Join within reach of an existing workbench with at least nine iron
+ingots in one stack and an empty main-inventory slot. Supply the table
+coordinates and select a reachable face if the top face is inaccessible.
+For example, from the EndPilot checkout:
+
+```sh
+python -m examples.craft_workbench http://127.0.0.1:19132 --table 1 100 0 --face 1
+```
+
 ## Observe enchanting choices
 
 `bot.enchantment_seed_at_join` is the signed 32-bit seed reported when the bot joined
