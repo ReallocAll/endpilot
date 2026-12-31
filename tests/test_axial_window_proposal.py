@@ -1,7 +1,8 @@
 """A fully observed ordinary axial window can be proposed before general search."""
+import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from endpilot import Client, FootGoal
 from endpilot.block_data import _hashes_for_name
@@ -9,7 +10,7 @@ from native_ground import RegionNativeModel, RULES, forget_block, put_block
 
 
 class AxialWindowProposal(IsolatedAsyncioTestCase):
-    async def test_axial_prefix_observes_the_missing_announced_section_before_adoption(self):
+    def missing_section_fixture(self):
         actor, blocks = RegionNativeModel().fixture(2259)
         bot = Client("EndPilot", protocol=2259)
         bot._live.movement, bot._live.blocks = actor, blocks
@@ -27,6 +28,11 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                     put_block(blocks, (x, y, z, 0), stone if y <= 65 else air)
                     put_block(blocks, (x, y, z, 1), air)
         forget_block(blocks, (16, 66, 0, 0))
+        rules = replace(RULES, search_radius=4, max_expansions=32, prefer_feasible_ordinary=True)
+        return actor, blocks, bot, rules, air
+
+    async def test_axial_prefix_observes_the_missing_announced_section_before_adoption(self):
+        actor, blocks, bot, rules, air = self.missing_section_fixture()
         observations, plans = [], []
 
         async def observe(world, sections, current, **kwargs):
@@ -37,7 +43,6 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
             put_block(blocks, (16, 66, 0, 0), air)
             return True
 
-        rules = replace(RULES, search_radius=4, max_expansions=32, prefer_feasible_ordinary=True)
         with patch.object(actor, "_observe_navigation_terrain", side_effect=observe):
             result = await bot.navigate(FootGoal((24, 66, 0)), rules=rules, ticks=80, timeout=5,
                                         on_plan=plans.append, route_guard=lambda view: view.phase != "adopted")
@@ -46,6 +51,37 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertEqual(plan.nodes, tuple((x, 66, 0) for x in range(14, 19)))
         self.assertFalse(result.movement_attempted)
         self.assertLessEqual(result.expanded, 32)
+
+    async def test_cancel_at_section_handoff_drains_request_without_walking(self):
+        actor, blocks, bot, rules, _ = self.missing_section_fixture()
+        entered = asyncio.Event()
+        drained = asyncio.Event()
+        sent, plans = [], []
+
+        async def send(request):
+            sent.append((request.center_pos.x, request.center_pos.z,
+                         tuple(offset.y for offset in request.sub_chunk_pos_offsets)))
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                drained.set()
+
+        actor.packets.send = send
+        with patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as input_writer:
+            action = asyncio.create_task(bot.navigate(FootGoal((24, 66, 0)), rules=rules,
+                                                       ticks=80, timeout=5, on_plan=plans.append))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+            finally:
+                action.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await action
+        self.assertTrue(drained.is_set())
+        self.assertEqual(sent, [(1, 0, (4,))])
+        self.assertEqual(plans, [])
+        input_writer.assert_not_awaited()
+        self.assertFalse(blocks._section_observed((1, 4, 0)))
 
     async def test_axial_budget_and_observation_controls(self):
         for mode in ("observed", "blocked", "unknown", "unobserved_exit", "opted_out", "detour"):
