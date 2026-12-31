@@ -188,7 +188,7 @@ def _reset_walk_evidence(owner):
 def _current_edit_approach(owner, active, source, landing):
     """Retain only the walk up to the next edit, never its execution."""
     goal = owner.cursor.goal
-    if not _matches_by_cell(goal) or source[1] + 1 != landing[1] or not active:
+    if not _matches_by_cell(goal) or not active:
         return False
     plan = active.plan
     if plan.endpoint is None:
@@ -235,7 +235,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     ):
         return False
     if owner.cursor.action is not None:
-        if not _current_edit_approach(owner, active, source, landing):
+        if source[1] + 1 != landing[1] or not _current_edit_approach(owner, active, source, landing):
             return False
     elif suffix is None and not terminal:
         # Both witnesses exclude edits and passages from this plan. Unused
@@ -387,6 +387,15 @@ async def cross(owner, mode, movement, *, prefix=None):
         await asyncio.sleep(0)
     if owner.cursor.route is not active:
         return owner.abandon("unknown", "position_changed")
+    if (mode == "flight" and active.plan.edits and owner.actor.input_position is not None
+            and owner.actor._foot_cell(owner.actor.input_position) == landing
+            and owner.surfaces.parkour_pose_stamp() == owner.launch.parkour_landing_stamp
+            and completion.changed_reason(transition_completion_stamp(owner)) is None
+            and _current_edit_approach(owner, active, source, landing)):
+        # The flight already retained its landing at the head. Re-enter
+        # normal contact and departure admission with the same edit proof.
+        owner.flat_watch.update(active)
+        return RECHECK
     if result is ROLLING_LANDING:
         changed = completion.changed_reason(transition_completion_stamp(owner))
         if changed or not rolling_departure(owner, landing):

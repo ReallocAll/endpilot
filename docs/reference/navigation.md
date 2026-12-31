@@ -777,6 +777,12 @@ and remaining budgets before entering. Parkour requires ordinary Adventure or
 Survival movement and sprinting permission. Setting `allow_parkour=False`
 preserves ordinary jumps.
 
+On 2225, a route inside one search window can include a parkour gap
+before a permitted dig or placement. The runway and landing must already
+exist. A planned edit cannot supply a future parkour landing. After the
+jump, navigation checks the remaining approach again. A stale plan can
+require another search within the original budget.
+
 `bot.observed_wading_crossing(source, landing)` checks cached geometry for a
 straight, same-height wading edge on supported hashed palettes for protocols
 2225 and 2259. Each bank is an integer feet cell. The query checks the

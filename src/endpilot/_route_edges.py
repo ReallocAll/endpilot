@@ -36,9 +36,16 @@ class RouteEdges:
         )
 
     def allows_parkour(self):
-        return self.world.graph.allow_parkour and (
-            self.cursor.plan is None or not self.cursor.plan.edits
-        )
+        if not self.world.graph.allow_parkour:
+            return False
+        plan = self.cursor.plan
+        if plan is None or not plan.edits:
+            return True
+        # ActiveRoute bounds this phase at the first action stance. A
+        # passage may come first. Neither action has been applied yet.
+        return (plan.status == "found" and not self.cursor.handoffs
+                and (self.cursor.action == plan.edits[0]
+                     or bool(plan.passages) and self.cursor.action == plan.passages[0]))
 
     def supported_descent(self, source, landing, *, axial=False):
         """Bind a released departure and its trajectory to one fresh terrain read set."""

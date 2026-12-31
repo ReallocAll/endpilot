@@ -55,6 +55,21 @@ Window previews and handoffs include the same sprint-jump eligibility as
 search. If hunger or pose prevents a planned jump at departure, replan
 before sending sprint input. After launch the flight driver owns recovery.
 
+[Mineflayer Pathfinder offers jumps alongside ordinary successors](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/movements.js#L675-L685).
+[Baritone expands from a common movement set](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/calc/AStarPathFinder.java#L86-L95).
+Within one window the edit pass can use the observed graph before
+the first terrain change. An edit or opened passage switches successors
+to the projected graph without parkour. Keep the cheaper projected
+ladder costs in the lower bound. After a flight, retain the approach
+only if the landing, current world and edit proof still agree.
+The edit owner checks the action again at its stance.
+
+Every two-jump chain costs at least its horizontal Manhattan distance
+plus one walk. Unweighted A* can defer the expensive contact search
+until that bound competes with a queued route. Superseded arrivals
+lose their pending work. Weighted searches generate chains immediately
+because their source priority can exceed a child's priority.
+
 ## Dig pricing and execution
 
 [Baritone adds a break penalty to tool-dependent time](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/MovementHelper.java#L640-L664)

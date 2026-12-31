@@ -52,9 +52,15 @@ class SearchPass:
         self.needs_dig = allow_edits and search.dig_enabled and search.needs_dig
         self.using_states = self.allow_edits or self.search.can_use_passages
         self.search_graph = search.graph._for_edit_pass() if allow_edits else search.graph
-        self.strides = search.moves.for_pass(self.search_graph)
+        # A flight can lead to the first edit on observed terrain. Keep
+        # speculative overlays and cross-window edit proofs on the dry graph.
+        self.prefix_graph = (search.graph if allow_edits and search.graph.allow_parkour
+                             and not optimistic and not search.prove_across_windows else self.search_graph)
+        self.strides = search.moves.for_pass(self.prefix_graph)
         self.search_goal = self.search.terrain_goal if self.optimistic and self.search.terrain_goal is not None else self.search.goal
         bounds = search.goal_bounds if allow_edits else search.unedited_bounds
+        # Price the longest stride, but use the cheaper post-edit ladder
+        # floor as well. The bound must apply to both halves of the route.
         self.lower_bound = bounds.estimate_for(
             search.graph, self.search_graph, self.strides, search.moves, has_entry=search.launch.entry_edge is not None,
         )
@@ -107,6 +113,19 @@ class SearchPass:
             # All per-node terrain collectors have exited at this boundary.
             yield from self.search.pause()
             _, rank, state = heappop(self.queue)
+            if isinstance(state, Expansion):
+                # A cheaper arrival supersedes all deferred work at this node.
+                if self.ranks.get(state.state) is not rank:
+                    continue
+                if self.search.timed_out():
+                    return self.search.budget_result()
+                if (cheaper_than is not None and rank.cost + self.lower_bound(state.cell)
+                        + self.search.moves.walk + first_edit >= cheaper_than):
+                    continue
+                result = self.parkour(state)
+                if result is not None:
+                    return result
+                continue
             if cheaper_than is not None:
                 # Weighted queue priority is not a lower bound. Every new
                 # shortcut needs at least one edit. Pending edges already
@@ -159,7 +178,10 @@ class SearchPass:
             self.search.expanded += 1
             cell, edits, origin = state if self.using_states else (state, _NO_EDITS, self.search.graph.origin)
             window = self.search_graph if origin == self.search.graph.origin else self.search_graph._with_origin(origin)
-            graph = window._with_edits(edits, self.search.support) if self.using_states else window
+            if edits == _NO_EDITS and self.prefix_graph is not self.search_graph:
+                graph = self.prefix_graph
+            else:
+                graph = window._with_edits(edits, self.search.support) if self.using_states else window
             is_start = state == self.initial
             entering = is_start and self.search.launch.entry_edge is not None
             try:
@@ -212,10 +234,19 @@ class SearchPass:
             if not entering:
                 if self.allow_edits and len(edits.placed) < self.search.place_count and graph.rules.allow_tower:
                     self.tower(node)
-                elif not self.allow_edits and graph._parkour_chains is not None:
-                    result = self.parkour(node)
-                    if result is not None:
-                        return result
+                if graph._parkour_chains is not None:
+                    # A chain pays Manhattan distance plus at least one
+                    # walk. Defer its physics until it can compete with
+                    # cheaper moves, without counting a second expansion.
+                    if self.closed is None:
+                        (score, tie, serial), _, _ = self.queue_entry(cell, rank, state)
+                        heappush(self.queue, ((score + self.search.moves.walk, tie, serial), rank, node))
+                    else:
+                        # A weighted source estimate can exceed a child's
+                        # priority. Generate before closing another state.
+                        result = self.parkour(node)
+                        if result is not None:
+                            return result
         return (yield from self.finish())
 
     def record(self, state, arrival, rank, actions):
@@ -423,16 +454,17 @@ class SearchPass:
             yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
 
     def direction_moves(self, graph, cell, dx, dz):
+        strides = self.strides if graph.allow_parkour else self.search.moves.steps
         if not self.search.water:
-            return self.strides
+            return strides
         axis, sign = (0, dx) if dx else (2, dz)
         limit = graph.rules.search_radius + sign * (graph.origin[axis] - cell[axis])
         span = graph.blocks.terrain.water_surface_extent(cell, dx, dz, limit + 1)
         if span == -1:
             self.search.unresolved_exit = True
         if span is not None and span >= 4 and span not in self.search.moves.level_spans:
-            return [*self.strides, (0, span, span * self.search.moves.walk)]
-        return self.strides
+            return [*strides, (0, span, span * self.search.moves.walk)]
+        return strides
 
     def capture_frontier(self, state, previous, ranks, *, using_states, exit_to=None, goal_missing=(),
                          observation_only=False, clipped_observation=False):
