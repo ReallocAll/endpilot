@@ -6,7 +6,7 @@ from ._navigation_attempt import NavigationBudget
 from ._movement_intent import FrameIntent, Steering, SubmissionChecks
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .entities import Entities
 from .entity_state import EntityState
@@ -72,10 +72,10 @@ class PickupTarget:
     def anchor(self):
         actor = self.live()
         anchor, grounded = self.supported(actor)
-        if not self.descent:
-            return anchor
-        if actor is None or anchor is None or not _below_pickup_plane(anchor, self.launch[1]):
+        if actor is None or anchor is None:
             return None
+        if not _below_pickup_plane(anchor, self.launch[1]):
+            return None if self.descent else anchor
         if grounded is True:
             return anchor
         # A motionless Add is a candidate only on a fully proved dry floor.
@@ -85,6 +85,15 @@ class PickupTarget:
                     and self.blocks.terrain.flat_stance((x, y, z), allow_vegetation=True) is True
                     and self.clearance((x + .5, y, z + .5), anchor) is True):
                 return anchor
+
+    def initial_route_rules(self, rules, anchor):
+        self.descent |= _below_pickup_plane(anchor, self.launch[1])
+        item_y = math.floor(anchor[1])
+        bounds = self.blocks.dimension_bounds
+        if bounds is not None and not bounds.min_y <= item_y < bounds.max_y_exclusive:
+            return rules
+        height = abs(item_y - self.launch[1])
+        return replace(rules, vertical_radius=height) if height > rules.vertical_radius else rules
 
     def clearance(self, feet, anchor, *, approach=False):
         if _below_pickup_plane(anchor, feet[1]):

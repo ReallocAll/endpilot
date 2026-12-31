@@ -330,12 +330,24 @@ async def recover(run: NavigationRun, step: RouteStep):
 
 
 async def resolve_goal(run: NavigationRun, step: RouteStep):
-    if run.goal_spec.pickup is not None and run.goal_spec.pickup.anchor() is None:
-        if run.cursor.route is not None:
-            run.invalidate("goal_unmatched")
-        await run.release_at_arrival(step.current)
-        run.tracking.parked = True
-        return RECHECK
+    pickup = run.goal_spec.pickup
+    if pickup is not None:
+        anchor = pickup.anchor()
+        if anchor is None:
+            if run.cursor.route is not None:
+                run.invalidate("goal_unmatched")
+            await run.release_at_arrival(step.current)
+            run.tracking.parked = True
+            return RECHECK
+        # A falling item can settle below its spawn height. Size the first
+        # search from its supported position without renewing the budget.
+        if run.cursor.plan is None and not run.budget.charged_ticks:
+            descent = pickup.descent
+            rules = pickup.initial_route_rules(run.world.rules, anchor)
+            if rules != run.world.rules or descent != pickup.descent:
+                run.world.rules = run.planner.plan_rules = rules
+                run.world.install(run.actor._navigation_graph(run.world.blocks, run.world.start, rules, pickup=pickup))
+                return RECHECK
     status = step.status
     if status is not None:
         if status == "unreachable":

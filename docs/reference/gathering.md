@@ -691,7 +691,10 @@ are clear. It never walks into the ledge to force a pickup.
 A grounded item can overhang a block edge. With live dimensions and scale
 for a standard item, the bot checks for positive overlap with a known
 support at the exact resting height. This never establishes player footing
-or replaces the server pickup event.
+or replaces the server pickup event. For a distant vertical pickup, the
+first route includes the height of the item's currently supported position.
+A falling item needs a supported position before it can guide a descent.
+The original search, input, terrain-edit and time limits still apply.
 
 For example, `await bot.collect_drop(drop, timeout=15, park_timeout=0.5)`
 allows up to half a second of passive waiting after an
