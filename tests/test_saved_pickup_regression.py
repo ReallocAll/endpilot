@@ -6,7 +6,6 @@ inventory increment, or server acceptance is synthesized by movement.
 """
 import asyncio
 import math
-from functools import partial
 from types import SimpleNamespace as NS
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -115,13 +114,10 @@ class CanopyPickupStanceContracts(IsolatedAsyncioTestCase):
                     NavigationBudget.start(120, 15), on_plan=plans.append)
             else:
                 routes=[]
-                # Keep the saved search ceiling on the native pickup path too.
-                with patch("endpilot._movement_entity_approach.NavigationRules",
-                           partial(NavigationRules,max_expansions=rules.max_expansions)):
-                    await m._approach_drop(blocks,m._entities,bound.item,
-                        lambda selected: bound.live_item if selected==RUNTIME else None,
-                        ticks=120,deadline=asyncio.get_running_loop().time()+15,
-                        on_route_result=lambda route,endpoint: routes.append(route))
+                await m._approach_drop(blocks, m._entities, bound.item,
+                    lambda selected: bound.live_item if selected == RUNTIME else None,
+                    rules=rules, ticks=120, deadline=asyncio.get_running_loop().time()+15,
+                    on_route_result=lambda route, endpoint: routes.append(route))
                 result,=routes
                 self.assertLessEqual(result.expanded,rules.max_expansions)
                 self.assertIsNone(bound.take)
