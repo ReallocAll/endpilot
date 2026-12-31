@@ -711,6 +711,48 @@ A failed launch never confirms ground contact. Direct movement, replanning
 and the final approach share the original movement and timeout budgets.
 Pass `ticks=0` to wait for the pickup without walking.
 
+### Match a pickup to an inventory gain
+
+Use `PickupInventory` when a single-item drop must explain a specific
+inventory increase. Start observing before either packet can arrive.
+Pass the observed drop itself to bind its original actor. Avoid transfers,
+crafting or competing pickups of the same material during the interval.
+The server sends no shared transaction ID for these two events, so
+adjacency alone cannot resolve concurrent causes.
+
+```python
+from endpilot import PickupInventory
+
+async def pick_up_one(client, drop):
+    item_id = drop.item_stack.item_id
+    with PickupInventory(client, item_id) as observed:
+        before = client.inventory_count(item_id)
+        take = await client.collect_drop(drop)
+        after = await client.wait_for_inventory_item_count(item_id, before + 1)
+        gains = observed.read((take,), required=take, interval=(before, after))
+        return gains[0] if gains else None
+```
+
+Each `PickupGain` contains the original `take` and the inventory counts
+`before` and `after`. A pickup and its unit increase can arrive in either
+order. A combined increase of two cannot prove two individual pickups.
+An unconfirmed gain can still accompany a completed pickup. Check the
+inventory and the original receipt before attempting further actions.
+
+For several outstanding drops of one item, set `max_pending` to the number
+of pairs to buffer. Pass the original pickup objects, including any late
+`pending.own_take` events, in the first argument to `read`. With `required`
+and `interval`, a mismatch returns `None` and consumes nothing. Without
+them, the call consumes the matching prefix and returns an empty tuple
+when no pair is ready. Previously consumed events are never replayed.
+
+An incomplete inventory, unidentified own pickup, ambiguous order or
+overflow can invalidate observation. Check `observed.invalid` before
+waiting for more events. The context manager removes subscriptions on
+exit. Dimension and connection changes close the observer automatically.
+Optional synchronous callbacks receive each relevant pickup or `None`
+for a count change via `on_change`, and automatic closure via `on_close()`.
+
 ## Collect blocks and existing drops together
 
 Pass block coordinates and current item snapshots from `bot.observed_drops`

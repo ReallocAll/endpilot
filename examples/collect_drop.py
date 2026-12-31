@@ -4,7 +4,7 @@ import asyncio
 import json
 import sys
 
-from endpilot import Client
+from endpilot import Client, PickupInventory
 
 
 async def run(url: str, position: tuple[int, int, int], face: int, place_collected: bool = False) -> None:
@@ -37,11 +37,14 @@ async def run(url: str, position: tuple[int, int, int], face: int, place_collect
             "network_id": drop.item_network_id, "count": drop.item_count,
             "position": drop.position,
         }), flush=True)
-        before = bot.inventory_count(drop.item_network_id)
-        picked = await bot.collect_drop(drop.runtime_id, ticks=120, timeout=15)
-        after = await bot.wait_for_inventory_item_count(
-            drop.item_network_id, before + 1, timeout=5
-        )
+        with PickupInventory(bot, drop.item_network_id) as observed:
+            before = bot.inventory_count(drop.item_network_id)
+            picked = await bot.collect_drop(drop, ticks=120, timeout=15)
+            after = await bot.wait_for_inventory_item_count(
+                drop.item_network_id, before + 1, timeout=5
+            )
+            if not observed.read((picked,), required=picked, interval=(before, after)):
+                raise RuntimeError("pickup seen but the inventory gain is unattributed")
         print("item_collected=" + json.dumps({
             "runtime_id": picked.item_runtime_id, "item_id": picked.item.item_id,
             "inventory_before": before, "inventory_after": after,

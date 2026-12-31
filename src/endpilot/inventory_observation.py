@@ -25,9 +25,10 @@ class _InventoryObservation:
     def __init__(self, inventory: Inventory, *, require_all_slots: bool = False):
         self._inventory = inventory
         self._before = self._after = _main_slots(inventory)
+        self._epoch = inventory.count_epoch
         self._missing_baseline = (
             not self._before or inventory._main_inventory_has_count_gaps()
-            or (require_all_slots and len(self._before) != _MAIN_INVENTORY_SIZE)
+            or (require_all_slots and self._epoch is None)
         )
         self._uncertain_ids = set()
 
@@ -61,6 +62,7 @@ class _InventoryObservation:
 
     def delta(self, item_id: int) -> int | None:
         if (self._missing_baseline or self._inventory._main_inventory_has_count_gaps()
+                or self._epoch != self._inventory.count_epoch
                 or item_id in self._uncertain_ids or self._before.keys() != self._after.keys()):
             return None
         return (

@@ -23,6 +23,12 @@ class InventoryAccess:
         if not self._inventory_enabled:
             raise RuntimeError("inventory is disabled for this bot")
 
+    @property
+    def inventory_observation_epoch(self) -> int | None:
+        """None until every main slot is known. Changes after a gap within this connection."""
+        self._require_inventory_enabled()
+        return joined(self._live.inventory).count_epoch
+
     def inventory_count(self, item_id: int) -> int:
         """Count items in the latest applied inventory snapshot, which may be stale."""
         self._require_inventory_enabled()

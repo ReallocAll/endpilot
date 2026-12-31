@@ -724,6 +724,7 @@ class Inventory:
         self._events = {}
         self._changed = asyncio.Event()
         self._count_observation_gaps: set[int] = set()
+        self._count_epoch = 0
         self._pending_requests = {}
         self._unconfirmed_transfer_slots: set[int] = set()
         # A swap or cursor move can leave a slot's identity unconfirmed.
@@ -806,6 +807,8 @@ class Inventory:
                 self._record_damage_descriptor((None, slot), item, received=received)
         if item is None:
             self._slots.pop(slot, None)
+            if 0 <= slot < _MAIN_INVENTORY_SIZE:
+                self._count_epoch += 1
         else:
             self._slots[slot] = item
         if received:
@@ -1018,6 +1021,8 @@ class Inventory:
             previous = self._slots
             before = previous if self._slot_observers else None
             self._slots = dict(enumerate(map(_normalize_item_stack, packet.slots)))
+            if len(self._slots) < _MAIN_INVENTORY_SIZE:
+                self._count_epoch += 1
             for slot in range(9):
                 self._record_damage_descriptor((None, slot), self._slots.get(slot), received=True)
             self._unconfirmed_transfer_slots.difference_update(self._slots)
@@ -1049,6 +1054,8 @@ class Inventory:
                     self._set_slot(slot, item, received=True)
                 except Exception:
                     self._count_observation_gaps.add(slot)
+                    if 0 <= slot < _MAIN_INVENTORY_SIZE:
+                        self._count_epoch += 1
                     self._changed.set()
                     raise
                 self._observe_transfer_slot((None, slot), item)
@@ -1511,6 +1518,13 @@ class Inventory:
 
     def _main_inventory_has_count_gaps(self) -> bool:
         return any(0 <= slot < _MAIN_INVENTORY_SIZE for slot in self._count_observation_gaps)
+
+    @property
+    def count_epoch(self) -> int | None:
+        """Unbroken main slot coverage within this inventory instance."""
+        if self._main_inventory_has_count_gaps() or not all(i in self._slots for i in range(_MAIN_INVENTORY_SIZE)):
+            return None
+        return self._count_epoch
 
     def count_item(self, item_id: int) -> int:
         """Sum the latest server-described inventory slots for a numeric item ID."""

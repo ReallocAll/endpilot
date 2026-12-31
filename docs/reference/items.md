@@ -1,5 +1,15 @@
 # Inventory and items
 
+## Check inventory coverage
+
+`client.inventory_observation_epoch` is `None` while a main inventory slot
+is unknown or a failed slot update still needs a fresh observation. Once all
+36 slots are known, the value is an integer. Compare it before and after
+an action on the same connection to detect gaps, even if a later update
+restored the missing slot. Ordinary changes to known counts keep the same
+value. Coverage alone cannot identify the source of a gain. See
+[match a pickup to an inventory gain](gathering.md#match-a-pickup-to-an-inventory-gain).
+
 ## Look up vanilla stack capacities
 
 `vanilla_item_stack_limits(protocol=2225)` returns a new read-only snapshot

@@ -43,6 +43,7 @@ from .entity_state import (
     PlayerListChange, PlayerListEntry, PlayerMembershipEvent, ShieldBlockEvent, VehicleLink, VehicleLinkChange,
 )
 from .entities import PendingItemPickup
+from .pickup_inventory import PickupGain, PickupInventory
 from ._drop_attempt import PickupProgress, PickupRouteObservation
 from .entity_registry import (
     EntityRegistryEntry, EntityRegistrySnapshot, VanillaEntityDimensions, vanilla_entity_dimensions,
@@ -201,6 +202,8 @@ __all__ = [
     "ItemCooldownEvent",
     "ItemPickup",
     "PendingItemPickup",
+    "PickupGain",
+    "PickupInventory",
     "PickupProgress",
     "PickupRouteObservation",
     "ItemRegistrySnapshot",
