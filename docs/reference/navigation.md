@@ -675,6 +675,11 @@ After a descent with no server ground flag, a turn onto a partial-height
 surface can start from a newly verified, stopped stance on a dry full
 block. Motion or loss of support prevents this handoff.
 
+A two-block dry drop can follow a flat approach even when the server
+leaves the last reported position at the start. The bot checks the walked
+path and its current stationary support before stepping off. An explicit
+airborne report still prevents that departure.
+
 A grounded position correction during a supported drop can invalidate
 the planned landing. If the correction matches the last confirmed movement
 input and the new terrain supports a safe stop, navigation can brake

@@ -461,7 +461,12 @@ async def descend_stone_ledge(owner, source, landing):
                 observed = owner.actor.position
                 # Stock BDS need not echo ordinary flat walking. A replan or any new
                 # server position discards the previous walk's authority at the lip.
-                walked_here = source != owner.cursor.plan.nodes[0] and observed is owner.travel.walk_origin
+                walked_here = source != owner.cursor.plan.nodes[0] and (
+                    observed is owner.travel.walk_origin
+                    or (owner.reports.observed_ground is None
+                        and verified_prefix(owner, source, observed)
+                        and owner.actor._supported_stationary_input(owner.world.blocks, owner="navigation") is not None)
+                )
                 if (
                     not owner.actor._at_standing_height(sy)
                     or owner.reports.observed_ground is False
