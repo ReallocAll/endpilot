@@ -23,7 +23,7 @@ from ._route_state import (
     RouteTarget, RouteWorld,
 )
 from .terrain import _WadingShore
-from .navigation import AnyGoal, Cell, FootGoal, NavigationRules
+from .navigation import AnyGoal, Cell, NavigationRules, _CellGoal
 from ._navigation_goals import PlacementProbe, _VisibilityScanBudget
 from ._navigation_edits import _TerrainFrontier
 
@@ -299,7 +299,7 @@ class RouteSearch:
             and self.budget.remaining > 0
             and self.budget.expanded < self.world.rules.max_expansions
             and not self.budget.expired()
-            and isinstance(current_goal.goal, FootGoal)
+            and isinstance(current_goal.goal, _CellGoal)
             and not can_edit
             and not (
                 self.world.rules.allow_open_doors
@@ -326,7 +326,7 @@ class RouteSearch:
             if proof.status in ("found", "budget", "unknown"):
                 plan = proof
         full_detour = (plan if handoffs and handoffs[0].detour and plan.status == "found"
-                       and not plan.edits and not plan.passages and isinstance(plan.goal, FootGoal) else None)
+                       and not plan.edits and not plan.passages and isinstance(plan.goal, _CellGoal) else None)
         plan, expected_eye = self.window_prefix(plan, handoffs, current, start_eye)
         # Publish the call's permissions, including other dimensions. Searches
         # account for spent edits separately, for the lifetime of this action.
@@ -355,11 +355,11 @@ class RouteSearch:
         entry_edge=None, offset_tread=False, forecast=None, **options
     ):
         """Yield cooperative checkpoints without performing movement or installing a graph."""
-        if forecast is not None and (staged_window is None or not isinstance(current_goal.goal, FootGoal)
+        if forecast is not None and (staged_window is None or not isinstance(current_goal.goal, _CellGoal)
                                      or start_eye is not None or entry_edge is not None or offset_tread
                                      or resources is not _NO_EDIT_RESOURCES or self.target.pickup is not None
                                      or self.target.follow_wake is not None):
-            raise ValueError("a window forecast requires a fixed feet goal without edits")
+            raise ValueError("a window forecast requires a fixed cell goal without edits")
         if staged_window is None:
             # All replans use current abilities and keep the original vertical bounds.
             planning_graph = self.actor._navigation_graph(

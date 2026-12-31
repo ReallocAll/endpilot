@@ -38,9 +38,13 @@ route. If a verified prefix leads out of the local window, execution can
 recenter the horizontal search and continue toward the same goal. The
 vertical bounds stay relative to the original start.
 
-For a fixed feet goal, the bot can start planning the next window while
-walking the last two dry steps. It uses spare time between inputs and
-resumes the same search at the boundary if necessary. This preview
+For a fixed feet cell, box, horizontal column or horizontal radius, the bot
+can start planning the next window while walking the last two dry steps.
+With `prefer_feasible_ordinary`, a straight exit can be proposed when the
+entire target lies beyond one side of the window. The search keeps the
+original goal, so it can choose another cell in the region if the nearest
+cell is blocked. It uses spare time between inputs and resumes the same
+search at the boundary if necessary. This preview
 cannot send movement or edit blocks. It shares the action's expansion
 budget, including work discarded after a terrain change. Corrections
 and changed movement abilities can invalidate the preview.
@@ -59,8 +63,8 @@ A change at the first input submission can stop the action with
 `edge_unavailable`. A crossing without a current continuation covers
 only the exit edge.
 
-When a local search runs out of range, a feet goal can require walking
-away from the target first. The fallback searches for a complete dry route
+When a local search runs out of range, reaching a fixed cell or region
+can require walking away from the target first. The fallback searches for a complete dry route
 before taking its first segment. Swimming can stay enabled. Search charges
 all segments to the same expansion budget. A later segment that can
 reuse the original search, including a segment with a rise or drop, reports
@@ -459,7 +463,7 @@ game mode and server permissions.
 | `search_radius` | `8` | Horizontal radius in blocks along each axis for one search window. |
 | `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
-| `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. A `FootGoal` beyond the current window along exactly one horizontal axis can propose a fully observed same-height prefix with a verified exit. Other searches use the complete planner. |
+| `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. For `FootGoal`, `XZGoal`, `BoxGoal` and `NearXZGoal`, a target wholly beyond the window on exactly one horizontal axis can use an observed level prefix with a verified exit. Other searches use the complete planner. |
 | `prefer_adjacent_edit` | `False` | Prefer a fully proved adjacent exact `FootGoal` dig before global search, for dry ordinary axis steps without placements or special traversal. This selects a feasible edit, not a globally least-cost route. If unproved, use the regular planner. |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |

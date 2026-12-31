@@ -15,7 +15,7 @@ from ._route_passages import passage_motion_released, wait_passage_frame
 from ._route_recovery import route_capabilities
 from ._route_search import SearchHistory
 from ._route_state import GroundSweep, ReleaseGeometry, RECHECK
-from .navigation import Cell, FootGoal, NavigationResult
+from .navigation import Cell, FootGoal, NavigationResult, _CellGoal
 from .simulation import _REST_SPEED
 
 
@@ -55,11 +55,11 @@ def window_approach(owner, remaining):
             or owner.world.window_origins is None or cursor.passage_pause or owner.budget.remaining <= 0
             or owner.travel.sprint_start is not None or not owner.travel.use_ground_velocity
             or owner.goal_spec.pickup is not None or owner.goal_spec.follow_wake is not None
-            or not isinstance(cursor.current_goal.goal, FootGoal)):
+            or not isinstance(cursor.current_goal.goal, _CellGoal)):
         return None
     nodes = (cursor.anchor, *cursor.route)
     source, stance = nodes[-2:]
-    if (stance != cursor.plan.endpoint or cursor.current_goal.goal.position[1] != stance[1]
+    if (stance != cursor.plan.endpoint or not cursor.current_goal.permits_height(stance[1], stance[1])
             or not owner.world.direct_corridor(nodes)):
         return None
     exit_cell = tuple(b + (b - a) for a, b in zip(source, stance, strict=True))

@@ -3,7 +3,7 @@ from dataclasses import replace
 from fractions import Fraction
 from unittest import IsolatedAsyncioTestCase
 
-from endpilot import Client, FootGoal
+from endpilot import BoxGoal, Client, FootGoal
 from endpilot._navigation_edits import _WindowHandoff
 from endpilot._route_execution import DetourPath
 from endpilot.navigation import NavigationPlan
@@ -13,6 +13,12 @@ from native_ground import RegionNativeModel, RULES, put_block
 
 class WindowDetour(IsolatedAsyncioTestCase):
     async def test_leave_an_enclosure_away_from_goal_with_swimming_enabled(self):
+        await self.enclosure(FootGoal((15, 67, 0)))
+
+    async def test_detour_can_leave_an_enclosure_for_a_region(self):
+        await self.enclosure(BoxGoal((15, 66, 0), (17, 68, 0)))
+
+    async def enclosure(self, goal):
         actor, blocks = RegionNativeModel().fixture(2259)
         bot = Client("Walker", protocol=2259)
         bot._live.movement, bot._live.blocks = actor, blocks
@@ -44,10 +50,10 @@ class WindowDetour(IsolatedAsyncioTestCase):
         rules = replace(RULES, search_radius=3, vertical_radius=1, max_expansions=6000,
                         allow_swimming=True, costs=replace(RULES.costs, up=2))
         plans = []
-        goal = FootGoal((15, 67, 0))
         result = await bot.navigate(goal, rules=rules, ticks=400, timeout=50, on_plan=plans.append)
         self.assertTrue(result.arrived, result)
-        self.assertEqual(result.stand_position, goal.position)
+        self.assertEqual(result.stand_position, (15, 67, 0))
+        self.assertTrue(all(plan.goal == goal for plan in plans))
         self.assertLessEqual(result.expanded, rules.max_expansions)
         self.assertEqual(plans[0].status, "partial")
         self.assertLess(plans[0].endpoint[0], 0)

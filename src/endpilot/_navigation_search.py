@@ -40,8 +40,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
-    AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearGoal, NearXZGoal, Point, XZGoal, YGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _LADDER_STRIDE,
+    AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, BoxGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
+    NavigationPassage, NavigationPlan, NearGoal, NearXZGoal, Point, XZGoal, YGoal, _CellGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _LADDER_STRIDE,
     _LOWER_SLAB_STRIDES, _PARKOUR_VERTICAL_COST, _WATER_SPANS, _constrained_click, _singleton_goal,
 )
 from ._navigation_expansion import (
@@ -125,6 +125,9 @@ class _GoalBounds:
     composite_feet: tuple[tuple[int, int], ...]
     required_face_cells: tuple[Cell, ...] = ()
     height: int | None = None
+    # Inclusive horizontal enclosure. The actual matcher still checks
+    # height, radius and live stance at each candidate.
+    columns: tuple[int, int, int, int] | None = None
 
     @classmethod
     def resolve(cls, graph, destination, point):
@@ -179,41 +182,57 @@ class _GoalBounds:
         height = destination.y if isinstance(destination, YGoal) else None
         if isinstance(destination, FootGoal):
             height = destination.position[1]
-        return cls(goal_xz, heuristic_xz, face_cells, near_bound, composite_feet, required_face_cells, height)
+        columns = None
+        if isinstance(destination, BoxGoal):
+            x, _, z = destination.lower
+            high_x, _, high_z = destination.upper
+            columns = (x, high_x, z, high_z)
+        elif near_bound is not None:
+            x, z = near_bound.position
+            radius = math.floor(near_bound.radius)
+            columns = (x - radius, x + radius, z - radius, z + radius)
+        return cls(goal_xz, heuristic_xz, face_cells, near_bound, composite_feet, required_face_cells, height, columns)
+
+    def axial_exit(self, origin, radius):
+        """Propose an axis only if the entire target lies beyond that window face."""
+        if self.goal_xz is not None:
+            x, z = self.goal_xz
+            bounds = x, x, z, z
+        elif self.columns is not None:
+            bounds = self.columns
+        else:
+            return None
+        x, _, z = origin
+        left, right, near, far = bounds
+        dx = (left > x + radius) - (right < x - radius)
+        dz = (near > z + radius) - (far < z - radius)
+        return (dx, dz) if abs(dx) + abs(dz) == 1 else None
 
     def estimate_for(self, graph, search_graph, moves, up, down, walk, *, has_entry):
         heuristic_xz, composite_feet = self.heuristic_xz, self.composite_feet
-        near_bound, face_cells = self.near_bound, self.face_cells or self.required_face_cells
+        columns, face_cells = self.columns, self.face_cells or self.required_face_cells
         # Bound horizontal travel with the cheapest cost per block in this search.
-        cost_per_block = min(cost / stride for _, stride, cost in moves) if heuristic_xz is not None or composite_feet else 0
+        column_unit = cost_per_block = min(cost / stride for _, stride, cost in moves)
         if search_graph.allow_parkour:
             if graph.allow_short_descent or has_entry:
                 cost_per_block = min(cost_per_block, (down + walk) / 2)
         elif graph.allow_ladder:
             cost_per_block = min(cost_per_block, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
-        if near_bound is not None:
-            # The accepted integer columns lie inside this Chebyshev square.
-            # Diagonal entries move one Chebyshev unit; ordinary strides and
-            # parkour chains cost at least the cheapest per-block move.
-            near_radius = math.floor(near_bound.radius)
-        if near_bound is not None or face_cells:
-            # Chebyshev displacement is bounded by each stride, including
-            # diagonal entries, side ladder approaches and parkour chains.
-            # Extended water moves cost walk per column. Edits add cost.
-            column_unit = min(cost / stride for _, stride, cost in moves)
-            if search_graph.allow_ladder:
-                column_unit = min(column_unit, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
+        # Chebyshev displacement is bounded by the stride of each move,
+        # including diagonal entries and side ladder approaches.
+        if search_graph.allow_ladder:
+            column_unit = min(column_unit, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
 
         def lower_bound(cell):
-            if near_bound is not None:
-                gx, gz = near_bound.position
-                if graph.rules._ordinary_steps_only:
-                    # Ordinary steps pay per axis, including both components
-                    # of a diagonal entry or descent. Regions only add cost.
-                    return column_unit * (max(0, abs(cell[0] - gx) - near_radius)
-                                          + max(0, abs(cell[2] - gz) - near_radius))
-                distance = max(abs(cell[0] - gx), abs(cell[2] - gz))
-                return column_unit * max(0, distance - near_radius)
+            if columns is not None:
+                left, right, near, far = columns
+                dx = max(left - cell[0], 0, cell[0] - right)
+                dz = max(near - cell[2], 0, cell[2] - far)
+                if self.near_bound is None:
+                    # Minimum of the existing exact-column estimates over
+                    # every column in the box, without enumerating its area.
+                    return cost_per_block * (dx + dz)
+                return column_unit * (dx + dz if graph.rules._ordinary_steps_only else max(dx, dz))
             if face_cells:
                 return column_unit * min(max(abs(cell[0] - x), abs(cell[2] - z))
                                          for x, _, z in face_cells)
@@ -598,25 +617,17 @@ class StandingSearch:
         origins = self.window.window_origins
         if (not rules.prefer_feasible_ordinary or rules._ordinary_steps_only
                 or origins is None
-                or not isinstance(goal, FootGoal) or graph.in_bounds(goal.position)
+                or not isinstance(goal, _CellGoal) or not self.goal.permits_height(self.start[1], self.start[1])
                 or self.stance is not True or self.launch.entry_edge is not None
                 or rules.max_digs != 0 or rules.max_placements != 0
                 or self.can_edit or self.water or self.can_use_passages or graph.allow_parkour
                 or self.window.handoffs is not None
                 or self.window.preferred_handoffs or self.launch.defer_walk_edge is not None):
             return
-        x, y, z = self.start
-        gx, gy, gz = goal.position
-        if gy != y:
+        y = self.start[1]
+        delta = self.goal_bounds.axial_exit(graph.origin, rules.search_radius)
+        if delta is None:
             return
-        # If only one axis exceeds the window, a straight exit along it
-        # spends none of the search on lateral cells. Keep the exact final
-        # goal so a later bounded search still owns the turn.
-        x_outside = not graph._in_horizontal_bounds((gx, y, z))
-        z_outside = not graph._in_horizontal_bounds((x, y, gz))
-        if x_outside == z_outside:
-            return
-        delta = ((gx > x) - (gx < x), 0) if x_outside else (0, (gz > z) - (gz < z))
         metric = graph._window_metric(self.goal)
         if metric is None or not graph.blocks.terrain.cruise_stance(self.start):
             return

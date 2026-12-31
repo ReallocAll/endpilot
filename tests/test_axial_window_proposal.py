@@ -4,7 +4,7 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from endpilot import Client, FootGoal
+from endpilot import BoxGoal, Client, FootGoal, NearXZGoal, XZGoal
 from endpilot.block_data import _hashes_for_name
 from endpilot._route_search import RouteSearch
 from native_ground import RegionNativeModel, RULES, forget_block, put_block
@@ -21,6 +21,12 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         return actor, bot, blocks
 
     async def test_staged_window_search_advances_during_paced_walk(self):
+        for goal in (FootGoal((8, 66, 0)), XZGoal((8, 0)), BoxGoal((8, 65, 0), (10, 67, 0)),
+                     NearXZGoal((9, 0), radius=1)):
+            with self.subTest(goal=goal):
+                await self.staged_walk(goal)
+
+    async def staged_walk(self, goal):
         actor, bot, _ = self.bent_window_fixture()
         frames, samples, plans, completed = [], [], [], []
         original = RouteSearch.live_steps
@@ -49,18 +55,47 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         with patch.object(RouteSearch, "live_steps", record), patch(
             "endpilot._route_action._NAVIGATION_SEARCH_SLICE_NS", 1
         ):
-            result = await bot.navigate(FootGoal((8, 66, 0)), rules=rules, ticks=180,
+            result = await bot.navigate(goal, rules=rules, ticks=180,
                                         timeout=15, on_plan=plans.append)
 
         self.assertTrue(result.arrived, result)
         self.assertFalse(result.input_release_unconfirmed)
         first, second = plans
         self.assertEqual(second.start, first.endpoint)
+        self.assertEqual(second.goal, goal)
+        self.assertEqual(result.stand_position, (8, 66, 0))
         self.assertEqual(completed, [second])
         self.assertEqual(result.expanded, first.expanded + second.expanded)
         # At least one cell remains to the endpoint center at first yield.
         self.assertLessEqual(samples[0][1], first.endpoint[0] - .5)
         self.assertGreater(samples[-1][0], samples[0][0])
+
+    async def test_overlapping_regions_stop_at_the_first_matching_window_edge(self):
+        for goal in (BoxGoal((-7, 66, 0), (-4, 66, 0)), NearXZGoal((-6, 0), radius=2.5)):
+            with self.subTest(goal=goal):
+                actor, bot, _ = self.bent_window_fixture()
+                plans = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                actor._send_typed_input = send
+                rules = replace(RULES, search_radius=4, prefer_feasible_ordinary=True)
+                result = await bot.navigate(goal, rules=rules, ticks=90, timeout=8, on_plan=plans.append)
+                self.assertTrue(result.arrived, result)
+                self.assertEqual(result.stand_position, (-4, 66, 0))
+                plan, = plans
+                self.assertEqual(plan.status, "found")
+                self.assertEqual(plan.goal, goal)
+
+    def test_box_search_keeps_alternate_cells_when_nearest_is_blocked(self):
+        _, bot, _ = self.bent_window_fixture()
+        goal = BoxGoal((6, 66, 0), (7, 66, 1))
+        plan = bot.plan_navigation(goal, rules=replace(RULES, search_radius=8))
+        self.assertEqual(plan.status, "found")
+        self.assertEqual(plan.endpoint, (6, 66, 1))
+        self.assertNotIn((6, 66, 0), plan.nodes)
 
     async def test_changed_preview_is_discarded_without_refunding_its_search(self):
         actor, bot, blocks = self.bent_window_fixture()
