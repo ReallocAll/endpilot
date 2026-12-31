@@ -591,6 +591,8 @@ tick's world-space momentum. Omit it to keep the last yaw. Each returned state
 can start another branch, including after disconnect.
 
 Use `sneak=True` to predict reduced input and movement along a dry edge.
+Supply normal SDK axes from -1 to 1. The simulator applies the sneak scale
+and input damping internally.
 While grounded, the model shortens unsupported travel before applying
 collision. It keeps standing headroom and cannot predict crouching under a
 low ceiling. Treat an edge position as a prediction only. This option does
