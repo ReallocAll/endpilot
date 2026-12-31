@@ -270,7 +270,7 @@ class StandingSearch:
         rejected = self.select_passes()
         if rejected is not None:
             return rejected
-        for attempt in (self.adjacent_edit, self.feasible_ordinary):
+        for attempt in (self.adjacent_edit, self.feasible_axial_window, self.feasible_ordinary):
             result = yield from attempt()
             if result is not None:
                 return result
@@ -589,6 +589,54 @@ class StandingSearch:
                             return NavigationPlan(*self.args, "found", (self.start, adjacent), faces, cost,
                                                   self.expanded + 1, actions)
 
+
+    def feasible_axial_window(self):
+        # A fully observed axial approach has the farthest possible progress
+        # in this window. A blocked or unknown leg stays with the normal search.
+        graph, rules = self.graph, self.graph.rules
+        goal = self.goal.goal
+        origins = self.window.window_origins
+        if (not rules.prefer_feasible_ordinary or rules._ordinary_steps_only
+                or origins is None or self.start != graph.origin
+                or not isinstance(goal, FootGoal) or graph.in_bounds(goal.position)
+                or self.stance is not True or self.launch.entry_edge is not None
+                or rules.max_digs != 0 or rules.max_placements != 0
+                or self.can_edit or self.water or self.can_use_passages or graph.allow_parkour
+                or self.window.handoffs is not None
+                or self.window.preferred_handoffs or self.launch.defer_walk_edge is not None):
+            return
+        x, y, z = self.start
+        gx, gy, gz = goal.position
+        if gy != y or (gx == x) == (gz == z):
+            return
+        delta = (gx > x) - (gx < x), (gz > z) - (gz < z)
+        metric = graph._window_metric(self.goal)
+        if metric is None or not graph.blocks.terrain.cruise_stance(self.start):
+            return
+
+        nodes = [self.start]
+        dx, dz = delta
+        while True:
+            yield from self.pause()
+            if self.exhausted():
+                return self.budget_result()
+            source = nodes[-1]
+            a, _, b = source
+            destination = (a + dx, y, b + dz)
+            self.expanded += 1
+            if not graph.blocks.terrain.cruise_stance(destination):
+                return
+            if not graph.in_bounds(destination):
+                if (len(nodes) < 2 or source in origins or metric(source) >= metric(self.start)
+                        or not graph._window_handoff_open(source, destination, dx, dz)):
+                    return
+                if self.timed_out():
+                    return self.budget_result()
+                return NavigationPlan(*self.args, "partial", tuple(nodes),
+                                      cost=self.walk * (len(nodes) - 1), expanded=self.expanded)
+            if self.walk_edge(graph, source, destination, first=source == self.start) is not True:
+                return
+            nodes.append(destination)
 
     def feasible_ordinary(self):
         # Explicit feasible-first opt-in. A cheap column is only a proposal:
