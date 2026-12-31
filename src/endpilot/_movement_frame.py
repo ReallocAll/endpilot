@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 
 from ._movement_types import (
-    _prediction_terrain_known, PredictionStep, _IdleFallStale, _FollowTargetLost, _PickupGoalMoved, _NavigationGroundSpeedLost,
+    _prediction_terrain_known, PredictionStep, _IdleFallStale, _FollowTargetLost, _RouteGoalMoved, _NavigationGroundSpeedLost,
     PredictedLanding, _PredictedJump,
 )
 from ._movement_intent import (
@@ -742,7 +742,7 @@ async def _transmit(self, intent: FrameIntent, captured: FrameOrigin, projected:
         transport_started = receipt.tick is not None
         cancelled_before_transport = (isinstance(error, asyncio.CancelledError) and not transport_started
                                       and asyncio.current_task().cancelling())
-        target_lost_before_transport = isinstance(error, (_FollowTargetLost, _PickupGoalMoved, _WalkInterrupted)) and not transport_started
+        target_lost_before_transport = isinstance(error, (_FollowTargetLost, _RouteGoalMoved, _WalkInterrupted)) and not transport_started
         if captured.respawn_fall is not None:
             self._idle_motion.abandon_respawn(captured.respawn_fall, captured.tick, uncertain=transport_started)
         if pending.track_tread_fall and not (cancelled_before_transport or target_lost_before_transport):

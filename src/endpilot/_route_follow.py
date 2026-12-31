@@ -3,11 +3,38 @@
 from __future__ import annotations
 
 import math
+from contextlib import ExitStack
 
 
 from ._route_execution import _FollowWait
 from .navigation import NavigationResult
 from .simulation import _REST_SPEED
+
+
+async def wait_for_target_contact(owner):
+    """Wait only for a previously verified, still-bound actor in flight.
+
+    The outer navigation owns the timeout and cancellation. Do not search,
+    steer from a stale point, or retain the old stance across the wait.
+    """
+    instance = owner.bound_target
+    if (owner.budget.deadline is None or owner.budget.remaining <= 0
+            or owner.budget.expanded >= owner.world.rules.max_expansions
+            or owner.leases.opened_passages or owner.controls.release_sneak
+            or owner.controls.release_input or owner.surfaces.horizontal_speed() >= _REST_SPEED):
+        return False
+    actor = owner.actor
+    with ExitStack() as cleanup:
+        wake = actor.route_signals.watch_packets(actor.packets, cleanup)
+        while True:
+            wake.clear()
+            owner.check_active()
+            actor._require_follow_reader()
+            if owner.bound_feet() is not None:
+                return True
+            if not instance.livestock_airborne_delta or actor._closing:
+                return False
+            await wake.wait()
 
 
 def parked_status(owner):

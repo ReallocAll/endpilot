@@ -430,6 +430,62 @@ class GroundActorGeometry(IsolatedAsyncioTestCase):
                 self.assertEqual(target is not None,recovered)
                 self.assertEqual(bot.observed_entity_geometry(rid).bounding_box is not None,recovered)
 
+    async def test_bound_visibility_rechecks_contact_before_first_direction(self):
+        import asyncio
+        from endpilot import Client, EntityVisibilityGoal
+        from endpilot.entities import Entities
+        from native_ground import RegionNativeModel, RULES
+
+        for outcome in ("land", "replace", "stop"):
+            with self.subTest(outcome=outcome):
+                actor, blocks = RegionNativeModel().fixture()
+                bot = Client("Contact", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                actor._entities = Entities(actor.packets, own_runtime_id=1)
+                protocol = actor.packets.protocol
+                b = protocol.binding
+
+                def apply(packet):
+                    actor._entities._on_packet(protocol.encode(packet))
+                    actor.route_signals.notify()
+
+                spawn = self.spawn(b, 80, kind="sheep", size=(.9, 1.3))
+                spawn.pos = b.Vec3(x=4.5, y=66., z=.5)
+                apply(spawn)
+                apply(self.move(b, 80, is_on_ground=True))
+                goal = EntityVisibilityGoal(-80, aim_offset=(0., .4, 0.), max_distance=2.,
+                                            expected_actor_type="minecraft:sheep")
+                airborne = asyncio.Event()
+                submitted = []
+
+                async def send(packet, *, before_send):
+                    if not airborne.is_set():
+                        apply(self.move(b, 80, is_on_ground=False, new_position_y=66.3))
+                        airborne.set()
+                    before_send()
+                    submitted.append(packet)
+
+                with patch.object(actor, "_send_typed_input", side_effect=send):
+                    task = asyncio.create_task(bot.navigate(goal, rules=RULES, timeout=3))
+                    async with asyncio.timeout(2):
+                        while not task.done() and not (airborne.is_set() and actor.route_signals.wake is not None):
+                            await asyncio.sleep(.005)
+                    if task.done():
+                        self.fail(str(task.result()))
+                    self.assertFalse(submitted)
+                    if outcome == "stop":
+                        await bot.stop_moving()
+                    else:
+                        if outcome == "replace":
+                            apply(b.RemoveActorPacket(entity_id=-80))
+                            apply(spawn)
+                        apply(self.move(b, 80, is_on_ground=True, new_position_x=.6,
+                                        new_position_y=66., new_position_z=.5))
+                    result = await task
+                self.assertEqual(result.status, {"land": "reached", "replace": "unknown", "stop": "stopped"}[outcome])
+                self.assertFalse(submitted)
+                self.assertIsNone(actor.route_signals.wake)
+
     async def test_2259_visibility_uses_the_bound_target_for_rays_and_between_slices(self):
         from endpilot import AnyGoal, EntityVisibilityGoal
         from endpilot._navigation_goals import _VisibilityScanBudget

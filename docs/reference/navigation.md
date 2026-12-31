@@ -427,7 +427,14 @@ verified feet of grounded adult sheep. Pass
 the feet unknown. An aim offset is relative to these feet, so the ray
 requires a current target. The moving goal stays bound to the
 current appearance and cannot continue against a replacement after death
-or removal. Recheck after a jump, lost sight or a change of pose. If every option requires an actor whose feet are
+or removal.
+
+During a single `navigate` with a typed entity goal and a timeout, a
+stationary client can wait for the same verified actor to land when
+movement reports indicate recoverable flight. The original deadline
+still applies. The client needs a complete landing report before it
+can aim again. This does not apply to `follow=True` or composite goals.
+If every option requires an actor whose feet are
 unknown, the planner can return `unknown` without expanding terrain.
 An `AnyGoal` can still reach an independently verified alternative.
 A nearby stance alone does not establish a clear shot.

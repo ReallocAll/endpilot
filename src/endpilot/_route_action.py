@@ -52,12 +52,12 @@ from ._route_state import (
 from ._route_watch import _FlatRouteWatch
 
 from .client_clock import TICK_PERIOD_NS
-from .navigation import EntityNearGoal, NavigationResult, NavigationRules
+from .navigation import _EntityGoal, NavigationResult, NavigationRules
 from ._navigation_goals import _VisibilityBudgetExhausted, _VisibilityScanBudget
 from .simulation import _GROUND_FRICTION, _REST_SPEED
 
 from ._movement_types import (
-    _NavigationMiningEvidence, _FollowTargetLost, _PickupGoalMoved, _NavigationGroundSpeedLost, _NAVIGATION_SEARCH_SLICE_NS
+    _NavigationMiningEvidence, _FollowTargetLost, _RouteGoalMoved, _NavigationGroundSpeedLost, _NAVIGATION_SEARCH_SLICE_NS
 )
 
 
@@ -162,9 +162,13 @@ class NavigationRun:
         if self.callbacks.guard is not None:
             self.callbacks.guard.attach(self.cursor, self.budget, self.edits)
         self.flat_watch = _FlatRouteWatch(self.world.dimension)
-        self.bound_target = (self.goal_spec.instances.get(self.goal_spec.goal.entity_id)
-                        if isinstance(self.goal_spec.goal, EntityNearGoal) and self.goal_spec.pickup is None
-                        and (self.goal_spec.follow_wake is not None or self.goal_spec.goal._checks_identity) else None)
+        goal = self.goal_spec.goal
+        self.bound_target = None
+        if isinstance(goal, _EntityGoal) and self.goal_spec.pickup is None:
+            if goal._checks_identity:
+                self.bound_target = self.goal_spec.instances.get(goal)
+            elif self.goal_spec.follow_wake is not None:
+                self.bound_target = self.goal_spec.instances.get(goal.entity_id)
         self.target_check = (self.check_navigation_direction if self.bound_target is not None else
                              self.check_pickup_direction if self.goal_spec.pickup is not None else None)
         self.follow_input = self.goal_spec.follow_wake is not None or self.target_check is not None
@@ -284,7 +288,7 @@ class NavigationRun:
             def require_anchor():
                 if anchor is None or self.goal_spec.pickup.anchor() != anchor:
                     self.check_follow_target()
-                    raise _PickupGoalMoved
+                    raise _RouteGoalMoved
 
             def check(tick):
                 require_anchor()
@@ -790,14 +794,14 @@ class NavigationRun:
         current = self.cursor.current_goal
         if point is None or current is None:
             if self.goal_spec.pickup.live() is not None:
-                raise _PickupGoalMoved
+                raise _RouteGoalMoved
             raise _FollowTargetLost
         if point == current.point:
             return
         fresh = self.planner.resolve_search_goal(current.goal)
         if fresh.point is None:
             if self.goal_spec.pickup.live() is not None:
-                raise _PickupGoalMoved
+                raise _RouteGoalMoved
             raise _FollowTargetLost
         plan = self.cursor.plan
         if (plan is not None and self.cursor.route is not None and (
@@ -806,9 +810,9 @@ class NavigationRun:
                 and self.goal_spec.pickup.anchor()==fresh.point):
             self.cursor.current_goal=fresh
             return
-        raise _PickupGoalMoved
+        raise _RouteGoalMoved
 
-    def check_navigation_direction(self):
+    def bound_feet(self):
         entities = self.actor._entities
         target = None if entities is None else entities.actors._navigation_target(
             self.goal_spec.goal.entity_id, exclude_dead=True, expected_actor_type=self.goal_spec.goal.expected_actor_type,
@@ -816,6 +820,11 @@ class NavigationRun:
         )
         if target is None or target[0] is not self.bound_target:
             raise _FollowTargetLost
+        return target[1]
+
+    def check_navigation_direction(self):
+        if self.bound_feet() is None and self.goal_spec.follow_wake is None:
+            raise _RouteGoalMoved
 
     async def release_at_arrival(self, cell):
         moving = self.surfaces.horizontal_speed() >= _REST_SPEED
@@ -877,7 +886,7 @@ class NavigationRun:
                     while True:
                         try:
                             decision = await self._step()
-                        except _PickupGoalMoved:
+                        except _RouteGoalMoved:
                             self.invalidate("goal_unmatched",preserve_cruise=True)
                             if self.controls.release_input and not await release_route_input(self,budgeted=True,planning=True):
                                 return self.outcome("budget")

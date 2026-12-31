@@ -5,7 +5,7 @@ from ._route_approach import can_start as can_start_approach, prepare_gap, verif
 from ._route_arrival import cross, rejoin_corrected_walk
 from ._route_direct import settle_preview, walk_direct
 from ._route_edits import EditAttempt
-from ._route_follow import park_outside, resume as resume_follow
+from ._route_follow import park_outside, resume as resume_follow, wait_for_target_contact
 from ._route_input import advance_edge_entry, brake_sprint, can_release_input, release, release_sprint
 from ._route_ordinary import OrdinaryCrossing
 from ._route_passages import (
@@ -290,6 +290,9 @@ async def recover(run: NavigationRun, step: RouteStep):
         if await run.travel.pacing.finish():
             return RECHECK
     run.cursor.current_goal = run.planner.resolve_search_goal(run.cursor.preferred_goal or run.cursor.goal)
+    if (run.bound_target is not None and run.cursor.current_goal.goal is run.goal_spec.goal
+            and run.cursor.current_goal.point is not None):
+        run.tracking.observed_target = True
     if run.world.window_origins is not None and (anchors := run.cursor.current_goal.moving_anchors()) != run.moving_anchors:
         if run.cursor.terrain_prefix:
             run.invalidate("goal_unmatched", preserve_cruise=True)
@@ -567,6 +570,10 @@ async def select_plan(run: NavigationRun, step: RouteStep):
     # An invalidation observer can synchronously request a stop.
     if run.callbacks.emit_event is not None and run.actor._stop_requested:
         return run.interrupted()
+    if (run.tracking.observed_target and run.goal_spec.follow_wake is None
+            and run.cursor.current_goal.goal is run.goal_spec.goal and run.cursor.current_goal.point is None
+            and await wait_for_target_contact(run)):
+        return RECHECK
     contact_entry = run.actor._navigation_contact_entry(run.world.graph, step.current, run.cursor.current_goal, step.edge_pose)
     actual_footing = contact_entry or step.tread_standing
     start_eye = ((step.x, step.y, step.z) if actual_footing or run.surfaces.reached_cell(step.current, step.x, step.z)

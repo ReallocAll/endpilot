@@ -537,6 +537,16 @@ confirmed the player's final X/Z within 0.001 blocks of prediction.
 The client checked visibility. The server position check alone cannot
 establish the ray or the result of an interaction.
 
+After adding contact recovery, another fresh world on the same version
+and transport produced a single 151-frame approach. A movement subscription
+observed the same sheep lose verified feet at takeoff and regain them on
+landing one block higher. The typed visibility goal reached within the
+original 32 seconds with 4,080 expansions and no outstanding input release.
+BDS reported X/Z (-63.5000, 295.4944), within 0.001 of prediction.
+A separate approach lost verified feet and stopped at 59 frames with
+`unknown`. The movement trace establishes the change in target availability.
+The controlled transport test isolates the wait before direction submission.
+
 In a separate controlled hunt with explicit caller opt-in, complete ordinary
 XYZ contacts restored the same adult's feet after knockback. Retaining
 confirmed grounded feet through an X-only or Z-only horizontal update kept

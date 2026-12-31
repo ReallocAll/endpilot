@@ -303,8 +303,8 @@ class _FollowTargetLost(Exception):
     pass
 
 
-class _PickupGoalMoved(Exception):
-    """The bound item is still live, but its previous route no longer matches."""
+class _RouteGoalMoved(Exception):
+    """The bound target is still live, but its previous route no longer matches."""
 
 
 class _NavigationGroundSpeedLost(Exception):

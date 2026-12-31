@@ -286,6 +286,7 @@ class FollowState:
     """Failed search and wait evidence are valid only for the matching live stance."""
 
     parked: bool = False
+    observed_target: bool = False
     follow_wait: _FollowWait | None = None
 
 
