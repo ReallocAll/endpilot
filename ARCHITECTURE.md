@@ -212,7 +212,9 @@ modeled shore contact alone still requires a new plan.
 [Baritone plans from the end of the current segment before deciding whether to splice](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L176-L238).
 On dry ground the forecast depends on the endpoint. The approach may
 include turns, climbs and drops between adjacent cells. Use spare time
-between walking inputs to plan from that stance. A level approach can
+between walking inputs to plan from that stance, even on a single edge.
+A rolling exit attempt closes that opportunity for this approach.
+A level approach can
 cross directly. A grounded one-block rise or drop can carry speed into
 a completed forecast if its first step continues straight on dry ground.
 Claim the forecast through the ordinary window departure checks. Publish

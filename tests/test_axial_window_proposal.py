@@ -392,6 +392,35 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         input_writer.assert_not_awaited()
         self.assertFalse(blocks._section_observed((1, 4, 0)))
 
+    async def test_single_edge_windows_preview_before_arrival_and_charge_once(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Walker", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        plans, starts = [], []
+        original = RouteSearch.live_steps
+
+        def record(search, *args, **kwargs):
+            if kwargs.get("forecast") is not None:
+                starts.append((args[0], actor.input_position[0]))
+            return (yield from original(search, *args, **kwargs))
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        actor._send_typed_input = send
+        goal = NearGoal((3.5, 66.1, .5), .3)
+        rules = replace(RULES, search_radius=1, max_expansions=128, prefer_feasible_ordinary=True)
+        with patch.object(RouteSearch, "live_steps", record), \
+             patch("endpilot._route_pacing.WalkPacing.has_slack", return_value=True):
+            result = await bot.navigate(goal, rules=rules, ticks=100, timeout=9, on_plan=plans.append)
+        self.assertTrue(result.arrived, result)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertTrue(starts)
+        self.assertEqual([cell for cell, _ in starts], [plan.endpoint for plan in plans[:-1]])
+        self.assertTrue(all(x < cell[0] + .5 for cell, x in starts))
+        self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
+
     async def test_fixed_sphere_guides_only_windows_outside_its_radius(self):
         rules = replace(RULES, search_radius=4, max_expansions=12, prefer_feasible_ordinary=True)
         for radius, obstacle in ((.45, False), (.45, True), (3.7, False)):

@@ -49,7 +49,13 @@ def direct_window_clear(owner, level, start, end, next_window):
 def _window_stance(owner, *, preview):
     """A forecast may look beyond dry steps. Only level approaches can roll across."""
     cursor = owner.cursor
-    if not cursor.partial or not cursor.route or preview != (len(cursor.route) > 1):
+    if not cursor.partial or not cursor.route:
+        return None
+    # Forecast even during a single approach edge, but never start a
+    # second search after this approach already tried a rolling crossing.
+    if preview and cursor.active.attempted_exit is not None:
+        return None
+    if not preview and len(cursor.route) != 1:
         return None
     if (not owner.unassisted_route
             or owner.world.window_origins is None or cursor.passage_pause or owner.budget.remaining <= 0
