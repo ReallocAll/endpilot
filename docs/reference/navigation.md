@@ -390,6 +390,11 @@ step. A new position report at the landing can require a fresh search. The
 preference, region costs, and `preserve_ordinary_route=True` select
 policies within that executor.
 
+With `preserve_ordinary_route=True` and no step regions, the bot can
+turn on level ground without stopping. It visits each step in order
+and checks that its footprint stays inside the corner cell and the next
+cell as it changes direction and coasts.
+
 When all alternatives require breaking a known solid block at a target
 feet cell, the edit search includes one base dig cost in its estimate.
 Clearing an unrelated obstacle leaves that cost in the estimate. A proposed

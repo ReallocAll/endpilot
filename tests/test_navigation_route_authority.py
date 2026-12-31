@@ -1,10 +1,12 @@
 """Typed route inputs, actual adopted plan ids and reentrant guard boundaries."""
 from dataclasses import replace
+from itertools import groupby
+import math
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 from types import SimpleNamespace as NS
 
-from endpilot import Client, FootGoal, NavigationPlan
+from endpilot import Client, FootGoal, NavigationPlan, NavigationRegion
 from endpilot._route_action import NavigationRun
 from endpilot._route_motion import _DirectWindowHandoff
 from endpilot._route_state import RouteCursor, RouteTarget
@@ -24,6 +26,33 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
         rules=replace(region.RULES,preserve_ordinary_route=True,max_expansions=128)
         return actor,blocks,bot,rules
 
+
+    async def test_preserved_turn_follows_both_edges_without_waiting_for_rest(self):
+        for regions in ((), (NavigationRegion((-3., 66., -3.), .5, forbidden=True),)):
+            with self.subTest(regions=regions):
+                actor, _, bot, rules = self.fixture()
+                packets, plans = [], []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packets.append(packet)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((3, 66, 3)), rules=replace(rules, step_regions=regions),
+                                            ticks=100, timeout=10, on_plan=plans.append)
+                self.assertTrue(result.arrived, result)
+                plan, = plans
+                cells = ((math.floor(p.pos.x), 66, math.floor(p.pos.z)) for p in packets)
+                self.assertEqual(tuple(cell for cell, _ in groupby(cells)), plan.nodes)
+                # A narrow turn changes direction with some incoming
+                # momentum while keeping the whole body on the route.
+                turning = [p for p in packets if min(abs(p.pos_delta.x), abs(p.pos_delta.z)) > .01]
+                self.assertEqual(bool(turning), not regions)
+                for p in turning:
+                    for dx in (-.3, .3):
+                        for dz in (-.3, .3):
+                            self.assertIn((math.floor(p.pos.x+dx), 66, math.floor(p.pos.z+dz)), plan.nodes)
 
     async def test_local_crossing_publishes_only_its_approved_exit(self):
         cells = ((4, 66, 0), (5, 66, 0), (6, 66, 0))

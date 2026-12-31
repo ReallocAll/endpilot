@@ -118,7 +118,7 @@ class SurfaceChecks:
         return anchor, *runout
 
     def corner_clearance(self, anchor, route, *, allow_wide):
-        if (self.world.rules._ordinary_steps_only or not self.travel.use_ground_velocity or not self.world.calibrated
+        if (self.world.rules.step_regions or not self.travel.use_ground_velocity or not self.world.calibrated
                 or not self.cruise_has_footing(anchor[1]) or not self.actor._standard_ground_motion(self.world.blocks)
                 or len(route) < 2):
             return None
@@ -132,15 +132,20 @@ class SurfaceChecks:
         stance = self.cruise_stance(anchor[1], eye_y)
         flat_turn = ((self.actor._at_standing_height(anchor[1], tolerance=.001) or self.lowered_path_plane(anchor[1], eye_y))
                      and all(self.world.graph.in_bounds(cell) and stance(cell) for cell in (pivot, exit_cell)))
+        # A preserved route can steer once the footprint fits inside the
+        # pivot and exit. Do not borrow cells outside the selected steps.
+        narrow = (pivot, exit_cell) if flat_turn else None
+        if self.world.rules.preserve_ordinary_route or not allow_wide:
+            return narrow
         # The outside of the turn can be touched by the body as momentum
         # changes direction. It is clearance, not a new planned waypoint.
         outer = (pivot[0] + ax, pivot[1], pivot[2] + az)
         outer_exit = (exit_cell[0] + ax, exit_cell[1], exit_cell[2] + az)
         wide = (pivot, anchor, exit_cell, outer, outer_exit)
-        if allow_wide and (flat_turn and all(self.world.graph.in_bounds(cell) and stance(cell)
-                                             for cell in (anchor, outer, outer_exit)) or self.mixed_cruise(wide)):
+        if (flat_turn and all(self.world.graph.in_bounds(cell) and stance(cell)
+                              for cell in (anchor, outer, outer_exit)) or self.mixed_cruise(wide)):
             return wide
-        return (pivot, exit_cell) if flat_turn else None
+        return narrow
 
     def recoverable_sprint(self, corridor=None):
         marker = self.actor._observed_sprint_speed_at
