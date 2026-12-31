@@ -6,7 +6,7 @@ from decimal import Context, Decimal
 from fractions import Fraction
 from functools import cache, lru_cache
 from itertools import product
-from math import atan2, copysign, cos, degrees, floor, hypot, inf, isfinite, nextafter, radians, remainder, sin, sqrt, tan
+from math import atan2, ceil, copysign, cos, degrees, floor, hypot, inf, isfinite, nextafter, radians, remainder, sin, sqrt, tan
 from struct import Struct
 from typing import Literal
 
@@ -407,11 +407,19 @@ def _target_face_probe(
         bounds = outline
     low, high, samples = _target_face_geometry(position, bounds, outline is not None)
     reach_squared = Fraction(max_distance) ** 2
+    # Most candidate eyes in a multi-target search are far outside the
+    # outline. Round outwards so only the exact check decides close calls.
+    margin = ceil(max_distance)
+    xmin, ymin, zmin = (floor(v) - margin for v in low)
+    xmax, ymax, zmax = (ceil(v) + margin for v in high)
 
     @cache
     def probe(eye):
         if eye is None or not all(map(isfinite, eye)):
             return "unknown", None
+        x, y, z = eye
+        if not (xmin <= x <= xmax and zmin <= z <= zmax and ymin <= y <= ymax):
+            return "excluded", None
         origin = tuple(map(Fraction, eye))
         gap_squared = sum(max(0, lo - value, value - hi) ** 2
                           for value, lo, hi in zip(origin, low, high, strict=True))

@@ -1,9 +1,25 @@
+from math import nextafter
 from unittest import TestCase
 
 from endpilot.block_raycast import trace_mining_face
 
 
 class TargetGeometryContracts(TestCase):
+    def test_fractional_outline_reach_preserves_exact_boundary_and_unknown_overhang(self):
+        target = (-4, 1, 0)
+        outline = (.25, 0., 0., .75, 1., 1.)
+
+        def trace(x, shape):
+            return trace_mining_face((x, 1.5, .5), target, dimension_id=0, max_distance=2.25,
+                                     outline_at=lambda p: shape if p == target else ((), False))
+
+        for edge, direction in ((-6., -7.), (-1., 0.)):
+            self.assertEqual(trace(edge, (outline, False)).status, "hit")
+            self.assertEqual(trace(nextafter(edge, direction), (outline, False)).status, "excluded")
+        self.assertEqual(trace(-7.25, (None, True)).status, "unknown")
+        self.assertEqual(trace(-8., (None, True)).status, "excluded")
+        self.assertEqual(trace(100., (None, True)).status, "excluded")
+
     def test_same_target_rechecks_screen_and_outline(self):
         eye, target, screen = (.5, 1.5, .5), (3, 1, 0), (1, 1, 0)
         full = (0, 0, 0, 1, 1, 1)
