@@ -318,6 +318,108 @@ class EditReceipts(IsolatedAsyncioTestCase):
     async def test_actual_mining_input_handoff_is_billed_once(self):
         await self.check_mining_handoff()
 
+    async def test_confirmed_final_dig_continues_without_replanning(self):
+        await self.check_confirmed_final_dig(block_next=False)
+
+    async def test_confirmed_final_dig_does_not_reuse_blocked_next_step(self):
+        await self.check_confirmed_final_dig(block_next=True)
+
+    async def test_final_dig_opens_a_rise_to_one_of_two_stands(self):
+        await self.check_confirmed_final_dig(block_next=False, rise=True)
+
+    async def test_guard_can_decline_a_reused_post_edit_walk(self):
+        await self.check_confirmed_final_dig(block_next=False, veto=True)
+
+    async def check_confirmed_final_dig(self, *, block_next, rise=False, veto=False):
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            bot, wire = await self.play(protocol=2259)
+        b = self.b
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        target = (-2, 101 if rise else 100, 3)
+        await self.applied(bot, wire,
+            *(self.block((x, y, z), stone if y == 99 else HASHED_AIR_RUNTIME_ID)
+              for x in range(-5, 2) for y in range(99, 104) for z in range(0, 7)),
+            *(self.block((x, y, z), HASHED_AIR_RUNTIME_ID, layer=1)
+              for x in range(-5, 2) for y in range(99, 104) for z in range(0, 7)),
+            *((self.block((-2, 100, 3), stone), self.block((-3, 100, 2), stone),
+               self.block((-3, 101, 2), stone)) if rise else ()),
+            self.block(target, dirt),
+            b.UpdateAbilitiesPacket(data=b.SerializedAbilitiesData(
+                target_player=core.PLAYER, layers=[b.SerializedAbilitiesData.SerializedLayer(
+                    abilities_set=1 << int(b.AbilitiesIndex.WALK_SPEED), ability_values=0, walk_speed=.1)])))
+        rules = NavigationRules(search_radius=1, vertical_radius=int(rise), max_expansions=80 if rise or block_next else 2,
+                                max_digs=1, max_placements=0, dig_blocks=("minecraft:dirt",),
+                                allow_swimming=False, allow_parkour=False, allow_sprinting=False,
+                                prefer_adjacent_edit=True)
+        rules = replace(rules, costs=replace(rules.costs, up=2))
+        plans, breaks, blocked, movement_after_block = [], [], [], []
+
+        async def confirm(packet):
+            if not isinstance(packet, b.PlayerAuthInputPacket):
+                return
+            if (rise and packet.pos.x >= -2 and abs(packet.pos.y - 102.62) < .001
+                    and abs(packet.pos.z - 3.5) < .2):
+                # The typed peer echoes a grounded landing only after the
+                # submitted feet have reached the observed upper surface.
+                await self.applied(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                    pos=packet.pos, pos_delta=b.Vec3(x=0., y=0., z=0.),
+                    tick=packet.client_tick, on_ground=True))
+            if blocked and (packet.move.x or packet.move.y):
+                movement_after_block.append(packet)
+            if ("START_DESTROY_BLOCK", target) in core.block_changes(packet):
+                breaks.append(packet.client_tick)
+                await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID))
+
+        def event(event):
+            if block_next and event.kind == "transition_completed" and not blocked:
+                blocked.append(target)
+                bot._live.blocks._on_packet(wire.protocol.encode(self.block(target, stone)))
+
+        def guard(view):
+            if veto and view.phase == "adopted" and view.plan.reused:
+                blocked.append(target)
+                return False
+            return True
+
+        wire.on_send = confirm
+        goal = AnyGoal((FootGoal(target), FootGoal((-3, 101, 2)))) if rise else FootGoal(target)
+        result = await bot.navigate(goal, rules=rules, ticks=80, timeout=8,
+                                    on_plan=plans.append, on_event=event, route_guard=guard)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertEqual(len(breaks), 1)
+        self.assertEqual([(receipt.edit.position, receipt.effect) for receipt in result.edit_receipts],
+                         [(target, "confirmed")])
+        self.assertLessEqual(result.budget_ticks_charged, 80)
+        if veto:
+            self.assertEqual(blocked, [target])
+            self.assertEqual(result.status, "stopped")
+            self.assertFalse(movement_after_block)
+        elif block_next:
+            self.assertEqual(blocked, [target])
+            self.assertFalse(result.arrived)
+            self.assertFalse(movement_after_block)
+            self.assertFalse(any(plan.reused and not plan.edits for plan in plans[1:]))
+        else:
+            self.assertTrue(result.arrived, result)
+            self.assertEqual(result.stand_position, target)
+            original, continuation, *settling = plans
+            # A corrected rise can require a separate centering plan. Never
+            # redo the approach or the edit when settling the landing.
+            if rise:
+                self.assertLessEqual(len(settling), 1)
+                for plan in settling:
+                    self.assertEqual((plan.nodes, plan.edits, plan.cost), ((target,), (), 0))
+            else:
+                self.assertFalse(settling)
+            self.assertEqual(len(original.edits), 1)
+            self.assertEqual(continuation.edits, ())
+            self.assertTrue(continuation.reused)
+            self.assertEqual(continuation.expanded, 0)
+            self.assertEqual(continuation.cost, rules.costs.up if rise else rules.costs.walk)
+            self.assertEqual(continuation.nodes, original.nodes)
+            self.assertEqual(result.expanded, original.expanded + sum(p.expanded for p in settling))
+
     async def test_grounded_correction_during_break_retains_the_original_submission(self):
         await self.check_mining_handoff(correct=True)
 
@@ -426,6 +528,49 @@ class EditReceipts(IsolatedAsyncioTestCase):
 
     async def test_tower_sneaks_through_one_placement_and_releases_before_arrival(self):
         await self.tower_click(remove_support=False)
+
+    async def test_confirmed_support_placement_reuses_flat_walk(self):
+        bot, wire = await core.CoreContracts.pickup_world(self)
+        b = self.b
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        target, support = (-2, 100, 3), (-2, 99, 3)
+
+        def stack(count):
+            return b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=0,
+                item=b.SerializedNetworkItemStackDescriptor(id=core.DIRT, stack_size=count, net_id_variant=7))
+
+        await self.applied(bot, wire, stack(2), self.block(support, HASHED_AIR_RUNTIME_ID),
+                           *(self.block((x, 98, z), HASHED_AIR_RUNTIME_ID, layer=layer)
+                             for x in range(-4, 0) for z in range(2, 5) for layer in (0, 1)))
+        rules = NavigationRules(search_radius=1, vertical_radius=0, max_expansions=80,
+                                max_digs=0, max_placements=1, support_block="minecraft:dirt",
+                                allow_swimming=False, allow_parkour=False, allow_sprinting=False)
+        clicks, plans = [], []
+
+        async def placement(packet):
+            if isinstance(packet, b.InventoryTransactionPacket):
+                clicks.append(packet)
+                await self.applied(bot, wire, self.block(support, dirt), stack(1))
+
+        wire.on_send = placement
+        result = await bot.navigate(FootGoal(target), rules=rules, ticks=80, timeout=8, on_plan=plans.append)
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(result.stand_position, target)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertEqual(len(clicks), 1)
+        self.assertEqual(bot.inventory_count(core.DIRT), 1)
+        self.assertEqual([(r.edit.kind, r.edit.position, r.effect) for r in result.edit_receipts],
+                         [("place", support, "confirmed")])
+        self.assertEqual(len(plans), 2, plans)
+        original, continuation = plans
+        stance = original.edits[0].stance
+        self.assertEqual(continuation.nodes, original.nodes[original.nodes.index(stance):])
+        self.assertEqual(continuation.edits, ())
+        self.assertTrue(continuation.reused)
+        self.assertEqual(continuation.expanded, 0)
+        self.assertEqual(continuation.cost, rules.costs.walk)
+        self.assertEqual(result.expanded, original.expanded)
+        self.assertLessEqual(result.budget_ticks_charged, 80)
 
     async def test_tower_losing_support_releases_sneak_without_clicking(self):
         await self.tower_click(remove_support=True)

@@ -6,6 +6,7 @@ from ._navigation_search import SearchLaunch, SearchWindow
 from contextlib import closing
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from itertools import pairwise
 from time import perf_counter_ns
 from typing import TYPE_CHECKING
@@ -15,7 +16,7 @@ if TYPE_CHECKING:
     from ._navigation_attempt import NavigationBudget
 
 from ._route_contracts import _NO_EDIT_RESOURCES, _EditResources, _FollowNearState, _StandingNearState
-from ._route_execution import DetourPath, RouteCandidate, _FollowSearchEvidence, selected_walk_reads
+from ._route_execution import DetourPath, RouteCandidate, _FollowSearchEvidence, selected_walk_reads, verify_dry_walk
 from ._route_recovery import route_capabilities
 from ._route_motion import _WATER_MIN_TICKS
 from ._route_state import (
@@ -518,6 +519,40 @@ class RouteSearch:
             )
         )
         return announced, approach and not frontier.observation_only
+
+    def walk_after_edit(self, plan, current, goal, bounds, start_eye, used_ascents):
+        """Use the old nodes only as geometry. Price and prove a fresh walk."""
+        world = self.world
+        goals = plan.goal.goals if isinstance(plan.goal, AnyGoal) else (plan.goal,)
+        if (plan.status != "found" or plan.passages or plan.dimension_id != world.dimension
+                or plan.goal != goal.goal or not all(isinstance(g, _CellGoal) for g in goals)
+                or self.target.pickup is not None or self.target.follow_wake is not None
+                or self.target.preferred_goal is not None or self.target.instances
+                or world.graph.shared_passages or self.budget.expired()):
+            return None
+        edit, = plan.edits
+        if current != (edit._tower_landing or edit.stance) or plan.nodes.count(current) != 1:
+            return None
+        nodes = plan.nodes[plan.nodes.index(current):]
+        if len(nodes) < 2:
+            return None
+        reads = world.blocks.terrain_proof()
+        with world.blocks._track_navigation_terrain(reads):
+            graph = self.actor._navigation_graph(world.blocks, world.start, bounds)
+            graph.origin = world.graph.origin
+            if not graph.in_bounds(current):
+                return None
+            launch = self.actor._search_launch(
+                graph, start_eye=start_eye, entry_edge=None, offset_tread=False, read_only=False,
+                ordinary_start=world.ordinary_departure, used_ascents=used_ascents,
+                visibility=self.visibility_standing)
+        walk = replace(plan, start=current, nodes=nodes, edits=(), expanded=0, reused=True, cost=None)
+        if verify_dry_walk(graph, goal, walk, reads, self.budget.expired, launch=launch) is None:
+            return None
+        costs = bounds.costs
+        prices = {0: Fraction(costs.walk), 1: Fraction(costs.up), -1: Fraction(costs.down)}
+        cost = sum(prices[b[1] - a[1]] for a, b in pairwise(nodes))
+        return RouteCandidate(replace(walk, cost=cost), graph=graph, activation_reads=reads)
 
     def prepared_route(self, candidate, current, goal, start_eye, bounds, *, entry_edge, offset_tread):
         """Recheck the one proposal already claimed by the new action."""

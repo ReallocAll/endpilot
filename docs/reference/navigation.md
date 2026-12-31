@@ -639,8 +639,18 @@ An edit must be part of a complete route to the original goal. The preview
 lists conditional `edits` in route order on a `found` plan. Execution
 can prove the remaining route through observed exits across multiple
 windows. It rechecks the stance, goal, resources and placement clearance
-before each edit, equips from observed inventory when necessary and replans
-after observing success. For a fixed `FootGoal` or `YGoal`, a confirmed one-block
+before each edit and equips from observed inventory when necessary.
+
+After the last confirmed edit, the bot can reuse a dry walk to a fixed
+cell or region, including alternatives in an `AnyGoal`. It rechecks the
+remaining steps and goal against live blocks. A successful check publishes
+a movement-only plan with `reused=True`, zero new expansions and the cost
+of the remaining walk. The guard can decline that plan before movement.
+The edit stays in `edit_receipts`. If the walk cannot be verified, the bot
+searches again within the remaining budget. A corrected landing can still
+need a separate centering plan.
+
+For a fixed `FootGoal` or `YGoal`, a confirmed one-block
 rise can preserve the approach to the next edit while the terrain,
 materials and placement checks remain current. Even when the landing
 is the edit stance, the interaction still needs a fresh ray from the

@@ -307,6 +307,7 @@ class EditState:
     """Confirmed costs and continuation across adoptions."""
 
     replacement: RouteCandidate | None = None
+    walk_hint: NavigationPlan | None = None
     resume_handoffs: tuple = ()
     confirmed_window_edit: bool = False
     digs: int = 0
@@ -323,7 +324,10 @@ class EditState:
         if self.edit_submitted:
             self.receipts[-1] = replace(self.receipts[-1], effect="confirmed")
 
-    def confirm(self, action, handoffs):
+    def confirm(self, action, handoffs, plan):
+        # The confirmed edit invalidated the old terrain proof. Retain only
+        # a possible walk, never an authorization to submit another edit.
+        self.walk_hint = plan if plan.edits == (action,) and not handoffs else None
         self.digs += int(action.kind == "dig")
         self.placements += int(action.kind == "place")
         self.edit_submitted = False

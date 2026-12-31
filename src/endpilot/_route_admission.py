@@ -409,7 +409,7 @@ async def resolve_goal(run: NavigationRun, step: RouteStep):
                 return RECHECK
             if result != "confirmed":
                 return run.outcome(result)
-            run.edits.confirm(action, run.cursor.handoffs)
+            run.edits.confirm(action, run.cursor.handoffs, run.cursor.plan)
             if run.callbacks.emit_event is not None:
                 run.callbacks.emit_event(NavigationEvent("transition_completed", run.goal_spec.goal, plan=run.cursor.plan))
             run.cursor.retire()
