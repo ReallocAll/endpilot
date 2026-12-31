@@ -84,7 +84,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertFalse(blocks._section_observed((1, 4, 0)))
 
     async def test_axial_budget_and_observation_controls(self):
-        for mode in ("observed", "blocked", "unknown", "unobserved_exit", "opted_out", "detour"):
+        for mode in ("observed", "offset", "both_outside", "blocked", "unknown", "unobserved_exit", "opted_out", "detour"):
             with self.subTest(mode=mode):
                 actor, blocks = RegionNativeModel().fixture(2259)
                 bot = Client("EndPilot", protocol=2259)
@@ -99,12 +99,14 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 rules = replace(RULES, search_radius=4, max_expansions=512 if mode == "detour" else 5,
                                 prefer_feasible_ordinary=mode != "opted_out")
                 plans = []
-                result = await bot.navigate(FootGoal((9, 66, 0)), rules=rules, ticks=80,
+                goal = FootGoal((9, 66, {"offset": 1, "both_outside": 9, "detour": 1}.get(mode, 0)))
+                result = await bot.navigate(goal, rules=rules, ticks=80,
                                             timeout=5, on_plan=plans.append,
                                             route_guard=lambda view: view.phase != "adopted")
                 self.assertFalse(result.movement_attempted)
-                if mode == "observed":
+                if mode in ("observed", "offset"):
                     (plan,) = plans
+                    self.assertEqual(plan.goal, goal)
                     self.assertEqual(plan.status, "partial")
                     self.assertEqual(plan.nodes, tuple((x, 66, 0) for x in range(5)))
                     self.assertEqual(plan.expanded, 5)

@@ -607,9 +607,16 @@ class StandingSearch:
             return
         x, y, z = self.start
         gx, gy, gz = goal.position
-        if gy != y or (gx == x) == (gz == z):
+        if gy != y:
             return
-        delta = (gx > x) - (gx < x), (gz > z) - (gz < z)
+        # If only one axis exceeds the window, a straight exit along it
+        # spends none of the search on lateral cells. Keep the exact final
+        # goal so a later bounded search still owns the turn.
+        x_outside = not graph._in_horizontal_bounds((gx, y, z))
+        z_outside = not graph._in_horizontal_bounds((x, y, gz))
+        if x_outside == z_outside:
+            return
+        delta = ((gx > x) - (gx < x), 0) if x_outside else (0, (gz > z) - (gz < z))
         metric = graph._window_metric(self.goal)
         if metric is None or not graph.blocks.terrain.cruise_stance(self.start):
             return

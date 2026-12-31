@@ -477,7 +477,7 @@ game mode and server permissions.
 | `search_radius` | `8` | Horizontal radius in blocks along each axis for one search window. |
 | `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
-| `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. An axial `FootGoal` beyond the current window can propose a fully observed same-height prefix with a verified exit. Other searches use the complete planner. |
+| `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. A `FootGoal` beyond the current window along exactly one horizontal axis can propose a fully observed same-height prefix with a verified exit. Other searches use the complete planner. |
 | `prefer_adjacent_edit` | `False` | Prefer a fully proved adjacent exact `FootGoal` dig before global search, for dry ordinary axis steps without placements or special traversal. This selects a feasible edit, not a globally least-cost route. If unproved, use the regular planner. |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
