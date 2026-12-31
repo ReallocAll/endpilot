@@ -459,31 +459,31 @@ async def descend_stone_ledge(owner, source, landing):
                 if not owner.budget.fits(_STONE_DROP_MIN_TICKS):
                     return owner.outcome("budget")
                 observed = owner.actor.position
-                # Stock BDS need not echo ordinary flat walking. A replan or any new
-                # server position discards the previous walk's authority at the lip.
-                walked_here = source != owner.cursor.plan.nodes[0] and (
-                    observed is owner.travel.walk_origin
-                    or (owner.reports.observed_ground is None
-                        and verified_prefix(owner, source, observed)
-                        and owner.actor._supported_stationary_input(owner.world.blocks, owner="navigation") is not None)
-                )
+                # Without a ground report, use the current navigation-owned
+                # stopped stance instead of the old report's coordinates.
+                def stopped_support():
+                    if (owner.reports.observed_ground is None and owner.actor.input_position is not None
+                            and owner.actor._foot_cell(owner.actor.input_position) == source):
+                        return owner.actor._supported_stationary_input(owner.world.blocks, owner="navigation")
+
+                support = stopped_support()
+                walked_here = source != owner.cursor.plan.nodes[0] and observed is owner.travel.walk_origin
                 if (
                     not owner.actor._at_standing_height(sy)
                     or owner.reports.observed_ground is False
                     or observed is None
                     or not owner.surfaces.at_center(source, x, z)
-                    or (not walked_here and not owner.surfaces.at_center(source, observed[0], observed[2]))
                     or max(abs(owner.motion.velocity[0]), abs(owner.motion.velocity[2])) >= _REST_SPEED
-                    or y != observed[1]
-                    or (
-                        owner.reports.ground_correction_tick is None
-                        and abs(y - wire_eye) > wire_step
-                        # As with ladder entry, a 2259 Respawn can stamp several
-                        # ULPs away from the plane. Require the existing dry
-                        # stationary proof; never manufacture a ground report.
-                        and not (
-                            owner.world.blocks._protocol == 2259
-                            and owner.actor._settled_unreported_descent_origin(owner.world.blocks, source)
+                    or support is None and (
+                        (not walked_here and not owner.surfaces.at_center(source, observed[0], observed[2]))
+                        or y != observed[1]
+                        or (
+                            owner.reports.ground_correction_tick is None
+                            and abs(y - wire_eye) > wire_step
+                            and not (
+                                owner.world.blocks._protocol == 2259
+                                and owner.actor._settled_unreported_descent_origin(owner.world.blocks, source)
+                            )
                         )
                     )
                 ):
@@ -495,7 +495,17 @@ async def descend_stone_ledge(owner, source, landing):
                 owner.actor._set_facing(owner.actor._rotation[0], yaw)
                 # Accept corrections during the write, and consume them only after it succeeds.
                 step_tick = owner.actor._tick
-                step_tick = await owner.send_input(FrameIntent(jump=JumpIntent(landing_target=(ly, low_columns)), steering=Steering(forward=True)), ground_release=CONTROL_RELEASE)
+                def recheck_support(_tick):
+                    if stopped_support() != support or owner.world.graph.edge(source, landing) is not True:
+                        raise _StraightWalkUnsafe
+
+                try:
+                    step_tick = await owner.send_input(FrameIntent(
+                        jump=JumpIntent(landing_target=(ly, low_columns)), steering=Steering(forward=True),
+                        hooks=SubmissionChecks(on_transport_send=recheck_support if support is not None else None)),
+                        ground_release=CONTROL_RELEASE)
+                except _StraightWalkUnsafe:
+                    return owner.abandon("unknown", "edge_unavailable")
                 owner.travel.use_ground_velocity = False
                 forward_frames = 1
                 await asyncio.sleep(0.05)
