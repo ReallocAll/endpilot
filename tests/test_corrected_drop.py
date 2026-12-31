@@ -10,6 +10,52 @@ from native_ground import RULES, RegionNativeModel, put_block
 
 
 class CorrectedDrop(IsolatedAsyncioTestCase):
+    async def test_turn_onto_snow_rechecks_dry_support_after_silent_descent(self):
+        from native_ground import forget_block
+
+        for change in ("none", "unknown", "water", "missing_floor"):
+            with self.subTest(change=change):
+                actor, blocks = RegionNativeModel().fixture(2259)
+                actor._reports.observed_ground = None
+                bot = Client("Snow", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                for x in range(1, 9):
+                    for z in range(-4, 5):
+                        put_block(blocks, (x, 65, z, 0), air)
+                layer = _hashes_for_name("minecraft:snow_layer", protocol=2259)[1]
+                for z in range(1, 7):
+                    put_block(blocks, (1, 65, z, 0), layer)
+                movement = []
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    if packet.move.x or packet.move.y:
+                        movement.append(packet.client_tick)
+
+                actor._send_typed_input = send
+                rules = replace(RULES, vertical_radius=2, search_radius=4)
+                drop = await bot.navigate(FootGoal((1, 65, 0)), rules=rules, ticks=100, timeout=5)
+                self.assertTrue(drop.arrived)
+                self.assertFalse(drop.input_release_unconfirmed)
+                self.assertIsNone(bot.movement_state.on_ground)
+                movement.clear()
+                if change == "unknown":
+                    forget_block(blocks, (1, 65, 0, 1))
+                elif change == "water":
+                    put_block(blocks, (1, 65, 0, 1), _hashes_for_name("minecraft:water", protocol=2259)[0])
+                elif change == "missing_floor":
+                    forget_block(blocks, (1, 64, 0, 0))
+                goal = FootGoal((1, 65, 3))
+                result = await bot.navigate(goal, rules=rules, ticks=120, timeout=5)
+                if change == "none":
+                    self.assertTrue(result.arrived, result)
+                    self.assertEqual(result.stand_position, goal.position)
+                    self.assertFalse(result.input_release_unconfirmed)
+                else:
+                    self.assertFalse(result.arrived)
+                    self.assertEqual(movement, [])
+
     async def test_released_drop_stops_on_the_bank_before_an_unproved_runout(self):
         from endpilot import NearXZGoal
         from native_ground import forget_block

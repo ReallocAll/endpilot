@@ -671,6 +671,10 @@ landing, the bot can also check a shorter motion from its actual stopped
 position. This requires a verified trajectory that stops on the landing
 itself. Unknown support or clearance along that trajectory still blocks it.
 
+After a descent with no server ground flag, a turn onto a partial-height
+surface can start from a newly verified, stopped stance on a dry full
+block. Motion or loss of support prevents this handoff.
+
 A grounded position correction during a supported drop can invalidate
 the planned landing. If the correction matches the last confirmed movement
 input and the new terrain supports a safe stop, navigation can brake

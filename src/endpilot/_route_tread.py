@@ -52,6 +52,15 @@ class TreadCrossing:
         self.pose = self.owner.actor._ordinary_prediction_pose()
         x, self.initial_y, z = self.owner.actor.input_position
         self.contact = self.owner.actor._idle_motion.contact_at(self.owner.world.blocks)
+        owner = self.owner
+        if (not traversal and self.contact is None and owner.reports.observed_ground is None
+                and not owner.controls.release_input and not owner.surfaces.unreported_contact()
+                and owner.actor._foot_cell(owner.actor.input_position) == source
+                and owner.actor._supported_stationary_input(owner.world.blocks, owner="navigation") is not None):
+            # A previous ordinary step can finish far from the last server
+            # observation. Bind only the current released dry stance.
+            owner.controls.bind_contact(owner.actor._idle_motion.unreported_reference(
+                owner.world.blocks, owner.actor._unreported_ground_pose(owner.world.blocks), owner.actor.input_position))
         if self.contact is not None:
             dx, dz = self.path[0][0] - self.source[0], self.path[0][2] - self.source[2]
             preceding = self.source
