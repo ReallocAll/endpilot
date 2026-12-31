@@ -66,8 +66,8 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertEqual(result.stand_position, (8, 66, 0))
         self.assertEqual(completed, [second])
         self.assertEqual(result.expanded, first.expanded + second.expanded)
-        # At least one cell remains to the endpoint center at first yield.
-        self.assertLessEqual(samples[0][1], first.endpoint[0] - .5)
+        # Begin on the straight approach, before the last two cells.
+        self.assertLess(samples[0][1], first.endpoint[0] - 1.5)
         self.assertGreater(samples[-1][0], samples[0][0])
 
     async def test_overlapping_regions_stop_at_the_first_matching_window_edge(self):
@@ -129,6 +129,70 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertEqual(retried, [plans[1]])
         self.assertTrue(all(rejected.nodes[3] not in plan.nodes for plan in plans))
         self.assertEqual(result.expanded, rejected.expanded + sum(p.expanded for p in plans))
+
+    async def test_preview_survives_discarded_search_branch_change(self):
+        actor, bot, blocks = self.bent_window_fixture()
+        original = RouteSearch.live_steps
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        plans, preview, retries, changed = [], [], [], []
+
+        def change_unused_branch(search, *args, **kwargs):
+            steps = original(search, *args, **kwargs)
+            if kwargs.get("forecast") is not None and not preview:
+                read_cells = set()
+                observed = blocks.observed_block
+
+                def record(position, *, layer=0):
+                    read_cells.add((*position, layer))
+                    return observed(position, layer=layer)
+
+                try:
+                    while True:
+                        try:
+                            with patch.object(blocks, "observed_block", side_effect=record):
+                                item = next(steps)
+                        except StopIteration as done:
+                            candidate = done.value
+                            break
+                        yield item
+                finally:
+                    steps.close()
+                self.assertIsNotNone(candidate)
+                self.assertEqual(candidate.plan.status, "found")
+                preview.append(candidate.plan)
+                # Pick a searched air cell away from the current approach and
+                # every selected node, including its one-cell collision halo.
+                choices = sorted((x, y, z) for x, y, z, layer in read_cells
+                                 if layer == 0 and y == 66 and x >= 5
+                                 and all(max(abs(x - a), abs(z - c)) > 1
+                                         for a, _, c in candidate.plan.nodes)
+                                 and (block := blocks.observed_block((x, y, z))) is not None
+                                 and block.is_air is True)
+                self.assertTrue(choices, (candidate.plan.nodes, read_cells))
+                changed.append(choices[0])
+                put_block(blocks, (*choices[0], 0), stone)
+            else:
+                candidate = yield from steps
+                if kwargs.get("staged_window") is not None and preview:
+                    retries.append(candidate)
+            return candidate
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=4, max_expansions=128, prefer_feasible_ordinary=True)
+        with patch.object(RouteSearch, "live_steps", change_unused_branch):
+            result = await bot.navigate(FootGoal((8, 66, 0)), rules=rules, ticks=180,
+                                        timeout=15, on_plan=plans.append)
+        self.assertTrue(changed)
+        self.assertTrue(result.arrived, result)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertEqual(retries, [])
+        self.assertEqual(len(plans), 2)
+        self.assertEqual(plans[1], preview[0])
+        self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
 
     async def test_cancel_during_preview_closes_search_before_return(self):
         actor, bot, _ = self.bent_window_fixture()

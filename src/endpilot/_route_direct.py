@@ -48,22 +48,33 @@ def direct_window_clear(owner, level, start, end, next_window):
         in_bounds=lambda cell: owner.world.graph.in_bounds(cell) or next_window.in_bounds(cell),
     )
 
-def window_approach(owner, remaining):
+def window_approach(owner, *, preview=False):
     """Identify the same dry boundary edge before and during its final approach."""
     cursor = owner.cursor
-    if (not cursor.partial or len(cursor.route) != remaining or not owner.unassisted_route
+    if not cursor.partial or not cursor.route:
+        return None
+    remaining = len(cursor.route)
+    if preview != (remaining > 1):
+        return None
+    if (not owner.unassisted_route
             or owner.world.window_origins is None or cursor.passage_pause or owner.budget.remaining <= 0
             or owner.travel.sprint_start is not None or not owner.travel.use_ground_velocity
             or owner.goal_spec.pickup is not None or owner.goal_spec.follow_wake is not None
             or not isinstance(cursor.current_goal.goal, _CellGoal)):
         return None
-    nodes = (cursor.anchor, *cursor.route)
-    source, stance = nodes[-2:]
-    if (stance != cursor.plan.endpoint or not cursor.current_goal.permits_height(stance[1], stance[1])
-            or not owner.world.direct_corridor(nodes)):
+    stance = cursor.route[-1]
+    source = cursor.route[-2] if preview else cursor.anchor
+    # Start early on the final straight leg. Before a bend, leave the
+    # expansion budget available for changes to the current approach.
+    if remaining > 2 and any(end - start != remaining * (end - prev)
+                             for start, prev, end in zip(cursor.anchor, source, stance, strict=True)):
         return None
     exit_cell = tuple(b + (b - a) for a, b in zip(source, stance, strict=True))
-    return None if owner.world.graph.in_bounds(exit_cell) else (stance, exit_cell)
+    if (stance != cursor.plan.endpoint or owner.world.graph.in_bounds(exit_cell)
+            or not cursor.current_goal.permits_height(stance[1], stance[1])
+            or not owner.world.direct_corridor((cursor.anchor, *cursor.route))):
+        return None
+    return stance, exit_cell
 
 
 def preview_stamp(owner):
@@ -101,13 +112,15 @@ def preview_window(owner):
         else:
             cursor.preview.advance()
         return
-    approach = window_approach(owner, 2)
-    if (approach is None or owner.has_passage_permissions or owner.expired()
+    if (owner.has_passage_permissions or owner.expired()
             or owner.budget.expanded >= owner.world.rules.max_expansions
             or owner.walk_recovery.search_filter is not None):
         return
+    approach = window_approach(owner, preview=True)
+    if approach is None:
+        return
     stance, exit_cell = approach
-    source = cursor.route[0]
+    source = cursor.route[-2]
     graph = owner.world.graph
     if stance in owner.world.window_origins:
         return

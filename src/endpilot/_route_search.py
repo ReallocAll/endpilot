@@ -380,9 +380,10 @@ class RouteSearch:
             )
             observations = self.edit_observations(current_goal, resources) if track_edits else None
 
-        # Keep the original search reads for edit, follow and window proofs.
-        # Only the immediate departure may use the selected walk instead.
-        initial = (terrain_reads.fork_reads() if staged_window is None and entry_edge is None
+        # A forecast can prove a selected walk from its future stance.
+        # The actual crossing and departure still need live admission.
+        initial = (terrain_reads.fork_reads() if (staged_window is None or forecast is not None)
+                   and entry_edge is None
                    and not offset_tread and isinstance(current_goal.goal, _CellGoal)
                    and self.target.pickup is None and self.target.follow_wake is None else None)
 
@@ -417,10 +418,11 @@ class RouteSearch:
                 detour = DetourPath(replace(full_detour, rules=self.plan_rules), terrain_reads,
                                     route_capabilities(self.actor, self.world))
             activation = terrain_reads if staged_window is not None else None
-            if staged_window is None and plan.status == "found" and not self.target.instances:
-                if not (plan.edits or plan.passages or handoffs or full_detour):
+            if plan.status == "found" and not self.target.instances:
+                if initial is not None and not (plan.edits or plan.passages or handoffs or full_detour
+                                                or descent_certificate or expected_eye is not None):
                     activation = selected_walk_reads(
-                        planning_graph, latest_goal, plan, initial, terrain_reads, self.budget.expired)
+                        planning_graph, latest_goal, plan, initial, terrain_reads, self.budget.expired) or activation
                 if activation is None and plan.rules._ordinary_steps_only:
                     activation = terrain_reads
             return RouteCandidate(plan, proof, expected_eye, handoffs, graph=graph, follow=follow, detour=detour,

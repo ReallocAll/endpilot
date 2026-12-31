@@ -162,7 +162,7 @@ async def advance(run: NavigationRun, step: RouteStep):
             return RECHECK
         step.extra = run.surfaces.cruise_target(run.cursor.anchor, run.cursor.route)
 
-    approach = window_approach(run, 1)
+    approach = window_approach(run)
     if approach is not None and approach[0][1] == step.current_y and run.surfaces.direct_grounded(step.current_y):
         step.stance, exit_cell = approach
         attempt = run.cursor.plan, run.world.blocks._navigation_revision

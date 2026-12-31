@@ -107,7 +107,8 @@ recenter the horizontal search and continue toward the same goal. The
 vertical bounds stay relative to the original start.
 
 For a fixed feet cell, box, horizontal column or horizontal radius, the bot
-can start planning the next window while walking the last two dry steps.
+can start planning the next window as soon as it walks the final straight,
+dry approach. On a bend it can still begin during the last two dry steps.
 With `prefer_feasible_ordinary`, a straight exit can be proposed when the
 entire target lies beyond one side of the window. The search keeps the
 original goal, so it can choose another cell in the region if the nearest
@@ -115,7 +116,10 @@ cell is blocked. It uses spare time between inputs and resumes the same
 search at the boundary if necessary. This preview
 cannot send movement or edit blocks. It shares the action's expansion
 budget, including work discarded after a terrain change. Corrections
-and changed movement abilities can invalidate the preview.
+and changed movement abilities can invalidate the preview. A complete
+level walk can survive changes on discarded branches. The bot still
+checks the crossing at the boundary and rechecks the selected route.
+Partial previews retain the full search dependencies.
 
 On verified dry, level routes, the bot can keep walking across a window boundary when the
 next route and stopping path are clear. A turn can reuse the same search
