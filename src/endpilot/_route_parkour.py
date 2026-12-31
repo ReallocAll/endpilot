@@ -29,11 +29,10 @@ from ._route_motion import (
     _SPRINT_FORWARD_THRESHOLD,
     _block_column,
     _StraightWalkUnsafe,
-    _walking_footprint,
     _WalkInterrupted,
 )
 from .client_clock import _next_input_slot
-from .simulation import _AIR_FRICTION, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED
+from .simulation import _POSE_TOLERANCE, _REST_SPEED
 
 
 
@@ -55,8 +54,11 @@ class ParkourChain:
             and self.owner.motion.jump.floor is None
             and abs(position[1] - self.source[1] - 1.62) <= 0.001
         )
+        ground = self.owner.reports.observed_ground
         standing = supported_arrival or (
-            self.owner.reports.observed_ground is True and self.owner.actor._at_standing_height(self.source[1], tolerance=0.001)
+            self.owner.actor._at_standing_height(self.source[1], tolerance=0.001)
+            and (ground is True or ground is None and self.owner.actor._supported_stationary_input(
+                self.owner.world.blocks, owner="navigation") is not None)
         )
         if (
             self.owner.reports.teleport_pending is not None
@@ -110,9 +112,9 @@ class ParkourChain:
     def controls_pending(self):
         return self.last_submitted_direction or self.owner.actor._sprinting or self.owner.motion.jump_was_pressed
 
-    def neutral_stop(self, start, *, finish_driving=False):
+    def neutral_stop(self, start):
         for tick in range(self.sent_tick, self.sent_tick + _PARKOUR_FLIGHT_LIMIT):
-            drive = float(finish_driving and tick - self.second_launch_tick < self.second_drive_frames)
+            drive = float(tick - self.second_launch_tick < self.second_drive_frames)
             frame = _ParkourChainInput(self.second_yaw, drive, self.owner.actor._movement_speed)
             start = frame.advance(self.owner.world.blocks, self.chain.runway, self.level, tick, start)
             if start is None:
@@ -123,29 +125,22 @@ class ParkourChain:
                 )
         return None
 
-    def preserves_landing_margin(self, committed, point, velocity, replayed):
-        sustained = self.second_drive_frames > 2
-        reference = self.neutral_stop(self.pose, finish_driving=sustained)
+    def preserves_landing_margin(self, replayed):
+        # Simulate the remaining committed drive from both poses. Both coasts
+        # must finish in the target cell, with continuous support between them.
+        reference = self.neutral_stop(self.pose)
         if reference is None:
             return False
-        corrected_stop = self.neutral_stop(replayed, finish_driving=sustained)
-        if corrected_stop is None:
+        corrected = self.neutral_stop(replayed)
+        if corrected is None:
             return False
-        if sustained:
-            # Recheck the remaining drive and require full support even between the two stops.
-            x, _, z = reference
-            nx, _, nz = corrected_stop
-            return self.owner.world.blocks.terrain.flight_clearance(reference, corrected_stop) is True and all(
-                self.owner.world.blocks._parkour_support(cell) is True
-                for cell in footprint_cells(x, self.landing[1] - 1, z, nx - x, nz - z)
-            )
-        for axis in (0, 2):
-            drift = abs(point[axis] - committed.feet[axis])
-            drift += (abs(velocity[axis] - committed.velocity[axis]) + _REST_SPEED) / (1 - _AIR_FRICTION)
-            inset = _PLAYER_HALF_WIDTH + drift
-            if not self.landing[axis] + inset < reference[axis] < self.landing[axis] + 1 - inset:
-                return False
-        return _walking_footprint(self.landing[1], corrected_stop[0], corrected_stop[2]) == {self.landing}
+        x, _, z = reference
+        nx, _, nz = corrected
+        blocks = self.owner.world.blocks
+        return blocks.terrain.flight_clearance(reference, corrected) is True and all(
+            blocks._parkour_support(cell) is True
+            for cell in footprint_cells(x, self.landing[1] - 1, z, nx - x, nz - z)
+        )
 
     def replay_correction(self):
         current_pose = self.owner.actor._ordinary_prediction_pose()
@@ -230,8 +225,7 @@ class ParkourChain:
                 and not self.final_touched
                 and committed.platform == replayed.platform == self.landing
                 and committed.launch_tick == replayed.launch_tick == self.second_launch_tick
-                and committed.rise > 0
-                and velocity[1] > 0
+                and committed.rise * velocity[1] > 0
                 and abs(point[1] - committed.feet[1]) <= _POSE_TOLERANCE
                 and abs(velocity[1] - committed.rise) <= _POSE_TOLERANCE
                 and not any(
@@ -245,7 +239,7 @@ class ParkourChain:
                     )
                     for index, (frame, _) in rebuilt.items()
                 )
-                and self.preserves_landing_margin(committed, point, velocity, replayed)
+                and self.preserves_landing_margin(replayed)
             ):
                 self.silent_rebased = True
             else:

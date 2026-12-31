@@ -350,7 +350,10 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         region.put_block(blocks, (*target, 0), grass)
         rules = replace(region.RULES, allow_parkour=True, allow_sprinting=True, vertical_radius=2,
                         max_digs=1, dig_blocks=("minecraft:grass_block",), edit_policy="cost")
-        await self.check_prepared_dig(bot, rules, FootGoal(target), target, ((0, 66, 0), (6, 66, 0)))
+        for weight in (1, 2):
+            with self.subTest(weight=weight):
+                policy = replace(rules, edit_heuristic_weight=weight)
+                await self.check_prepared_dig(bot, policy, FootGoal(target), target, ((0, 66, 0), (6, 66, 0)))
 
     async def check_stride_before_dig(self, *, drop):
         actor, blocks, bot, _, _ = self.fixture()

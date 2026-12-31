@@ -78,10 +78,7 @@ class ParkourSearch:
 
         # The same graph can be recentered. Physical pad facts survive a
         # window change but the allowed runway and landing cells may change.
-        full = origin, source, adaptive, None
-        if destination is not None and (complete := self._chains.get(full)) is not None:
-            chain = complete.get(destination)
-            return {} if chain is None else {destination: chain}
+        # A missing destination requests only the geometry shortlist.
         key = origin, source, adaptive, destination
         if key not in self._chains:
             result = _parkour_chain_candidates(self._terrain, source, in_bounds, expired, adaptive, destination)
@@ -125,7 +122,7 @@ def _chain_reach(level):
 
 
 def _parkour_chain_candidates(blocks, source, in_bounds, expired=None, adaptive=True, destination=None):
-    """Prove a level two-jump edge from observed supports and a stock input model."""
+    """List possible pads, or prove a specific two-jump edge with the stock input model."""
     if not isinstance(blocks, _ParkourPlanningTerrain):
         blocks = _ParkourPlanningTerrain(blocks)
     sx, y, sz = source
@@ -194,39 +191,30 @@ def _parkour_chain_candidates(blocks, source, in_bounds, expired=None, adaptive=
             continue
 
         # Only a plausible first gap warrants looking for another landing.
-        landings = (destination,) if destination is not None else cells_in_reach(middle, second_reach)
-        destinations = tuple(
-            landing for landing in landings if abs(landing[0] - sx) + abs(landing[2] - sz) > 1
-            and abs(landing[0] - mx) + abs(landing[2] - mz) > 1
-            and clear_pad(landing) and blocks.has_gap(middle, landing)
-        )
-        if not destinations:
+        if destination is None:
+            for pad in cells_in_reach(middle, second_reach):
+                if (pad not in found and abs(pad[0] - sx) + abs(pad[2] - sz) > 1
+                        and abs(pad[0] - mx) + abs(pad[2] - mz) > 1
+                        and clear_pad(pad) and blocks.has_gap(middle, pad)):
+                    found[pad] = None
+            continue
+        if not blocks.has_gap(middle, destination):
             continue
         if runway is None:
             runway = tuple(pad for pad in cells_in_reach(source, runway_reach) if clear_pad(pad))
-        if expired is not None and expired():
-            return {}
+        # Search and execution both try the lower-priced straight launch
+        # first. The adaptive phase need not simulate it again.
+        limit = _PARKOUR_FLIGHT_LIMIT if adaptive else 1
         for heading, yaw in enumerate(_parkour_launch_yaws(center(source), middle)):
             if heading and not adaptive:
                 break
-            possible = [landing for landing in destinations if landing not in found
-                        or (heading == 0 and found[landing].second_drive_limit > 1)]
-            if not possible:
-                break
+            if expired is not None and expired():
+                return {}
             profiles = launch_profiles(middle, yaw)
-            if not all(profiles):
-                continue
-            for landing in possible:
-                if expired is not None and expired():
-                    return {}
-                limits = [] if heading else [1]
-                if adaptive and landing not in found:
-                    limits.append(_PARKOUR_FLIGHT_LIMIT)
-                for limit in limits:
-                    if all(any((outside_source or limit > 1)
-                               and all(_parkour_second_launch(blocks, middle, landing, *contact, limit,
-                                                              full_support=limit > 1) is not None for contact in contacts)
-                               for outside_source, contacts in launches) for launches in profiles):
-                        found[landing] = _ParkourChain(runway, middle, landing, limit, yaw if heading else None)
-                        break
+            if all(any((outside_source or adaptive)
+                       and all(_parkour_second_launch(blocks, middle, destination, *contact, limit,
+                                                      full_support=adaptive) is not None for contact in contacts)
+                       for outside_source, contacts in launches) for launches in profiles):
+                chain = _ParkourChain(runway, middle, destination, limit, yaw if heading else None)
+                return {destination: chain}
     return found

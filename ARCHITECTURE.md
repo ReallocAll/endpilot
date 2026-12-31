@@ -47,6 +47,25 @@ Only pads inside the swept footprint can contribute support intervals.
 `_parkour_motion` still checks runway, contact, clearance and braking
 using Bedrock inputs. A geometric match alone cannot authorize a jump.
 
+Every two-jump chain costs at least its horizontal Manhattan distance
+plus one walk. Unweighted A* waits until that bound can compete before
+gathering geometrically possible landing pads. Superseded arrivals lose
+their pending work. The planner queues
+each pad at the price of a straight second launch with one drive frame,
+including the remaining estimate from that pad. Simulate only when the
+candidate can still improve its arrival rank. After a failed straight
+launch, longer drives and alternate headings compete at the cost of one
+additional walk. These checks do not count as new node expansions.
+Weighted search queues the pads immediately because the weighted source
+estimate can exceed a successor’s priority. Flight proofs still wait for
+their own queue priority.
+
+A single compatible airborne correction on the second jump can update
+the prediction during ascent or descent. Simulate the remaining input and
+coast from both poses. Both stops must be in the target cell with clear,
+supported space between them. A replayed touchdown cannot replace a new
+landing input and subsequent rest.
+
 `ParkourSearch` scopes both the contact cache and completed jump chains to
 the dimension, terrain revision and active reader. A different terrain proof
 must register its own dependencies. Recentered windows can reuse pad facts,
@@ -71,12 +90,6 @@ while contact and pose still agree. Normal admission checks the goal and
 next edge before departure. Retaining an approach to a terrain edit also
 requires its current edit proof. The edit owner checks the action again
 at its stance.
-
-Every two-jump chain costs at least its horizontal Manhattan distance
-plus one walk. Unweighted A* can defer the expensive contact search
-until that bound competes with a queued route. Superseded arrivals
-lose their pending work. Weighted searches generate chains immediately
-because their source priority can exceed a child's priority.
 
 ## Dig pricing and execution
 

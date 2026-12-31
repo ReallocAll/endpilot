@@ -59,11 +59,7 @@ class _StandingGraph(GraphEdits):
         self.allow_vertical = allow_vertical
         self.allow_gap = allow_gap
         self.allow_parkour = allow_parkour and not rules._ordinary_steps_only
-        # The second launch depends on contact timing and carried velocity.
-        # Only the single jump to a settled landing is calibrated on 2259.
-        self._parkour_chains = (
-            ParkourSearch(blocks) if self.allow_parkour and blocks._protocol == 2225 else None
-        )
+        self._parkour_chains = ParkourSearch(blocks) if self.allow_parkour else None
         self.allow_dry_ledge_drop = allow_dry_ledge_drop and not rules._ordinary_steps_only
         self.allow_ladder = allow_ladder and not rules._ordinary_steps_only
         dimension = blocks.dimension_bounds if self.allow_ladder else None
@@ -452,8 +448,12 @@ class _StandingGraph(GraphEdits):
             checks.extend(self.blocks.terrain.stance_clearance((x, y + h, z)) for h in range(4))
         return _terrain_verdict(checks)
 
+    def parkour_landings(self, source, expired):
+        return self._parkour_chains.find(self.blocks, source, self.in_bounds, expired, False, None,
+                                         origin=self.origin).keys()
+
     def parkour_chains(self, source: Cell, expired: Callable[[], bool] | None = None, *,
-                       adaptive: bool = True, destination: Cell | None = None) -> dict[Cell, _ParkourChain]:
+                       adaptive: bool = True, destination: Cell) -> dict[Cell, _ParkourChain]:
         if self._parkour_chains is None:
             return {}
         return self._parkour_chains.find(self.blocks, source, self.in_bounds, expired, adaptive, destination,

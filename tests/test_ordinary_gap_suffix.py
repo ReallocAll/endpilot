@@ -33,6 +33,66 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
         put_block(blocks, (7, 65, 0, 0), air)
         self.assertNotEqual(path(), (source, landing))
 
+    async def test_two_launches_after_a_supported_walk_without_a_ground_report(self):
+        cases = ((2225, False, None), (2259, True, None), (2259, False, .5), (2259, False, -.1))
+        for version, turn, corrected_z in cases:
+            with self.subTest(version=version, turn=turn, corrected_z=corrected_z):
+                actor, blocks = RegionNativeModel().fixture(version)
+                bot = Client("DoubleJump", protocol=version)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                actor._reports.observed_ground = None
+                actor._navigation_hunger = lambda: 20
+                air, = _hashes_for_name("minecraft:air", protocol=version)
+                for x in (3, 4, 7, 8):
+                    put_block(blocks, (x, 65, 0, 0), air)
+                if turn:
+                    # Widen the first gap so walking around it costs more
+                    # than turning at the intermediate landing.
+                    put_block(blocks, (2, 65, 0, 0), air)
+                    for x in (3, 4):
+                        for z in (-1, 1):
+                            put_block(blocks, (x, 65, z, 0), air)
+
+                flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+                launches, corrections = [], []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    bits = packet.input_data
+                    if flags.START_SPRINTING in bits:
+                        actor._movement_speed = .13
+                        actor._observed_sprint_speed_at = (actor._positions.sequence, actor._reports.pose_generation,
+                                                          packet.client_tick + 1, None)
+                    if flags.STOP_SPRINTING in bits:
+                        actor._movement_speed = .10
+                        actor._observed_sprint_speed_at = None
+                    if flags.START_JUMPING in bits:
+                        launches.append(packet.client_tick)
+                    if corrected_z is not None and len(launches) == 2 and packet.client_tick == launches[1] + 10:
+                        # BDS reports a small horizontal offset one frame before touchdown.
+                        b = bot.protocol.binding
+                        feedback = b.CorrectPlayerMovePredictionPacket(
+                            tick=packet.client_tick, on_ground=False,
+                            pos=b.Vec3(x=8.984758, y=67.741304, z=corrected_z),
+                            pos_delta=b.Vec3(x=.110023, y=-.444826, z=0.),
+                        )
+                        actor._on_packet(bot.protocol.encode(feedback))
+                        corrections.append(actor.position_observation.source)
+
+                actor._send_typed_input = send
+                goal = FootGoal((9, 66, 0))
+                rules = replace(RULES, search_radius=11, allow_parkour=True, allow_sprinting=True)
+                plans = []
+                result = await bot.navigate(goal, rules=rules, ticks=120, timeout=12, on_plan=plans.append)
+                # A correction into the neighboring column cannot prove arrival.
+                self.assertEqual(result.arrived, corrected_z != -.1, result)
+                self.assertEqual([p.nodes for p in plans], [((0, 66, 0), (1, 66, 0), goal.position)])
+                self.assertEqual(len(launches), 2)
+                if corrected_z is not None:
+                    self.assertEqual(corrections, ["CorrectPlayerMovePrediction"])
+                self.assertFalse(result.input_release_unconfirmed)
+
     @staticmethod
     def fixture():
         actor, blocks = RegionNativeModel().fixture()

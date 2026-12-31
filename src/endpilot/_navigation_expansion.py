@@ -37,6 +37,13 @@ class Expansion:
 
 
 @dataclass(frozen=True, slots=True)
+class PendingParkour:
+    node: Expansion
+    landing: Cell | None = None
+    adaptive: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class PendingEdit:
     parent: object
     proposal: _EditProposal
@@ -124,13 +131,13 @@ class SearchPass:
             # All per-node terrain collectors have exited at this boundary.
             yield from self.search.pause()
             priority, rank, state = heappop(self.queue)
-            if isinstance(state, Expansion):
+            if isinstance(state, PendingParkour):
                 # A cheaper arrival supersedes all deferred work at this node.
-                if self.ranks.get(state.state) is not rank:
+                if self.ranks.get(state.node.state) is not rank:
                     continue
                 if self.search.timed_out():
                     return self.search.budget_result()
-                result = self.parkour(state)
+                result = self.parkour(state.node, state.landing, adaptive=state.adaptive)
                 if result is not None:
                     return result
                 continue
@@ -252,7 +259,8 @@ class SearchPass:
                     # cheaper moves, without counting a second expansion.
                     if self.closed is None:
                         (score, tie, serial), _, _ = self.queue_entry(cell, rank, state)
-                        heappush(self.queue, ((score + self.search.moves.walk, tie, serial), rank, node))
+                        priority = score + self.search.moves.walk, tie, serial
+                        heappush(self.queue, (priority, rank, PendingParkour(node)))
                     else:
                         # A weighted source estimate can exceed a child's
                         # priority. Generate before closing another state.
@@ -418,45 +426,40 @@ class SearchPass:
             if next_state not in self.ranks or next_rank < self.ranks[next_state]:
                 self.relax(state, neighbor, next_state, next_rank, actions)
 
-    def parkour(self, node: Expansion):
-        state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
-        graph = node.graph
-        x, _, z = cell
-        target_chain = {}
-        best_cost = None
-        short_floor = rank.cost + self.lower_bound(cell) + self.search.moves.walk
-        adaptive_floor = short_floor + self.search.moves.walk
-        if isinstance(self.search.destination, FootGoal):
-            target_state = (self.search.destination.position, edits, origin) if self.using_states else self.search.destination.position
-            incumbent = self.ranks.get(target_state)
-            best_cost = None if incumbent is None else incumbent.cost
-            if best_cost is None or best_cost > short_floor:
-                target_chain = graph.parkour_chains(cell, self.search.expired, adaptive=False,
-                                                    destination=self.search.destination.position)
-            if not target_chain and (best_cost is None or best_cost > adaptive_floor):
-                target_chain = graph.parkour_chains(cell, self.search.expired, destination=self.search.destination.position)
-            if target_chain:
-                nx, _, nz = self.search.destination.position
-                drive = target_chain[self.search.destination.position].second_drive_limit
-                direct_cost = rank.cost + (abs(nx - x) + abs(nz - z) + (1 if drive == 1 else 2)) * self.search.moves.walk
-                best_cost = direct_cost if best_cost is None else min(best_cost, direct_cost)
-        if best_cost is None or best_cost > adaptive_floor:
-            chains = graph.parkour_chains(cell, self.search.expired)
-        elif best_cost >= short_floor:
-            chains = graph.parkour_chains(cell, self.search.expired, adaptive=False)
+    def parkour(self, node: Expansion, landing=None, *, adaptive=False):
+        graph, cell, rank = node.graph, node.cell, node.rank
+        walk = self.search.moves.walk
+
+        def proposal(pad, longer):
+            steps = abs(pad[0] - cell[0]) + abs(pad[2] - cell[2])
+            cost = rank.cost + (steps + (2 if longer else 1)) * walk
+            state = (pad, node.edits, node.origin) if self.using_states else pad
+            return state, _RouteRank(cost, rank.openings)
+
+        def defer(pad, longer):
+            state, candidate = proposal(pad, longer)
+            if state not in self.ranks or candidate < self.ranks[state]:
+                priority, _, _ = self.queue_entry(pad, candidate, state)
+                heappush(self.queue, (priority, rank, PendingParkour(node, pad, longer)))
+
+        if landing is None:
+            # The pad's actual distance and remaining estimate can price it
+            # out of contention even when the source looked promising.
+            for pad in graph.parkour_landings(cell, self.search.expired):
+                defer(pad, False)
         else:
-            chains = {}
+            state, candidate = proposal(landing, adaptive)
+            if self.closed is not None and state in self.closed:
+                return
+            if state in self.ranks and self.ranks[state] <= candidate:
+                return
+            chains = graph.parkour_chains(cell, self.search.expired, adaptive=adaptive, destination=landing)
+            if landing in chains:
+                self.relax(node.state, landing, state, candidate, ())
+            elif not adaptive:
+                defer(landing, True)
         if self.search.timed_out():
             return self.search.budget_result()
-        if target_chain and self.search.destination.position not in chains:
-            chains = chains | target_chain
-        for neighbor, chain in chains.items():
-            steps_to_landing = abs(neighbor[0] - x) + abs(neighbor[2] - z)
-            candidate = rank.cost + (steps_to_landing + (1 if chain.second_drive_limit == 1 else 2)) * self.search.moves.walk
-            next_state = (neighbor, edits, origin) if self.using_states else neighbor
-            next_rank = _RouteRank(candidate, rank.openings)
-            if next_state not in self.ranks or next_rank < self.ranks[next_state]:
-                self.relax(state, neighbor, next_state, next_rank, ())
 
     def neighbor_moves(self, graph, cell, dx, dz, entering):
         prices = self.search.moves

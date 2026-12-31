@@ -1003,8 +1003,12 @@ The same flower with a liquid in the second layer does not qualify.
 On 2225 and 2259, a straight sprint jump can cross three missing floor
 blocks. The route needs two blocks of approach after the start, overhead
 clearance, a supported landing and a supported block beyond it for braking.
-On 2259, the player settles before another launch. Connected jumps that
-carry momentum across a landing remain calibrated on 2225 only.
+Both protocols can also carry momentum across an intermediate landing
+into a second jump, including a change of direction. In Survival, a
+stationary player centered on known dry support can start the approach
+even when the server has not reported ground contact. An explicit airborne
+report does not qualify. A correction during flight can leave the final
+landing uncertain. Check the navigation result before acting at the goal.
 
 On protocol 2225, verified routes can also use source-water crossings
 and supported lily pads. Water
