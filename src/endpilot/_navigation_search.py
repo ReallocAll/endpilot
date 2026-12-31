@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from ._route_contracts import _NavigationEditResources
 from heapq import heappop, heappush
@@ -176,12 +176,27 @@ class StandingSearch:
 
             result = yield from SearchPass(self, optimistic, allow_edits).run()
             if result is not None:
+                if (not allow_edits and not optimistic and self.can_edit and result.status == "found"
+                        and self.graph.rules.edit_policy == "cost" and not self.exhausted()):
+                    return (yield from self.compare_edits(result))
                 return result
         if self.partial is not None:
             nodes, cost, passages = self.partial
             return NavigationPlan(*self.args, "partial", nodes, cost=cost, expanded=self.expanded, passages=passages)
         status = "unknown" if self.optimistic_match or self.unresolved_exit else "range_limited" if self.clipped else "unreachable"
         return (yield from self.finish_without_route(status))
+
+    def compare_edits(self, incumbent):
+        """Use only the remaining expansions. A tie preserves the observed route."""
+        alternative = yield from SearchPass(self, optimistic=False, allow_edits=True).run(
+            cheaper_than=incumbent.cost,
+        )
+        if self.timed_out():
+            return self.budget_result()
+        if (alternative is not None and alternative.status == "found"
+                and alternative.cost < incumbent.cost):
+            return alternative
+        return replace(incumbent, expanded=self.expanded)
 
     def admit(self):
         self.expanded = 0
@@ -419,11 +434,9 @@ class StandingSearch:
         """Prefer an open step, then an authorized cut, within one search."""
         graph, goal = self.graph, self.goal.goal
         rules = graph.rules
-        if not (rules.prefer_adjacent_edit and self.stance is True and self.launch.entry_edge is None
+        if not (rules.edit_policy == "adjacent" and self.stance is True and self.launch.entry_edge is None
                 and not self.tread_start and not self.traversal_start and self.can_edit and self.dig_enabled
-                and rules.max_placements == 0 and not self.prove_across_windows
-                and not (self.water or graph.allow_parkour or self.can_use_passages or rules._ordinary_steps_only
-                         or rules.allow_sprinting or rules.allow_open_doors or rules.open_passages or rules.pressure_passages)
+                and not self.prove_across_windows and not self.can_use_passages
                 and (self.limit is None or self.limit >= 2) and not self.timed_out()):
             return
         goals = goal.goals if isinstance(goal, AnyGoal) else (goal,)
@@ -442,6 +455,9 @@ class StandingSearch:
                 or graph.blocks._dry_full_support((x, y - 1, z)) is not True):
             return
 
+        # Only the local probe uses the edit graph. Sprinting, swimming
+        # and placement remain available on a subsequent general search.
+        graph = graph._for_edit_pass()
         # A blocked candidate must not conceal an open sibling. Unknown
         # terrain stays with the regular planner, never authorizes a dig.
         blocked = []
@@ -462,7 +478,7 @@ class StandingSearch:
                 return self.budget_result()
             self.expanded += 1
             edited = graph._edit_step(graph, self.start, cell, _NO_EDITS, self.support, self.launch.start_eye,
-                                      self.resources.can_dig, self.place_count, self.launch.ascent_start,
+                                      self.resources.can_dig, 0, self.launch.ascent_start,
                                       self.launch.placements, clear_runout=dy == -1 and not graph.allow_short_descent)
             yield from self.pause()
             if edited is not None and edited[2]:

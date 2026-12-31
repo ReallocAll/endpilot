@@ -36,7 +36,7 @@ class EditReceipts(IsolatedAsyncioTestCase):
                 put_block(blocks, (x, y, z, 0), dirt)
         rules = replace(RULES, search_radius=2, vertical_radius=2, max_expansions=12,
                         max_digs=2, max_placements=0, dig_blocks=("minecraft:dirt",),
-                        protected_digs=tuple(protected), prefer_adjacent_edit=True)
+                        protected_digs=tuple(protected), edit_policy="adjacent")
         return actor, bot, candidates, rules
 
     def test_adjacent_any_goal_skips_protected_and_keeps_shared_budget(self):
@@ -504,7 +504,7 @@ class EditReceipts(IsolatedAsyncioTestCase):
         rules = NavigationRules(search_radius=1, vertical_radius=0, max_expansions=80 if change_second else 2,
                                 max_digs=2, max_placements=0, dig_blocks=("minecraft:dirt",),
                                 allow_swimming=False, allow_parkour=False, allow_sprinting=False,
-                                prefer_adjacent_edit=True)
+                                edit_policy="adjacent")
         plans, starts, changed = [], [], []
 
         async def confirm(packet):
@@ -583,7 +583,7 @@ class EditReceipts(IsolatedAsyncioTestCase):
         rules = NavigationRules(search_radius=1, vertical_radius=int(rise), max_expansions=80 if rise or block_next else 2,
                                 max_digs=1, max_placements=0, dig_blocks=("minecraft:dirt",),
                                 allow_swimming=False, allow_parkour=False, allow_sprinting=False,
-                                prefer_adjacent_edit=True)
+                                edit_policy="adjacent")
         rules = replace(rules, costs=replace(rules.costs, up=2))
         plans, breaks, blocked, movement_after_block = [], [], [], []
 

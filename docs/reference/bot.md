@@ -22,9 +22,10 @@ Use the coordinates of the feet cell above a floor block. The observed player
 position can use a different vertical reference. Pick a nearby, loaded target.
 The shortcut uses the SDK's local search budget and prohibits digging and
 placement unless you explicitly set `allow_dig=True` or `allow_place=True`.
-Both `goto` and MCP `navigate_to` accept `edit_heuristic_weight` to prioritize
-progress during [edit search](navigation.md#weighted-edit-search). It grants
-no permissions on its own.
+Both `goto` and MCP `navigate_to` accept `edit_policy="avoid"` (the default),
+`"cost"`, or `"adjacent"` to select how permitted edits are considered. The
+policy grants no permission to dig or place. They also accept
+`edit_heuristic_weight` for [edit search](navigation.md#weighted-edit-search).
 
 ```python
 result = await bot.goto(8, 65, 12, timeout=20)

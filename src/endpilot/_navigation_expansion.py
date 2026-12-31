@@ -88,11 +88,29 @@ class SearchPass:
         tie = (rank,) if self.closed is not None else (rank.openings, rank.height_changes, -rank.cost)
         return (score, tie, next(self.sequence)), rank, state
 
-    def run(self):
+    def run(self, *, cheaper_than=None):
+        if cheaper_than is not None:
+            moves = self.search.moves
+            first_edit = min(price for price, enabled in (
+                (moves.dig, self.search.dig_enabled), (moves.place, self.search.place_count),
+            ) if enabled)
         while self.queue:
             # All per-node terrain collectors have exited at this boundary.
             yield from self.search.pause()
             _, rank, state = heappop(self.queue)
+            if cheaper_than is not None:
+                # Weighted queue priority is not a lower bound. Every new
+                # shortcut needs at least one edit. Pending edges already
+                # include that cost, even before their rays are resolved.
+                cost = rank.cost
+                if isinstance(state, PendingEdit):
+                    cell = state.proposal.destination
+                else:
+                    cell, changes, _ = state
+                    if not changes.dug and not changes.placed:
+                        cost += first_edit
+                if cost + self.lower_bound(cell) >= cheaper_than:
+                    continue
             if isinstance(state, PendingEdit):
                 # Keep every competing predecessor until its own rays succeed.
                 # Only proved arrivals participate in dominance and reconstruction.

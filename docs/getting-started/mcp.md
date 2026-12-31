@@ -39,6 +39,8 @@ You can initialize the MCP connection and list tools before starting BDS.
    Poll `get_walk_status` until terminal or call `stop_walk`. Save the terminal
    result because reading it frees the movement slot. Only `status="reached"`
    indicates arrival. Check `input_release_unconfirmed` before another action.
+   Use `edit_policy="cost"` to compare shortcuts or `"adjacent"` to try a local
+   dig first. The default is `"avoid"`. Grant editing permission separately.
 5. `mine_block` returns a block update. Check pickup separately.
    `open_container` returns the observed window. Use `close_container` to
    close the current one. Finish with `disconnect`.

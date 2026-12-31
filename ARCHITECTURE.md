@@ -66,6 +66,15 @@ doors, across lazy proposals, immediate moves and suffix rechecks.
 Re-evaluate the tool at execution. A price confers no mining permission
 and establishes neither a completion time nor a drop.
 
+[Baritone compares moves with a shared accumulated cost](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/calc/AStarPathFinder.java#L150-L187).
+For `edit_policy="cost"`, keep the complete unedited route as an upper
+bound. The unedited pass retains parkour. The edit pass can improve that
+route with a cheaper permitted shortcut. Prune each state by the unweighted
+lower bound, including at least one edit price for unchanged terrain.
+A weighted queue can hide a cheaper state behind an expensive one.
+Charge both passes even if the first plan wins. The same live checks,
+timeout and cancellation apply to either result.
+
 ## Dry edge prediction
 
 [Prismarine Physics](https://github.com/PrismarineJS/prismarine-physics/blob/1667e81126f6bc372510b8a60d429948c7cdfe4e/index.js#L177-L206)

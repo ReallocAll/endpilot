@@ -82,7 +82,7 @@ async def preview_climb(bot, x, y, z):
         FootGoal((x, y + 1, z - 1)),
     ))
     rules = NavigationRules(
-        prefer_adjacent_edit=True, max_digs=2, max_placements=0,
+        edit_policy="adjacent", max_digs=2, max_placements=0,
         dig_blocks=("minecraft:dirt",), allow_swimming=False,
         allow_sprinting=False, allow_parkour=False,
     )
@@ -603,7 +603,7 @@ jumping and placing a block directly under the player.
 | `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
 | `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. For `FootGoal`, `XZGoal`, `BoxGoal` and `NearXZGoal`, a target wholly beyond the window on one or both horizontal axes can follow a verified route to a dry window exit. Other searches use the complete planner. |
-| `prefer_adjacent_edit` | `False` | For a `FootGoal` or a flat `AnyGoal` of adjacent feet cells, try open steps before local digs. See [adjacent alternatives](#adjacent-alternatives). |
+| `edit_policy` | `"avoid"` | Prefer unedited paths, compare permitted shortcuts by `"cost"`, or try [adjacent alternatives](#adjacent-alternatives) with `"adjacent"`. |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0, dig_tick=0.25)` | Positive base costs plus an optional nonnegative rate per estimated mining tick. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
 | `detour_heuristic_weight` | `3.0` | For cross-window detours with or without terrain edits, favor reaching the goal before the search budget runs out. Use `1.0` for unweighted search. Higher values can select longer paths. |
@@ -667,9 +667,13 @@ plan = await bot.plan_navigation_async(YGoal(63), rules=rules, timeout=5)
 print(plan.status, plan.cost, plan.expanded, plan.edits)
 ```
 
-The planner prefers a fully observed route without edits, even when a
-shortcut through a wall costs less. The adjacent edit preference can
-override that priority. For alternatives that each require a specific
+By default, `edit_policy="avoid"` prefers a fully observed route without
+edits, even when a shortcut through a wall costs less. Use `"cost"` to
+spend remaining expansions comparing a complete local route with authorized
+edits. Ties and exhausted expansion limits keep the original route if it
+is still valid. The action deadline still applies. Use `"adjacent"` to
+try a local step or dig first. The policy never grants permission to edit.
+Partial routes to a window boundary cannot establish a cheaper full route. For alternatives that each require a specific
 standing cell, the planner can use the closest required column to guide
 both searches. It still checks every selected goal against the terrain.
 

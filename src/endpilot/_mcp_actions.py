@@ -10,7 +10,7 @@ from .blocks import BlockChange
 from .bot import goto
 from .client import Client
 from .inventory import HeldItemStack
-from .navigation import BlockInteractionGoal, BlockInteractionMatch, BlockRef, FootGoal, NavigationResult, NavigationRules
+from .navigation import EditPolicy, BlockInteractionGoal, BlockInteractionMatch, BlockRef, FootGoal, NavigationResult, NavigationRules
 
 
 class _NavigationBlockRef(TypedDict):
@@ -34,6 +34,7 @@ class _NavigationOptions(TypedDict, total=False):
     allow_sprinting: bool
     allow_parkour: bool
     allow_tower: bool
+    edit_policy: EditPolicy
     allow_open_doors: bool
     max_digs: int | None
     max_placements: int | None
@@ -281,7 +282,8 @@ class PlayerActions:
     async def navigate_to(self, x: StrictInt, y: StrictInt, z: StrictInt, ticks: StrictInt = 160,
                           timeout: float = 15, allow_dig: StrictBool = False,
                           allow_place: StrictBool = False, edit_heuristic_weight: _SearchWeight = 1.0,
-                          detour_heuristic_weight: _SearchWeight = 3.0) -> _InteractionStart:
+                          detour_heuristic_weight: _SearchWeight = 3.0,
+                          edit_policy: EditPolicy = "avoid") -> _InteractionStart:
         """Start navigation to a feet cell. Poll get_walk_status for arrival and release evidence."""
         bot = self.connected_bot()
         self._check_movement_slot()
@@ -289,7 +291,8 @@ class PlayerActions:
         task = asyncio.create_task(goto(bot, x, y, z, timeout=timeout, ticks=ticks,
                                         allow_dig=allow_dig, allow_place=allow_place,
                                         edit_heuristic_weight=edit_heuristic_weight,
-                                        detour_heuristic_weight=detour_heuristic_weight))
+                                        detour_heuristic_weight=detour_heuristic_weight,
+                                        edit_policy=edit_policy))
         self._movement = _MovementAction(bot, task, goal)
         return {"started": True, "action": "navigate_to", "target": goal.position, "requested_frames": ticks}
 

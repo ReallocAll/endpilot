@@ -465,6 +465,7 @@ class NavigationRegion:
 
 
 
+EditPolicy = Literal["avoid", "cost", "adjacent"]
 _DEFAULT_SUPPORT_BLOCKS = ("minecraft:dirt", "minecraft:cobblestone")
 
 
@@ -478,8 +479,9 @@ class NavigationRules:
     Fully observed dry routes and permitted water crossings use the same costs.
     Swimming supports calibrated orthogonal crossings with supported banks,
     including gradual submerged approaches to a dry rise.
-    An observed route without edits takes priority over an edited route,
-    unless prefer_adjacent_edit explicitly selects a verified local dig.
+    By default an observed route without edits takes priority. The cost
+    policy compares it with cheaper permitted local edits. The adjacent
+    policy tries an explicitly requested local dig before general search.
     For adjacent FootGoal alternatives, this preference tries open steps
     first, then dig steps, in the supplied order within each group.
     edit_heuristic_weight above one prioritizes progress during edit search
@@ -527,7 +529,7 @@ class NavigationRules:
     prefer_feasible_ordinary: bool = False
     step_regions: tuple[NavigationRegion, ...] = ()
     preserve_ordinary_route: bool = False
-    prefer_adjacent_edit: bool = False
+    edit_policy: EditPolicy = "avoid"
     allow_tower: bool = True
     edit_heuristic_weight: float = 1.0
     detour_heuristic_weight: float = 3.0
@@ -541,10 +543,12 @@ class NavigationRules:
             weight = getattr(self, name)
             if type(weight) not in (float, int) or not 1 <= weight < math.inf:
                 raise ValueError(f"{name} must be finite and at least one")
+        if self.edit_policy not in ("avoid", "cost", "adjacent"):
+            raise ValueError("edit_policy must be avoid, cost or adjacent")
         if not isinstance(self.costs, NavigationCosts):
             raise TypeError("expected NavigationCosts")
         for name in ("allow_swimming", "allow_sprinting", "allow_parkour", "allow_open_doors",
-                     "prefer_feasible_ordinary", "preserve_ordinary_route", "prefer_adjacent_edit", "allow_tower"):
+                     "prefer_feasible_ordinary", "preserve_ordinary_route", "allow_tower"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be a bool")
         for name in ("max_digs", "max_placements"):
