@@ -269,7 +269,8 @@ class StandingSearch:
         self.destination = _singleton_goal(self.goal.goal)
         self.goal_bounds = _GoalBounds.resolve(self.graph, self.goal)
         goal_xz, face_cells = self.goal_bounds.goal_xz, self.goal_bounds.face_cells
-        self.near_bound = self.goal_bounds.near_bound if isinstance(self.destination, NearXZGoal) else None
+        self.near_bound = (self.destination if isinstance(self.destination, NearXZGoal)
+                           and self.graph.rules.max_digs == self.graph.rules.max_placements == 0 else None)
         self.required_foot = self.goal.required_foot() if self.window.window_origins is not None else None
         self.prove_across_windows = self.window.handoffs is not None
         self.follow_point = (self.goal.point if self.window.follow_partial is not None and isinstance(self.goal.goal, EntityNearGoal)

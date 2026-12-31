@@ -6,7 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot._movement_intent import FrameIntent
-from endpilot import AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, Client, FootGoal, EntityNearGoal, NearGoal, NavigationCosts, NavigationRegion, YGoal
+from endpilot import AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, BoxGoal, Client, FootGoal, EntityNearGoal, NearGoal, NavigationCosts, NavigationRegion, YGoal
 from endpilot.entities import Entities
 from endpilot.block_data import _hashes_for_name
 import native_ground as region
@@ -138,7 +138,7 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                 for y in (71, 72):
                     region.put_block(blocks, (x, y, 0, layer), air)
         for rate in (.5, 4.):
-            for goal in (YGoal(69), FootGoal((3, 69, 0))):
+            for goal in (YGoal(69), FootGoal((3, 69, 0)), BoxGoal((-4, 69, -4), (4, 70, 4))):
                 priced = replace(rules, vertical_radius=4, costs=NavigationCosts(up=rate))
                 plan = bot.plan_navigation(goal, rules=priced)
                 self.assertEqual(plan.status, "found")

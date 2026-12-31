@@ -166,6 +166,14 @@ Discarded work still counts against the action budget.
 
 ## Composite goal costs
 
+[Baritone prices ascent and descent separately](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/api/java/baritone/api/pathing/goals/GoalYLevel.java#L49-L61).
+Use the distance to the nearest permitted feet level for cells, box
+regions and horizontal block faces. A horizontal step can also climb,
+so take the larger lower bound. Like [Mineflayer Pathfinder's radius
+goal](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/goals.js#L95-L112),
+match integer columns by squared distance. Estimate distance to the
+enclosing square even when swimming or editing is enabled.
+
 [Mineflayer Pathfinder combines estimates by goal type](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/goals.js#L227-L300)
 and [Baritone chooses the nearest alternative](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/api/java/baritone/api/pathing/goals/GoalComposite.java#L29-L59).
 Each search pass prices its available moves once. A nested `AnyGoal`

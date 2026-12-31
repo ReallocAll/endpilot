@@ -201,14 +201,21 @@ class _GoalState:
         return (isinstance(self.goal, (NearGoal, EntityNearGoal))
                 or any(child.has_near_goal() for child in self.children))
 
-    def permits_height(self, low: int, high: int, *, fractional_feet: bool = False) -> bool:
+    def cell_heights(self) -> tuple[int, int] | None:
+        """Inclusive feet levels shared by window admission and cost estimates."""
         goal = self.goal
         if isinstance(goal, (FootGoal, BlockFaceGoal)):
-            return low <= goal.position[1] <= high
+            return goal.position[1], goal.position[1]
         if isinstance(goal, YGoal):
-            return low <= goal.y <= high
+            return goal.y, goal.y
         if isinstance(goal, BoxGoal):
-            return low <= goal.upper[1] and goal.lower[1] <= high
+            return goal.lower[1], goal.upper[1]
+        return None
+
+    def permits_height(self, low: int, high: int, *, fractional_feet: bool = False) -> bool:
+        if (levels := self.cell_heights()) is not None:
+            return low <= levels[1] and levels[0] <= high
+        goal = self.goal
         if isinstance(goal, (NearGoal, EntityNearGoal)) and self.point is not None:
             height, radius = Fraction(self.point[1]), Fraction(goal.radius)
             # Tread and slab heights can belong to a rounded feet cell at either half-block boundary.
@@ -358,7 +365,7 @@ class _GoalBounds:
     near_bound: NearXZGoal | None
     children: tuple["_GoalBounds", ...] = ()
     require_all: bool = False
-    height: int | None = None
+    heights: tuple[int, int] | None = None
     # Inclusive horizontal enclosure. The actual matcher still checks
     # height, radius and live stance at each candidate.
     columns: tuple[int, int, int, int] | None = None
@@ -396,18 +403,13 @@ class _GoalBounds:
         # Their geometry and availability are still checked by the goal and
         # edges, including after permitted edits. Do not pick a single face.
         face_cells = tuple(_block_face_cells(destination.position)) if isinstance(destination, BlockFaceGoal) else ()
-        near_bound = None
-        if graph.rules.max_digs == graph.rules.max_placements == 0 and not graph.allow_water:
-            if isinstance(destination, NearXZGoal):
-                near_bound = destination
-            elif isinstance(destination, (NearGoal, EntityNearGoal)) and point is not None:
-                # A 3-D match differs by at most ceil(radius) columns on
-                # either axis, including fractional targets and edge poses.
-                # Only the cost estimate uses this enclosing square.
-                near_bound = NearXZGoal((math.floor(point[0]), math.floor(point[2])), math.ceil(destination.radius))
-        height = destination.y if isinstance(destination, YGoal) else None
-        if isinstance(destination, FootGoal):
-            height = destination.position[1]
+        # An XZ radius always matches integer columns, regardless of
+        # which moves are permitted on the way to the goal.
+        near_bound = destination if isinstance(destination, NearXZGoal) else None
+        if (isinstance(destination, (NearGoal, EntityNearGoal)) and point is not None
+                and graph.rules.max_digs == graph.rules.max_placements == 0 and not graph.allow_water):
+            # Enclose fractional targets and edge poses for the estimate.
+            near_bound = NearXZGoal((math.floor(point[0]), math.floor(point[2])), math.ceil(destination.radius))
         columns = None
         if isinstance(destination, BoxGoal):
             x, _, z = destination.lower
@@ -417,7 +419,7 @@ class _GoalBounds:
             x, z = near_bound.position
             radius = math.floor(near_bound.radius)
             columns = (x - radius, x + radius, z - radius, z + radius)
-        return cls(goal_xz, face_cells, near_bound, height=height, columns=columns)
+        return cls(goal_xz, face_cells, near_bound, heights=state.cell_heights(), columns=columns)
 
     def _horizontal_extent(self):
         """Enclose all matching columns, without choosing one alternative."""
@@ -498,18 +500,20 @@ class _GoalBounds:
                 return 0
             return cost_per_block * (abs(cell[0] - goal_xz[0]) + abs(cell[2] - goal_xz[1]))
 
-        height = self.height
-        if height is None:
+        if self.heights is None:
             return lower_bound
+        low, high = self.heights
 
         def directed_bound(cell):
             # Steps, ladders and multi-block drops pay at least the directed
             # rate per level. The same edge can also advance horizontally.
-            delta = height - cell[1]
             horizontal = lower_bound(cell)
-            if not delta:
-                return horizontal
-            return max(horizontal, delta * up if delta > 0 else -delta * down)
+            y = cell[1]
+            if y < low:
+                return max(horizontal, (low - y) * up)
+            if y > high:
+                return max(horizontal, (y - high) * down)
+            return horizontal
 
         return directed_bound
 
