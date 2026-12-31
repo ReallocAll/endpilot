@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -41,37 +39,32 @@ class _WalkFailure:
     edge: tuple[Cell, Cell]
     stamp: _WalkFailureStamp
     reads: "TerrainProof"
+    unreported: bool = False
     handoff_eligible: bool = False
 
 
 class RouteRecovery:
     """Action-local advisory failures and a one-use replan certificate.
 
-    Full stamps govern the last two descents or pickup jumps. Only a descent
-    can supply a handoff certificate. A certified new plan or
-    a detected cycle uses only the original motion and terrain evidence:
-    its origin and route shape can have changed. Nothing here grants motion,
-    defers a search unconditionally, or confirms a release.
+    Retain each refused outgoing edge for the current stance. A changed
+    observation expires only the evidence it invalidates. Deferral can
+    influence search but never authorizes input or confirms release.
     """
 
     def __init__(self, owner):
         self.owner = owner
-        self._failures: deque[_WalkFailure] = deque(maxlen=2)
+        self._failures: dict[tuple[Cell, Cell], _WalkFailure] = {}
         self._certificate: tuple[NavigationPlan, tuple[Cell, Cell], tuple[_WalkFailure, ...]] | None = None
         self._handoff_used = False
-        self._launch_failures: dict[tuple[Cell, Cell], _WalkFailure] = {}
 
     @property
     def search_filter(self):
-        # Retire stale refusals before search. Keeping a no-op filter installed
-        # would disable straight-line planning for all subsequent windows.
-        if self._launch_failures:
-            stamp = self._launch_stamp(self.owner.world.graph)
-            self._launch_failures = {
-                edge: record for edge, record in self._launch_failures.items()
-                if self._matches(record, stamp)
-            }
-        return self.probe if self._failures or self._launch_failures else None
+        # An empty filter also restores straight-line search and previews.
+        if self._failures:
+            graph = self.owner.world.graph
+            self._failures = {edge: record for edge, record in self._failures.items()
+                              if self.probe(graph, edge) is not None}
+        return self.probe if self._failures else None
 
     def _launch_stamp(self, graph):
         run = self.owner
@@ -82,16 +75,18 @@ class RouteRecovery:
 
     def probe(self, graph, edge):
         """Offer only current evidence to the advisory search pass."""
-        record = self._launch_failures.get(edge)
-        if record is not None and self._matches(record, self._launch_stamp(graph)):
-            return record
-        if not self._failures:
+        record = self._failures.get(edge)
+        if record is None or not record.reads.current:
             return None
-        actor, world = self.owner.actor, self.owner.world
-        pose = actor._unreported_ground_pose(world.blocks)
-        if pose is None or world.ordinary_departure() is not None:
-            return None
-        return self.deferred(edge, walk_failure_stamp(actor, world, graph, pose))
+        if record.unreported:
+            actor, world = self.owner.actor, self.owner.world
+            pose = actor._unreported_ground_pose(world.blocks)
+            if pose is None or world.ordinary_departure() is not None:
+                return None
+            stamp = walk_failure_stamp(actor, world, graph, pose)
+        else:
+            stamp = self._launch_stamp(graph)
+        return record if record.stamp == stamp else None
 
     def reject_launch(self, source: Cell, destination: Cell, reads: TerrainProof,
                       *, recheck_unknown=False) -> NavigationResult | str:
@@ -107,38 +102,12 @@ class RouteRecovery:
             return run.abandon("unknown", "edge_unavailable")
         edge = source, destination
         stamp = self._launch_stamp(run.world.graph)
-        prior = self._launch_failures.get(edge)
-        if prior is not None and self._matches(prior, stamp):
-            # Search tried the original edge after exhausting alternatives.
+        prior = self.probe(run.world.graph, edge)
+        if prior is not None and not prior.unreported:
+            # Search retried the original edge after exhausting alternatives.
             return run.abandon("unknown", "edge_unavailable")
-        self._launch_failures[edge] = _WalkFailure(edge, stamp, reads)
+        self._failures[edge] = _WalkFailure(edge, stamp, reads)
         return "edge_unavailable"
-
-    def clear_failures(self) -> None:
-        self._failures.clear()
-
-    def _matches(self, record: _WalkFailure, stamp: _WalkFailureStamp) -> bool:
-        return record.stamp == stamp and record.reads.current
-
-    def record(self, edge: tuple[Cell, Cell], stamp: _WalkFailureStamp,
-               read_terrain: Callable[[], "TerrainProof"]) -> tuple[_WalkFailure, ...] | None:
-        # A new observation replaces an invalid history. A search lookup
-        # alone does not mutate the history or its certificate.
-        if any(not self._matches(record, stamp) for record in self._failures):
-            self.clear_failures()
-        if len(self._failures) == 2:
-            prior, other = self._failures
-            if prior.edge == edge and other.edge != edge:
-                source, other_source = edge[0], other.edge[0]
-                if (source[1] == other_source[1]
-                        and max(abs(source[0] - other_source[0]), abs(source[2] - other_source[2])) <= 1):
-                    return prior, other
-        self._failures.append(_WalkFailure(edge, stamp, read_terrain(), handoff_eligible=True))
-        return None
-
-    def deferred(self, edge: tuple[Cell, Cell], stamp: _WalkFailureStamp) -> _WalkFailure | None:
-        return next((record for record in self._failures
-                     if record.edge == edge and self._matches(record, stamp)), None)
 
     def motion_current(self, records: tuple[_WalkFailure, ...], capabilities: tuple, pose: tuple | None) -> bool:
         return all(record.stamp.capabilities == capabilities and record.stamp.pose == pose
@@ -177,45 +146,39 @@ class RouteRecovery:
 
     def unresolved_walk_cycle(self, source, destination, status, *, live_departure):
         run = self.owner
-        if status is not None or not live_departure:
+        if status is not None or not live_departure or not run.unassisted_route:
             return None
-        if _is_gap_jump(source, destination):
-            # The search may have evaluated a future jump from a centered
-            # pose. A live pickup still needs its own launch observation.
-            if run.goal_spec.pickup is None or not run.unassisted_route:
-                return None
-        elif (not self.descent_recovery_route or source[1] - destination[1] != 1
-                or max(abs(source[0] - destination[0]), abs(source[2] - destination[2])) != 1):
+        gap = _is_gap_jump(source, destination)
+        if not gap and (source[1] - destination[1] != 1
+                        or max(abs(source[0] - destination[0]), abs(source[2] - destination[2])) != 1):
             return None
-        if (run.world.graph.uses_tread(source, destination)
-                or run.world.graph.uses_traversal(source, destination)
-                or run.world.ordinary_departure() is not None
-                or run.world.graph.edge(source, destination, allow_ordinary=False) is not False):
-            return None
+        graph = run.world.graph
         pose = run.actor._unreported_ground_pose(run.world.blocks)
-        if pose is None:
-            self.clear_failures()
+        if pose is None or run.world.ordinary_departure() is not None:
             return None
+        edge = source, destination
+        prior = self.probe(graph, edge)
+        if prior is not None and prior.unreported:
+            # Repeating a live refusal after advisory search is a cycle,
+            # independent of how many alternate departures were attempted.
+            return lambda: self.probe(run.world.graph, edge) is prior
 
-        def read_terrain():
-            reads = run.world.blocks.terrain_proof()
-            # Watch the launch and landing footprint's local collision volume.
-            with run.world.blocks._track_navigation_terrain(reads):
-                for x in range(min(source[0], destination[0]) - 1, max(source[0], destination[0]) + 2):
-                    for z in range(min(source[2], destination[2]) - 1, max(source[2], destination[2]) + 2):
-                        for y in range(destination[1] - 1, source[1] + 3):
-                            run.world.blocks.observed_block((x, y, z))
-                            run.world.blocks.observed_block((x, y, z), layer=1)
-            return reads
-
-        stamp = walk_failure_stamp(run.actor, run.world, run.world.graph, pose)
-        cycle = self.record((source, destination), stamp, read_terrain)
-        if cycle is not None:
-            def current():
-                actual_pose = run.actor._unreported_ground_pose(run.world.blocks)
-                return actual_pose == pose and self.motion_current(
-                    cycle, route_capabilities(run.actor, run.world), actual_pose)
-            return current
+        blocks = run.world.blocks
+        reads = blocks.terrain_proof()
+        with blocks._track_navigation_terrain(reads):
+            if (graph.uses_tread(source, destination) or graph.uses_traversal(source, destination)
+                    or graph.edge(source, destination, allow_ordinary=False) is not False):
+                return None
+            # A missing live launch can short-circuit geometry checks. Watch
+            # the footprint too, including cells outside the two endpoints.
+            for x in range(min(source[0], destination[0]) - 1, max(source[0], destination[0]) + 2):
+                for z in range(min(source[2], destination[2]) - 1, max(source[2], destination[2]) + 2):
+                    for y in range(destination[1] - 1, source[1] + 3):
+                        blocks.observed_block((x, y, z))
+                        blocks.observed_block((x, y, z), layer=1)
+        stamp = walk_failure_stamp(run.actor, run.world, graph, pose)
+        self._failures[edge] = _WalkFailure(edge, stamp, reads, unreported=True,
+                                            handoff_eligible=not gap and self.descent_recovery_route)
         return None
 
     def invalidate_walk_leg(self, source, destination, status, *, live_departure):

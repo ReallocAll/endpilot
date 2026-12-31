@@ -145,8 +145,11 @@ geometry. The original owner remains responsible for releasing input.
 
 If the bot reaches a ledge but cannot establish a safe takeoff, it can
 replan from a supported stop before sending movement input. Search can avoid
-the failed direction while terrain, pose and capabilities stay current. The replacement
-route uses the original budget and guard. No alternate route is guaranteed.
+each refused departure while terrain, pose and capabilities stay current.
+A failed gap jump leaves adjacent walking steps available, whether the bot
+is approaching a pickup or navigating to a feet goal. If the same launch
+still lacks evidence after trying alternatives, navigation can return
+`unknown`. The replacement route uses the original budget and guard.
 
 ## Optional region costs for ordinary routes
 
