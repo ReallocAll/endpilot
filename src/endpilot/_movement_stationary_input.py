@@ -56,16 +56,19 @@ class StationaryInput:
         x, y, z = self.input_position
         return x, y - 1.62, z
 
-    @property
-    def state(self) -> MovementState:
-        feet = self._input_feet()
+    def _movement_pending(self, *, navigation_owned=False) -> bool:
         # A pickup may end navigation between the lip and the first fall
         # correction. A neutral input vector alone cannot establish rest.
         landing = self._motion.pending_landing
         grounded = self._reports.ground_correction_tick
-        moving = not self._stationary_motion() or (
+        return not self._stationary_motion(navigation_owned=navigation_owned) or (
             landing is not None and (grounded is None or grounded < landing[0])
         )
+
+    @property
+    def state(self) -> MovementState:
+        feet = self._input_feet()
+        moving = self._movement_pending()
         flags = self.packets.protocol.binding.ActorFlags
         contact = self._idle_motion.contact
         predicted_support_contact = (True if contact is not None and self._idle_motion.contact_proven(contact)

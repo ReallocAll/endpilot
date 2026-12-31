@@ -384,28 +384,85 @@ class ManualControls:
 
     async def move_to(self, position: tuple[float, float, float]) -> None:
         """Set a same-level feet target for the scheduled ordinary movement."""
-        target = tuple(map(float, position))
-        if len(target) != 3 or not all(map(math.isfinite, target)):
-            raise ValueError("move_to requires three finite coordinates")
         async with self._action_lock:
-            self._check_pose_control()
-            self._require_ground_input()
-            self._require_prediction()
-            await self._ensure_input_origin()
-            x, y, z = self._positions.input_origin
-            feet_y = y - 1.62
-            if self._reports.observed_ground is False or abs(feet_y - target[1]) > 0.05:
-                raise ValueError(
-                    f"move_to requires a target on the current ground level "
-                    f"(feet Y={feet_y}, target Y={target[1]}, on_ground={self._reports.observed_ground})"
-                )
-            if target != self._move_target:
-                dx, dz = target[0] - x, target[2] - z
-                if dx or dz:
-                    self._set_facing(self._rotation[0], math.degrees(math.atan2(-dx, dz)))
+            target = await self._prepare_target(position)
             self._held_controls.difference_update(_DIRECTION_CONTROLS)
             self._manual_vector = (0.0, 0.0)
             self._move_target = target
+
+    async def _prepare_target(self, position: Point) -> Point:
+        target = tuple(map(float, position))
+        if len(target) != 3 or not all(map(math.isfinite, target)):
+            raise ValueError("move_to requires three finite coordinates")
+        self._check_pose_control()
+        self._require_ground_input()
+        self._require_prediction()
+        await self._ensure_input_origin()
+        x, y, z = self._positions.input_origin
+        feet_y = y - 1.62
+        if self._reports.observed_ground is False or abs(feet_y - target[1]) > 0.05:
+            raise ValueError(
+                f"move_to requires a target on the current ground level "
+                f"(feet Y={feet_y}, target Y={target[1]}, on_ground={self._reports.observed_ground})"
+            )
+        if target != self._move_target:
+            dx, dz = target[0] - x, target[2] - z
+            if dx or dz:
+                self._set_facing(self._rotation[0], math.degrees(math.atan2(-dx, dz)))
+        return target
+
+    async def move_to_and_wait(self, position: Point, *, tolerance: float, timeout: float,
+                               arrival: Literal["predicted", "server"]) -> Point:
+        if arrival not in ("predicted", "server"):
+            raise ValueError("arrival must be predicted or server")
+        if not 0 < timeout < math.inf or not 0 <= tolerance < math.inf:
+            raise ValueError("timeout must be positive and tolerance nonnegative, both finite")
+        epoch = self._dimension_epoch
+
+        def check_session():
+            self._require_input()
+            if epoch != self._dimension_epoch or self._stop_requested:
+                raise RuntimeError("move_to_and_wait interrupted")
+
+        def arrived():
+            feet = self._input_feet()
+            if feet is None or self._reports.observed_ground is False or abs(feet[1] - target[1]) > .05:
+                raise RuntimeError("move_to_and_wait lost the target ground level")
+            if self._movement_pending(navigation_owned=True) or math.dist(feet, target) > tolerance:
+                return None
+            if arrival == "predicted":
+                return feet
+            report = self.position_observation
+            if report is not None and report.sequence > baseline:
+                x, y, z = report.position
+                reported = (x, y - 1.62, z)
+                if math.dist(reported, target) <= tolerance:
+                    return reported
+            return None
+
+        async def frame(index):
+            check_session()
+            if arrived() is not None:
+                return None
+            x, _, z = self._input_feet()
+            vector = self._ground_target_directions(target[0] - x, target[2] - z,
+                                                    math.radians(self._rotation[1]))
+            return FrameIntent(steering=Steering(move_vector=vector))
+
+        async with asyncio.timeout(timeout), self._action_lock:
+            self._require_input()
+            target = await self._prepare_target(position)
+            baseline = self._positions.sequence
+            with self._ground_motion():
+                check_session()
+                budget = NavigationBudget.start(math.ceil(timeout * 20) + 1, timeout)
+                await self._ground_inputs(budget, frame, bound=True)
+                check_session()
+                if budget.input_phase != "idle":
+                    raise RuntimeError("move_to_and_wait release unconfirmed")
+                if (feet := arrived()) is None:
+                    raise RuntimeError("move_to_and_wait lost arrival during release")
+                return feet
 
     async def jump(self) -> int:
         """Submit a one-tick jump press and predicted vertical motion.
@@ -638,6 +695,7 @@ class ManualControls:
                 if intent is None:
                     break
                 moving = intent.steering.forward or intent.steering.backward or bool(intent.steering.strafe)
+                moving = moving or any(intent.steering.move_vector or ())
                 hooks = replace(intent.hooks, on_transport_send=budget.submission(moving))
                 await self._send_input(replace(intent, hooks=hooks))
                 await asyncio.sleep(0.05)

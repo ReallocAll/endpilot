@@ -4,6 +4,52 @@ The Python SDK plans from observed terrain and executes a route to one goal.
 The [furnace tutorial](../tutorials/navigation.md) shows a complete route and
 the server observations for a subsequent click.
 
+## Read position and wait for a short move
+
+For a joined `Client`, use `client.feet_position` for movement targets and
+distances. Both properties below return an `(x, y, z)` tuple in blocks or
+`None` when the respective position is unavailable.
+
+| Property | Coordinate origin | When it changes |
+| --- | --- | --- |
+| `client.feet_position` | Predicted feet, identical to `client.movement_state.feet_position` | Local input prediction and reconciliation with the server |
+| `client.last_server_position` (also `client.position`) | Protocol position, 1.62 blocks above the feet for a standing player | Only on an accepted server position report |
+
+The server can leave the last report unchanged across many steps. Subtracting
+1.62 from its Y coordinate still gives an old sample. Read
+`client.position_observation` for the source and session-local sequence.
+
+For an unobstructed level walk, pass a **feet** target. This example assumes
+one clear block to the east.
+
+```python
+start = client.feet_position
+if start is None:
+    raise RuntimeError("Waiting for a player position")
+x, y, z = start
+feet = await client.move_to_and_wait(
+    (x + 1, y, z), tolerance=0.1, timeout=15, arrival="predicted"
+)
+```
+
+- `await client.move_to(target)` sets a steering target and returns. The
+  first moving input may still be pending.
+- `move_to_and_wait` waits for local rest within the specified 3D distance
+  in blocks, releases its movement inputs and checks again. It returns the
+  predicted feet by default. The same-level constraint applies independently
+  of tolerance.
+- `arrival="server"` additionally requires a new accepted report during the
+  action within the same tolerance and returns its feet coordinates. A server
+  that sends no matching update can cause a timeout even after a successful
+  walk. This observation does not confirm a subsequent interaction.
+- Expiry raises `TimeoutError`. Stopping the action or losing the ground
+  level interrupts the wait. On timeout or cancellation, allow input cleanup
+  to finish and inspect the current state before deciding whether to retry.
+
+With the `Bot` facade, use `bot.feet_position`, `bot.last_server_position`
+and `bot.movement.move_to_and_wait(...)`. For obstacles or changes in height,
+use a navigation goal.
+
 ## Plan and execute a route
 
 ```text

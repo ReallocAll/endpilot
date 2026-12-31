@@ -60,8 +60,18 @@ class PlayerControls:
 
     @property
     def position(self) -> tuple[float, float, float] | None:
-        joined(self._live.movement)
-        return self._live.movement.position
+        """Compatibility name for last_server_position, in protocol coordinates."""
+        return self.last_server_position
+
+    @property
+    def last_server_position(self) -> tuple[float, float, float] | None:
+        """Last accepted protocol position. Ordinary local inputs do not update it."""
+        return joined(self._live.movement).position
+
+    @property
+    def feet_position(self) -> tuple[float, float, float] | None:
+        """Current predicted feet in blocks, or None without an input position."""
+        return self.movement_state.feet_position
 
     @property
     def position_observation(self) -> PositionObservation | None:
@@ -240,8 +250,21 @@ class PlayerControls:
         await joined(self._live.movement).set_move_vector(strafe, forward)
 
     async def move_to(self, position: tuple[float, float, float]) -> None:
-        """Set a same-level feet target and steer to rest on the scheduled inputs."""
+        """Schedule same-level steering. Return before movement or arrival is guaranteed."""
         await joined(self._live.movement).move_to(position)
+
+    async def move_to_and_wait(
+        self, position: tuple[float, float, float], *, tolerance: float = 0.1,
+        timeout: float = 15, arrival: Literal["predicted", "server"] = "predicted",
+    ) -> tuple[float, float, float]:
+        """Steer directly to same-level feet and return the qualifying feet after stopping.
+
+        Tolerance is 3D distance in blocks. Server mode also requires a new
+        accepted position report within tolerance. Raises TimeoutError on expiry.
+        Use navigate for obstacles, elevation changes or path search.
+        """
+        return await joined(self._live.movement).move_to_and_wait(
+            position, tolerance=tolerance, timeout=timeout, arrival=arrival)
 
     async def wait_for_position_sync(self, timeout: float = 15) -> tuple[float, float, float]:
         return await joined(self._live.movement).wait_for_position_sync(timeout)
