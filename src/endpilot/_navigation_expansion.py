@@ -63,7 +63,7 @@ class SearchPass:
         self.using_states = self.allow_edits or self.search.can_use_passages
         self.search_graph = search.graph._for_edit_pass() if allow_edits else search.graph
         # A flight can lead to the first edit on observed terrain. Keep
-        # speculative overlays and cross-window edit proofs on the dry graph.
+        # momentum chains off speculative overlays and cross-window edit proofs.
         self.prefix_graph = (search.graph if allow_edits and search.graph.allow_parkour
                              and not optimistic and not search.prove_across_windows else self.search_graph)
         self.strides = search.moves.for_pass(self.prefix_graph)
@@ -312,7 +312,7 @@ class SearchPass:
                 if dy == 1 and (cell, neighbor) in self.search.launch.used_ascents:
                     continue
                 next_state = (neighbor, edits, origin) if self.using_states else neighbor
-                if stride == 1 and graph.allow_parkour and dy:
+                if stride == 1 and graph._parkour_chains is not None and dy:
                     cost = self.search.moves.price_landing(graph, cell, neighbor, cost)
                 if self.search.graph.rules._ordinary_steps_only:
                     extra = graph._region_step_cost(cell, neighbor)

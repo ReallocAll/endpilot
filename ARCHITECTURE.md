@@ -82,8 +82,11 @@ before sending sprint input. After launch the flight driver owns recovery.
 [Baritone expands from a common movement set](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/calc/AStarPathFinder.java#L86-L95).
 Within one window the edit pass can use the observed graph before
 the first terrain change. An edit or opened passage switches successors
-to the projected graph without parkour. Keep the cheaper projected
-ladder costs in the lower bound. After a settled flight,
+to the projected graph. A straight sprint jump uses the projected runway,
+gap, headroom and landing supports. Replay these checks on live blocks
+after the edit. Only the observed graph offers momentum chains, whose
+launch and contact sequence cannot be recovered from two endpoint cells.
+Keep the cheaper projected ladder costs in the lower bound. After a settled flight,
 [Baritone rejoins the path at the player's feet](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/path/PathExecutor.java#L327-L344).
 Keep the landing at the head of an unassisted route to a fixed cell goal
 while contact and pose still agree. Normal admission checks the goal and

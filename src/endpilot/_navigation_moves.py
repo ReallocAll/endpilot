@@ -85,7 +85,6 @@ class MoveSet:
         return self.up + sum(self.edit_price(action) for action in actions)
 
     def for_pass(self, graph):
-        # Edited passes can suppress parkour independently of the launch.
         if graph.allow_parkour and _PARKOUR_STRIDE not in self.level_spans:
             return (*self.steps, (0, _PARKOUR_STRIDE, _PARKOUR_STRIDE * self.walk))
         return self.steps
@@ -99,7 +98,7 @@ class MoveSet:
     def price_landing(graph, source, destination, cost):
         """Price the rise or drop and settling time against a level parkour chain."""
         dy = destination[1] - source[1]
-        if (graph.allow_parkour and dy in _PARKOUR_VERTICAL_COST
+        if (graph._parkour_chains is not None and dy in _PARKOUR_VERTICAL_COST
                 and not graph.uses_tread(source, destination)
                 and not is_stair_ascent(source, destination) and not is_stair_ascent(destination, source)):
             return cost * _PARKOUR_VERTICAL_COST[dy]

@@ -5,7 +5,9 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from endpilot import BoxGoal, Client, FootGoal, NearXZGoal, XZGoal
+import test_public_wire_receipts as core
+from endpilot.blocks import HASHED_AIR_RUNTIME_ID
+from endpilot import NavigationRules, BoxGoal, Client, FootGoal, NearXZGoal, XZGoal
 from endpilot.block_data import _hashes_for_name
 from native_ground import RegionNativeModel, RULES, put_block
 
@@ -239,3 +241,75 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
         self.assertEqual(len(plans), 2)
         self.assertEqual(invalidations, [("position_changed", transitions[0][1])])
         self.assertEqual(plans[1].start, (2, 66, 0))
+
+
+class EditedGapSuffix(IsolatedAsyncioTestCase):
+    bot, peer, connect, task, applied = (
+        core.CoreContracts.bot, core.CoreContracts.peer, core.CoreContracts.connect,
+        core.CoreContracts.task, core.CoreContracts.applied)
+    play, block, slot = core.CoreContracts.play, core.CoreContracts.block, core.CoreContracts.slot
+
+    async def test_confirmed_dig_rechecks_straight_parkour_suffix(self):
+        for lost_runout in (False, True):
+            with self.subTest(lost_runout=lost_runout):
+                await self.check_dig_then_jump(lost_runout)
+
+    async def check_dig_then_jump(self, lost_runout):
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            bot, wire = await self.play(protocol=2259)
+        actor, b = bot._live.movement, self.b
+        actor._navigation_hunger = lambda: 20
+        actor._gap_jump_allowed = lambda: True
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        target, goal = (-2, 100, 3), FootGoal((5, 100, 3))
+        terrain = []
+        for x in range(-5, 8):
+            for z in range(-7, 14):
+                for y in range(99, 104):
+                    solid = y == 99 and x not in (2, 3, 4)
+                    if x == -2 and y in (100, 101) and (y, z) != (101, 3):
+                        solid = True
+                    block = dirt if (x, y, z) == target else stone if solid else HASHED_AIR_RUNTIME_ID
+                    terrain.extend((self.block((x, y, z), block),
+                                    self.block((x, y, z), HASHED_AIR_RUNTIME_ID, layer=1)))
+        terrain.append(b.UpdateAbilitiesPacket(data=b.SerializedAbilitiesData(
+            target_player=core.PLAYER, layers=[b.SerializedAbilitiesData.SerializedLayer(
+                abilities_set=1 << int(b.AbilitiesIndex.WALK_SPEED), ability_values=0, walk_speed=.1)])))
+        await self.applied(bot, wire, *terrain)
+        rules = NavigationRules(search_radius=10, vertical_radius=0, max_expansions=500,
+                                max_digs=1, max_placements=0, dig_blocks=("minecraft:dirt",),
+                                allow_swimming=False, allow_parkour=True, allow_sprinting=True,
+                                edit_policy="cost")
+        graph = actor._navigation_graph(bot._live.blocks, (-3, 100, 3), rules)
+        self.assertIs(graph.parkour_edge((-1, 100, 3), goal.position), True)
+        plans, breaks = [], []
+
+        async def confirm(packet):
+            if not isinstance(packet, b.PlayerAuthInputPacket):
+                return
+            if ("START_DESTROY_BLOCK", target) in core.block_changes(packet):
+                breaks.append(packet.client_tick)
+                changes = [self.block(target, HASHED_AIR_RUNTIME_ID)]
+                if lost_runout:
+                    changes.append(self.block((6, 99, 3), HASHED_AIR_RUNTIME_ID))
+                await self.applied(bot, wire, *changes)
+
+        wire.on_send = confirm
+        result = await bot.navigate(goal, rules=rules, ticks=200, timeout=15, on_plan=plans.append,
+                                    route_guard=lambda view: not (view.phase == "adopted" and view.plan.reused))
+        self.assertTrue(plans, result)
+        self.assertEqual(plans[0].status, "found")
+        self.assertEqual([(edit.kind, edit.position) for edit in plans[0].edits], [("dig", target)])
+        self.assertIn(((-1, 100, 3), goal.position), list(zip(plans[0].nodes, plans[0].nodes[1:])))
+        self.assertEqual(len(breaks), 1)
+        self.assertEqual([(receipt.edit.position, receipt.effect) for receipt in result.edit_receipts],
+                         [(target, "confirmed")])
+        if lost_runout:
+            self.assertFalse(any(plan.reused for plan in plans))
+            self.assertFalse(result.arrived)
+            return
+        self.assertGreaterEqual(len(plans), 2)
+        self.assertTrue(plans[1].reused)
+        self.assertEqual(plans[1].expanded, 0)
+        self.assertEqual(result.status, "stopped")

@@ -498,7 +498,7 @@ class _GoalBounds:
         span = graph._max_y - graph._min_y
         column_unit = cost_per_block = min(cost / stride for dy, stride, cost in moves if abs(dy) <= span)
         ladders = not prices.ordinary and graph.allow_ladder and graph.allow_vertical and span > 0
-        if search_graph.allow_parkour:
+        if search_graph._parkour_chains is not None:
             if graph.allow_short_descent or has_entry:
                 cost_per_block = min(cost_per_block, (down + walk) / 2)
         elif ladders:

@@ -237,11 +237,10 @@ class GraphEdits:
         return graph
 
     def _for_edit_pass(self) -> "_StandingGraph":
-        """Keep jump chains on the unmodified graph, including during suffix rechecks."""
+        """Retain straight runway checks. Momentum chains require the observed graph."""
         if not self.allow_parkour:
             return self
         graph = copy(self)
-        graph.allow_parkour = False
         graph._parkour_chains = None
         return graph
 

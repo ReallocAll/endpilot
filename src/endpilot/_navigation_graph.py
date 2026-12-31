@@ -620,7 +620,7 @@ class _StandingGraph(GraphEdits):
             ordinary = self.ordinary_edge(source, destination, start=ordinary_start)
             return True if isinstance(ordinary, _OrdinaryEdge) else None if gap is None else ordinary
         if source[1] == destination[1]:
-            if (allow_parkour and self._parkour_chains is not None
+            if (allow_parkour and self.allow_parkour
                     and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) > 1):
                 return False
             return self._level_stance(destination)
@@ -803,7 +803,7 @@ class _StandingGraph(GraphEdits):
         x, y, z = source
         # A ladder includes support, ascent/descent and settling through its horizontal approach.
         # Compare it with parkour using at least the cost of that much level walking.
-        ladder_floor = _LADDER_STRIDE * walk if self.allow_parkour else 0
+        ladder_floor = _LADDER_STRIDE * walk if self._parkour_chains is not None else 0
         for dy, stride, cost in moves:
             yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
         for dy, stride, cost in self._ladder_moves(source, dx, dz, up, down):
