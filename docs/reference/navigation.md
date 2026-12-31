@@ -211,6 +211,12 @@ block-interaction movement tools use this path. The feasible-first
 preference, region costs, and `preserve_ordinary_route=True` select
 policies within that executor.
 
+When several routes have the same estimated total cost, the unweighted
+search prefers fewer door openings and, for preserved ordinary routes, fewer
+height changes. It then explores the route with less estimated travel left.
+An equally ranked arrival at the same state keeps the first path. A cheaper
+arrival can still replace it.
+
 Each call has a time and frame budget. Replanning shares the original
 search budget. Use the [result](#read-the-result) to check arrival and
 release before selecting the next goal or performing an interaction.

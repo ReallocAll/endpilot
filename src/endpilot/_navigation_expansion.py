@@ -7,7 +7,7 @@ from copy import copy
 from dataclasses import dataclass
 from fractions import Fraction
 from heapq import heappop, heappush
-from itertools import pairwise
+from itertools import count, pairwise
 
 from .stair_motion import (
     is_stair_ascent,
@@ -76,16 +76,23 @@ class SearchPass:
         # Freeze its full edit state so later paths cannot rewrite the cost
         # or actions of its already expanded descendants.
         self.closed = set() if weight != 1 else None
-        self.moves_per_direction = len(self.moves) + int(self.search.water) + 3 * max(0, self.search.graph._ladder_max_y - self.search.graph._ladder_min_y + 1)
-
-
-        start_rank = _RouteRank(Fraction(0), None, -1)
+        self.sequence = count()
+        start_rank = _RouteRank(Fraction(0))
         self.initial = (self.search.start, _NO_EDITS, self.search.graph.origin) if self.using_states else self.search.start
-        self.queue = [(self.estimate(self.search.start), start_rank, self.initial)]
+        self.queue = [self.queue_entry(self.search.start, start_rank, self.initial)]
         self.previous = {self.initial: None}
         self.ranks = {self.initial: start_rank}
         self.edits_by_arrival = {}
         self.unknown_steps = {}
+
+    def queue_entry(self, cell, rank, state):
+        # Equal f scores span whole rectangles on open ground. Keep door and
+        # elevation preferences, then advance toward the goal before widening.
+        score = rank.cost + self.estimate(cell)
+        # Weighted searches already prefer progress. Keep their cheaper
+        # arrival first on a tie. Never compare distinct terrain states.
+        tie = (rank,) if self.closed is not None else (rank.openings, rank.height_changes, -rank.cost)
+        return (score, tie, next(self.sequence)), rank, state
 
     def run(self):
         while self.queue:
@@ -193,7 +200,7 @@ class SearchPass:
         if self.closed is not None and arrival in self.closed:
             return
         self.record(state, arrival, rank, actions)
-        heappush(self.queue, (rank.cost + self.estimate(neighbor), rank, arrival))
+        heappush(self.queue, self.queue_entry(neighbor, rank, arrival))
 
     def expand(self, node: Expansion):
         state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
@@ -218,8 +225,8 @@ class SearchPass:
         can_dig = self.search.dig_enabled and (dig_limit is None or edits.dig_count < dig_limit)
         can_place = len(edits.placed) < self.search.place_count
         can_edit = self.allow_edits and self.search.can_edit and not entering and (can_dig or can_place)
-        for i, (dx, dz) in enumerate(_ENTRY_STEPS if entering else self.search.directions):
-            for j, (neighbor, stride, cost) in enumerate(self.neighbor_moves(graph, cell, dx, dz, entering)):
+        for dx, dz in _ENTRY_STEPS if entering else self.search.directions:
+            for neighbor, stride, cost in self.neighbor_moves(graph, cell, dx, dz, entering):
                 dy = neighbor[1] - y
                 if dy == 1 and (cell, neighbor) in self.search.launch.used_ascents:
                     continue
@@ -240,12 +247,11 @@ class SearchPass:
                 can_open = not entering and (neighbor in self.search.pressure_doors or graph.possible_passage_click(neighbor))
                 can_take_exit = can_handoff and graph._window_clips_edge(cell, neighbor, dx, dz)
                 old_rank = self.ranks.get(next_state)
-                move = i * self.moves_per_direction + j
                 if not (can_edit_step or can_take_exit or can_open) and old_rank is not None and candidate > old_rank.cost:
                     continue
                 # A preserved rise or drop needs its own landing and release frames.
                 changes = rank.height_changes + int(dy != 0 and graph.rules.preserve_ordinary_route)
-                next_rank = _RouteRank(candidate, rank, move, rank.openings, changes)
+                next_rank = _RouteRank(candidate, rank.openings, changes)
                 ranked = old_rank is None or next_rank < old_rank
                 if not (ranked or can_edit_step or can_take_exit or can_open):
                     continue
@@ -266,7 +272,7 @@ class SearchPass:
                         edge = True if confirmed_opening else None
                         actions = (action,)
                         next_state = neighbor, updated, origin
-                        next_rank = _RouteRank(candidate, rank, move, rank.openings + 1)
+                        next_rank = _RouteRank(candidate, rank.openings + 1)
                         old_rank = self.ranks.get(next_state)
                         ranked = old_rank is None or next_rank < old_rank
                 if edge is False and can_take_exit:
@@ -289,7 +295,7 @@ class SearchPass:
                         clear_runout=dy == -1 and not graph.allow_short_descent)
                     if dy != -1 or not graph.allow_short_descent:
                         if proposal is not None:
-                            self.enqueue_edit(state, proposal, candidate, rank, move)
+                            self.enqueue_edit(state, proposal, candidate, rank)
                         continue
                     # The short descent's proof determines whether we also
                     # have to price an extended runout. Resolve that choice now.
@@ -308,7 +314,7 @@ class SearchPass:
                         continue
                     candidate += sum(self.search.edit_costs[action.kind] for action in actions)
                     next_state = neighbor, updated, origin
-                    next_rank = _RouteRank(candidate, rank, move, rank.openings)
+                    next_rank = _RouteRank(candidate, rank.openings)
                     old_rank = self.ranks.get(next_state)
                     ranked = old_rank is None or next_rank < old_rank
                 elif edge is False or (edge is None and not self.optimistic):
@@ -317,14 +323,13 @@ class SearchPass:
                     continue
                 self.relax(state, neighbor, next_state, next_rank, actions)
 
-    def enqueue_edit(self, state, proposal, cost, rank, move):
+    def enqueue_edit(self, state, proposal, cost, rank):
         if proposal.digs:
             cost += len(proposal.digs) * self.search.edit_costs["dig"]
         if proposal.material is not None:
             cost += self.search.edit_costs["place"]
-        priority = _RouteRank(cost, rank, move, rank.openings)
-        estimate = cost + self.estimate(proposal.destination)
-        heappush(self.queue, (estimate, priority, PendingEdit(state, proposal)))
+        priority = _RouteRank(cost, rank.openings)
+        heappush(self.queue, self.queue_entry(proposal.destination, priority, PendingEdit(state, proposal)))
 
     def tower(self, node: Expansion):
         state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
@@ -335,7 +340,7 @@ class SearchPass:
             neighbor, updated, action = tower
             next_state = neighbor, updated, origin
             candidate = rank.cost + self.search.up + self.search.edit_costs["place"]
-            next_rank = _RouteRank(candidate, rank, len(_ENTRY_STEPS) * self.moves_per_direction, rank.openings)
+            next_rank = _RouteRank(candidate, rank.openings)
             if next_state not in self.ranks or next_rank < self.ranks[next_state]:
                 self.relax(state, neighbor, next_state, next_rank, (action,))
 
@@ -371,11 +376,11 @@ class SearchPass:
             return self.search.budget_result()
         if target_chain and self.search.destination.position not in chains:
             chains = chains | target_chain
-        for i, (neighbor, chain) in enumerate(chains.items()):
+        for neighbor, chain in chains.items():
             steps_to_landing = abs(neighbor[0] - x) + abs(neighbor[2] - z)
             candidate = rank.cost + (steps_to_landing + (1 if chain.second_drive_limit == 1 else 2)) * self.search.walk
             next_state = (neighbor, edits, origin) if self.using_states else neighbor
-            next_rank = _RouteRank(candidate, rank, len(_ENTRY_STEPS) * self.moves_per_direction + i, rank.openings)
+            next_rank = _RouteRank(candidate, rank.openings)
             if next_state not in self.ranks or next_rank < self.ranks[next_state]:
                 self.relax(state, neighbor, next_state, next_rank, ())
 

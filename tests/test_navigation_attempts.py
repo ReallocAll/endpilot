@@ -108,6 +108,25 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                     self.assertEqual(result.expanded, plans[0].expanded)
                     self.assertEqual(result.matches, plans[0].matches)
 
+    async def test_open_rectangle_fits_a_route_length_search_budget(self):
+        _, _, bot, rules, _ = self.fixture(max_expansions=15)
+        goal = FootGoal((7, 66, 7))
+        plan = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual(plan.status, "found")
+        self.assertEqual(plan.nodes[-1], goal.position)
+        self.assertEqual(plan.cost, 14)
+        self.assertLessEqual(plan.expanded, rules.max_expansions)
+
+    async def test_equal_cost_alternatives_do_not_reopen_flat_ground(self):
+        # Every cell in the 17 x 17 window except the solid goal is reachable.
+        _, blocks, bot, rules, _ = self.fixture(max_expansions=17 * 17)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for y in (66, 67, 68):
+            region.put_block(blocks, (7, y, 7, 0), stone)
+        plan = bot.plan_navigation(FootGoal((7, 66, 7)), rules=rules)
+        self.assertEqual(plan.status, "unreachable")
+        self.assertLessEqual(plan.expanded, 17 * 17 - 1)
+
     async def test_height_and_foot_goals_fit_a_direct_stair_budget(self):
         _, blocks, bot, rules, _ = self.fixture(max_expansions=4)
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
@@ -339,7 +358,7 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
             prepared = mode == "prepared"
             for cell, material, should_arrive in ((dead_end, "dirt", True), (route_cell, "stone", False)):
                 with self.subTest(mode=mode, cell=cell, material=material):
-                    actor, blocks, bot, rules, attempt = self.fixture(max_expansions=9)
+                    actor, blocks, bot, rules, attempt = self.fixture(max_expansions=5)
                     if mode == "general":
                         rules = replace(rules, preserve_ordinary_route=False)
                     protocol = actor.packets.protocol
@@ -374,6 +393,7 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                         else:
                             result = await bot.navigate(goal, rules=rules, on_plan=observe)
                             original = adopted[0]
+                    self.assertEqual(original.expanded, rules.max_expansions)
                     self.assertIn(route_cell, original.nodes)
                     self.assertNotIn(dead_end, original.nodes)
                     self.assertEqual(result.expanded, original.expanded)

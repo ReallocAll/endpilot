@@ -30,32 +30,13 @@ from ._navigation_goals import (
 )
 
 
-@dataclass(frozen=True, slots=True, eq=False)
+@dataclass(frozen=True, slots=True, order=True)
 class _RouteRank:
+    """Only a better route can replace a recorded arrival at the same state."""
+
     cost: Fraction
-    parent: "_RouteRank | None"
-    move: int
     openings: int = 0
     height_changes: int = 0
-
-    def __lt__(self, other: "_RouteRank") -> bool:
-        # Break remaining ties in predecessor settlement
-        # order, then move order. Walk linked ranks without recursion.
-        ordered = False
-        left, right = self, other
-        while left is not right:
-            if left.cost != right.cost:
-                return left.cost < right.cost
-            if left.openings != right.openings:
-                return left.openings < right.openings
-            if left.height_changes != right.height_changes:
-                return left.height_changes < right.height_changes
-            if left.move != right.move:
-                ordered = left.move < right.move
-            if left.parent is None or right.parent is None:
-                break
-            left, right = left.parent, right.parent
-        return ordered
 
 
 @dataclass(frozen=True, slots=True)
