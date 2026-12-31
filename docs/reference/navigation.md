@@ -40,18 +40,25 @@ vertical bounds stay relative to the original start. On verified dry,
 level routes, the bot can keep walking across a window boundary when the
 next route and stopping path are clear. A turn can reuse the same search
 when the bot reaches the boundary. The route guard sees the adopted
-continuation before further input. If the supporting observations change,
-navigation discards the continuation and replans within the original
-budget. A crossing without a current continuation covers only the exit edge.
+continuation before further input. While crossing a window boundary,
+`view.pending_exit` names the proposed exit cell. The executing guard's
+`view.nodes` includes that cell before the crossing input is sent. The
+original `view.plan` stays unchanged until the next adoption.
+
+If the supporting observations change before adoption, navigation
+discards the continuation and replans within the original budget.
+A change at the first input submission can stop the action with
+`edge_unavailable`. A crossing without a current continuation covers
+only the exit edge.
 
 When a local search runs out of range, a feet goal can require walking
 away from the target first. The fallback searches for a complete dry route
 before taking its first segment. Swimming can stay enabled. Search charges
 all segments to the same expansion budget. A later segment that can
-reuse the complete route reports `reused=True`, zero new expansions
-and the cost of that segment. Each segment still goes through the route
-guard. The Python `goto` shortcut
-and MCP `navigate_to` both accept `detour_heuristic_weight`.
+reuse a level, cardinal section of the complete route reports
+`reused=True`, zero new expansions and the cost of that segment.
+Each segment still goes through the route guard. The Python `goto` shortcut and MCP `navigate_to` both accept
+`detour_heuristic_weight`.
 
 On protocol 2259, a block update above a limited published column can
 make that section and its immediate headroom eligible for observation.

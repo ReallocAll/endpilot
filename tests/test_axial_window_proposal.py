@@ -120,7 +120,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                     self.assertEqual(result.status, "budget")
 
     async def test_turn_at_or_after_a_window_boundary_reuses_one_search(self):
-        for mode in ("turn", "roll", "reject", "changed", "unrelated"):
+        for mode in ("turn", "roll", "reject", "exit", "changed", "wire", "unrelated"):
             with self.subTest(mode=mode):
                 actor, blocks = RegionNativeModel().fixture(2259)
                 bot = Client("Walker", protocol=2259)
@@ -132,7 +132,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                         put_block(blocks, (x, y, z, 0), stone)
 
                 wall(6, 0)
-                if mode in ("roll", "reject"):
+                if mode in ("roll", "reject", "exit"):
                     # The next window must enter the exit before turning.
                     wall(4, 1)
                     wall(4, -1)
@@ -141,7 +141,12 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 rules = replace(RULES, search_radius=4, prefer_feasible_ordinary=True,
                                 max_expansions=128 if mode == "changed" else 48)
 
+                blocked = []
+
                 async def send(packet, before_send=None):
+                    if mode == "wire" and len(plans) == 2 and not blocked:
+                        blocked.append(len(sent))
+                        wall(6, plans[1].nodes[3][2])
                     if before_send:
                         before_send()
                     sent.append(packet.pos.x)
@@ -154,12 +159,27 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                         elif mode == "unrelated":
                             wall(-6, -6)
 
+                def guard(view):
+                    if mode == "exit" and (5, 66, 0) in view.nodes:
+                        blocked.append(view.pending_exit)
+                        return False
+                    return not (mode == "reject" and len(plans) == 2 and view.phase == "adopted")
+
                 actor._send_typed_input = send
                 result = await bot.navigate(goal, rules=rules, ticks=180, timeout=15, on_plan=observe,
-                                            route_guard=lambda view: not (
-                                                mode == "reject" and len(plans) == 2 and view.phase == "adopted"))
+                                            route_guard=guard)
                 self.assertLessEqual(result.expanded, rules.max_expansions)
                 self.assertFalse(result.input_release_unconfirmed)
+                if mode == "exit":
+                    self.assertEqual(result.status, "stopped")
+                    self.assertEqual(blocked[0], (5, 66, 0))
+                    self.assertLess(max(sent), 5)
+                    continue
+                if mode == "wire":
+                    self.assertTrue(blocked)
+                    self.assertFalse(result.arrived)
+                    self.assertEqual(result.reason, "edge_unavailable")
+                    continue
                 self.assertEqual(plans[1].start, plans[0].endpoint)
                 self.assertEqual(plans[1].endpoint, goal.position)
                 if mode == "reject":

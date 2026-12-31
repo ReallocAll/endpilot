@@ -118,6 +118,8 @@ class ActiveRoute(Sequence[Cell]):
     def __init__(self, candidate: RouteCandidate, identity: int, opened: Collection[Cell] | None, *, crossing=False):
         self.candidate = candidate
         self.identity = identity
+        self.movement_frames_at_adoption = 0
+        self.pending_exit: Cell | None = None
         self.index = 0
         self.phase_end: int | None = None
         self.action: NavigationEdit | NavigationPassage | None = None
@@ -232,6 +234,7 @@ class RouteGuardMonitor:
             None if active is None else active.identity, index,
             0 if self.budget is None else self.budget.submitted,
             0 if self.budget is None else self.budget.expanded,
+            pending_exit=None if active is None or adopted else active.pending_exit,
         )
 
     def check(self, *, adopted=False):

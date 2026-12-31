@@ -245,8 +245,10 @@ class NavigationRun:
                     allowance()
                     if self.target_check is not None:
                         self.target_check()
-            if business and not self.budget.input_frames_handed_off and self.cursor.active is not None:
-                reads = self.cursor.active.candidate.activation_reads
+            active = self.cursor.active
+            if (business and active is not None
+                    and active.movement_frames_at_adoption == self.budget.movement_frames_handed_off):
+                reads = active.candidate.activation_reads
                 if reads is not None and not reads.current:
                     raise _WalkInterrupted(self.abandon("unknown", "edge_unavailable"))
 
@@ -592,10 +594,11 @@ class NavigationRun:
 
     async def before_first_input(self):
         """One observer boundary for ordinary plans and direct window crossings."""
+        active = self.cursor.active
+        active.movement_frames_at_adoption = self.budget.movement_frames_handed_off
         callbacks = self.callbacks
         if callbacks.emit_event is None and callbacks.on_plan is None and callbacks.guard is None:
             return None
-        active = self.cursor.active
         goal = self.cursor.current_goal
         # A cooperative search can already have proved that later target
         # coordinates match the same stances. Check from that exact sample.

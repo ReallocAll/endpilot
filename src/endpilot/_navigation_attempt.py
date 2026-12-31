@@ -20,6 +20,8 @@ from .navigation import AnyGoal, Cell, NavigationGoal, NavigationPlan, Navigatio
 class NavigationRouteView:
     """Guards see a full route on adoption and its remaining suffix during execution.
 
+    During a rolling crossing, nodes also includes the pending exit cell
+    before the first crossing input. The plan retains its original identity.
     Interaction checks outside navigation have no plan or cursor.
     """
     phase: Literal["planning", "adopted", "executing", "interaction"] = "interaction"
@@ -29,12 +31,16 @@ class NavigationRouteView:
     index: int = 0
     frames: int = 0
     expanded: int = 0
+    pending_exit: Cell | None = None
 
     @property
     def nodes(self) -> tuple[Cell, ...]:
         if self.plan is None:
             return ()
-        return self.plan.nodes[self.index:] if self.phase == "executing" else self.plan.nodes
+        if self.phase != "executing":
+            return self.plan.nodes
+        suffix = self.plan.nodes[self.index:]
+        return suffix if self.pending_exit is None else (*suffix, self.pending_exit)
 
 
 @dataclass(frozen=True, slots=True)

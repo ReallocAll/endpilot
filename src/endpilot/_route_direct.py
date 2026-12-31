@@ -315,6 +315,11 @@ class DirectLeg:
                     raise _StraightWalkUnsafe
             surfaces.check_direct_step(origin,proposal,self.level,checked,in_bounds=self.bounds,ice=self.ice)
 
+        # Let the existing transport guard see the live crossing before
+        # committing to the next cell. Adoption still follows actual movement.
+        active = core.cursor.active
+        if self.handoff is not None:
+            active.pending_exit = self.handoff.next_cell
         try:
             await core.supported_frame(directions, FrameIntent(ground=GroundConstraints(ice_cruise=self.ice)), validate, self.geometry,
                                               bypass=self.bypass is not None,track_walk=True)
@@ -329,6 +334,9 @@ class DirectLeg:
         except _StraightWalkUnsafe:
             core.actor.restore_heading(previous_rotation)
             return await self.failed()
+        finally:
+            if self.handoff is not None:
+                active.pending_exit = None
         self.sent = True
         if self.handoff is None:
             return RECHECK
