@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import cache
 from heapq import heappop, heappush
 from itertools import count, pairwise
 
@@ -55,6 +56,9 @@ class SearchPass:
         self.lower_bound = search.goal_bounds.estimate_for(
             search.graph, self.search_graph, self.strides, search.moves, has_entry=search.launch.entry_edge is not None,
         )
+        if self.using_states and search.goal_bounds.children:
+            # Edits and passage histories share one distance per cell in this pass.
+            self.lower_bound = cache(self.lower_bound)
         # Weight only the queue priority. Cost receipts and admissible pruning
         # still use the original movement prices and lower bound.
         weight = Fraction(self.search_graph.rules.edit_heuristic_weight) if allow_edits else 1

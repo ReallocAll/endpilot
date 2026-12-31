@@ -24,7 +24,7 @@ from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
     BlockPlacementGoal, BlockPlacementMatch, BoxGoal, Cell, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationGoal,
     NearGoal, NearXZGoal, Point, XZGoal, YGoal, _HORIZONTAL_FACES, _HORIZONTAL_STEPS, _LADDER_APPROACH,
-    _CellGoal, _constrained_click, _LADDER_STRIDE, _LOWER_SLAB_STRIDES, _OutlineAt, _STANDING_HEAD_HEIGHT,
+    _matches_by_cell, _LADDER_STRIDE, _LOWER_SLAB_STRIDES, _OutlineAt, _STANDING_HEAD_HEIGHT,
 )
 
 
@@ -341,15 +341,35 @@ class _GoalBounds:
     goal_xz: tuple[int, int] | None
     face_cells: tuple[Cell, ...]
     near_bound: NearXZGoal | None
-    composite_feet: tuple[tuple[int, int], ...]
-    required_face_cells: tuple[Cell, ...] = ()
+    children: tuple["_GoalBounds", ...] = ()
+    require_all: bool = False
     height: int | None = None
     # Inclusive horizontal enclosure. The actual matcher still checks
     # height, radius and live stance at each candidate.
     columns: tuple[int, int, int, int] | None = None
 
     @classmethod
-    def resolve(cls, graph, destination, state):
+    def resolve(cls, graph, state):
+        while len(state.children) == 1:
+            state = state.children[0]
+        destination = state.goal
+        if state.children:
+            # Simplify only the estimate. Keep group admission separate
+            # even when just one child supplies a useful bound.
+            require_all = isinstance(destination, AllGoal)
+            zero = cls(None, (), None)
+            bounds = {}
+            for child in state.children:
+                bound = cls.resolve(graph, child)
+                if bound == zero:
+                    if not require_all:
+                        return zero
+                    continue
+                if bound.children and bound.require_all == require_all:
+                    bounds.update(dict.fromkeys(bound.children))
+                else:
+                    bounds[bound] = None
+            return cls(None, (), None, tuple(bounds), require_all) if bounds else zero
         point = state.point
         if isinstance(destination, FootGoal):
             goal_xz = (destination.position[0], destination.position[2])
@@ -370,24 +390,6 @@ class _GoalBounds:
                 # either axis, including fractional targets and edge poses.
                 # Only the cost estimate uses this enclosing square.
                 near_bound = NearXZGoal((math.floor(point[0]), math.floor(point[2])), math.ceil(destination.radius))
-        # Every successful alternative must reach its required feet, regardless
-        # of additional interaction or placement predicates. One unconstrained
-        # alternative makes the combined distance bound unusable.
-        composite_feet = ()
-        # Edits change passability and add cost, but cannot shorten the
-        # horizontal displacement to a required stance.
-        if goal_xz is None and not graph.allow_parkour:
-            while len(state.children) == 1:
-                state = state.children[0]
-            options = state.children if isinstance(state.goal, AnyGoal) else (state,)
-            feet = tuple(option.required_foot() for option in options)
-            if None not in feet:
-                composite_feet = tuple(dict.fromkeys((x, z) for x, _, z in feet))
-        # A matching click conjunction still has to stand at a face. Keep
-        # those columns out of the bare-face window admission check.
-        constraint, _ = _constrained_click(destination)
-        required_face_cells = (tuple(_block_face_cells(constraint.position))
-                               if isinstance(constraint, BlockFaceGoal) else ())
         height = destination.y if isinstance(destination, YGoal) else None
         if isinstance(destination, FootGoal):
             height = destination.position[1]
@@ -400,16 +402,29 @@ class _GoalBounds:
             x, z = near_bound.position
             radius = math.floor(near_bound.radius)
             columns = (x - radius, x + radius, z - radius, z + radius)
-        return cls(goal_xz, face_cells, near_bound, composite_feet, required_face_cells, height, columns)
+        return cls(goal_xz, face_cells, near_bound, height=height, columns=columns)
+
+    def _horizontal_extent(self):
+        """Enclose all matching columns, without choosing one alternative."""
+        if self.goal_xz is not None:
+            x, z = self.goal_xz
+            return x, x, z, z
+        if not self.children:
+            return self.columns
+        bounds = [child._horizontal_extent() for child in self.children]
+        if not self.require_all and None in bounds:
+            return None
+        constrained = [box for box in bounds if box is not None]
+        if not constrained:
+            return None
+        lower, upper = (max, min) if self.require_all else (min, max)
+        left, right, near, far = zip(*constrained, strict=True)
+        return lower(left), upper(right), lower(near), upper(far)
 
     def axial_exits(self, origin, radius):
         """Rank cardinal exits by distance to the nearest target extent."""
-        if self.goal_xz is not None:
-            x, z = self.goal_xz
-            bounds = x, x, z, z
-        elif self.columns is not None:
-            bounds = self.columns
-        else:
+        bounds = self._horizontal_extent()
+        if bounds is None or bounds[0] > bounds[1] or bounds[2] > bounds[3]:
             return ()
         x, _, z = origin
         left, right, near, far = bounds
@@ -420,8 +435,6 @@ class _GoalBounds:
 
     def estimate_for(self, graph, search_graph, moves, prices, *, has_entry):
         up, down, walk = prices.up, prices.down, prices.walk
-        goal_xz, composite_feet = self.goal_xz, self.composite_feet
-        columns, face_cells = self.columns, self.face_cells or self.required_face_cells
         # Bound horizontal travel with the cheapest cost per block in this search.
         # A level-only search cannot traverse a rung or spend cheaper
         # ascent/descent costs. Include only moves that fit the height range.
@@ -438,6 +451,21 @@ class _GoalBounds:
         if ladders:
             column_unit = min(column_unit, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
 
+        return self._estimate(cost_per_block, column_unit, up, down, graph.rules._ordinary_steps_only)
+
+    def _estimate(self, cost_per_block, column_unit, up, down, ordinary):
+        if self.children:
+            # Alternatives need just one child. Conjuncts share movement,
+            # so summing their individual lower bounds could overestimate.
+            estimates = tuple(child._estimate(cost_per_block, column_unit, up, down, ordinary)
+                              for child in self.children)
+            if len(estimates) == 1:
+                return estimates[0]
+            combine = max if self.require_all else min
+            return lambda cell: combine(estimate(cell) for estimate in estimates)
+
+        goal_xz, columns, face_cells = self.goal_xz, self.columns, self.face_cells
+
         def lower_bound(cell):
             if columns is not None:
                 left, right, near, far = columns
@@ -447,12 +475,10 @@ class _GoalBounds:
                     # Minimum of the existing exact-column estimates over
                     # every column in the box, without enumerating its area.
                     return cost_per_block * (dx + dz)
-                return column_unit * (dx + dz if graph.rules._ordinary_steps_only else max(dx, dz))
+                return column_unit * (dx + dz if ordinary else max(dx, dz))
             if face_cells:
                 return column_unit * min(max(abs(cell[0] - x), abs(cell[2] - z))
                                          for x, _, z in face_cells)
-            if composite_feet:
-                return cost_per_block * min(abs(cell[0] - x) + abs(cell[2] - z) for x, z in composite_feet)
             if goal_xz is None:
                 return 0
             return cost_per_block * (abs(cell[0] - goal_xz[0]) + abs(cell[2] - goal_xz[1]))
@@ -677,7 +703,7 @@ def _resolve_goal(
         if isinstance(goal, AllGoal):
             # Resolve the check order once. Cell predicates produce no matches,
             # so they can reject a stance before rays without reordering hits.
-            children = tuple(sorted(children, key=lambda child: not isinstance(child.goal, _CellGoal)))
+            children = tuple(sorted(children, key=lambda child: not _matches_by_cell(child.goal)))
         return _GoalState(goal, children=children)
     return _GoalState(goal)
 

@@ -35,7 +35,7 @@ from .navigation import (
     NavigationResult,
     NavigationRules,
     Point,
-    _CellGoal,
+    _matches_by_cell,
     _require_goal,
 )
 from ._navigation_goals import PlacementProbe, _GoalState, _resolve_goal, _VisibilityScanBudget
@@ -469,7 +469,7 @@ class RouteAdmission:
             return incomplete("unknown")
         stop_state = self._stop_requested, self._completed_stop_pose
         launch = options["launch"]
-        initial = (reads.fork_reads() if issue_proof and isinstance(goal, _CellGoal)
+        initial = (reads.fork_reads() if issue_proof and _matches_by_cell(goal)
                    and launch.entry_edge is None and launch.start_eye is None and not launch.offset_tread else None)
         points = current_goal.moving_points()
         check_resources = edit_resources is not None and (graph.rules.max_digs != 0 or graph.rules.max_placements != 0)

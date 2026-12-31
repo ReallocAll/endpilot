@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
     AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearXZGoal, Point, _CellGoal, _HORIZONTAL_STEPS, _singleton_goal,
+    NavigationPassage, NavigationPlan, NearXZGoal, Point, _matches_by_cell, _HORIZONTAL_STEPS, _singleton_goal,
 )
 from ._navigation_expansion import (
     SearchPass,
@@ -247,7 +247,7 @@ class StandingSearch:
 
     def select_passes(self):
         self.destination = _singleton_goal(self.goal.goal)
-        self.goal_bounds = _GoalBounds.resolve(self.graph, self.destination, self.goal)
+        self.goal_bounds = _GoalBounds.resolve(self.graph, self.goal)
         goal_xz, face_cells = self.goal_bounds.goal_xz, self.goal_bounds.face_cells
         self.near_bound = self.goal_bounds.near_bound if isinstance(self.destination, NearXZGoal) else None
         self.required_foot = self.goal.required_foot() if self.window.window_origins is not None else None
@@ -494,7 +494,7 @@ class StandingSearch:
         origins = self.window.window_origins
         if (not rules.prefer_feasible_ordinary or rules._ordinary_steps_only
                 or origins is None
-                or not isinstance(goal, _CellGoal) or not self.goal.permits_height(self.start[1], self.start[1])
+                or not _matches_by_cell(goal) or not self.goal.permits_height(self.start[1], self.start[1])
                 or self.stance is not True or self.launch.entry_edge is not None
                 or rules.max_digs != 0 or rules.max_placements != 0
                 or self.can_edit or self.water or self.can_use_passages

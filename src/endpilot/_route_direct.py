@@ -13,7 +13,7 @@ from ._route_passages import passage_motion_released, wait_passage_frame
 from ._route_recovery import window_capabilities
 from ._route_search import SearchJob
 from ._route_state import GroundSweep, ReleaseGeometry, RECHECK
-from .navigation import Cell, FootGoal, NavigationResult, _CellGoal
+from .navigation import Cell, FootGoal, NavigationResult, _matches_by_cell
 from .simulation import _REST_SPEED
 
 
@@ -58,7 +58,7 @@ def window_approach(owner, *, preview=False):
             or owner.world.window_origins is None or cursor.passage_pause or owner.budget.remaining <= 0
             or owner.travel.sprint_start is not None or not owner.travel.use_ground_velocity
             or owner.goal_spec.pickup is not None or owner.goal_spec.follow_wake is not None
-            or not isinstance(cursor.current_goal.goal, _CellGoal)):
+            or not _matches_by_cell(cursor.current_goal.goal)):
         return None
     stance = cursor.route[-1]
     # A turn may already have been selected during the last approach.

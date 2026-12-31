@@ -23,7 +23,7 @@ from ._route_state import (
     RouteTarget, RouteWorld,
 )
 from .terrain import _WadingShore
-from .navigation import AnyGoal, Cell, NavigationRules, _CellGoal
+from .navigation import AnyGoal, Cell, NavigationRules, _matches_by_cell
 from ._navigation_goals import PlacementProbe, _VisibilityScanBudget
 from ._navigation_edits import _TerrainFrontier
 
@@ -339,7 +339,7 @@ class RouteSearch:
             and self.budget.remaining > 0
             and self.budget.expanded < self.world.rules.max_expansions
             and not self.budget.expired()
-            and isinstance(current_goal.goal, _CellGoal)
+            and _matches_by_cell(current_goal.goal)
             and not self.world.rules.pressure_passages
         ):
             # Preserve an intact detour before exploring terrain changes.
@@ -351,7 +351,7 @@ class RouteSearch:
             if proof.status in ("found", "budget"):
                 plan = proof
         full_detour = (plan if handoffs and handoffs[0].detour and plan.status == "found"
-                       and handoffs[0].before_edit and not plan.passages and isinstance(plan.goal, _CellGoal) else None)
+                       and handoffs[0].before_edit and not plan.passages and _matches_by_cell(plan.goal) else None)
         plan, expected_eye = self.window_prefix(plan, handoffs, current, start_eye)
         # Publish the call's permissions, including other dimensions. Searches
         # account for spent edits separately, for the lifetime of this action.
@@ -380,7 +380,7 @@ class RouteSearch:
         entry_edge=None, offset_tread=False, forecast=None, **options
     ):
         """Yield cooperative checkpoints without performing movement or installing a graph."""
-        if forecast is not None and (staged_window is None or not isinstance(current_goal.goal, _CellGoal)
+        if forecast is not None and (staged_window is None or not _matches_by_cell(current_goal.goal)
                                      or start_eye is not None or entry_edge is not None or offset_tread
                                      or resources is not _NO_EDIT_RESOURCES or self.target.pickup is not None
                                      or self.target.follow_wake is not None):
@@ -409,7 +409,7 @@ class RouteSearch:
         # The actual crossing and departure still need live admission.
         initial = (terrain_reads.fork_reads() if (staged_window is None or forecast is not None)
                    and entry_edge is None
-                   and not offset_tread and isinstance(current_goal.goal, _CellGoal)
+                   and not offset_tread and _matches_by_cell(current_goal.goal)
                    and self.target.pickup is None and self.target.follow_wake is None else None)
 
         def pose_stamp():
@@ -556,9 +556,8 @@ class RouteSearch:
     def route_after_edit(self, plan, current, goal, bounds, start_eye, used_ascents, resources):
         """Use the old nodes only as geometry. Rebuild every remaining edit from live observations."""
         world = self.world
-        goals = plan.goal.goals if isinstance(plan.goal, AnyGoal) else (plan.goal,)
         if (plan.status != "found" or plan.passages or plan.dimension_id != world.dimension
-                or plan.goal != goal.goal or not all(isinstance(g, _CellGoal) for g in goals)
+                or plan.goal != goal.goal or not _matches_by_cell(plan.goal)
                 or self.target.pickup is not None or self.target.follow_wake is not None
                 or self.target.preferred_goal is not None or self.target.instances
                 or world.graph.shared_passages or self.budget.expired()):

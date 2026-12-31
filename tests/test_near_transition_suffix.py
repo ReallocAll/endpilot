@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 from endpilot import (AllGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal,
                       BlockInteractionMatch, EntityNearGoal, FootGoal, NearGoal, YGoal)
 from endpilot.movement import Movement
+from endpilot._navigation_goals import _GoalState
 from endpilot.navigation import NavigationEdit, NavigationPlan, NavigationRules
 from endpilot._route_execution import ActiveRoute, RouteCandidate
 from endpilot._route_search import RouteSearch
@@ -36,6 +37,8 @@ class NearTransitionSuffix(IsolatedAsyncioTestCase):
                     action=None, handoffs=(), passage_pause=False)
         leases = NS(passage_hold=False, opened_passages=(), pressure_passages=(), unrestored_passage=None)
         def resolve(goal):
+            if isinstance(goal, (FootGoal, YGoal)):
+                return _GoalState(goal)
             if isinstance(goal, EntityNearGoal):
                 return NS(point=Movement._navigation_entity_feet(actor, goal, {goal: target}))
             return NS(point=point)

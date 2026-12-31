@@ -13,8 +13,8 @@ from ._route_motion import _OrdinaryAscentLanding
 from ._route_input import can_release_input, release as release_route_input
 
 from .navigation import (
-    BlockFaceGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, YGoal,
-    _CellGoal, _constrained_click,
+    BlockFaceGoal, EntityNearGoal, NearGoal, NavigationEvent, NavigationResult,
+    _matches_by_cell, _constrained_click,
 )
 from .simulation import _REST_SPEED
 
@@ -87,7 +87,7 @@ def rejoin_corrected_walk(owner):
     actor = owner.actor
     if (not active or len(active) < 2 or actor.input_position is None
             or not owner.unassisted_route or owner.has_passage_permissions
-            or not isinstance(owner.cursor.goal, _CellGoal) or active.plan.goal != owner.cursor.goal
+            or not _matches_by_cell(owner.cursor.goal) or active.plan.goal != owner.cursor.goal
             or owner.goal_spec.pickup is not None or owner.goal_spec.follow_wake is not None
             or owner.cursor.passage_pause
             or active.movement_frames_at_adoption == owner.budget.movement_frames_handed_off
@@ -151,12 +151,13 @@ def _reset_walk_evidence(owner):
 def _current_edit_approach(owner, active, source, landing):
     """Retain only the walk up to the next edit, never its execution."""
     goal = owner.cursor.goal
-    if not isinstance(goal, (FootGoal, YGoal)) or source[1] + 1 != landing[1] or not active:
+    if not _matches_by_cell(goal) or source[1] + 1 != landing[1] or not active:
         return False
     plan = active.plan
     if plan.endpoint is None:
         return False
-    matches = plan.endpoint == goal.position if isinstance(goal, FootGoal) else plan.endpoint[1] == goal.y
+    latest = owner.planner.resolve_search_goal(goal)
+    matches = latest.check(plan.endpoint)[0] is True
     if (plan.status != "found" or plan.goal != goal or not matches
             or plan.passages or not plan.edits or active.action != plan.edits[0]
             or active[0] != landing or active[-1] != active.action.stance
@@ -169,7 +170,7 @@ def _current_edit_approach(owner, active, source, landing):
             return False
     planner = owner.planner
     resources = planner.edit_resources(planner.search_rules(), None)
-    return planner.edit_proof_current(active.candidate.stamp, planner.resolve_search_goal(goal), resources)
+    return planner.edit_proof_current(active.candidate.stamp, latest, resources)
 
 
 async def retain_ordinary_transition_arrival(owner, source, landing, *, completion_stamp):
@@ -179,7 +180,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     _, interaction = _constrained_click(owner.cursor.goal)
     active = owner.cursor.route
     suffix = active.remaining_suffix(landing) if active is not None else None
-    fixed = isinstance(owner.cursor.goal, _CellGoal)
+    fixed = _matches_by_cell(owner.cursor.goal)
     terminal = (fixed and active is not None and len(active) == 1 and active[0] == landing
                 and active.plan.status == "found" and active.plan.goal == owner.cursor.goal
                 and not (active.plan.edits or active.plan.passages))
@@ -343,7 +344,7 @@ async def cross(owner, mode, movement, *, prefix=None):
     ordinary = mode in ("ordinary", "ordinary_gap", "supported_rise")
     gap_stamp = None
     pose = owner.actor.input_position
-    if (mode == "ordinary_gap" and len(active) > 1 and isinstance(owner.cursor.goal, _CellGoal)
+    if (mode == "ordinary_gap" and len(active) > 1 and _matches_by_cell(owner.cursor.goal)
             and owner.unassisted_route and active.plan.status == "found"
             and not (active.action or owner.edits.edit_submitted or owner.cursor.passage_pause
                      or owner.leases.passage_hold or owner.leases.opened_passages or owner.leases.pressure_passages
@@ -385,7 +386,7 @@ async def cross(owner, mode, movement, *, prefix=None):
         return RECHECK
     if ordinary or (mode in ("rise", "drop") and owner.ascent_grounding is None
                     and (landing != active.plan.endpoint
-                         or active.plan.status == "found" and isinstance(owner.cursor.goal, _CellGoal))):
+                         or active.plan.status == "found" and _matches_by_cell(owner.cursor.goal))):
         if await retain_ordinary_transition_arrival(owner, source, landing, completion_stamp=completion):
             return RECHECK
     if not ordinary and owner.cursor.partial:

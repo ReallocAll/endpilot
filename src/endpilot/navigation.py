@@ -355,6 +355,13 @@ def _goal_group(values):
     return values
 
 
+def _matches_by_cell(goal: NavigationGoal) -> bool:
+    """For an ordinary standing pose, the cell alone decides membership."""
+    if isinstance(goal, (AnyGoal, AllGoal)):
+        return all(map(_matches_by_cell, goal.goals))
+    return isinstance(goal, _CellGoal)
+
+
 def _singleton_goal(goal: NavigationGoal) -> NavigationGoal:
     while isinstance(goal, (AllGoal, AnyGoal)) and len(goal.goals) == 1:
         goal = goal.goals[0]
