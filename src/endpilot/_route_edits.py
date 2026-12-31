@@ -121,21 +121,28 @@ class EditAttempt:
                 and self.owner.surfaces.horizontal_speed() < _REST_SPEED):
             return True
         # A grounded correction can shift the player during an active break.
-        # Neutral frames may continue while even the full dry coast stays on
-        # this support. Never authorize START or placement on that prediction.
+        # Keep the original START alive only on a clear, supported coast
+        # inside the same stance. Never extend this to a new submission.
         if (self.edit.kind != "dig" or not self.owner.edits.edit_submitted
                 or self.owner.reports.observed_ground is not True
                 or self.owner.motion.fall_velocity is not None):
             return False
-        x, y, z = self.edit.stance
-        if self.owner.world.blocks._dry_full_support((x, y - 1, z), ordinary_friction=True) is not True:
+        terrain = self.owner.world.blocks.terrain
+        feet = self.owner.actor._input_feet()
+        if feet is None or not terrain.dry_footprint(feet):
             return False
-        for axis in (0, 2):
-            offset = position[axis] - self.edit.stance[axis] - .5
-            coast = self.owner.motion.velocity[axis] / (1 - _GROUND_FRICTION)
-            if not max(abs(offset), abs(offset + coast)) <= .5 - _PLAYER_HALF_WIDTH:
-                return False
-        return True
+        vx, _, vz = self.owner.motion.velocity
+        stop = (feet[0] + vx / (1 - _GROUND_FRICTION), feet[1], feet[2] + vz / (1 - _GROUND_FRICTION))
+        if (not all(map(math.isfinite, stop))
+                or math.floor(stop[0]) != self.edit.stance[0] or math.floor(stop[2]) != self.edit.stance[2]):
+            return False
+        # The block being removed cannot be part of the supporting floor.
+        x, y, z = self.edit.position
+        if (y == self.edit.stance[1] - 1
+                and all(min(a, b) - _PLAYER_HALF_WIDTH < cell + 1 and max(a, b) + _PLAYER_HALF_WIDTH > cell
+                        for a, b, cell in zip(feet[::2], stop[::2], (x, z)))):
+            return False
+        return terrain.dry_footprint(stop) and terrain.level_walk_clearance(feet, stop) is True
 
     def valid_stance(self):
         position = self.owner.actor.input_position

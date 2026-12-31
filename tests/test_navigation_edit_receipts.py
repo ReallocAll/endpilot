@@ -169,6 +169,8 @@ class EditReceipts(IsolatedAsyncioTestCase):
         self.assertEqual(result.frames,0)
         self.assertEqual(result.budget_ticks_charged,0)
         self.assertFalse(any(core.block_changes(q) for q in wire.sent[start:]))
+        if unsafe:
+            await self.applied(bot, wire, self.block((-4, 99, 3), HASHED_AIR_RUNTIME_ID))
         corrected = False
         async def observe_break(q):
             nonlocal corrected
@@ -178,7 +180,7 @@ class EditReceipts(IsolatedAsyncioTestCase):
                 if correct:
                     corrected = True
                     await self.applied(bot, wire, b.CorrectPlayerMovePredictionPacket(
-                        pos=b.Vec3(x=-2.68, y=101.62, z=3.5),
+                        pos=b.Vec3(x=-2.764, y=101.62, z=3.5),
                         pos_delta=b.Vec3(x=-.02 if unsafe else .0066, y=-.0784, z=0),
                         tick=q.client_tick, on_ground=True))
                     return
