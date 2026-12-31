@@ -115,14 +115,15 @@ recenter the horizontal search and continue toward the same goal. The
 vertical bounds stay relative to the original start.
 
 For a fixed feet cell, box, horizontal column or horizontal radius, the bot
-can start planning the next window as soon as it walks the final straight,
-dry approach. On a bend it can still begin during the last two dry steps.
+can start planning the next window while walking toward a bend or a
+one-block step on dry ground. The next window can start at a different
+height from the goal.
 With `prefer_feasible_ordinary`, a straight exit can be proposed when the
 entire target lies beyond a side of the window. For a target beyond
 two sides, the planner tries the axis with the larger distance to the
 target region first (X on a tie). If that path is blocked or unknown,
 it can use the other verified exit before requesting more terrain.
-If the straight approaches are blocked, the confirmed A* search can
+If a straight approach is blocked or needs a height change, A* can
 return the first route it finds to a verified exit on a target-facing
 side. The endpoint must improve on both the current position and the
 window origin. The exit must remain walkable after recentering. This

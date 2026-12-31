@@ -47,7 +47,7 @@ def direct_window_clear(owner, level, start, end, next_window):
     )
 
 def _window_stance(owner, *, preview):
-    """A dry prefix can predict its destination even before a bend."""
+    """A forecast may look beyond dry steps. Only level approaches can roll across."""
     cursor = owner.cursor
     if not cursor.partial or not cursor.route or preview != (len(cursor.route) > 1):
         return None
@@ -58,8 +58,9 @@ def _window_stance(owner, *, preview):
             or not _matches_by_cell(cursor.current_goal.goal)):
         return None
     stance = cursor.route[-1]
-    if (stance != cursor.plan.endpoint or not cursor.current_goal.permits_height(stance[1], stance[1])
-            or not owner.world.direct_corridor((cursor.anchor, *cursor.route))):
+    if (stance != cursor.plan.endpoint
+            or (not preview and not cursor.current_goal.permits_height(stance[1], stance[1]))
+            or not owner.world.dry_steps((cursor.anchor, *cursor.route), level=not preview)):
         return None
     return stance
 

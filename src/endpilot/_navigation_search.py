@@ -508,7 +508,7 @@ class StandingSearch:
         origins = self.window.window_origins
         if (not rules.prefer_feasible_ordinary or rules._ordinary_steps_only
                 or origins is None
-                or not _matches_by_cell(goal) or not self.goal.permits_height(self.start[1], self.start[1])
+                or not _matches_by_cell(goal)
                 or self.stance is not True or self.launch.entry_edge is not None
                 or rules.max_digs != 0 or rules.max_placements != 0
                 or self.can_edit or self.water or self.can_use_passages
@@ -527,6 +527,11 @@ class StandingSearch:
         self.exit_axes = exits
         self.exit_metric = metric
         self.exit_limit = min(metric(self.start), metric(graph.origin))
+
+        # A straight probe stays level. A* can reach the same side after
+        # climbing or descending, even when the launch is on another level.
+        if not self.goal.permits_height(self.start[1], self.start[1]):
+            return
 
         # A missing column on one axis must not force an observation when
         # another verified exit can already advance the same goal.

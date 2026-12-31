@@ -381,10 +381,15 @@ class RouteWorld:
         return self.graph.allow_gap
 
     def direct_corridor(self, nodes) -> bool:
+        return self.dry_steps(nodes, level=True)
+
+    def dry_steps(self, nodes, *, level: bool) -> bool:
+        """Forecast from a dry destination. Rolling movement requires level ground."""
         return (
             not self.rules._ordinary_steps_only
             and len(nodes) > 1
-            and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1 for a, b in pairwise(nodes))
+            and all(abs(a[1] - b[1]) <= (0 if level else 1)
+                    and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1 for a, b in pairwise(nodes))
             and all(map(self.blocks.terrain.cruise_stance, nodes))
         )
 
