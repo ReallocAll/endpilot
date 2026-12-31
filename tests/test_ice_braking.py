@@ -7,6 +7,7 @@ from endpilot import AnyGoal, Client, FootGoal
 from endpilot.block_data import _hashes_for_name
 from endpilot._route_ordinary import OrdinaryCrossing
 from endpilot.simulation import _capture_pose, _ice_braking_speed, _ICE_ACCELERATION, _ICE_RETENTION
+import test_public_wire_receipts as core
 from native_ground import RULES, RegionNativeModel, put_block
 
 
@@ -39,6 +40,45 @@ class IceProjection(TestCase):
         for invalid in (float("nan"), float("inf"), -1.):
             with self.assertRaises(ValueError):
                 _ice_braking_speed(invalid)
+
+
+class IceReplay(IsolatedAsyncioTestCase):
+    bot, peer, connect = core.CoreContracts.bot, core.CoreContracts.peer, core.CoreContracts.connect
+    task, applied = core.CoreContracts.task, core.CoreContracts.applied
+    play, block, slot = core.CoreContracts.play, core.CoreContracts.block, core.CoreContracts.slot
+
+    async def test_prepared_descent_replays_with_ice_on_either_bank(self):
+        for protocol in (2193, 2225, 2259):
+            for upper, lower in (("ice", "stone"), ("stone", "packed_ice"), ("packed_ice", "ice")):
+                with self.subTest(protocol=protocol, upper=upper, lower=lower):
+                    with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+                        bot, wire = await self.play(protocol=protocol)
+                    self.addAsyncCleanup(bot.close)
+                    stone, start, landing, grass, air = (
+                        _hashes_for_name("minecraft:" + name, protocol=protocol)[0]
+                        for name in ("stone", upper, lower, "grass_block", "air"))
+                    await self.applied(bot, wire,
+                        *(self.block((x,y,z), stone if y <= 98 and not layer else air, layer=layer)
+                          for x in range(-5,2) for z in range(7) for y in range(97,104) for layer in (0,1)),
+                        self.block((-3,99,3), start), self.block((-2,98,3), landing),
+                        self.block((-2,99,3), grass))
+                    rules = replace(RULES, vertical_radius=2, search_radius=4, max_digs=1,
+                                    dig_blocks=("minecraft:grass_block",), edit_policy="adjacent")
+                    attempt = bot.navigation_attempt(rules=rules, ticks=80, timeout=5)
+                    proposal = await attempt.prepare(FootGoal((-2, 99, 3)))
+                    self.assertTrue(proposal.can_execute_with_edits, proposal)
+                    plans = []
+                    result = await attempt.execute(proposal, allow_edits=True, on_plan=plans.append,
+                                                   route_guard=lambda view: view.phase != "adopted")
+                    if protocol == 2193:
+                        self.assertEqual(result.reason, "prepared_route_invalid")
+                        self.assertFalse(result.input_attempted)
+                        self.assertEqual(plans, [])
+                        continue
+                    self.assertEqual(result.status, "stopped", result)
+                    self.assertFalse(result.input_attempted)
+                    self.assertEqual([p.edits for p in plans], [proposal.plan.edits])
+                    self.assertTrue(plans[0].reused)
 
 
 class IceArrival(IsolatedAsyncioTestCase):

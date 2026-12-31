@@ -159,6 +159,9 @@ resources and placement occupancy before using them. It charges the
 initial search once and shares the remaining budget with replans.
 A prepared edit route can combine ordinary cardinal steps, a jump across
 a one-block gap, permitted dry ledge drops and planned jump placements.
+On 2225 and 2259, replay can also verify a one-block descent from or
+onto observed dry ice or packed ice. The crossing still checks the live
+landing surface and braking space after the edit.
 Replay uses the same movement costs as search. Digging and bridging still
 require an adjacent step with at most one block of height change.
 

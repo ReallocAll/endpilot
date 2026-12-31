@@ -127,10 +127,26 @@ class StandingSearch:
                                   self.launch.placements, self.launch.start_eye if first else None,
                                   self.resources.can_dig if self.dig_enabled else None)
 
+    @staticmethod
+    def replay_stance(graph, nodes, index):
+        terrain = graph.blocks.terrain
+        cell = nodes[index]
+        if terrain.cruise_stance(cell):
+            return True
+        # Only reuse ice at a bank of a supported axial drop. A jump,
+        # tower or climb cannot borrow the descent's friction model.
+        if not terrain.ice_stance(cell):
+            return False
+        for a, b in pairwise(nodes[max(0, index - 1):index + 2]):
+            if (a[1] - b[1] != 1 or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1
+                    or not terrain.ice_descent(a, b)):
+                return False
+        return len(nodes) > 1
+
     def recheck_route(self, nodes, expected):
         """Reprice a fixed sequence without expanding alternatives or trusting old edits."""
         if (self.admit() is not None or self.stance is not True or self.tread_start
-                or self.traversal_start or not self.graph.blocks.terrain.cruise_stance(self.start)):
+                or self.traversal_start or not self.replay_stance(self.graph, nodes, 0)):
             return None
         if self.select_passes() is not None:
             return None
@@ -176,7 +192,7 @@ class StandingSearch:
                 cost += sum(self.moves.edit_price(action) for action in actions)
                 graph = edited_graph._with_edits(edits, self.support)
                 edge = self.walk_edge(graph, a, b, first=first)
-            if edge is not True or not graph.blocks.terrain.cruise_stance(b):
+            if edge is not True or not self.replay_stance(graph, nodes, index + 1):
                 return None
             cost += price
         if offset != len(expected) or graph.check_goal(self.goal, nodes[-1]) != (True, ()):
