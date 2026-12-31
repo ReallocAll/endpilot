@@ -67,7 +67,9 @@ class SurfaceChecks:
                 or len(route) < 2):
             return None
         footing = self.cruise_has_footing(anchor[1])
-        if (not footing and self.actor._idle_motion.contact_at(self.world.blocks, anchor[1]) is None
+        ice = (self.travel.sprint_start is None and self.world.blocks.terrain.ice_stance(anchor)
+               and self.cruise_has_footing(anchor[1], ice=True))
+        if (not footing and not ice and self.actor._idle_motion.contact_at(self.world.blocks, anchor[1]) is None
                 or not (self.sprint_motion() if self.travel.sprint_start is not None else self.actor._flat_cruise_motion(self.world.blocks, anchor[1]))):
             return None
         x, eye_y, z = self.actor.input_position
@@ -81,6 +83,8 @@ class SurfaceChecks:
                 and second == (first[0] + dx, first[1], first[2] + dz)
                 and self.world.graph.edge(first, second) is True):
             corridor = anchor, first, second
+            if ice and all(map(self.world.blocks.terrain.ice_stance, corridor)):
+                return second
             if not footing:
                 if all(map(self.world.blocks.terrain.cruise_stance, corridor)):
                     return second
@@ -210,7 +214,7 @@ class SurfaceChecks:
             for cell in deck | _walking_footprint(level, x, z)
         )
 
-    def cruise_has_footing(self, level):
+    def cruise_has_footing(self, level, *, ice=False):
         if (
             self.travel.ladder_deck is not None
             and level == self.travel.ladder_deck[0]
@@ -235,13 +239,13 @@ class SurfaceChecks:
             and self.actor._at_standing_height(level, tolerance=0.001)
             and all(
                 map(
-                    self.world.blocks.terrain.cruise_stance,
+                    self.world.blocks.terrain.ice_stance if ice else self.world.blocks.terrain.cruise_stance,
                     _walking_footprint(level, self.actor.input_position[0], self.actor.input_position[2]),
                 )
             )
         )
 
-    def ground_directions(self, dx, dz, *, ice=False, sideways=False, brake=False):
+    def ground_directions(self, dx, dz, *, ice=False, sideways=False, brake=None):
         yaw = math.atan2(-dx, dz)
         if sideways:
             yaw += math.pi / 2
@@ -510,12 +514,15 @@ class SurfaceChecks:
 
     def check_cruise_coast(self, origin, proposal, corridor=None, *, idle_contact=False):
         y = self.actor._foot_cell(origin)[1] if corridor is None else corridor[0][1]
-        if proposal[1] != origin[1] or not (idle_contact or self.cruise_has_footing(y)):
+        ice = (corridor is not None and not idle_contact
+               and self.world.blocks.terrain.ice_stance(self.actor._foot_cell(origin)))
+        if proposal[1] != origin[1] or not (idle_contact or self.cruise_has_footing(y, ice=ice)):
             raise _StraightWalkUnsafe
+        retention = _ICE_RETENTION if ice else _GROUND_FRICTION
         bounds = []
         for axis in (0, 2):
             start = origin[axis]
-            end = start + (proposal[axis] - start) / (1 - _GROUND_FRICTION)
+            end = start + (proposal[axis] - start) / (1 - retention)
             bounds.append(
                 range(
                     math.floor(min(start, end) - _PLAYER_HALF_WIDTH),
@@ -524,6 +531,8 @@ class SurfaceChecks:
             )
         allows_cell = self.world.graph.in_bounds if corridor is None else corridor.__contains__
         stance = self.world.blocks.terrain.cruise_stance if corridor is None or idle_contact else self.cruise_stance(y, origin[1])
+        if ice:
+            stance = self.world.blocks.terrain.ice_stance
         for x in bounds[0]:
             for z in bounds[1]:
                 cell = (x, y, z)

@@ -123,7 +123,7 @@ class VanillaBlockState:
 
     @property
     def ice_surface(self):
-        return self.name == "minecraft:ice" and self.unit_cube and self.friction == 0.98
+        return self.name in ("minecraft:ice", "minecraft:packed_ice") and self.unit_cube and self.friction == 0.98
 
 
 _SMALL_FLOWERS = frozenset(

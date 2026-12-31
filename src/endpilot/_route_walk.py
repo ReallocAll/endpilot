@@ -141,7 +141,8 @@ async def steer(run: NavigationRun, step: RouteStep):
            and run.world.blocks.terrain.ice_stance(step.current))
     if ice:
         step.walk_input = replace(step.walk_input, ground=replace(step.walk_input.ground, ice_cruise=True))
-    directions = run.surfaces.ground_directions(dx, dz, ice=ice, brake=ice)
+    brake = None if step.extra is not None else "corridor" if run.travel.rolling else "active"
+    directions = run.surfaces.ground_directions(dx, dz, ice=ice, brake=brake)
     if directions is None:
         return run.abandon("unreachable", "edge_unavailable")
     command = WalkCommand(directions)

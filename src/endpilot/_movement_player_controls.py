@@ -23,6 +23,7 @@ from .simulation import (
     _GROUND_ACCELERATION,
     _ice_braking_speed,
     _GROUND_FRICTION,
+    _PLAYER_HALF_WIDTH,
     _REST_SPEED,
 )
 
@@ -206,7 +207,8 @@ class ManualControls:
         return self._ground_target_directions(dx, dz, math.radians(self._rotation[1]), sneaking=sneaking) or vector
 
     def _ground_target_directions(
-        self, dx: float, dz: float, yaw: float, *, sneaking: bool | None = None, ice_cruise: bool = False, brake: bool = False,
+        self, dx: float, dz: float, yaw: float, *, sneaking: bool | None = None, ice_cruise: bool = False,
+        brake: Literal["active", "corridor"] | None = None,
     ) -> tuple[float, float] | None:
         if sneaking is None:
             sneaking = self._sneaking
@@ -219,7 +221,13 @@ class ManualControls:
         # distance of the velocity carried into this input.
         factor = 1 - retention
         if ice_cruise and brake and (distance := math.hypot(dx, dz)):
-            factor = _ice_braking_speed(distance) / distance
+            speed = _ice_braking_speed(distance)
+            if brake == "corridor":
+                # Allow a neutral coast only as far as the body's clearance
+                # beyond the target centre. The sweep checks the actual input.
+                margin = .5 - _PLAYER_HALF_WIDTH
+                speed = min(speed, (distance + margin) * (1 - retention) - _REST_SPEED)
+            factor = speed / distance
         ax = (dx * factor - self._motion.velocity[0]) / acceleration
         az = (dz * factor - self._motion.velocity[2]) / acceleration
         cap = max(1.0, math.hypot(ax, az))

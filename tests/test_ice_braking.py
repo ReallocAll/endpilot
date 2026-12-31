@@ -48,3 +48,37 @@ class IceArrival(IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(bot.movement_state.feet_position[0], 3.5, delta=.01)
                 self.assertFalse(result.input_release_unconfirmed)
                 self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+
+    async def test_continuous_ice_travel_and_short_budget(self):
+        for protocol, floor, ground, ticks in (
+            (2225, "ice", None, 120),
+            (2259, "packed_ice", True, 120),
+            (2259, "ice", True, 9),
+        ):
+            with self.subTest(protocol=protocol, floor=floor, ticks=ticks):
+                actor, blocks = RegionNativeModel().fixture(protocol)
+                actor._reports.observed_ground = ground
+                bot = Client("Ice", protocol=protocol)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                ice, = _hashes_for_name("minecraft:" + floor, protocol=protocol)
+                for x in range(8):
+                    put_block(blocks, (x, 65, 0, 0), ice)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                rules = replace(RULES, preserve_ordinary_route=True, prefer_feasible_ordinary=True)
+                with patch.object(actor, "_send_typed_input", side_effect=send):
+                    result = await bot.navigate(FootGoal((7, 66, 0)), rules=rules, ticks=ticks, timeout=10)
+                self.assertTrue(result.movement_attempted)
+                if ticks == 9:
+                    self.assertEqual(result.status, "budget")
+                    self.assertLessEqual(result.budget_ticks_charged, ticks)
+                    self.assertGreater(result.release_frames_handed_off, 0)
+                    continue
+                self.assertTrue(result.arrived, result)
+                self.assertLess(result.charged_ticks, 90)
+                self.assertAlmostEqual(bot.movement_state.feet_position[0], 7.5, delta=.01)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))

@@ -89,8 +89,10 @@ least two ticks and at most eight. It does not guarantee release if observations
 or transport are delayed. The result is still `budget`, not arrival. If a safe
 release cannot be confirmed, it remains explicitly unconfirmed.
 
-On level approaches to ice, ordinary walking selects friction under the
-current feet and can apply opposing input to stop at the target. Budget
+On level approaches to ice and packed ice, ordinary walking selects
+friction under the current feet and can apply opposing input to stop at
+the target. On straight stretches it can cross intermediate cells without
+stopping when the observed path also supports the projected slide. Budget
 for braking as well as forward movement. A release receipt describes
 input ownership. For a follow-up interaction, check the current position
 and velocity after any server correction.
