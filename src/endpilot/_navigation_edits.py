@@ -379,14 +379,7 @@ class GraphEdits:
         if not digs and not place:
             return None
 
-        # Final collision depends on the set of edits, not their execution order.
-        # A blocked final edge cannot be rescued by a different ray ordering.
-        placed = edits.placed
-        if material_to_place is not None:
-            placed = placed | {(floor, material_to_place.runtime_id)}
-        completed = replace(edits, dug=edits.dug.union(*digs.values()),
-                            dig_count=edits.dig_count + len(digs), placed=placed)
-        return _EditProposal(self, source, destination, edits, completed, support, eye, ascent_start,
+        return _EditProposal(self, source, destination, edits, support, eye, ascent_start,
                              tuple(digs.items()), material_to_place, confirmed)
 
     def _passage_step(self, graph, source, destination, edits, support, eye, ascent_start):
@@ -437,7 +430,6 @@ class _EditProposal:
     source: Cell
     destination: Cell
     before: _EditState
-    completed: _EditState
     support: tuple[tuple[BlockState, int], ...]
     eye: Point
     ascent_start: tuple[Point, tuple[float, float]] | None
@@ -445,9 +437,22 @@ class _EditProposal:
     material: BlockState | None
     confirmed: bool
 
-    def resolve(self) -> tuple[_EditState, tuple[NavigationEdit, ...], bool] | None:
+    def resulting_state(self) -> _EditState:
+        # Share the parent's immutable sets while queued. Only a competitive
+        # proposal needs a new terrain state for dominance and collision.
+        placed, dug = self.before.placed, self.before.dug
+        if self.material is not None:
+            x, y, z = self.destination
+            placed = placed | {((x, y - 1, z), self.material.runtime_id)}
+        if self.digs:
+            dug = dug.union(*(cells for _, cells in self.digs))
+        return replace(self.before, placed=placed, dug=dug, dig_count=self.before.dig_count + len(self.digs))
+
+    def resolve(self, completed=None) -> tuple[_EditState, tuple[NavigationEdit, ...], bool] | None:
         source, destination, eye = self.source, self.destination, self.eye
-        edits, completed, support = self.before, self.completed, self.support
+        edits, support = self.before, self.support
+        if completed is None:
+            completed = self.resulting_state()
         ascent_start, confirmed = self.ascent_start, self.confirmed
         digs, material_to_place = dict(self.digs), self.material
         x, y, z = destination

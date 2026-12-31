@@ -10,7 +10,7 @@ from endpilot._route_edits import EditAttempt
 from endpilot import _navigation_edits
 from endpilot._navigation_edits import GraphEdits, _NO_EDITS
 from endpilot._route_contracts import _NavigationEditResources
-from native_ground import RegionNativeModel, forget_block, put_block
+from native_ground import RULES, RegionNativeModel, forget_block, put_block
 from endpilot.block_data import _hashes_for_name
 from endpilot.blocks import HASHED_AIR_RUNTIME_ID
 import test_public_wire_receipts as core
@@ -79,29 +79,32 @@ class EditReceipts(IsolatedAsyncioTestCase):
         self.assertEqual(edit.stance, plan.nodes[-2])
         self.assertNotEqual(edit.stance, plan.nodes[0])
 
-    def test_weighted_edit_search_keeps_real_cost_and_placement_limit(self):
-        from endpilot import YGoal
-
+    def test_fast_edit_priority_can_trade_extra_digs_for_fewer_expansions(self):
         actor, blocks = RegionNativeModel().fixture(2259)
-        bot = Client("Tower", protocol=2259)
+        bot = Client("Audit", protocol=2259)
         bot._live.movement, bot._live.blocks = actor, blocks
-        for layer in (0, 1):
-            put_block(blocks, (0, 71, 0, layer), HASHED_AIR_RUNTIME_ID)
-        rules = NavigationRules(search_radius=1, vertical_radius=3, max_expansions=24,
-                                max_placements=2, max_digs=0, support_block="minecraft:dirt",
-                                allow_swimming=False, allow_parkour=False, allow_sprinting=False)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        row = tuple((x, 66, 0) for x in (1, 2, 3))
+        for position in row:
+            put_block(blocks, (*position, 0), dirt)
+        rules = replace(RULES, search_radius=3, max_expansions=200, max_digs=3,
+                        dig_blocks=("minecraft:dirt",))
         for invalid in (0, .9, True, float("inf"), float("nan")):
             with self.assertRaises(ValueError):
                 replace(rules, edit_heuristic_weight=invalid)
-        weighted = replace(rules, edit_heuristic_weight=9)
-        stock = _NavigationEditResources(placement_materials=(("minecraft:dirt", 2),))
+        goal = FootGoal(row[-1])
+        stock = _NavigationEditResources(can_dig=lambda _: True)
         with patch.object(NavigationInteractions, "resources", return_value=stock):
-            plan = bot.plan_navigation(YGoal(68), rules=weighted)
-            limited = bot.plan_navigation(YGoal(68), rules=replace(weighted, max_placements=1))
-        self.assertEqual(plan.status, "found")
-        self.assertEqual(plan.cost, 2 * (rules.costs.place + rules.costs.up))
-        self.assertEqual([action.kind for action in plan.edits], ["place", "place"])
-        self.assertNotEqual(limited.status, "found")
+            ranked = bot.plan_navigation(goal, rules=rules)
+            weighted = bot.plan_navigation(goal, rules=replace(rules, edit_heuristic_weight=100))
+            protected = bot.plan_navigation(goal, rules=replace(
+                rules, edit_heuristic_weight=100, protected_digs=row[:2]))
+        self.assertEqual((ranked.status, ranked.cost, len(ranked.edits)), ("found", 13, 1))
+        self.assertEqual((weighted.status, weighted.cost), ("found", 27))
+        self.assertEqual(tuple(edit.position for edit in weighted.edits), row)
+        self.assertLess(weighted.expanded, ranked.expanded)
+        self.assertEqual((protected.status, protected.cost), ("found", 13))
+        self.assertEqual(tuple(edit.position for edit in protected.edits), (row[-1],))
 
     def test_survival_placement_uses_reach_after_an_earlier_planned_edit(self):
         for protocol in (2193, 2225, 2259):

@@ -43,7 +43,6 @@ class Expansion:
 @dataclass(frozen=True, slots=True)
 class PendingEdit:
     parent: object
-    arrival: object
     proposal: _EditProposal
 
 
@@ -95,15 +94,16 @@ class SearchPass:
                 # Keep every competing predecessor until its own rays succeed.
                 # Only proved arrivals participate in dominance and reconstruction.
                 pending = state
-                state = pending.arrival
+                completed = pending.proposal.resulting_state()
+                state = pending.proposal.destination, completed, pending.parent[2]
                 if self.closed is not None and state in self.closed:
                     continue
                 incumbent = self.ranks.get(state)
                 if incumbent is not None and not rank < incumbent:
                     continue
-                if self.search.timed_out():
+                if self.search.exhausted():
                     return self.search.budget_result()
-                edited = pending.proposal.resolve()
+                edited = pending.proposal.resolve(completed)
                 if edited is None:
                     continue
                 _, actions, confirmed = edited
@@ -278,7 +278,7 @@ class SearchPass:
                         clear_runout=dy == -1 and not graph.allow_short_descent)
                     if dy != -1 or not graph.allow_short_descent:
                         if proposal is not None:
-                            self.enqueue_edit(state, neighbor, origin, proposal, candidate, rank, move)
+                            self.enqueue_edit(state, proposal, candidate, rank, move)
                         continue
                     # The short descent's proof determines whether we also
                     # have to price an extended runout. Resolve that choice now.
@@ -306,16 +306,14 @@ class SearchPass:
                     continue
                 self.relax(state, neighbor, next_state, next_rank, actions)
 
-    def enqueue_edit(self, state, neighbor, origin, proposal, cost, rank, move):
-        arrival = neighbor, proposal.completed, origin
+    def enqueue_edit(self, state, proposal, cost, rank, move):
         if proposal.digs:
             cost += len(proposal.digs) * self.search.edit_costs["dig"]
         if proposal.material is not None:
             cost += self.search.edit_costs["place"]
         priority = _RouteRank(cost, rank, move, rank.openings)
-        incumbent = self.ranks.get(arrival)
-        if incumbent is None or priority < incumbent:
-            heappush(self.queue, (cost + self.estimate(neighbor), priority, PendingEdit(state, arrival, proposal)))
+        estimate = cost + self.estimate(proposal.destination)
+        heappush(self.queue, (estimate, priority, PendingEdit(state, proposal)))
 
     def tower(self, node: Expansion):
         state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
