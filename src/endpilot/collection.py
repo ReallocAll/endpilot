@@ -152,6 +152,13 @@ class _CountedProgress(_BatchProgress):
         self.collected_count += received
         if self.remaining_count <= 0:
             return False
+        if result.status == "taken_by_other":
+            # A lost drop ends this source, not a request for an item count.
+            # Never treat an unrelated inventory gain as a settled miss.
+            self.settle = True
+            return (not received and result.inventory_delta == 0 and not result.timed_out
+                    and result.mining_start_submitted is True and not result.release_unconfirmed
+                    and not result.effect_unconfirmed)
         if result.status in ("unreachable", "range_limited"):
             # A failed face search belongs to this candidate. A trip to a
             # chest or a partial move instead leaves a new stance to assess.

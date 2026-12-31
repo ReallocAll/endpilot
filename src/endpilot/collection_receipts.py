@@ -426,6 +426,9 @@ class _CollectionObservation:
                     status = "collected"
                 elif opponent and not own_pending and all(identity in self.items.takes for identity in unconfirmed):
                     status = "taken_by_other"
+                    if self.remaining_count is not None and (
+                            pending != {} or len(known) != len(candidates) or known.keys() & self.items.uncertain):
+                        status = "ambiguous_drop"
                 elif (collector_id == player_id
                       and not any(self.live_drop(drop) is not None for drop in unconfirmed.values())):
                     status = "inventory_unconfirmed"

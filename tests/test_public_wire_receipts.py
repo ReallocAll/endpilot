@@ -802,6 +802,43 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(bot.mining_target)
 
 
+    async def test_counted_collection_replaces_only_a_settled_lost_drop(self):
+        from endpilot.block_data import _hashes_for_name
+
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2225)
+        for unrelated_gain in (False, True):
+            with self.subTest(unrelated_gain=unrelated_gain):
+                bot, wire = await self.play()
+                await self.applied(bot, wire, self.block(NEXT, dirt), self.block(TARGET, dirt))
+                starts = []
+
+                async def respond(packet):
+                    for action, target in block_changes(packet):
+                        if action != "START_DESTROY_BLOCK":
+                            continue
+                        starts.append(target)
+                        runtime = 190 + len(starts)
+                        own = len(starts) == 2
+                        gain = [self.slot(DIRT, 1)] if own or unrelated_gain else []
+                        await self.applied(
+                            bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID),
+                            self.drop(runtime, position=tuple(x + .5 for x in target)),
+                            self.b.TakeItemActorPacket(item_id=runtime, actor_id=PLAYER if own else 12), *gain,
+                        )
+
+                wire.on_send = respond
+                result = await bot.collect_by_count("minecraft:dirt", item_id=DIRT, count=1,
+                                                    radius=2, ticks=0, search_radius=0, timeout=2)
+                self.assertEqual(result.results[0].status, "taken_by_other")
+                self.assertEqual(result.results[0].confirmed_item_count(DIRT), 0)
+                if unrelated_gain:
+                    self.assertEqual(starts, [NEXT])
+                    self.assertEqual((result.stop_reason, result.collected_count), ("target_stopped", 0))
+                else:
+                    self.assertEqual(starts, [NEXT, TARGET])
+                    self.assertEqual((result.stop_reason, result.collected_count), ("count_reached", 1))
+                    self.assertEqual(result.results[1].pickup_drop.runtime_id, 192)
+
     async def test_foreign_take_plus_own_inventory_gain_is_not_owned_pickup(self):
         bot, wire = await self.play()
         async def refuse_unowned_continuation(packet):

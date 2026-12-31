@@ -436,6 +436,13 @@ observed matching blocks inside `radius` in distance order. It tries each
 coordinate once and skips a block if its observation changes before START in
 the same world generation. An unreachable or range-limited face search
 before any movement, storage trip or mining input also skips that candidate.
+If another player takes all the requested drops from a source, the batch
+can try the next candidate once input is released and the requested item
+count is known to be unchanged. The original result remains
+`taken_by_other` and earns no credit. An unexplained gain or an unresolved
+pickup stops the batch. Explicit target lists retain their original order
+and stop at the failed source.
+
 The result retains the reason for each skip. A partial move, unknown route,
 or exhausted search budget stops the batch for caller review. `ticks`, `search_radius`, and `timeout`
 apply to each attempt as in `collect_block`.
