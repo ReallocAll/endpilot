@@ -601,7 +601,7 @@ class StandingSearch:
             if edge is not True or not blocks.terrain.cruise_stance(destination):
                 return
             if not in_window:
-                if not self.advancing_exit(source, destination, dx, dz):
+                if not self.advancing_cell(source) or not graph._window_handoff_open(source, destination, dx, dz):
                     return
                 if self.timed_out():
                     return self.budget_result()
@@ -609,21 +609,22 @@ class StandingSearch:
                                       cost=self.moves.walk * (len(nodes) - 1), expanded=self.expanded)
             nodes.append(destination)
 
-    def advancing_exit(self, source, destination, dx, dz):
-        return (source not in self.window.window_origins and self.exit_metric(source) < self.exit_limit
-                and self.graph._window_handoff_open(source, destination, dx, dz))
+    def advancing_cell(self, cell):
+        return cell not in self.window.window_origins and self.exit_metric(cell) < self.exit_limit
 
     def settled_exit(self, cell):
-        """Check an outward step from a confirmed A* arrival on a target-facing side."""
+        """Verify an outward step after advancing on a target axis."""
         x, y, z = cell
         graph = self.graph
-        for dx, dz in self.exit_axes:
-            destination = x + dx, y, z + dz
-            if (not graph.in_bounds(destination) and graph.blocks.terrain.cruise_stance(cell)
-                    and graph.blocks.terrain.cruise_stance(destination)
-                    and self.advancing_exit(cell, destination, dx, dz)):
-                return True
-        return False
+        ox, _, oz = graph.origin
+        # Moving back toward the centerline can shorten the distance
+        # while undoing a detour. Keep those exits for exhaustive search.
+        if (max(abs(x - ox), abs(z - oz)) != graph.rules.search_radius
+                or not self.advancing_cell(cell)
+                or not any((x - ox) * dx + (z - oz) * dz > 0 for dx, dz in self.exit_axes)
+                or not graph.blocks.terrain.cruise_stance(cell)):
+            return False
+        return graph.dry_window_exit(cell, self.launch.used_ascents)
 
     def feasible_ordinary(self):
         # Explicit feasible-first opt-in. A cheap column is only a proposal:

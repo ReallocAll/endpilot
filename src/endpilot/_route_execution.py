@@ -44,13 +44,7 @@ def selected_walk_reads(graph, goal, plan, initial, searched, expired):
             metric = graph._window_metric(goal, start=plan.start)
             if metric is None or metric(plan.endpoint) >= metric(plan.start):
                 return None
-            x, y, z = plan.endpoint
-            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                exit_cell = (x + dx, y, z + dz)
-                if (not graph.in_bounds(exit_cell) and blocks.terrain.cruise_stance(exit_cell)
-                        and graph._window_handoff_open(plan.endpoint, exit_cell, dx, dz)):
-                    return initial
-            return None
+            return initial if graph.dry_window_exit(plan.endpoint) else None
         matched, faces = graph.check_goal(goal, plan.endpoint)
         return initial if matched is True and faces == plan.matches else None
 

@@ -219,9 +219,10 @@ two sides, the planner tries the axis with the larger distance to the
 target region first (X on a tie). If that path is blocked or unknown,
 it can use the other verified exit before requesting more terrain.
 If a straight approach is blocked or needs a height change, A* can
-return the first route it finds to a verified exit on a target-facing
-side. The endpoint must improve on both the current position and the
-window origin. The exit must remain walkable after recentering. This
+return a verified exit as soon as it reaches the boundary. This includes
+a one-block climb or descent into the next window, or a side exit around
+an obstacle. The endpoint must advance along a target axis and be closer
+to the goal than both the current position and the window origin. The exit must remain walkable after recentering. This
 can save search work, but a later window may still reveal a dead end.
 Each crossing follows one axis. The search keeps the original goal,
 so it can choose another cell in the region if the nearest

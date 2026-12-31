@@ -23,7 +23,7 @@ from .terrain import _RoofedWaterShore, _WadingShore
 from .passages import _direct_passage_target, _fence_gate, _read_passage
 
 from .navigation import (
-    AllGoal, BlockFaceMatch, Cell, EntityVisibilityGoal, NavigationPlan, NavigationRules, Point, _HORIZONTAL_FACES,
+    AllGoal, BlockFaceMatch, Cell, EntityVisibilityGoal, NavigationPlan, NavigationRules, Point, _HORIZONTAL_FACES, _HORIZONTAL_STEPS,
     _LADDER_APPROACH, _LADDER_STRIDE, _PARKOUR_STRIDE, _WATER_SPANS, _finish_navigation_search,
 )
 from ._navigation_edits import (
@@ -360,6 +360,22 @@ class _StandingGraph(GraphEdits):
                     and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1 for a, b in pairwise(nodes))
             and all(map(self.blocks.terrain.cruise_stance, nodes))
         )
+
+    def dry_window_exit(self, cell: Cell, used_ascents=()) -> bool:
+        """A dry boundary stance can start an ordinary step in a recentered window."""
+        x, y, z = cell
+        for dx, dz in _HORIZONTAL_STEPS:
+            if self._in_horizontal_bounds((x + dx, y, z + dz)):
+                continue
+            for dy in (0, 1, -1):
+                destination = x + dx, y + dy, z + dz
+                if (dy == 1 and (cell, destination) in used_ascents
+                        or not self._min_y <= y + dy <= self._max_y
+                        or not self.blocks.terrain.cruise_stance(destination)):
+                    continue
+                if self._window_handoff_open(cell, destination, dx, dz):
+                    return True
+        return False
 
     def _window_metric(self, goal: _GoalState, *, start: Cell | None = None,
                        static_progress: bool = False) -> Callable[[Cell], int | Fraction] | None:

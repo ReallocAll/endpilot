@@ -377,6 +377,34 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
             self.assertNotIn((2, 66, 0), plan.nodes)
             self.assertEqual(plan.endpoint, (4, 66, -1))
 
+    async def test_boundary_step_or_side_exit_leaves_budget_to_finish(self):
+        for height, protocol in ((1, 2225), (2, 2259)):
+            with self.subTest(height=height):
+                actor, blocks = RegionNativeModel().fixture(protocol)
+                bot = Client("Walker", protocol=protocol)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+                for z in range(-3, 4):
+                    for y in range(66, 66 + height):
+                        put_block(blocks, (4, y, z, 0), stone)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                actor._send_typed_input = send
+                plans = []
+                rules = replace(RULES, search_radius=3, vertical_radius=1 if height == 1 else 0,
+                                max_expansions=56, prefer_feasible_ordinary=True)
+                result = await bot.navigate(FootGoal((7, 66, 0)), rules=rules, ticks=220,
+                                            timeout=12, on_plan=plans.append)
+                self.assertTrue(result.arrived, result)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertLessEqual(result.expanded, rules.max_expansions)
+                self.assertEqual(plans[0].status, "partial")
+                self.assertEqual(abs(plans[0].endpoint[2]), 0 if height == 1 else 3)
+                self.assertEqual(result.stand_position, (7, 66, 0))
+
     async def test_walk_across_two_axes_keeps_one_search_allowance(self):
         actor, blocks = RegionNativeModel().fixture(2225)
         bot = Client("Walker", protocol=2225)
