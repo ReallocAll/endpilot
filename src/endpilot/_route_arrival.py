@@ -132,10 +132,9 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
         or owner.cursor.preferred_goal is not None
         or owner.cursor.terrain_prefix
         or owner.edits.edit_submitted
-        # A dry detour already proves its later window exits. Keeping its
-        # current walk suffix never advances a window or executes an edit.
-        or (owner.cursor.handoffs and (active.candidate.detour is None
-                                     or not active.candidate.detour.reads.current))
+        # Keep the verified walk suffix. Later windows must still pass
+        # their own admission checks before crossing.
+        or (owner.cursor.handoffs and not active.candidate.current_detour_segment)
         or owner.cursor.passage_pause
         or owner.leases.passage_hold
         or owner.leases.opened_passages

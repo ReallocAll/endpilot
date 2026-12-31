@@ -58,7 +58,14 @@ all segments to the same expansion budget. A later segment that can
 reuse the original search, including a segment with a rise or drop, reports
 `reused=True`, zero new expansions and the cost of that segment.
 The bot checks its actual footing at departure and the route guard sees
-each new segment. A rolling exit still needs a clear, level corridor. The Python `goto` shortcut and MCP `navigate_to` both accept
+each new segment. When a block changes on a discarded branch or behind
+the bot, it can recheck the next dry segment and its exit without repeating
+the search. This applies to cardinal steps on ordinary full blocks with
+at most one block of height change per step. If clearance is uncertain,
+navigation returns to the planner within the original budget.
+
+A rolling exit still needs a clear, level corridor.
+The Python `goto` shortcut and MCP `navigate_to` both accept
 `detour_heuristic_weight`.
 
 On protocol 2259, a block update above a limited published column can

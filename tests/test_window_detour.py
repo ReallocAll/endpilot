@@ -1,8 +1,12 @@
 """Dry cross-window routing in the offline movement model."""
 from dataclasses import replace
+from fractions import Fraction
 from unittest import IsolatedAsyncioTestCase
 
 from endpilot import Client, FootGoal
+from endpilot._navigation_edits import _WindowHandoff
+from endpilot._route_execution import DetourPath
+from endpilot.navigation import NavigationPlan
 from endpilot.block_data import _hashes_for_name
 from native_ground import RegionNativeModel, RULES, put_block
 
@@ -57,3 +61,35 @@ class WindowDetour(IsolatedAsyncioTestCase):
             rise = segment.endpoint[1] - segment.start[1]
             self.assertEqual(segment.cost, (len(segment.nodes) - 1 - rise) * rules.costs.walk
                              + rise * rules.costs.up)
+
+    def test_changed_prefix_requires_fresh_clearance_only_for_next_window(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        for x in range(-1, 9):
+            for z in range(-1, 2):
+                for y in range(64, 70):
+                    put_block(blocks, (x, y, z, 0), stone if y <= 65 else air)
+                    put_block(blocks, (x, y, z, 1), air)
+        nodes = tuple((x, 66, 0) for x in range(8))
+        rules = replace(RULES, search_radius=3)
+        graph = actor._navigation_graph(blocks, nodes[0], rules)
+        plan = NavigationPlan(FootGoal(nodes[-1]), rules, 0, nodes[0], "found", nodes, cost=Fraction(7))
+        handoffs = tuple(_WindowHandoff(nodes[i], nodes[i+1], 7-i, Fraction(i), True, True) for i in (3, 6))
+        reads = blocks.terrain_proof()
+        with blocks._track_navigation_terrain(reads):
+            self.assertTrue(blocks.terrain.cruise_stance(nodes[0]))
+        path = DetourPath(plan, reads, ())
+        put_block(blocks, (0, 66, 0, 0), stone)
+        self.assertFalse(reads.current)
+        segment = path.after(handoffs, graph)
+        self.assertEqual(segment.plan.nodes, nodes[3:7])
+        self.assertTrue(segment.activation_reads.current)
+        self.assertEqual(graph.origin, nodes[0])
+        for x, y in ((4, 67), (7, 66)):
+            put_block(blocks, (x, y, 0, 0), stone)
+            self.assertFalse(segment.activation_reads.current)
+            self.assertIsNone(path.after(handoffs, graph))
+            put_block(blocks, (x, y, 0, 0), air)
+            segment = path.after(handoffs, graph)
+            self.assertTrue(segment.activation_reads.current)

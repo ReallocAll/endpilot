@@ -359,8 +359,9 @@ class NavigationRun:
     def advance_detour(self):
         candidate = self.cursor.active.candidate
         path = candidate.detour
-        if path is not None and path.reads.current:
-            self.window_continuation = path.after(candidate.handoffs), path.capabilities
+        if path is not None:
+            segment = path.after(candidate.handoffs, self.world.graph)
+            self.window_continuation = (segment, path.capabilities) if segment is not None else None
 
     def take_window(self, current, goal, *, rolling=False) -> RouteCandidate | None:
         saved, self.window_continuation = self.window_continuation, None

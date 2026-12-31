@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from typing import TYPE_CHECKING, Literal
 
 from ._navigation_attempt import NavigationRouteView
@@ -37,6 +38,10 @@ class RouteCandidate:
     detour: "DetourPath | None" = None
 
     @property
+    def current_detour_segment(self) -> bool:
+        return self.detour is not None and (self.activation_reads or self.detour.reads).current
+
+    @property
     def needs_observation(self) -> bool:
         return self.frontier is not None and (self.announced or self.wait_for_announcement)
 
@@ -53,7 +58,7 @@ class DetourPath:
     reads: "TerrainProof"
     capabilities: tuple
 
-    def after(self, handoffs) -> RouteCandidate:
+    def after(self, handoffs, graph: "_StandingGraph") -> RouteCandidate | None:
         passed, *remaining = handoffs
         start = len(self.plan.nodes) - passed.remaining_nodes - 1
         end = -remaining[0].remaining_nodes if remaining else None
@@ -64,8 +69,34 @@ class DetourPath:
             status="partial" if remaining else "found",
             matches=() if remaining else self.plan.matches,
         )
-        return RouteCandidate(segment, handoffs=tuple(remaining), activation_reads=self.reads,
+        reads = self.reads
+        if not reads.current:
+            # The search also visited dead ends and the completed prefix.
+            # A change there need not invalidate this window. Reprove only
+            # ordinary dry steps whose costs depend solely on their deltas.
+            window = graph._with_origin(segment.start)
+            window.allow_water = False
+            reads = window.blocks.terrain_proof()
+            with window.blocks._track_navigation_terrain(reads):
+                if not self._clear(window, segment.nodes, remaining):
+                    return None
+        return RouteCandidate(segment, handoffs=tuple(remaining), activation_reads=reads,
                               detour=self if remaining else None)
+
+    @staticmethod
+    def _clear(window, nodes, remaining):
+        if window.rules._ordinary_steps_only or not all(map(window.blocks.terrain.cruise_stance, nodes)):
+            return False
+        for a, b in pairwise(nodes):
+            if (abs(a[1] - b[1]) > 1 or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1
+                    or window.edge(a, b) is not True):
+                return False
+        if not remaining:
+            return True
+        exit_cell = remaining[0].next_cell
+        x, _, z = nodes[-1]
+        dx, dz = exit_cell[0] - x, exit_cell[2] - z
+        return abs(dx) + abs(dz) == 1 and window._window_handoff_open(nodes[-1], exit_cell, dx, dz)
 
 
 @dataclass(frozen=True, slots=True)
