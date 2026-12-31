@@ -122,6 +122,14 @@ can leave the proposal usable. Changes to a required block invalidate it,
 even if that block changes back before execution. Other routes can retain
 the full search dependencies. A standalone preview has no execution rights.
 
+If a prepared route no longer passes its checks, execution can return
+`status="unknown"` and `reason="prepared_route_invalid"`. For example, a
+required tool or building block may be gone. Check for
+`motion_outcome == "not_started"`, `input_attempted is False` and empty
+`edit_receipts` to verify that this attempt sent no player action. Inspect
+current resources and prepare a new route if needed. A timeout or
+an unconfirmed edit has a different recovery path.
+
 ### Execute a route with terrain edits
 
 For a static cell goal such as `FootGoal`, inspect the proposed actions

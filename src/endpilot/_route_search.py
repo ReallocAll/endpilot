@@ -635,6 +635,13 @@ class RouteSearch:
         """Recheck the one proposal already claimed by the new action."""
         actor, world = self.actor, self.world
         plan, evidence = candidate.plan, candidate._proof
+
+        def unavailable():
+            expired = self.budget.expired()
+            failed = replace(plan, goal=goal.goal, status="budget" if expired else "unknown",
+                             nodes=(), matches=(), edits=())
+            return RouteCandidate(failed, failure_reason=None if expired else "prepared_route_invalid")
+
         if (self.world.window_origins is None or bool(plan.edits) != (self.edit_resources is not None)
                 or self.target.pickup is not None or self.target.follow_wake is not None
                 or self.target.preferred_goal is not None or self.target.instances
@@ -646,20 +653,16 @@ class RouteSearch:
                 or evidence.contact_entry != (entry_edge is not None) or evidence.offset_tread != offset_tread
                 or evidence.invalidated_by(actor, world.blocks, world.rules, phase="active", plan=plan) is not None
                 or (entry_edge is not None and entry_edge(plan.nodes[1] if len(plan.nodes)>1 else current) is not True)):
-            return RouteCandidate(replace(plan, goal=goal.goal, status="unknown", nodes=(), matches=(), edits=()))
+            return unavailable()
         if plan.edits:
             selected = replace(plan, goal=goal.goal, rules=self.plan_rules)
             replay = self.replay_route(selected, goal, bounds, start_eye, frozenset(), resources)
-            if replay is not None:
-                return replay
-            status = "budget" if self.budget.expired() else "unknown"
-            return RouteCandidate(replace(selected, status=status, nodes=(), matches=(), edits=()))
+            return replay if replay is not None else unavailable()
         matched, faces = world.graph.check_goal(
             goal, plan.endpoint, eye=start_eye if plan.endpoint == current else None,
             visibility_standing=self.visibility_standing if plan.endpoint == current else None)
         if matched is not True or self.budget.expired():
-            status = "budget" if self.budget.expired() else "unknown"
-            return RouteCandidate(replace(plan, goal=goal.goal, status=status, nodes=(), matches=()))
+            return unavailable()
         # The attempt already charged every candidate, including this one.
         adopted = replace(plan, goal=goal.goal, rules=self.plan_rules, matches=faces, reused=True)
         return RouteCandidate(adopted, activation_reads=evidence.terrain)

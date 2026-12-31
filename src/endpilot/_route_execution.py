@@ -67,6 +67,7 @@ class RouteCandidate:
     verified_points: tuple[Point | None, ...] = ()
     detour: "DetourPath | None" = None
     refused_launches: tuple["_WalkFailure", ...] = ()
+    failure_reason: str | None = None
 
     @property
     def current_detour_segment(self) -> bool:

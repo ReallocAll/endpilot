@@ -314,6 +314,25 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                     tick=actor._tick - 1, pos=b.Vec3(x=x, y=y, z=z), on_ground=True)))
                 self.assertEqual(check(actor, blocks, rules, phase="claim", plan=proposal.plan), "pose")
 
+    async def test_prepared_dig_losing_its_tool_before_input_is_invalidated(self):
+        _, blocks, bot, _, _ = self.fixture()
+        target = (1, 66, 0)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        region.put_block(blocks, (*target, 0), stone)
+        rules = replace(region.RULES, max_digs=1, dig_blocks=("minecraft:stone",), edit_policy="adjacent")
+        attempt = bot.navigation_attempt(rules=rules)
+        with patch.object(NavigationInteractions, "resources",
+                          return_value=_NavigationEditResources(can_dig=lambda _: True)):
+            proposal = await attempt.prepare(FootGoal(target))
+        self.assertTrue(proposal.can_execute_with_edits)
+        with patch.object(NavigationInteractions, "resources", return_value=_NavigationEditResources()):
+            result = await attempt.execute(proposal, allow_edits=True)
+        self.assertEqual((result.status, result.reason), ("unknown", "prepared_route_invalid"))
+        self.assertEqual(result.motion_outcome, "not_started")
+        self.assertIs(result.input_attempted, False)
+        self.assertEqual(result.edit_receipts, ())
+        self.assertEqual(result.expanded, proposal.plan.expanded)
+
     async def test_prepared_gap_before_dig_reuses_search_cost_and_honors_veto(self):
         await self.check_stride_before_dig(drop=False)
 

@@ -668,7 +668,7 @@ async def select_plan(run: NavigationRun, step: RouteStep):
                    for record in candidate.refused_launches):
                 return RECHECK
             return run.outcome("unknown", reason="edge_unavailable")
-        return run.outcome(plan.status)
+        return run.outcome(plan.status, reason=candidate.failure_reason)
 
 
     # An earlier action's unresolved sprint boost can select a sprint-calibrated

@@ -606,3 +606,18 @@ On a fresh copy of the setup, `execute(allow_edits=True)` completed both
 in 25 movement frames. The proposal and result both reported 152 expansions.
 One grass block break was confirmed, with no pending mining or movement
 release. BDS reported X/Z (-87.4904, 264.5) and protocol Y 71.6200.
+
+### A prepared placement loses its material
+
+On vanilla 1.26.71.1 Survival over NetherNet HTTP, a prepared tower
+required the player's only dirt block. With no inventory window open,
+BDS rejected `drop_inventory_item(0)` with `FAILED_TO_VALIDATE_SRC_SLOT`.
+The player still had the dirt and placed it successfully.
+
+At a second landing, opening and refreshing the personal inventory
+before dropping the only dirt block produced a successful drop verdict.
+After the window closed, executing the prepared tower returned
+`prepared_route_invalid` and `not_started`, with no input or edit receipts.
+The expansion count stayed at 14. BDS confirmed that the player stayed
+at the lower level. The offline tool-loss test isolates the resource
+check from window and pose changes.
