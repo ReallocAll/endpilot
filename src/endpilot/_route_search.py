@@ -67,7 +67,6 @@ class RouteSearch:
     edits: EditState
     visibility_standing: Callable[[],bool]
     visibility_budget: _VisibilityScanBudget
-    detour_proof_used: bool = False
 
     def search_rules(self):
         if self.edits.digs or self.edits.placements or self.world.graph.shared_passages:
@@ -200,6 +199,12 @@ class RouteSearch:
             *, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True, detour=False
         ):
             skipped_water = False
+            # A dry fallback may still help a swimmer. Limit this search,
+            # leaving the execution graph and all subsequent searches intact.
+            graph = planning_graph
+            if detour and graph.allow_water:
+                graph = graph._with_origin(graph.origin)
+                graph.allow_water = False
 
             def filter_water(shore):
                 nonlocal skipped_water
@@ -217,7 +222,7 @@ class RouteSearch:
 
             def run_plan(out_handoffs, *, defer=True):
                 used_deferrals.clear()
-                steps = planning_graph._plan_steps(
+                steps = graph._plan_steps(
                     current,
                     current_goal,
                     limit=self.world.rules.max_expansions-self.budget.expanded,
@@ -238,8 +243,8 @@ class RouteSearch:
                 )
                 return (yield from self.budget.track_search(steps))
 
-            previous_filter = planning_graph._water_entry_filter
-            planning_graph._water_entry_filter = filter_water if planning_graph.allow_water else None
+            previous_filter = graph._water_entry_filter
+            graph._water_entry_filter = filter_water if graph.allow_water else None
             try:
                 plan = yield from run_plan(handoffs)
                 if (
@@ -254,7 +259,7 @@ class RouteSearch:
                         handoffs.clear()
                     plan = yield from run_plan(handoffs, defer=False)
             finally:
-                planning_graph._water_entry_filter = previous_filter
+                graph._water_entry_filter = previous_filter
             if skipped_water and plan.status not in ("found", "partial", "budget"):
                 # Prove that the missing route was a budget issue using the
                 # same expansion and time allowance as the filtered search.
@@ -291,7 +296,6 @@ class RouteSearch:
             and self.world.window_origins is not None
             and origins is self.world.window_origins
             and not ignore_permissions
-            and not self.detour_proof_used
             and self.budget.remaining > 0
             and self.budget.expanded < self.world.rules.max_expansions
             and not self.budget.expired()
@@ -301,12 +305,10 @@ class RouteSearch:
                 self.world.rules.allow_open_doors
                 or self.world.rules.open_passages
                 or self.world.rules.pressure_passages
-                or self.world.rules.allow_swimming
             )
         ):
             # range_limited proves at least one usable clipped edge. Try
             # one complete verified detour using the remaining allowance.
-            self.detour_proof_used = True
             proof = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False, detour=True)
             if proof.status in ("found", "budget"):
                 plan = proof

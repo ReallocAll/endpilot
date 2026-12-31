@@ -109,12 +109,13 @@ class Events:
 
 async def goto(client: Client, x: int, y: int, z: int, *, timeout: float = 15,
                ticks: int = 160, allow_dig: bool = False, allow_place: bool = False,
-               edit_heuristic_weight: float = 1.0) -> NavigationResult:
+               edit_heuristic_weight: float = 1.0, detour_heuristic_weight: float = 3.0) -> NavigationResult:
     """Target a feet cell. Terrain edits require explicit permission."""
     if type(allow_dig) is not bool or type(allow_place) is not bool:
         raise TypeError("terrain permissions must be bool")
     rules = NavigationRules(max_digs=None if allow_dig else 0, max_placements=None if allow_place else 0,
-                            edit_heuristic_weight=edit_heuristic_weight)
+                            edit_heuristic_weight=edit_heuristic_weight,
+                            detour_heuristic_weight=detour_heuristic_weight)
     return await client.navigate(FootGoal((x, y, z)), rules=rules, ticks=ticks, timeout=timeout)
 
 
@@ -167,10 +168,11 @@ class Bot:
 
     async def goto(self, x: int, y: int, z: int, *, timeout: float = 15, ticks: int = 160,
                    allow_dig: bool = False, allow_place: bool = False,
-                   edit_heuristic_weight: float = 1.0) -> NavigationResult:
+                   edit_heuristic_weight: float = 1.0, detour_heuristic_weight: float = 3.0) -> NavigationResult:
         """Inspect status and input_release_unconfirmed before starting another action."""
         return await goto(self.client, x, y, z, timeout=timeout, ticks=ticks,
-                          allow_dig=allow_dig, allow_place=allow_place, edit_heuristic_weight=edit_heuristic_weight)
+                          allow_dig=allow_dig, allow_place=allow_place, edit_heuristic_weight=edit_heuristic_weight,
+                          detour_heuristic_weight=detour_heuristic_weight)
 
     async def __aenter__(self):
         return self

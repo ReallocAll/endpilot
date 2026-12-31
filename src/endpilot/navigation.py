@@ -459,6 +459,8 @@ class NavigationRules:
     unless prefer_adjacent_edit explicitly selects a verified local dig.
     edit_heuristic_weight above one prioritizes progress during edit search
     and may return a more expensive route. It never changes action costs.
+    detour_heuristic_weight makes the same tradeoff only in the fallback
+    search for a complete dry path around an obstacle across windows.
     None edit limits impose no caller cap. A zero limit or an empty digging
     allowlist disables the corresponding action. Protected block positions
     cannot be dug. Default support materials are dirt and cobblestone. Use
@@ -502,15 +504,17 @@ class NavigationRules:
     prefer_adjacent_edit: bool = False
     allow_tower: bool = True
     edit_heuristic_weight: float = 1.0
+    detour_heuristic_weight: float = 3.0
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
             value = getattr(self, name)
             if not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
-        weight = self.edit_heuristic_weight
-        if type(weight) not in (float, int) or not 1 <= weight < math.inf:
-            raise ValueError("edit_heuristic_weight must be finite and at least one")
+        for name in ("edit_heuristic_weight", "detour_heuristic_weight"):
+            weight = getattr(self, name)
+            if type(weight) not in (float, int) or not 1 <= weight < math.inf:
+                raise ValueError(f"{name} must be finite and at least one")
         if not isinstance(self.costs, NavigationCosts):
             raise TypeError("expected NavigationCosts")
         for name in ("allow_swimming", "allow_sprinting", "allow_parkour", "allow_open_doors",

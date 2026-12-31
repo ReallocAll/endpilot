@@ -36,7 +36,6 @@ class _RouteRank:
     parent: "_RouteRank | None"
     move: int
     openings: int = 0
-    detours: int = 0
     height_changes: int = 0
 
     def __lt__(self, other: "_RouteRank") -> bool:

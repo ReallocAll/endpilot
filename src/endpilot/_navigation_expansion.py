@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from fractions import Fraction
 from heapq import heappop, heappush
 from itertools import pairwise
@@ -68,6 +68,8 @@ class SearchPass:
         # Weight only the queue priority. Cost receipts and admissible pruning
         # still use the original movement prices and lower bound.
         weight = Fraction(self.search_graph.rules.edit_heuristic_weight) if allow_edits else 1
+        if self.search.window.detour:
+            weight = Fraction(self.search_graph.rules.detour_heuristic_weight)
         bound = self.lower_bound
         self.estimate = bound if weight == 1 else lambda cell: weight * bound(cell)
         # A weighted estimate can settle an expensive predecessor first.
@@ -198,13 +200,11 @@ class SearchPass:
         # Before an edit receipt, ordinary search already had the chance to continue without edits.
         # A previously proved exit may be used after an edit when the suffix is still viable.
         progressing = distance is not None and distance < min(self.search.proof_start_distance, self.search.proof_metric(origin))
-        # Permit up to four non-progressing centers in a verified
-        # detour proof. Costs still dominate the same (cell, edits,
-        # origin) state; actual movement takes only its proved prefix.
-        detour_step = self.search.window.detour and distance is not None and distance >= self.search.proof_metric(origin)
-        can_handoff = (distance is not None and (
-            (cell not in self.search.window.window_origins and progressing)
-            or (self.search.window.detour and (not detour_step or rank.detours < 4))))
+        # During a full detour search the same (cell, edits, origin) has
+        # the same successors regardless of how often the path moved away
+        # from the goal. Rank dominance and the search budget bound cycles.
+        can_handoff = distance is not None and (
+            self.search.window.detour or (cell not in self.search.window.window_origins and progressing))
         for i, (dx, dz) in enumerate(_ENTRY_STEPS if entering else self.search.directions):
             for j, (neighbor, stride, cost) in enumerate(self.neighbor_moves(graph, cell, dx, dz, entering)):
                 dy = neighbor[1] - y
@@ -232,7 +232,7 @@ class SearchPass:
                     continue
                 # A preserved rise or drop needs its own landing and release frames.
                 changes = rank.height_changes + int(dy != 0 and graph.rules.preserve_ordinary_route)
-                next_rank = _RouteRank(candidate, rank, move, rank.openings, rank.detours, changes)
+                next_rank = _RouteRank(candidate, rank, move, rank.openings, changes)
                 ranked = old_rank is None or next_rank < old_rank
                 if not (ranked or can_edit_step or can_take_exit or can_open):
                     continue
@@ -266,8 +266,6 @@ class SearchPass:
                         if self.search.walk_edge(recentered, cell, neighbor, first=is_start) is True:
                             edge = True
                             next_state = neighbor, edits, cell
-                            if detour_step:
-                                next_rank = replace(next_rank, detours=rank.detours + 1)
                             old_rank = self.ranks.get(next_state)
                             ranked = old_rank is None or next_rank < old_rank
                 if edge is False and can_edit_step:

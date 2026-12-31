@@ -23,7 +23,7 @@ class _NavigationBlockRef(TypedDict):
 _NavigationPosition = list[int] | _NavigationBlockRef
 
 
-_EditWeight = Annotated[float, Field(strict=True, ge=1, allow_inf_nan=False)]
+_SearchWeight = Annotated[float, Field(strict=True, ge=1, allow_inf_nan=False)]
 
 
 class _NavigationOptions(TypedDict, total=False):
@@ -280,14 +280,16 @@ class PlayerActions:
 
     async def navigate_to(self, x: StrictInt, y: StrictInt, z: StrictInt, ticks: StrictInt = 160,
                           timeout: float = 15, allow_dig: StrictBool = False,
-                          allow_place: StrictBool = False, edit_heuristic_weight: _EditWeight = 1.0) -> _InteractionStart:
+                          allow_place: StrictBool = False, edit_heuristic_weight: _SearchWeight = 1.0,
+                          detour_heuristic_weight: _SearchWeight = 3.0) -> _InteractionStart:
         """Start navigation to a feet cell. Poll get_walk_status for arrival and release evidence."""
         bot = self.connected_bot()
         self._check_movement_slot()
         goal = FootGoal((x, y, z))
         task = asyncio.create_task(goto(bot, x, y, z, timeout=timeout, ticks=ticks,
                                         allow_dig=allow_dig, allow_place=allow_place,
-                                        edit_heuristic_weight=edit_heuristic_weight))
+                                        edit_heuristic_weight=edit_heuristic_weight,
+                                        detour_heuristic_weight=detour_heuristic_weight))
         self._movement = _MovementAction(bot, task, goal)
         return {"started": True, "action": "navigate_to", "target": goal.position, "requested_frames": ticks}
 

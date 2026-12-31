@@ -43,6 +43,13 @@ when the bot reaches the boundary. The route guard sees the adopted
 continuation before further input. If the supporting observations change,
 navigation discards the continuation and replans within the original
 budget. A crossing without a current continuation covers only the exit edge.
+
+When a local search runs out of range, a feet goal can require walking
+away from the target first. The fallback searches for a complete dry route
+before taking its first segment. Swimming can stay enabled. Search charges
+all segments to the same expansion budget. The Python `goto` shortcut
+and MCP `navigate_to` both accept `detour_heuristic_weight`.
+
 On protocol 2259, a block update above a limited published column can
 make that section and its immediate headroom eligible for observation.
 The server's section response still supplies the terrain evidence.
@@ -507,6 +514,7 @@ game mode and server permissions.
 | `prefer_adjacent_edit` | `False` | Prefer a fully proved adjacent exact `FootGoal` dig before global search, for dry ordinary axis steps without placements or special traversal. This selects a feasible edit, not a globally least-cost route. If unproved, use the regular planner. |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
+| `detour_heuristic_weight` | `3.0` | For a dry cross-window detour, favor reaching the goal before the search budget runs out. Use `1.0` for unweighted search. Higher values can select longer paths. |
 | `edit_heuristic_weight` | `1.0` | During edit search, multiply the estimated remaining travel cost by this finite number (at least 1). Larger values favor progress under a tight search budget but may spend more materials or choose a costlier path. Reported cost, permissions and the ordinary route pass stay unchanged. |
 | `allow_tower` | `True` | Permit verified same-column jump placement on 2193, 2225 and 2259. Protocols 2193 and 2259 require a readable block palette. Without a ground report the bot needs current centered dry support at rest. An explicit airborne report blocks launch. The bot jumps, holds sneak for the placement click to avoid opening usable supports, then releases sneak during landing. Setting `False` still allows adjacent placements. |
 | `max_digs`, `max_placements` | `None` | Independent edit limits for the call. `None` means no caller-specified count limit. `0` prohibits that edit. |
