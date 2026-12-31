@@ -480,7 +480,7 @@ class OrdinaryCrossing:
                 return False
             self.corrected_release.advance(before, state, self.owner.actor.input_position, receipt)
         if (
-            (self.from_descent or self.axial_source is not None)
+            (self.from_descent or self.axial_source is not None or self.launch == "supported_rise")
             and transport_tick is not None
             and not self.observed_since_prediction()
             and _landed(before, state)
@@ -622,16 +622,23 @@ class OrdinaryCrossing:
             return "position_changed"
         # End only the neutral braking tail. The same navigation owner
         # remains responsible for stopping if the next walk is interrupted.
-        ordinary_drop = (self.launch == "ordinary" and self.axial_source is not None
-                         and self.edge.kind == "drop" and self.ground_hit is not None
-                         and self.axial_source[1] == self.landing[1] + 1 and not self.edge.allow_ice)
-        if ((self.launch == "contact_rise" or ordinary_drop) and self.contact is None and self.neutral_sent
+        drop = (self.axial_source is not None and self.edge.kind == "drop"
+                and self.axial_source[1] == self.landing[1] + 1
+                and self.ground_hit is not None and not self.edge.allow_ice)
+        supported = self.owner.reports.observed_ground is None
+        if supported:
+            carry = (self.launch == "supported_rise" and self.ground_hit is not None
+                     or self.launch == "supported_drop" and drop and not self.edge.compact_drop)
+        else:
+            carry = self.launch == "contact_rise" or self.launch == "ordinary" and drop
+        if (carry and self.contact is None and self.neutral_sent
                 and self.owner.actor._positions.sequence == self.launch_sequence
                 and current.on_ground and self.owner.actor.input_position is self.submitted_position
                 and not self.observed_since_prediction() and rolling_departure(self.owner, self.landing)
                 and isinstance(self.coast_from(current), tuple)):
-            self.owner.retain_release(ReleaseGeometry(
-                sweep=GroundSweep("planning", self.owner.surfaces.check_dry_planning_coast), direct=True))
+            sweep = (GroundSweep("cruise", self.owner.surfaces.check_cruise_coast) if supported else
+                     GroundSweep("planning", self.owner.surfaces.check_dry_planning_coast))
+            self.owner.retain_release(ReleaseGeometry(sweep=sweep, direct=True))
             self.owner.travel.land(self.landing[1])
             self.completed = True
             return ROLLING_LANDING

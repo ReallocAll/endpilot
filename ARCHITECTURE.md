@@ -180,6 +180,12 @@ For a one-block dry rise or drop followed by a straight walk,
 the ordinary driver can end its neutral braking sequence after landing
 near the center. The simulation must still admit a safe stop. Transfer
 the remaining coast to the navigation action before notifying listeners.
+With no server ground flag, require the supported crossing's submitted
+air-to-ground contact, unchanged pose and full dry support under the
+footprint. Use the ordinary cruise sweep for the remaining coast. This
+evidence is local to the crossing and does not set a ground report.
+An explicit adjacent edge in the selected suffix can carry momentum
+even when route preservation disables straight-line shortcuts.
 Recheck the pose, route and next edge after callbacks. Advance only the
 landing cell and check the guard against the new suffix. A turn, contact-only
 launch or changed correction keeps the ordinary stop path.

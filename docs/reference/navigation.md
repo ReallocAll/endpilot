@@ -457,7 +457,13 @@ takeoff check. A changed observation can reopen that departure.
 On a straight dry route, the bot can start climbing or descending one
 block while still moving toward the center of the takeoff cell. This
 requires a level step beyond the landing and a simulated safe stop.
-Otherwise the bot can finish braking first. For a descent from a
+The bot can also keep moving across the landing into the next selected
+step, including on a preserved route. If the server omits its ground flag,
+the bot checks the predicted landing against observed dry support. This
+does not change the last server observation. If the route guard stops the
+walk at the landing, the bot brakes there.
+
+For a descent from a
 stationary supported pose, the executor checks the landing and launch
 again after releasing previous input. A missing landing can trigger a new search
 before any drop input is sent.

@@ -19,8 +19,7 @@ from .navigation import (
 from .simulation import _REST_SPEED, _runout
 
 
-def ordinary_transition_arrival_proven(owner, landing, *, settling=False):
-    """Use the same settled dry contact for suffix and window arrivals."""
+def _dry_arrival_pose(owner, landing, *, settling):
     if (
         owner.actor._stop_requested
         or owner.expired()
@@ -40,24 +39,24 @@ def ordinary_transition_arrival_proven(owner, landing, *, settling=False):
         or (not settling and (owner.surfaces.horizontal_speed() >= _REST_SPEED or owner.controls.release_input))
         or abs(owner.motion.velocity[1]) >= _REST_SPEED
         or abs(owner.actor.input_position[1] - landing[1] - 1.62) > 0.001
-        # An idle-fall witness may retain the last airborne correction's
-        # velocity despite a committed dry contact. Require the same current
-        # contact proof whenever that velocity is still present.
-        or (
-            (owner.motion.fall_velocity is not None or owner.reports.observed_ground is not True)
-            and owner.actor._idle_motion.contact_at(owner.world.blocks, landing[1]) is None
-            # Some spawn observations omit ground for the entire route.
-            # Only a stopped, navigation-owned dry stance can replace it.
-            and (
-                settling or owner.reports.observed_ground is not None
-                or owner.actor._supported_stationary_input(owner.world.blocks, owner="navigation") is None
-            )
-        )
     ):
         return False
     x, eye_y, z = owner.actor.input_position
     feet = x, eye_y - 1.62, z
     return owner.world.blocks.terrain.level_walk_clearance(feet, feet) is True
+
+def ordinary_transition_arrival_proven(owner, landing, *, settling=False):
+    """Use the same settled dry contact for suffix and window arrivals."""
+    if not _dry_arrival_pose(owner, landing, settling=settling):
+        return False
+    if owner.motion.fall_velocity is None and owner.reports.observed_ground is True:
+        return True
+    # An idle-fall contact can outlive the last airborne correction.
+    if owner.actor._idle_motion.contact_at(owner.world.blocks, landing[1]) is not None:
+        return True
+    return (not settling and owner.reports.observed_ground is None
+            and owner.actor._supported_stationary_input(owner.world.blocks, owner="navigation") is not None)
+
 
 def _can_carry_transition(owner, *, water=False):
     return not (
@@ -100,17 +99,24 @@ def rolling_departure(owner, landing):
             or owner.cursor.preferred_goal is not None or owner.edits.edit_submitted
             or not _matches_by_cell(owner.cursor.goal) or owner.cursor.goal != route.plan.goal
             or owner.travel.sprint_start is not None
-            or owner.reports.observed_ground is not True or owner.motion.fall_velocity is not None
-            or not ordinary_transition_arrival_proven(owner, landing, settling=True)):
+            or owner.reports.observed_ground is False or owner.motion.fall_velocity is not None
+            or not _dry_arrival_pose(owner, landing, settling=True)):
+        return False
+    # The ordinary driver witnessed contact on the submitted trajectory.
+    # Recheck the local support after callbacks without changing the report.
+    if owner.reports.observed_ground is None and (
+        owner.actor._unreported_ground_pose(owner.world.blocks) is None
+        or not owner.surfaces.cruise_has_footing(landing[1])
+    ):
         return False
     next_cell = _runout(owner.cursor.anchor, landing)
     vx, _, vz = owner.motion.velocity
     dx, dz = next_cell[0] - landing[0], next_cell[2] - landing[2]
     if not (vx * dx + vz * dz >= _REST_SPEED and abs(vx * dz - vz * dx) < _REST_SPEED
-            and owner.world.direct_corridor((landing, next_cell))):
+            and owner.world.graph.dry_steps((landing, next_cell), level=True)):
         return False
     if len(route) == 1:
-        return _has_landing_preview(owner, landing, next_cell)
+        return not owner.world.rules._ordinary_steps_only and _has_landing_preview(owner, landing, next_cell)
     return (route.remaining_suffix(landing) is not None and route[1] == next_cell
             and owner.edges.walks(landing, next_cell, live_departure=True) is True)
 

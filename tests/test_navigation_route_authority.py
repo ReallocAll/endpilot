@@ -28,8 +28,9 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
 
 
     async def test_straight_grade_keeps_approach_velocity_and_respects_a_veto(self):
-        for dy, ground, veto in ((1, True, False), (-1, True, False), (1, None, False),
-                                 (-1, None, False), (1, None, True), (-1, None, True)):
+        for dy, ground, veto in ((1, True, None), (-1, True, None), (1, None, None), (-1, None, None),
+                                 (1, None, "launch"), (-1, None, "launch"),
+                                 (1, None, "landing"), (-1, None, "landing"), (1, None, "correction")):
             with self.subTest(dy=dy, ground=ground, veto=veto):
                 actor, blocks, bot, rules = self.fixture()
                 actor._reports.observed_ground = ground
@@ -38,29 +39,52 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                 for x in range(3, 10):
                     for z in range(-5, 6):
                         region.put_block(blocks, (x, 66 if dy > 0 else 65, z, 0), block)
-                packets, launches = [], []
+                packets, launches, landings, invalidations = [], [], [], []
 
                 async def send(packet, before_send=None):
                     if before_send:
                         before_send()
                     packets.append(packet)
 
+                def observe(event):
+                    if event.kind == "invalidated":
+                        invalidations.append((event.reason, len(packets)))
+                    if event.kind == "transition_completed":
+                        landings.append((len(packets), bot.movement_state.velocity[0], actor._reports.observed_ground))
+                        if veto == "correction":
+                            b = bot.protocol.binding
+                            x, y, z = actor.input_position
+                            actor._on_packet(bot.protocol.encode(b.MovePlayerPacket(
+                                player_id=1, pos=b.Vec3(x=x, y=y, z=z),
+                                rot=b.Vec2(x=0, y=0), on_ground=True, reset_position=0)))
+
                 def guard(view):
                     if view.phase == "executing" and view.nodes and view.nodes[0] == (3, 66 + dy, 0):
                         launches.append((bot.feet_position, bot.movement_state.velocity))
-                        return not veto
-                    return True
+                        return veto != "launch"
+                    return not (veto == "landing" and landings and view.nodes and view.nodes[0] == (4, 66 + dy, 0))
 
                 actor._send_typed_input = send
                 result = await bot.navigate(FootGoal((6, 66 + dy, 0)), ticks=100, timeout=10,
                                             rules=replace(rules, vertical_radius=1, search_radius=7),
-                                            route_guard=guard)
+                                            route_guard=guard, on_event=observe)
                 self.assertTrue(launches, result)
                 position, velocity = launches[0]
                 self.assertAlmostEqual(position[0], 2.5, delta=.12)
                 self.assertGreater(velocity[0], .01)
                 self.assertFalse(result.input_release_unconfirmed)
-                if veto:
+                if veto != "launch":
+                    (frame, speed, report), = landings
+                    self.assertGreater(speed, .01)
+                    self.assertIs(report, ground)
+                if veto == "correction":
+                    self.assertIn(("position_changed", frame), invalidations)
+                elif veto == "landing":
+                    self.assertEqual(result.status, "stopped")
+                    self.assertTrue(all(not directional(p) for p in packets[frame:]))
+                    self.assertAlmostEqual(bot.feet_position[0], 3.5, delta=.12)
+                    self.assertAlmostEqual(bot.movement_state.velocity[0], 0., delta=.003)
+                elif veto == "launch":
                     self.assertEqual(result.status, "stopped")
                     self.assertTrue(all(p.pos.x < 3 and abs(p.pos.y - 67.62) < .001 for p in packets))
                 else:
