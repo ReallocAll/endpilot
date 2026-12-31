@@ -13,7 +13,7 @@ from .navigation import NavigationRules, _collection_rules
 from .block_raycast import MiningFaceResult
 from .block_location import _cell
 from .blocks import (
-    BlockObservation, BlockUpdate, MiningEvent,
+    BlockObservation, BlockUpdate, MiningAborted, MiningEvent,
     MiningTarget,
 )
 from .collection import (
@@ -607,9 +607,14 @@ class BlockActions:
         """
         if continue_guard is not None and not callable(continue_guard):
             raise TypeError("continue_guard must be callable")
+        def admit_start():
+            if continue_guard() is not True:
+                raise MiningAborted("mining guard refused START")
+
         return await joined(self._live.blocks).mining.mine_block(
             position, face=face, timeout=timeout, replace_current=replace_current,
             allow_source_water=allow_source_water,
+            before_start=admit_start if continue_guard is not None else None,
             _continue_guard=continue_guard,
         )
 

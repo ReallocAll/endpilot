@@ -124,6 +124,13 @@ its reach and face, and whether the player can send input. It waits for the
 old hold to release, then rechecks the target before starting ahead of queued
 mining actions. With `face=None`, aiming happens when the new break starts.
 
+`continue_guard` must return `True` at the START handoff and while the
+break remains pending. A refusal raises `MiningAborted`. Check
+`error.start_committed` before deciding whether to choose another target.
+Only `False` confirms that this attempt never handed START to the transport.
+`True` records handoff and `None` means unknown. Neither establishes that
+the block changed. An unconfirmed release still requires reconnection.
+
 A break interrupted before its matching update raises `MiningAborted`. If an
 update has already matched, the old call finishes normally. A newer valid
 replacement or `stop_mining()` ends a pending replacement with `MiningAborted`.

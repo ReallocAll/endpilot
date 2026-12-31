@@ -73,7 +73,13 @@ class MiningFaceUnavailable(RuntimeError):
 
 
 class MiningAborted(RuntimeError):
-    """Mining was interrupted, or an unconfirmed release prevents a new break."""
+    """Mining was interrupted, or an unconfirmed release prevents a new break.
+
+    start_committed is False only when this call never handed START to the
+    transport. True does not confirm a block change. None means unknown.
+    """
+
+    start_committed: bool | None = None
 
 
 @dataclass(slots=True)
@@ -787,6 +793,8 @@ class Mining:
             for task in pending:
                 task.cancel()
             def keep_mining_evidence(failure):
+                if isinstance(failure, MiningAborted):
+                    failure.start_committed = operation.attempt is not None
                 submitted, tick, _ = operation.released.result()
                 if submitted and tick is None:
                     failure.mining_release_unconfirmed = True

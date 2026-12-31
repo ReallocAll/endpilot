@@ -627,6 +627,23 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(away.status, "found")
         self.assertEqual(len(wire.sent), start_inputs)
 
+    async def test_mining_guard_distinguishes_veto_before_and_after_start(self):
+        bot, wire = await self.play()
+        with self.assertRaises(MiningAborted) as refused:
+            await bot.mine_block(TARGET, face=4, timeout=2, continue_guard=lambda: False)
+        self.assertFalse(any(block_changes(p) for p in wire.sent))
+        self.assertIs(refused.exception.start_committed, False)
+
+        allowed = True
+        mining = self.task(bot.mine_block(TARGET, face=4, timeout=2, continue_guard=lambda: allowed))
+        await self.start_break(wire, TARGET)
+        allowed = False
+        with self.assertRaises(MiningAborted) as interrupted:
+            await asyncio.wait_for(mining, 1)
+        self.assertIs(interrupted.exception.start_committed, True)
+        self.assertEqual([name for p in wire.sent for name, _ in block_changes(p)],
+                         ["START_DESTROY_BLOCK", "ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+
     async def test_continued_break_keeps_one_attempt_and_owes_stop_after_air(self):
         bot, wire = await self.play()
         await bot.start_mining(TARGET, face=4)
