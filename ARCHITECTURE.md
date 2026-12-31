@@ -176,6 +176,11 @@ requires the most recent dry step on the same plan and pose. Recheck that
 evidence at submission. Keep the walk and its release path until a full
 trajectory including its neutral stop fits the remaining budget.
 A moving ascent jumps on the first input without adding a run-up.
+For dry jumps and axial drops, compare the launch and live prediction
+poses using the same dry-motion rule as the corrected coast. The first
+explicit non-swimming flag can arrive in flight. It does not change a
+dry trajectory. Swimming, crawling, mounting and external motion still
+invalidate the launch. Keep the actual observed pose in descent receipts.
 
 For a one-block dry rise or drop followed by a straight walk,
 the ordinary driver can end its neutral braking sequence after landing

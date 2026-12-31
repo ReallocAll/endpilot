@@ -129,9 +129,10 @@ class OrdinaryCrossing:
         self.landing_pose = self.owner.actor._ordinary_prediction_pose() if self.from_descent else None
         self.landing_report = self.owner.reports.server_grounding if self.from_descent else None
         self.landing_terrain = self.owner.world.blocks.terrain_proof() if self.from_descent else None
-        self.axial_pose = self.owner.actor._ordinary_prediction_pose() if self.axial_source is not None else None
         self.aligning = self.axial_source is not None and self.edge.kind == "walk"
-        self.hop_pose = self.owner.actor._ordinary_prediction_pose() if self.contact_hop else None
+        if self.contact_hop or self.axial_source is not None:
+            actor = self.owner.actor
+            self.launch_pose = actor._dry_prediction_pose(actor._ordinary_prediction_pose())
         self.drop_pose = self.owner.actor._unreported_ground_pose(self.owner.world.blocks) if self.launch == "supported_drop" else None
         if self.launch == "supported_drop" and (self.edge.kind != "drop" or self.departure is None or self.drop_pose is None):
             return "edge_unavailable"
@@ -177,16 +178,11 @@ class OrdinaryCrossing:
 
     def prediction_pose_current(self):
         # The launch contact is no longer underfoot in the air. Its pose still owns the prediction.
-        if self.contact_hop and (
-            self.owner.actor._ordinary_prediction_pose() != self.hop_pose
-            or self.owner.actor._positions.sequence == self.owner.reports.external_motion_position_sequence
-        ):
-            return False
-        if self.axial_source is not None:
-            if (
-                self.owner.actor._ordinary_prediction_pose() != self.axial_pose
-                or self.owner.actor._positions.sequence == self.owner.reports.external_motion_position_sequence
-            ):
+        if self.contact_hop or self.axial_source is not None:
+            actor = self.owner.actor
+            if (self.launch_pose is None
+                    or actor._dry_prediction_pose(actor._ordinary_prediction_pose()) != self.launch_pose
+                    or actor._positions.sequence == self.owner.reports.external_motion_position_sequence):
                 return False
         if self.corrected_release is not None:
             coast = self.corrected_release
@@ -306,7 +302,7 @@ class OrdinaryCrossing:
             self.axial_source[::2],
             self.owner.world.blocks,
             self.owner.world.dimension,
-            self.axial_pose,
+            self.owner.actor._ordinary_prediction_pose(),
             correction=report,
             position=self.submitted_position,
         )

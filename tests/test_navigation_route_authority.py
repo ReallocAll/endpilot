@@ -6,6 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 from types import SimpleNamespace as NS
 
+from bedrock_protocol import DataItemEntry, DataItemInt64Payload
 from endpilot import Client, FootGoal, NavigationPlan, NavigationRegion
 from endpilot._route_action import NavigationRun
 from endpilot._route_motion import _DirectWindowHandoff
@@ -89,6 +90,37 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                     self.assertTrue(all(p.pos.x < 3 and abs(p.pos.y - 67.62) < .001 for p in packets))
                 else:
                     self.assertTrue(result.arrived, result)
+
+    async def test_dry_crossing_distinguishes_first_clear_swim_flag_from_swimming(self):
+        for dy, swimming in ((1, False), (-1, False), (1, True)):
+            with self.subTest(dy=dy, swimming=swimming):
+                actor, blocks, bot, rules = self.fixture()
+                actor._reports.observed_ground = None
+                actor._swimming = None
+                b = bot.protocol.binding
+                flags = int(swimming) << int(b.ActorFlags.SWIMMING)
+                data = b.SynchedActorData.CopyableDataList(data=[
+                    DataItemEntry(id=0, payload=DataItemInt64Payload(value=flags))
+                ])
+                block, = _hashes_for_name("minecraft:stone" if dy > 0 else "minecraft:air", protocol=2259)
+                for x in range(3, 10):
+                    for z in range(-5, 6):
+                        region.put_block(blocks, (x, 66 if dy > 0 else 65, z, 0), block)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    if actor._swimming is None and dy * packet.pos_delta.y > .1:
+                        actor._on_packet(bot.protocol.encode(b.SetActorDataPacket(
+                            id=actor.player_id, tick=packet.client_tick, packed_items=data)))
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((6, 66 + dy, 0)), ticks=100, timeout=10,
+                                            rules=replace(rules, vertical_radius=1, search_radius=7))
+                self.assertIs(actor._swimming, swimming)
+                self.assertEqual(result.arrived, not swimming, result)
+                if not swimming:
+                    self.assertFalse(result.input_release_unconfirmed)
 
     async def test_moving_launch_can_stop_on_the_first_of_two_rises(self):
         actor, blocks, bot, rules = self.fixture()
