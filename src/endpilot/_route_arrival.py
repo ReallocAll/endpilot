@@ -89,6 +89,22 @@ def anchor_transition_suffix(owner, landing):
     owner.controls.path_frames = ()
 
 
+def _current_edit_approach(owner, active, source, landing):
+    """Retain only the walk up to the next edit, never its execution."""
+    goal = owner.cursor.goal
+    if not isinstance(goal, FootGoal) or source[1] + 1 != landing[1] or active is None:
+        return False
+    plan = active.plan
+    if (plan.status != "found" or plan.goal != goal or plan.endpoint != goal.position
+            or plan.passages or not plan.edits or active.action != plan.edits[0]
+            or len(active) < 2 or active[0] != landing or active[-1] != active.action.stance
+            or not active.index or plan.nodes[active.index - 1] != source):
+        return False
+    planner = owner.planner
+    resources = planner.edit_resources(planner.search_rules(), None)
+    return planner.edit_proof_current(active.candidate.stamp, planner.resolve_search_goal(goal), resources)
+
+
 async def retain_ordinary_transition_arrival(owner, source, landing, *, completion_stamp):
     if await retain_transition_window_arrival(owner,landing):
         return True
@@ -100,10 +116,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
         abs(source[1] - landing[1]) != 1
         or not (block_face or interaction or isinstance(owner.cursor.goal, (FootGoal, NearXZGoal, NearGoal, EntityNearGoal)))
         or owner.cursor.preferred_goal is not None
-        or suffix is None
-        or (not block_face and (owner.world.rules.max_digs != 0 or owner.world.rules.max_placements != 0))
         or owner.cursor.terrain_prefix
-        or owner.cursor.action is not None
         or owner.edits.edit_submitted
         or owner.cursor.handoffs
         or owner.cursor.passage_pause
@@ -118,6 +131,11 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
         or owner.travel.water_footing is not None
         or completion_stamp.changed_reason(transition_completion_stamp(owner)) is not None
     ):
+        return False
+    if owner.cursor.action is not None:
+        if not _current_edit_approach(owner, active, source, landing):
+            return False
+    elif suffix is None or (not block_face and (owner.world.rules.max_digs or owner.world.rules.max_placements)):
         return False
     if block_face or interaction:
         # Permission to edit does not make this observed route an

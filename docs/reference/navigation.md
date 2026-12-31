@@ -519,7 +519,10 @@ lists conditional `edits` in route order on a `found` plan. Execution
 can prove the remaining route through observed exits across multiple
 windows. It rechecks the stance, goal, resources and placement clearance
 before each edit, equips from observed inventory when necessary and replans
-after observing success.
+after observing success. For a fixed `FootGoal`, a confirmed one-block
+rise can preserve the remaining walk to the next edit stance while the
+terrain, available materials and placement checks remain current. Each
+subsequent step still needs live clearance.
 
 A dig needs the block change to air. A placement needs both the expected
 block change and a one-item inventory decrease. An uncertain outcome ends

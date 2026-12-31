@@ -6,6 +6,9 @@ from unittest.mock import AsyncMock, patch
 from endpilot import (AllGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal,
                       BlockInteractionMatch, EntityNearGoal, FootGoal, NearGoal)
 from endpilot.movement import Movement
+from endpilot.navigation import NavigationEdit, NavigationPlan, NavigationRules
+from endpilot._route_execution import ActiveRoute, RouteCandidate
+from endpilot._route_search import RouteSearch
 from endpilot._route_arrival import retain_ordinary_transition_arrival
 
 
@@ -45,14 +48,42 @@ class NearTransitionSuffix(IsolatedAsyncioTestCase):
                    edges=NS(walks=lambda *a, **k: edge), flat_watch=NS(update=lambda _: None))
         return owner
 
-    async def retain(self, owner, *, landed=True, changed=None):
+    async def retain(self, owner, *, landed=True, changed=None, source=(0, 66, 0)):
         stamp = NS(changed_reason=lambda _: changed)
         with patch("endpilot._route_arrival.transition_completion_stamp", return_value=stamp), \
              patch("endpilot._route_arrival.ordinary_transition_arrival_proven", return_value=landed), \
              patch("endpilot._route_arrival.anchor_transition_suffix") as anchor:
-            result = await retain_ordinary_transition_arrival(owner, (0, 66, 0), (0, 65, 0), completion_stamp=stamp)
+            result = await retain_ordinary_transition_arrival(owner, source, (0, 65, 0), completion_stamp=stamp)
         self.assertEqual(anchor.called, result)
         return result
+
+    async def test_uphill_approach_retains_only_a_current_walk_before_the_edit(self):
+        source, landing, stance, target = (0,64,0), (0,65,0), (1,65,0), (2,65,0)
+        goal = FootGoal(target)
+        for mode in ("current", "terrain", "stock", "placement", "submitted", "at_edit",
+                     "partial", "edge", "other_source", "lost_pose"):
+            with self.subTest(mode=mode):
+                owner = self.owner(goal, edge=mode!="edge")
+                edit = NavigationEdit("place", landing if mode=="at_edit" else stance, (2,64,0), "minecraft:dirt")
+                rules = NavigationRules(max_placements=1, support_block="minecraft:dirt")
+                plan = NavigationPlan(goal, rules, 0, source, "partial" if mode=="partial" else "found",
+                                      (source, landing, stance, target), edits=(edit,))
+                proof = NS(current=mode != "terrain"), "stock", NS(current=lambda: mode != "placement")
+                active = ActiveRoute(RouteCandidate(plan, stamp=proof), 1, ())
+                active.consume_through(source)
+                owner.cursor.route = active
+                owner.cursor.action = edit
+                owner.world.rules = rules
+                owner.edits.edit_submitted = mode=="submitted"
+                owner.planner.search_rules = lambda: rules
+                owner.planner.edit_resources = lambda r, request: "changed" if mode == "stock" else "stock"
+                owner.planner.edit_observations = lambda g, resources: resources
+                owner.planner.edit_proof_current = RouteSearch.edit_proof_current.__get__(owner.planner)
+                result = await self.retain(owner, source=(1,64,0) if mode=="other_source" else source,
+                                           changed="position_changed" if mode=="lost_pose" else None)
+                self.assertEqual(result, mode=="current")
+                self.assertIs(active.action, edit)
+                self.assertNotIn(target, active)
 
     async def test_near_requires_fresh_goal_match_and_proved_landing_and_edge(self):
         goal = NearGoal((1.5, 65., .5), 1.)
