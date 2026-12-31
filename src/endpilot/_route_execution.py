@@ -303,10 +303,10 @@ class RouteGuardMonitor:
     def __init__(self, actor, owner, guard):
         self.actor, self.owner = actor, owner
         self.guard = guard
-        self.cursor = self.budget = self.timer = None
+        self.cursor = self.budget = self.edits = self.timer = None
 
-    def attach(self, cursor, budget):
-        self.cursor, self.budget = cursor, budget
+    def attach(self, cursor, budget, edits):
+        self.cursor, self.budget, self.edits = cursor, budget, edits
 
     def view(self, *, adopted=False):
         active = None if self.cursor is None else self.cursor.active
@@ -321,6 +321,7 @@ class RouteGuardMonitor:
             0 if self.budget is None else self.budget.submitted,
             0 if self.budget is None else self.budget.expanded,
             pending_exit=None if active is None or adopted else active.pending_exit,
+            edit_receipts=() if self.edits is None else self.edits.receipts,
         )
 
     def check(self, *, adopted=False):

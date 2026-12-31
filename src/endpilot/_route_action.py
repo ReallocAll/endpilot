@@ -114,7 +114,7 @@ class NavigationRun:
         except (Exception, asyncio.CancelledError) as error:
             self.mining.attach(error)
             if self.edits.receipts:
-                error.navigation_edit_receipts = tuple(self.edits.receipts)
+                error.navigation_edit_receipts = self.edits.receipts
             raise
         finally:
             self.cursor.discard_preview()
@@ -125,7 +125,7 @@ class NavigationRun:
             self.budget.settle_input(released=not unresolved and self.dimension_is_current())
         # Both releases are final only after all input and edit tasks drain.
         return self.mining.outcome(_input_release_outcome(
-            replace(result, edit_receipts=tuple(self.edits.receipts)), unconfirmed=unresolved))
+            replace(result, edit_receipts=self.edits.receipts), unconfirmed=unresolved))
 
     def _start(self):
         self.inherited_sprint = self.actor._observed_sprint_speed_at is not None
@@ -162,7 +162,7 @@ class NavigationRun:
             self.controls.bind_contact(self.actor._idle_motion.unreported_reference(
                 self.world.blocks,self.actor._unreported_ground_pose(self.world.blocks),self.actor.input_position))
         if self.callbacks.guard is not None:
-            self.callbacks.guard.attach(self.cursor, self.budget)
+            self.callbacks.guard.attach(self.cursor, self.budget, self.edits)
         self.flat_watch = _FlatRouteWatch(self.world.dimension)
         self.bound_target = (self.goal_spec.instances.get(self.goal_spec.goal.entity_id)
                         if isinstance(self.goal_spec.goal, EntityNearGoal) and self.goal_spec.pickup is None

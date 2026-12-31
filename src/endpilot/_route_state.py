@@ -312,16 +312,16 @@ class EditState:
     digs: int = 0
     placements: int = 0
     edit_submitted: bool = False
-    receipts: list[NavigationEditReceipt] = field(default_factory=list)
+    receipts: tuple[NavigationEditReceipt, ...] = ()
 
     def submit(self, action: NavigationEdit, dimension_id: int) -> None:
         if not self.edit_submitted:
-            self.receipts.append(NavigationEditReceipt(action, dimension_id, "unconfirmed"))
+            self.receipts += (NavigationEditReceipt(action, dimension_id, "unconfirmed"),)
             self.edit_submitted = True
 
     def confirm_effect(self) -> None:
         if self.edit_submitted:
-            self.receipts[-1] = replace(self.receipts[-1], effect="confirmed")
+            self.receipts = (*self.receipts[:-1], replace(self.receipts[-1], effect="confirmed"))
 
     def confirm(self, action, handoffs, plan):
         # The confirmed edit invalidated the old terrain proof. Retain only

@@ -757,6 +757,13 @@ rise can preserve the approach to the next edit while the terrain,
 materials and placement checks remain current. Even when the landing
 is the edit stance, the interaction still needs a fresh ray from the
 actual pose. Tower launches require separate checks.
+A guard can inspect `view.edit_receipts` at each route adoption. This
+immutable tuple covers submissions in the current navigation action,
+including earlier plans. Check the edit, dimension and `effect` before
+using a previous break to authorize a placement. An empty cell alone
+cannot establish which action cleared it. Earlier views keep their
+original receipts even after a later confirmation.
+
 A route guard also runs immediately before submitting a dig, placement or passage opening.
 Refusal stops the new action while still allowing input cleanup and checked restoration of an owned passage.
 

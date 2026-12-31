@@ -541,7 +541,8 @@ class PlayerControls:
 
         route_guard(view) receives a NavigationRouteView. Its nodes are empty
         during planning, the full route after on_plan and the remaining suffix
-        during execution. Only True continues. Refusal requests stop and release.
+        during execution. Its edit_receipts snapshot includes submissions from
+        earlier plans in this action. Only True continues. Refusal requests stop and release.
 
         If supplied, on_event synchronously observes this call's searches,
         route changes and outcome. Observer exceptions go to the event loop's

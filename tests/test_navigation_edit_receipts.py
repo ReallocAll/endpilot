@@ -634,7 +634,11 @@ class EditReceipts(IsolatedAsyncioTestCase):
                 blocked.append(target)
                 bot._live.blocks._on_packet(wire.protocol.encode(self.block(target, stone)))
 
+        adoptions = []
+
         def guard(view):
+            if view.phase == "adopted":
+                adoptions.append(view)
             if veto and view.phase == "adopted" and view.plan.reused:
                 blocked.append(target)
                 return False
@@ -649,7 +653,9 @@ class EditReceipts(IsolatedAsyncioTestCase):
         self.assertEqual([(receipt.edit.position, receipt.effect) for receipt in result.edit_receipts],
                          [(target, "confirmed")])
         self.assertLessEqual(result.budget_ticks_charged, 80)
+        self.assertEqual(adoptions[0].edit_receipts, ())
         if veto:
+            self.assertEqual(adoptions[-1].edit_receipts, result.edit_receipts)
             self.assertEqual(blocked, [target])
             self.assertEqual(result.status, "stopped")
             self.assertFalse(movement_after_block)

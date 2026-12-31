@@ -14,7 +14,7 @@ from typing import Callable, Literal
 from weakref import WeakSet
 
 from ._movement_wire import InputSubmission
-from .navigation import AnyGoal, Cell, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules, Point
+from .navigation import AnyGoal, Cell, NavigationEditReceipt, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules, Point
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +23,8 @@ class NavigationRouteView:
 
     During a rolling crossing, nodes also includes the pending exit cell
     before the first crossing input. The plan retains its original identity.
+    Edit receipts are a snapshot of submissions by this action across
+    route changes. An unconfirmed submission is not evidence of success.
     Interaction checks outside navigation have no plan or cursor.
     """
     phase: Literal["planning", "adopted", "executing", "interaction"] = "interaction"
@@ -33,6 +35,7 @@ class NavigationRouteView:
     frames: int = 0
     expanded: int = 0
     pending_exit: Cell | None = None
+    edit_receipts: tuple[NavigationEditReceipt, ...] = ()
 
     @property
     def nodes(self) -> tuple[Cell, ...]:
