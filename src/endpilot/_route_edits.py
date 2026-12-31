@@ -241,6 +241,10 @@ class EditAttempt:
         return False
 
     def mark_submitted(self, owned_request):
+        # A neutral dig or placement can fall between movement guard polls.
+        guard = self.owner.callbacks.guard
+        if guard is not None and not guard.check():
+            return False
         needed = 1 if self.tower_launch is not None else self.required_frames
         if (
             (self.tower_launch is not None and self.owner.edits.edit_submitted)

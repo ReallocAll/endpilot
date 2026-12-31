@@ -1,4 +1,5 @@
 """Navigation edits share the real input budget; the peer supplies observations."""
+import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock, patch
@@ -173,7 +174,7 @@ class EditReceipts(IsolatedAsyncioTestCase):
         for protocol in (2193,2259):
             with self.subTest(protocol=protocol):
                 actor=NS(_navigation_placement_boxes=Mock(return_value=box))
-                owner=NS(world=NS(blocks=NS(_protocol=protocol)),actor=actor,
+                owner=NS(world=NS(blocks=NS(_protocol=protocol)),actor=actor,callbacks=NS(guard=None),
                          edits=NS(edit_submitted=False),budget=NS(remaining=4))
                 attempt=EditAttempt(owner)
                 attempt.tower_launch=None
@@ -196,7 +197,12 @@ class EditReceipts(IsolatedAsyncioTestCase):
     async def test_break_aborts_on_coast_beyond_the_support_without_replaying_start(self):
         await self.check_mining_handoff(correct=True, unsafe=True)
 
-    async def check_mining_handoff(self, *, correct=False, unsafe=False):
+    async def test_mining_handoff_checks_live_route_policy(self):
+        for mode in ("allow", "deny", "exception"):
+            with self.subTest(mode=mode):
+                await self.check_mining_handoff(guard_mode=mode)
+
+    async def check_mining_handoff(self, *, correct=False, unsafe=False, guard_mode=None):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
             bot,wire=await self.play(protocol=2259)
         b=self.b
@@ -243,7 +249,43 @@ class EditReceipts(IsolatedAsyncioTestCase):
                 await self.applied(bot,wire,self.block(target,HASHED_AIR_RUNTIME_ID))
         wire.on_send=observe_break
         ticks = 4 if correct else 2
-        result=await bot.navigate(FootGoal(target),rules=rules,ticks=ticks,timeout=3)
+        if guard_mode is None:
+            result=await bot.navigate(FootGoal(target),rules=rules,ticks=ticks,timeout=3)
+        else:
+            handed_off = checked = False
+            mark = EditAttempt.mark_submitted
+            fault = RuntimeError("route policy unavailable")
+
+            def at_handoff(attempt, owned_request):
+                nonlocal handed_off
+                handed_off = True
+                return mark(attempt, owned_request)
+
+            def guard(_view):
+                nonlocal checked
+                if not handed_off:
+                    return True
+                checked = True
+                if guard_mode == "exception":
+                    raise fault
+                return guard_mode == "allow"
+
+            with (patch.object(EditAttempt, "mark_submitted", at_handoff),
+                  patch.object(asyncio.get_running_loop(), "call_exception_handler") as errors):
+                result = await bot.navigate(FootGoal(target), rules=rules, ticks=ticks, timeout=3, route_guard=guard)
+            self.assertTrue(handed_off)
+            self.assertTrue(checked)
+            if guard_mode == "exception":
+                self.assertIs(errors.call_args.args[0]["exception"], fault)
+            else:
+                errors.assert_not_called()
+            if guard_mode != "allow":
+                self.assertEqual(result.status, "stopped")
+                self.assertFalse(any(core.block_changes(q) for q in wire.sent[start:]))
+                self.assertEqual(bot.observed_block_name(target), "minecraft:dirt")
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertFalse(result.mining_release_unconfirmed)
+                return
         frames=[q for q in wire.sent[start:] if isinstance(q,b.PlayerAuthInputPacket)]
         self.assertEqual(sum(("START_DESTROY_BLOCK",target) in core.block_changes(q) for q in frames),1)
         self.assertTrue(any(("STOP_DESTROY_BLOCK",(0,0,0)) in core.block_changes(q) for q in frames))
