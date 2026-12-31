@@ -41,6 +41,57 @@ from .simulation import (
 )
 
 
+def moving_step(run, step, route):
+    """Try the next dry step from the actual approach before braking to rest."""
+    if (len(route) < 3 or route[1][1] == step.current_y
+            or not run.travel.use_ground_velocity or not run.unassisted_route
+            or run.travel.sprint_start is not None
+            or run.reports.observed_ground is False or step.descent_walk or step.deck_walk
+            or not run.surfaces.at_center(step.current, step.x, step.z)):
+        return None
+    source, landing, exit_cell = route[0], route[1], route[2]
+    x, y, z = source
+    dx, dz = x - run.cursor.anchor[0], z - run.cursor.anchor[2]
+    dy = landing[1] - y
+    vx, vy, vz = run.motion.velocity
+    graph = run.world.graph
+    if (run.cursor.anchor[1] != y or abs(dx) + abs(dz) != 1 or abs(dy) != 1
+            or landing != (x + dx, y + dy, z + dz) or exit_cell != (x + 2 * dx, y + dy, z + 2 * dz)
+            or vy or vx * dx + vz * dz < _REST_SPEED or abs(vx * dz - vz * dx) >= _REST_SPEED
+            or not graph.dry_steps((source, landing, exit_cell), level=False)
+            or graph.edge(source, landing, allow_ordinary=False) is not True
+            or not run.actor._standard_ground_motion(run.world.blocks)
+            or run.actor._ordinary_prediction_pose() is None
+            or run.actor._positions.sequence == run.reports.external_motion_position_sequence
+            or run.motion.unconfirmed_ground_release_tick is not None):
+        return None
+    if dy > 0 and run.actor._navigation_ascent_boost(run.world.blocks) != 0:
+        return None
+    departure = None
+    if run.reports.observed_ground is None:
+        # Keep the same committed dry step through the first wire check.
+        origin = run.actor.input_position
+        motion = run.motion.velocity
+
+        def departure():
+            pose = run.actor._unreported_ground_pose(run.world.blocks)
+            if (run.actor.input_position is origin and run.motion.velocity == motion
+                    and _recent_dry_approach(run.world.blocks, source, run.travel.dry_paced_step,
+                                             run.cursor.plan, pose, origin)):
+                return (origin[0], origin[1] - 1.62, origin[2]), (vx, vz)
+
+    launch = _ordinary_launch_pose(run.world.blocks, source, departure or run.world.ordinary_departure)
+    if not isinstance(launch, PlayerSimulationState):
+        return None
+    if dy == 1:
+        edge = _ordinary_step_edge(run.world.blocks, landing, "jump", launch, contact_ascent=True,
+                                   immediate_jump=True)
+    else:
+        edge = _ordinary_step_edge(run.world.blocks, landing, "drop", launch, axial_source=source)
+    if isinstance(edge, _OrdinaryEdge) and run.budget.fits(edge.stop_frames + 2):
+        return edge, departure
+
+
 async def ordinary_contact_drop(owner, source, landing, contact):
     """Use the ordinary axial drop only from a still-current local contact."""
     runout = _runout(source, landing)

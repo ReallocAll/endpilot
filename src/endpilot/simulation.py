@@ -621,7 +621,7 @@ def _ordinary_step_memo(launch):
 
 def _ordinary_step_edge(
     blocks, destination, kind, state: PlayerSimulationState, *, axial_source=None, contact_ascent=False,
-    stationary_launch=False, allow_ice=False, compact_drop=False,
+    immediate_jump=False, allow_ice=False, compact_drop=False,
 ) -> _OrdinaryEdge | Literal[False] | None:
     feet = state.feet_position
     x, y, z = destination
@@ -657,7 +657,7 @@ def _ordinary_step_edge(
     if contact_ascent and kind == "jump":
         # Try a standing takeoff before a run-up on an already proved rise.
         patterns = ((0, 1.), (1, 1.), (2, 1.), (3, 1.))
-    if stationary_launch and kind == "jump":
+    if immediate_jump and kind == "jump":
         patterns = ((0, 1.),)
     offsets = ((0., 0.),) if axial_source is not None else ((0., 0.), (-.18, 0.), (.18, 0.), (0., -.18), (0., .18))
     for ox, oz in offsets:

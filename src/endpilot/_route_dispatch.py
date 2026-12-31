@@ -1,6 +1,6 @@
 """One execution cycle. Return RECHECK for a new observation, None to advance, or a terminal receipt."""
 from __future__ import annotations
-from ._route_arrival import cross
+from ._route_arrival import _can_carry_transition, cross
 from ._route_direct import direct_window_handoff, walk_direct, window_approach
 from ._route_input import brake_sprint, release as release_route_input
 from ._route_jumps import GapCrossing, cross_parkour, recenter_gap_entry
@@ -10,7 +10,7 @@ from ._route_ladder_descent import LadderDescent
 from ._route_ordinary import OrdinaryCrossing
 from ._route_stairs import SlabLane, StairAscent, descend_stair, tread_run
 from ._route_tread import TreadCrossing
-from ._route_vertical import Descent, ascend, descend_dry_ledge, ordinary_contact_drop
+from ._route_vertical import Descent, ascend, descend_dry_ledge, moving_step, ordinary_contact_drop
 from ._route_water import SwimCrossing
 from functools import partial
 from typing import TYPE_CHECKING
@@ -98,6 +98,19 @@ async def advance(run: NavigationRun, step: RouteStep):
         + (step.z - step.current[2] - 0.5) * (step.current[2] - run.cursor.anchor[2]) >= 0
     )
     stopped_here = run.surfaces.reached_cell(run.cursor.route[0], step.x, step.z)
+    if (not stopped_here and step.current == active[0] and _can_carry_transition(run)
+            and (proposal := moving_step(run, step, active)) is not None):
+        if await run.travel.pacing.finish():
+            return RECHECK
+        source, landing = active[0], active[1]
+        if not run.cursor.consume(active, source):
+            return run.abandon("unknown", "position_changed")
+        edge, departure = proposal
+        if edge.kind == "jump":
+            return await cross_rise(run, edge, landing, departure)
+        return await cross(run, "drop", OrdinaryCrossing(run).run(
+            edge, landing, axial_source=source, departure=departure or run.world.ordinary_departure,
+            launch="supported_drop" if departure else "ordinary"))
     ladder_top = False
     if len(run.cursor.route) > 1 and run.cursor.route[0] == step.current and run.world.graph.ladder_edge(step.current, run.cursor.route[1]) is True:
         ladder = _ladder_descent_geometry(step.current, run.cursor.route[1])
@@ -341,6 +354,10 @@ async def rise(run: NavigationRun, step: RouteStep):
                 run, source, landing, descent_footing=step.descent_walk, transition_tick=tick))
     if await run.travel.pacing.finish():
         return RECHECK
+    return await cross_rise(run, edge, landing, departure)
+
+
+async def cross_rise(run, edge, landing, departure):
     return await cross(run, "supported_rise" if departure else "ordinary", OrdinaryCrossing(run).run(
         edge, landing, departure=departure, launch="supported_rise" if departure else "contact_rise"))
 

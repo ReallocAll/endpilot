@@ -27,6 +27,45 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
         return actor,blocks,bot,rules
 
 
+    async def test_straight_grade_keeps_approach_velocity_and_respects_a_veto(self):
+        for dy, ground, veto in ((1, True, False), (-1, True, False), (1, None, False),
+                                 (-1, None, False), (1, None, True), (-1, None, True)):
+            with self.subTest(dy=dy, ground=ground, veto=veto):
+                actor, blocks, bot, rules = self.fixture()
+                actor._reports.observed_ground = ground
+                material = "minecraft:stone" if dy > 0 else "minecraft:air"
+                block, = _hashes_for_name(material, protocol=2259)
+                for x in range(3, 10):
+                    for z in range(-5, 6):
+                        region.put_block(blocks, (x, 66 if dy > 0 else 65, z, 0), block)
+                packets, launches = [], []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packets.append(packet)
+
+                def guard(view):
+                    if view.phase == "executing" and view.nodes and view.nodes[0] == (3, 66 + dy, 0):
+                        launches.append((bot.feet_position, bot.movement_state.velocity))
+                        return not veto
+                    return True
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((6, 66 + dy, 0)), ticks=100, timeout=10,
+                                            rules=replace(rules, vertical_radius=1, search_radius=7),
+                                            route_guard=guard)
+                self.assertTrue(launches, result)
+                position, velocity = launches[0]
+                self.assertAlmostEqual(position[0], 2.5, delta=.12)
+                self.assertGreater(velocity[0], .01)
+                self.assertFalse(result.input_release_unconfirmed)
+                if veto:
+                    self.assertEqual(result.status, "stopped")
+                    self.assertTrue(all(p.pos.x < 3 and abs(p.pos.y - 67.62) < .001 for p in packets))
+                else:
+                    self.assertTrue(result.arrived, result)
+
     async def test_preserved_turn_follows_both_edges_without_waiting_for_rest(self):
         for regions in ((), (NavigationRegion((-3., 66., -3.), .5, forbidden=True),)):
             with self.subTest(regions=regions):

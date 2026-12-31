@@ -389,7 +389,7 @@ class NavigationFooting:
         if not isinstance(launch, PlayerSimulationState):
             return launch
         return _ordinary_step_edge(blocks, destination, "jump", launch, contact_ascent=True,
-                                   stationary_launch=supported_ascent)
+                                   immediate_jump=supported_ascent)
 
     def _navigation_entry_motion(self, graph, origin: Point, source: Cell, destination: Cell):
         blocks = graph.blocks

@@ -526,7 +526,7 @@ class _StandingGraph(GraphEdits):
         # A validated dry departure may use a genuinely supported stationary
         # one-step hop, never a speculative running or parkour launch.
         hop = _ordinary_step_edge(self.blocks, destination, "jump", launch,
-                                  stationary_launch=supported_launch or self.pickup_descent)
+                                  immediate_jump=supported_launch or self.pickup_descent)
         return None if edge is None and hop is False else hop
 
     def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True,

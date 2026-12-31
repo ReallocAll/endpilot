@@ -454,8 +454,12 @@ each refused departure while terrain, pose and capabilities stay current.
 If the alternative search leaves a movement-only route unknown, the bot can
 report `unknown` with reason `edge_unavailable` without repeating the same
 takeoff check. A changed observation can reopen that departure.
-For a supported descent, the executor checks the landing and launch again
-after releasing previous input. A missing landing can trigger a new search
+On a straight dry route, the bot can start climbing or descending one
+block while still moving toward the center of the takeoff cell. This
+requires a level step beyond the landing and a simulated safe stop.
+Otherwise the bot can finish braking first. For a descent from a
+stationary supported pose, the executor checks the landing and launch
+again after releasing previous input. A missing landing can trigger a new search
 before any drop input is sent.
 On a one-block gap, a grounded server correction for the current jump can
 start braking before the predicted forward inputs run out. The player still
