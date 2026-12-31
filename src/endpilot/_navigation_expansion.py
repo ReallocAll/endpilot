@@ -314,8 +314,6 @@ class SearchPass:
                 next_state = (neighbor, edits, origin) if self.using_states else neighbor
                 if stride == 1 and graph._parkour_chains is not None and dy:
                     cost = self.search.moves.price_landing(graph, cell, neighbor, cost)
-                if stride > 1 and graph.allow_water and self.search.moves.water_penalty:
-                    cost += self.search.moves.water_penalty * graph.water_distance(cell, neighbor)
                 if self.search.graph.rules._ordinary_steps_only:
                     extra = graph._region_step_cost(cell, neighbor)
                     if extra is None:
@@ -483,9 +481,9 @@ class SearchPass:
         span = graph.blocks.terrain.water_surface_extent(cell, dx, dz, limit + 1)
         if span == -1:
             self.search.unresolved_exit = True
-        if span is not None and span >= 4 and span not in self.search.moves.level_spans:
-            return [*strides, (0, span, span * self.search.moves.walk)]
-        return strides
+        if span is None:
+            return strides
+        return self.search.moves.water_steps(strides, span)
 
     def capture_frontier(self, state, previous, ranks, *, using_states, exit_to=None, goal_missing=(),
                          observation_only=False, clipped_observation=False):

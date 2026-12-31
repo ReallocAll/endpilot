@@ -90,6 +90,19 @@ class MoveSet:
             return (*self.steps, (0, _PARKOUR_STRIDE, _PARKOUR_STRIDE * self.walk))
         return self.steps
 
+    def water_steps(self, strides, span):
+        """Price proposals from an observed wet approach, without proving the bank twice."""
+        rate = self.walk + self.water_penalty
+        if span >= 4 and span not in self.level_spans:
+            return (*strides, (0, span, span * rate))
+        if not self.water_penalty:
+            return strides
+        # Water in the first or second column excludes dry slab lanes and
+        # straight runways. A clipped scan (-1) can still have a fixed
+        # crossing after recentering. The graph validates each actual edge.
+        return tuple((dy, width, width * rate if dy == 0 and width >= 4 and span in (-1, width) else cost)
+                     for dy, width, cost in strides)
+
     def local_steps(self, diagonal, entering):
         if diagonal:
             return self.diagonal_entry if entering else self.diagonal_drop
