@@ -518,7 +518,20 @@ server's form callback to confirm it handled the response.
 [Form reference](display.md#answer-player-forms) · [Action-form MCP extension](../../examples/form_extension/README.md)
 
 
-### Stock 2259 adult sheep controls
+## Navigate through ground cover
+
+On stock 1.26.71.1 over NetherNet HTTP, a fresh Peaceful survival player
+used MCP `navigate_to` with digging enabled to descend one block two
+columns away. The original search stopped at its budget with no input.
+Manually removing short grass let the same request reach the target.
+On a fresh copy of the same seed, the revised request produced two
+confirmed edits in order (short grass, grass block), 9 movement frames
+and an arrival with both release flags clear. The inventory then held
+one dirt. BDS `querytarget` reported Z 262.518738, within 0.001 of
+predicted Z. The last server movement report remained the spawn pose.
+The 2225 counterpart was checked with cached terrain only.
+
+## Stock 2259 adult sheep controls
 
 An independent stock 1.26.71.1 Survival fixture confirmed the typed near goal
 using the same coordinates as the observed adult sheep box. A dry approach

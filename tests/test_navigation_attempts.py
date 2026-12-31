@@ -24,6 +24,26 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         return actor, blocks, bot, rules, bot.navigation_attempt(rules=rules, ticks=120, timeout=timeout)
 
 
+    def test_digging_down_through_a_plant_needs_two_authorized_breaks(self):
+        for protocol in (2225, 2259):
+            actor, blocks = region.RegionNativeModel().fixture(protocol)
+            bot = Client("Descent", protocol=protocol)
+            bot._live.movement, bot._live.blocks = actor, blocks
+            soil, plant = (1, 65, 0), (1, 66, 0)
+            for cell, name in ((plant, "short_grass"), (soil, "grass_block")):
+                runtime, = _hashes_for_name("minecraft:" + name, protocol=protocol)
+                region.put_block(blocks, (*cell, 0), runtime)
+            rules = replace(region.RULES, search_radius=2, vertical_radius=2, max_expansions=12,
+                            edit_policy="adjacent", max_digs=2)
+            stock = _NavigationEditResources(can_dig=lambda _: True)
+            with patch.object(NavigationInteractions, "resources", return_value=stock):
+                plan = bot.plan_navigation(FootGoal(soil), rules=rules)
+                self.assertEqual([e.position for e in plan.edits], [plant, soil])
+                for restricted in (replace(rules, max_digs=0), replace(rules, max_digs=1),
+                                   replace(rules, protected_digs=(plant,)),
+                                   replace(rules, dig_blocks=("minecraft:grass_block",))):
+                    self.assertNotEqual(bot.plan_navigation(FootGoal(soil), rules=restricted).status, "found")
+
     async def test_intermediate_wall_does_not_pay_for_the_solid_destination(self):
         _, blocks, bot, rules, _ = self.fixture(max_expansions=64)
         dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)

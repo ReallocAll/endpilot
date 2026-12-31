@@ -363,6 +363,11 @@ class BlockView(ABC):
             other = self.observed_block(other_position)
             assert other is not None
             return state, (block, other) if position[1] < other_position[1] else (other, block)
+        # The mining ray resolves these single-cell plants at their world
+        # offset. A wet or missing extra layer cannot supply that ray.
+        if (self._protocol in (2225, 2259) and self.hashed_runtime_ids and not self._custom_blocks
+                and not state.unit_cube and _known_offset_plant(block.runtime_id, self._protocol)):
+            return state, (block,)
         # These partial shapes have exact selection boxes and can be removed by a single block update.
         if state.unit_cube or (state.outline and not state.unresolved_overhang
                                and state.name.endswith(("_slab", ":fence_gate", "_fence_gate"))):

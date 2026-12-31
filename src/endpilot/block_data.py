@@ -427,6 +427,13 @@ def _hashed_state(protocol: int, runtime_id: int) -> VanillaBlockState | None:
              or name == "minecraft:leaf_litter" and old.dry_collision_boxes == ())
         and _family_collisions(protocol)[collision_id] == ()
     )
+    # The static-outline compatibility bit excludes translated selection
+    # boxes. For these state-free plants r26_u6 and r26_u7 agree on the
+    # offset shape, empty collision, zero hardness and no tool requirement.
+    # This admits a break attempt, never an assumed drop or completion.
+    if (protocol == 2259 and dry_empty and row[8] == 0 and _known_offset_plant(runtime_id, protocol)
+            and old.mining_rule is not None and old.mining_rule.required is None and not old.mining_rule.speeds):
+        mining = True
     boxes = (_UNIT_COLLISION if full_leaf else () if dry_empty
              else old.collision_boxes if collision else None)
     return replace(old, mining_rule=old.mining_rule if mining else None,

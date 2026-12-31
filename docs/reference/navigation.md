@@ -849,6 +849,13 @@ can prove the remaining route through observed exits across multiple
 windows. It rechecks the stance, goal, resources and placement clearance
 before each edit and equips from observed inventory when necessary.
 
+On protocols 2225 and 2259 a descent can include clearing a dry plant
+with a known selection box before breaking its support. For example, a
+short grass plant above a grass block needs two permitted breaks. Include
+both `minecraft:short_grass` and `minecraft:grass_block` if you restrict
+`dig_blocks`. The second break still requires a fresh ray and current
+permission. Each confirmed break has its own receipt.
+
 When digging and jump placement are both permitted, a climb can
 include clearing the ceiling before takeoff. Each break consumes the
 dig allowance, even if a later jump fills that cell with a support.

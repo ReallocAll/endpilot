@@ -12,7 +12,7 @@ from .simulation import _is_dry_ledge_drop, _runout
 from .block_raycast import (
     trace_mining_face,
 )
-from .block_data import BlockObservation
+from .block_data import BlockObservation, _ORDINARY_STATE_FREE_DRY_VEGETATION
 from .block_view import BlockState, BlockView
 from .terrain import Terrain, _RoofedWaterShore, _WadingShore
 from ._parkour_motion import _parkour_lane
@@ -306,9 +306,19 @@ class GraphEdits:
         confirmed = True
         actions = []
         blocks = self._with_edits(edits, support).blocks
+        # A support break can pop the plant above it. Require the plant's
+        # own authorized break first, then recheck the support's ray.
+        plants = {}
+        if len(digs) > 1:
+            for edit in digs:
+                if edit.block_name in _ORDINARY_STATE_FREE_DRY_VEGETATION:
+                    x, y, z = edit.position
+                    plants[x, y - 1, z] = edit
         while digs:
             unresolved = None
             for edit, affected in digs.items():
+                if plants and any(plants.get(cell) in digs for cell in affected):
+                    continue
                 safety = tuple(blocks._navigation_dig_clearance(cell) for cell in affected)
                 if False in safety:
                     continue
