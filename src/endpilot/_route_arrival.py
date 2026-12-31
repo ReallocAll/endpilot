@@ -341,6 +341,19 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     anchor_transition_suffix(owner,landing)
     return True
 
+
+def _current_flight_route(owner, active, source, landing, completion):
+    pose = owner.actor.input_position
+    if (pose is None or owner.actor._foot_cell(pose) != landing
+            or owner.surfaces.parkour_pose_stamp() != owner.launch.parkour_landing_stamp
+            or completion.changed_reason(transition_completion_stamp(owner)) is not None):
+        return False
+    if active.plan.edits:
+        return _current_edit_approach(owner, active, source, landing)
+    return (owner.unassisted_route and _matches_by_cell(owner.cursor.goal)
+            and active.plan.goal == owner.cursor.goal)
+
+
 async def cross(owner, mode, movement, *, prefix=None):
     """Execute against one adoption and publish only its confirmed transition.
 
@@ -387,13 +400,9 @@ async def cross(owner, mode, movement, *, prefix=None):
         await asyncio.sleep(0)
     if owner.cursor.route is not active:
         return owner.abandon("unknown", "position_changed")
-    if (mode == "flight" and active.plan.edits and owner.actor.input_position is not None
-            and owner.actor._foot_cell(owner.actor.input_position) == landing
-            and owner.surfaces.parkour_pose_stamp() == owner.launch.parkour_landing_stamp
-            and completion.changed_reason(transition_completion_stamp(owner)) is None
-            and _current_edit_approach(owner, active, source, landing)):
-        # The flight already retained its landing at the head. Re-enter
-        # normal contact and departure admission with the same edit proof.
+    if mode == "flight" and _current_flight_route(owner, active, source, landing, completion):
+        # The flight retained the landing at the head. Normal admission
+        # rechecks contact, goal and next edge before issuing more input.
         owner.flat_watch.update(active)
         return RECHECK
     if result is ROLLING_LANDING:

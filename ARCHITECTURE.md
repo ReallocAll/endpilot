@@ -64,9 +64,13 @@ before sending sprint input. After launch the flight driver owns recovery.
 Within one window the edit pass can use the observed graph before
 the first terrain change. An edit or opened passage switches successors
 to the projected graph without parkour. Keep the cheaper projected
-ladder costs in the lower bound. After a flight, retain the approach
-only if the landing, current world and edit proof still agree.
-The edit owner checks the action again at its stance.
+ladder costs in the lower bound. After a settled flight,
+[Baritone rejoins the path at the player's feet](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/path/PathExecutor.java#L327-L344).
+Keep the landing at the head of an unassisted route to a fixed cell goal
+while contact and pose still agree. Normal admission checks the goal and
+next edge before departure. Retaining an approach to a terrain edit also
+requires its current edit proof. The edit owner checks the action again
+at its stance.
 
 Every two-jump chain costs at least its horizontal Manhattan distance
 plus one walk. Unweighted A* can defer the expensive contact search
