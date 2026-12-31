@@ -9,6 +9,18 @@ from .simulation import _PLAYER_HALF_WIDTH
 UNIT_CUBE = (_UNIT_BOX,)
 
 
+_FALLING_BLOCKS = frozenset({
+    "minecraft:sand", "minecraft:red_sand", "minecraft:gravel",
+    "minecraft:anvil", "minecraft:chipped_anvil", "minecraft:damaged_anvil", "minecraft:dragon_egg",
+    "minecraft:suspicious_sand", "minecraft:suspicious_gravel",
+})
+
+
+def is_falling_block(name: str | None) -> bool:
+    """Identify gravity blocks by vanilla name. A missing name does not prove clearance."""
+    return name in _FALLING_BLOCKS or (name is not None and name.endswith("_concrete_powder"))
+
+
 class TerrainFacts:
     """Memoize only a synchronous read phase; discard before awaiting or acting."""
 
@@ -65,6 +77,20 @@ def footprint_cells(x, level, z, dx=0., dz=0.):
                      floor(max(origin, origin + change) + _PLAYER_HALF_WIDTH) + 1)
 
     return ((a, level, b) for a in cells(x, dx) for b in cells(z, dz))
+
+
+def support_cells(feet, *, include_lower=False) -> set[tuple[int, int, int]]:
+    """Candidate blocks under the feet, without asserting contact or solid terrain.
+
+    Sample just below the feet. For excavation exclusions, include the plane
+    below the feet cell too, since vertical rounding can shift the sample.
+    """
+    x, y, z = feet
+    level = floor(y - .01)
+    cells = set(footprint_cells(x, level, z))
+    if include_lower and level == floor(y):
+        cells.update(footprint_cells(x, level - 1, z))
+    return cells
 
 
 def hit_within(hit, position, limit=None, *, face=None):

@@ -5,10 +5,10 @@ from itertools import product
 from math import ceil, floor, hypot
 from typing import Literal
 
-from .navigation_terrain_facts import footprint_cells
+from .navigation_terrain_facts import footprint_cells, is_falling_block
 from .block_data import BlockCollisionBoxes, VanillaBlockState, _SOURCE_WATER_HASH, _ORDINARY_FLUID_BLOCKS, _vanilla_state_properties
 from .block_data import _HASHED_REGISTRIES, _WALK_GROUND_COVER, _ordinary_dry_vegetation
-from .block_view import BlockView, _is_falling_block, _terrain_verdict, _WOOD_DOOR_OUTLINE_NAMES
+from .block_view import BlockView, _terrain_verdict, _WOOD_DOOR_OUTLINE_NAMES
 from .block_raycast import _UNIT_BOX
 from .simulation import (
     _overlap_times, _world_boxes, _CONTACT_EPSILON, _PLAYER_HEIGHT, _SHAPE_BOTTOM, _SHAPE_TOP,
@@ -127,7 +127,7 @@ class Terrain:
             state = self.world._vanilla_state(observed.runtime_id)
             if state is None or (self.world._protocol in _HASHED_REGISTRIES and state.collision_boxes is None):
                 return None
-            if (state.unsafe_support or state.piston_face is not None or _is_falling_block(state.name)
+            if (state.unsafe_support or state.piston_face is not None or is_falling_block(state.name)
                     or state.name in _CONDITIONAL_TRAVERSAL_BLOCKS
                     or state.name.endswith(_CONDITIONAL_TRAVERSAL_SUFFIXES)):
                 return False

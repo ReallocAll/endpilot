@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from .block_catalog import _check_protocol
+from .navigation_terrain_facts import is_falling_block
 from .protocol import _supports_feature
 from .block_data import (
     BlockObservation, BlockCollisionBoxes, VanillaBlockState, _ORDINARY_FLUID_BLOCKS, _hashes_for_name,
@@ -25,10 +26,6 @@ _DRY_CRUISE_FLOORS = frozenset({
 
 FACE_OFFSETS = {0: (0, -1, 0), 1: (0, 1, 0), 2: (0, 0, -1),
                 3: (0, 0, 1), 4: (-1, 0, 0), 5: (1, 0, 0)}
-_FALLING_BLOCKS = frozenset({
-    "minecraft:sand", "minecraft:red_sand", "minecraft:gravel",
-    "minecraft:suspicious_sand", "minecraft:suspicious_gravel",
-})
 _DIG_FLOW_OFFSETS = tuple(offset for offset in FACE_OFFSETS.values() if offset[1] >= 0)
 _NAVIGATION_DIG_CONTAINERS = frozenset({
     "minecraft:barrel", "minecraft:brewing_stand", "minecraft:chiseled_bookshelf",
@@ -45,10 +42,6 @@ _WOOD_DOOR_OUTLINE_NAMES = frozenset({
 _WOOD_PRESSURE_PLATE_NAMES = frozenset(name.removesuffix('_door') + '_pressure_plate'
                                        for name in _WOOD_DOOR_OUTLINE_NAMES)
 _WOOD_DOOR_PANEL_THICKNESS = 0.1825
-
-def _is_falling_block(name: str) -> bool:
-    return name in _FALLING_BLOCKS or name.endswith("_concrete_powder")
-
 
 @dataclass(frozen=True, slots=True)
 class BlockStateObservation:
@@ -432,7 +425,7 @@ class BlockView(ABC):
                 if state is None:
                     unknown = True
                 elif state.name in _ORDINARY_FLUID_BLOCKS or (
-                        dy == 1 and layer == 0 and _is_falling_block(state.name)):
+                        dy == 1 and layer == 0 and is_falling_block(state.name)):
                     return False
         return None if unknown else True
 
@@ -537,7 +530,7 @@ class BlockView(ABC):
         return True
 
     def _navigation_support_state(self, name: str, *, ordinary_friction: bool = False) -> BlockState | None:
-        if not _supports_feature(self._protocol, "ordinary_survival_actions") or _is_falling_block(name):
+        if not _supports_feature(self._protocol, "ordinary_survival_actions") or is_falling_block(name):
             return None
         if self._protocol in _HASHED_REGISTRIES:
             if not self._can_read_block_state():

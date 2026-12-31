@@ -514,13 +514,12 @@ result = await bot.navigate(NearXZGoal((10, 10), 1), rules=rules,
                             ticks=80, timeout=10)
 ```
 
-The preference is available for an eligible observed ordinary stance and
-search without terrain edits, swimming or authorized passage operations.
-Other goal types and searches outside the proposal's applicability use
-the complete planner.
-The default remains `False`: the exact planner and ordinary default rules
-are unchanged by this opt-in. The preference may choose a valid route with
-higher cost than the exact planner; it is not a shortest-path guarantee.
+This local proposal needs an observed ordinary stance and a search
+without edits, swimming or passage operations. The [window exit
+proposal](#follow-a-route) can also run when swimming is enabled.
+Both proposals can choose a more expensive route. Leave
+`NavigationRules.prefer_feasible_ordinary` at its default of `False` to
+use the complete planner.
 
 The planner proposes routes from known support and feet/head clearance,
 then verifies every edge and the final goal with the complete route
@@ -654,6 +653,30 @@ tutorial's furnace, pass these tool arguments.
 
 Read the movement outcome with `get_walk_status` after
 `start_block_interaction`. Use the final match for a separate interaction.
+
+### Protect the blocks underfoot
+
+To keep the initial support blocks intact, pass the observed feet position
+to `support_cells` and supply those cells as dig exclusions.
+
+```python
+from endpilot import NavigationRules
+from endpilot.navigation_terrain_facts import support_cells
+
+def protect_start(feet):
+    cells = support_cells(feet, include_lower=True)
+    return NavigationRules(protected_digs=tuple(sorted(cells)), max_placements=0)
+```
+
+The helper samples the player footprint just below the feet.
+`include_lower=True` also covers the block layer below the feet cell when
+the two differ. These coordinates alone cannot prove ground contact.
+The exclusions stay fixed as the player moves.
+
+The planner checks for falling blocks directly above a proposed break.
+`is_falling_block(name)` in the same module recognizes vanilla gravity
+blocks by name, including anvils and dragon eggs. An unknown name or a
+negative result does not establish that a break is safe.
 
 ### Weighted edit search
 
