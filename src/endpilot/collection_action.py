@@ -748,15 +748,21 @@ class _BlockAttempt:
             def resolve(selected):
                 return observation.live_drop(drop) if selected == current.runtime_id else None
 
-            if cutoffs.follow_start is not None or cutoffs.follow_end is not None:
-                # A phase deadline permits direct following only, never a new navigation.
+            if cutoffs.follow_start is not None:
+                # A start-only cutoff is checked at the first directed input.
+                # It must not stop a follow already in progress.
                 await blocks.movement.follow_entity(
                     entities, current.runtime_id, ticks=ticks, stop_distance=0, _resolve=resolve,
                     _pickup=attempt, _allowed=direction_allowed,
                 )
                 return
+            # The shared work deadline caps route search and pursuit. Input
+            # cleanup retains its normal ownership beyond the cutoff.
+            end = deadline.when()
+            if cutoffs.follow_end is not None:
+                end = min(end, cutoffs.pickup)
             await blocks.movement._approach_drop(
-                blocks, entities, current, resolve, ticks=ticks, deadline=deadline.when(),
+                blocks, entities, current, resolve, ticks=ticks, deadline=end,
                 search_radius=self.search_radius, route_guard=allowed if route_guard is not None else None,
                 _pickup=attempt, on_route_result=lambda route, endpoint: observation.pickup_routes.append(
                     PickupRouteObservation(current.runtime_id, current.entity_id, route, endpoint)),
@@ -828,7 +834,7 @@ class _BlockAttempt:
                                     return observation.result()
                                 remaining_follow_ticks = max(0, remaining_follow_ticks - attempt.charged_ticks)
                                 continue
-                        if (cutoffs.follow_start is None and cutoffs.follow_end is None
+                        if (cutoffs.follow_start is None
                                 and drop.reported_velocity and drop.reported_velocity[1] > 0
                                 and entities.actors.item_footing(current)[1] is False):
                             # A newly launched item can pass through pickup range before

@@ -392,8 +392,10 @@ network ID for the expected drop. Look up `oak_log_id` with
 available. At the start of the call, it snapshots
 observed matching blocks inside `radius` in distance order. It tries each
 coordinate once and skips a block if its observation changes before START in
-the same world generation. It stops at the requested count, when it runs out
-of candidates, or at any other failure. `ticks`, `search_radius`, and `timeout`
+the same world generation. An unreachable or range-limited face search
+before any movement, storage trip or mining input also skips that candidate.
+The result retains the reason for each skip. A partial move, unknown route,
+or exhausted search budget stops the batch for caller review. `ticks`, `search_radius`, and `timeout`
 apply to each attempt as in `collect_block`.
 
 The same operation is available as `player.world.collect_by_count` on a
@@ -404,8 +406,9 @@ A timeout raises `TimeoutError` with `collection_progress`.
 
 Pass `work_timeout` to share an allowance across the initial wait, new
 targets, mining starts, pickup waits and drop pursuit. The initial wait also
-respects `timeout`. Already submitted actions and cleanup can outlive the
-allowance. Inspect `collected_count` even when the request falls short.
+respects `timeout`. Drop pursuit keeps its actor-bound navigation, including
+routes to a lower landing, within the remaining time and movement ticks.
+Already submitted actions and cleanup can outlive the allowance. Inspect `collected_count` even when the request falls short.
 
 Pass `refresh_candidates=True` to check the cache again when the bot has
 tried the last candidate and still needs more items. Each check uses the
@@ -414,7 +417,7 @@ ends the collection if there are no new matching coordinates. A coordinate
 admitted in an earlier round cannot be admitted again. `positions` lists
 all admitted coordinates in round order, with distance order within each
 round. `results` lists attempted and skipped coordinates in that same
-order. A failure or a timeout still ends the collection, even on the last
+order. A terminal failure or timeout still ends collection, even on the last
 candidate of a round. With refresh enabled, an unconfirmed tool refill
 or an approach that was stopped or exhausted its budget ends collection
 even if the target also changed.

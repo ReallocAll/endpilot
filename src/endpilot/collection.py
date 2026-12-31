@@ -140,15 +140,28 @@ class _CountedProgress(_BatchProgress):
         self.search_complete: bool | None = None
 
     def commit(self, result):
+        previous_settle = self.settle
         success = super().commit(result)
         received = result.confirmed_item_count(self.item_id)
         self.collected_count += received
+        if self.remaining_count <= 0:
+            return False
+        if result.status in ("unreachable", "range_limited"):
+            # A failed face search belongs to this candidate. A trip to a
+            # chest or a partial move instead leaves a new stance to assess.
+            route = result.approach.navigation_result if result.approach else None
+            self.settle = previous_settle
+            return (route is not None and route.status == result.status and route.reason is None
+                    and route.motion_outcome == "not_started" and not route.edit_receipts
+                    and result.mining_start_submitted is False and not result.mining_release_unconfirmed
+                    and result.input_release_unconfirmed is False
+                    and result.tool_acquisition is None and result.storage_attempt is None)
         if result.status == "target_changed":
             acquisition = result.tool_acquisition
             attempted = result.tool_refill_attempts or (self.refresh and acquisition is not None)
             return (not attempted or _settled_refill_miss(acquisition)
                     or acquisition is not None and acquisition.status == "equipped")
-        return success and not result.timed_out and received > 0 and self.collected_count < self.requested_count
+        return success and not result.timed_out and received > 0
 
     def snapshot(self) -> CountedBlockCollection:
         active_count = 0 if self.active is None else self.active.confirmed_item_count(self.item_id)

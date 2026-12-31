@@ -766,7 +766,9 @@ class BlockActions:
         to check the same starting sphere for new coordinates after each
         exhausted batch. The check uses cached observations and ends when
         there are no new candidates. Skip a changed block only before START
-        in the same world generation. Stop on other failures.
+        in the same world generation. If a face search is unreachable or
+        range-limited before movement, try the next candidate without
+        changing permissions. Stop on unresolved movement or writes.
         The result counts confirmed main-inventory gains for item_id and can
         exceed count. Exceptions carry known collection_progress.
 
