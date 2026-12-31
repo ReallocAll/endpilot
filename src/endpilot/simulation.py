@@ -84,11 +84,16 @@ def _horizontal_delta(strafe: float, forward: float, yaw: float, step: float, sc
             step * (forward * math.cos(yaw) + strafe * math.sin(yaw)))
 
 
+def _horizontal_retention(dx: float, dz: float, drag: float, rest: float) -> tuple[float, float]:
+    """Retain horizontal motion after a frame using the caller's model."""
+    vx, vz = dx * drag, dz * drag
+    return (0.0 if abs(vx) < rest else vx, 0.0 if abs(vz) < rest else vz)
+
+
 def _horizontal_velocity(dx: float, dz: float, grounded: bool, *, ice: bool = False) -> tuple[float, float]:
     drag = _ICE_RETENTION if ice else _GROUND_FRICTION if grounded else _AIR_FRICTION
     rest = _ICE_REST_SPEED if ice else _REST_SPEED
-    vx, vz = dx * drag, dz * drag
-    return (0.0 if abs(vx) < rest else vx, 0.0 if abs(vz) < rest else vz)
+    return _horizontal_retention(dx, dz, drag, rest)
 
 
 def _jump_step(

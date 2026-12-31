@@ -8,6 +8,7 @@ from struct import Struct
 from ._movement_wire import InputKeys, encode_player_input
 from ._navigation_plan import DryLaunch, DryRoute
 from ._navigation_terrain import Cell
+from .simulation import _horizontal_retention
 
 type XZ = tuple[float, float]
 type XYZ = tuple[float, float, float]
@@ -98,7 +99,7 @@ def _wire_center(point: XZ) -> XZ:
 
 def _ground_step(state: _State, heading: Heading, effort: float, origin: XZ, lane: Box) -> _State:
     dx,dz=(v+_GROUND_ACCELERATION*h*effort for v,h in zip(state.carry,heading,strict=True))
-    carry=tuple(0. if abs(v)<.003 else v for v in (_GROUND_DRAG*dx,_GROUND_DRAG*dz))
+    carry=_horizontal_retention(dx,dz,_GROUND_DRAG,.003)
     next_state=_State((state.offset[0]+dx,state.offset[1]+dz),carry)
     center=next_state.center(origin)
     if not _inside(center,lane) or not _inside(_wire_center(center),lane):

@@ -8,8 +8,6 @@ from .navigation import Point
 from ._movement_intent import GroundConstraints, JumpIntent, Steering
 from ._route_motion import (
     _ICE_ACCELERATION,
-    _ICE_REST_SPEED,
-    _ICE_RETENTION,
     _SPRINT_FORWARD_THRESHOLD,
     _PredictedDescent,
 )
@@ -18,6 +16,7 @@ from .simulation import (
     _GROUND_FRICTION,
     _JUMP_TAKEOFF_SPEED,
     _horizontal_delta,
+    _horizontal_retention,
     _horizontal_velocity,
     _jump_step,
     _manual_acceleration,
@@ -204,19 +203,13 @@ def predict_ground(
         next_x, next_z = surface.constrain_horizontal(origin, (x + dx, next_y, z + dz))
         dx, dz = next_x - x, next_z - z
     # The launch frame uses ground friction; airborne frames use air friction.
-    friction = 0.546 if jump_floor is None or y == jump_floor else 0.91
-    sprint_jump_extra = tuple(v * friction for v in sprint_jump_extra)
+    friction = _GROUND_FRICTION if jump_floor is None or y == jump_floor else _AIR_FRICTION
+    sprint_jump_extra = _horizontal_retention(*sprint_jump_extra, friction, 0.0)
     next_pos = (x + dx, next_y, z + dz)
     if drive.vector is None:
         next_velocity = (dx, dy, dz)
     else:
-        if surface.ice_cruise and grounded:
-            vx, vz = (
-                v if abs(v) >= _ICE_REST_SPEED else 0.0
-                for v in (dx * _ICE_RETENTION, dz * _ICE_RETENTION)
-            )
-        else:
-            vx, vz = _horizontal_velocity(dx, dz, grounded)
+        vx, vz = _horizontal_velocity(dx, dz, grounded, ice=surface.ice_cruise and grounded)
         next_velocity = (vx, dy, vz)
     return GroundProjection(
         next_pos,
