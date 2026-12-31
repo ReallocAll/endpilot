@@ -23,7 +23,7 @@ from ._route_state import (
     RouteTarget, RouteWorld,
 )
 from .terrain import _WadingShore
-from .navigation import AnyGoal, Cell, NavigationRules, _matches_by_cell
+from .navigation import Cell, NavigationRules, _matches_by_cell
 from ._navigation_goals import PlacementProbe, _VisibilityScanBudget
 from ._navigation_edits import _TerrainFrontier
 
@@ -640,7 +640,7 @@ class RouteSearch:
                 or plan.start != current or world.graph.origin != current or plan.nodes[0] != current
                 or bounds != world.rules or plan.expanded > self.plan_rules.max_expansions
                 or replace(plan.rules, max_expansions=self.plan_rules.max_expansions) != self.plan_rules
-                or not (goal.goal == plan.goal or isinstance(plan.goal, AnyGoal) and goal.goal in plan.goal.goals)
+                or not candidate._accepts_goal(goal.goal)
                 or evidence.contact_entry != (entry_edge is not None) or evidence.offset_tread != offset_tread
                 or evidence.invalidated_by(actor, world.blocks, world.rules, phase="active", plan=plan) is not None
                 or (entry_edge is not None and entry_edge(plan.nodes[1] if len(plan.nodes)>1 else current) is not True)):

@@ -6,6 +6,8 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot._movement_intent import FrameIntent
+from endpilot._navigation_interactions import NavigationInteractions
+from endpilot._route_contracts import _NavigationEditResources
 from endpilot import AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, BoxGoal, Client, FootGoal, EntityNearGoal, NearGoal, NavigationCosts, NavigationRegion, YGoal
 from endpilot.entities import Entities
 from endpilot.block_data import _hashes_for_name
@@ -271,6 +273,89 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                 actor._on_packet(p.encode(b.CorrectPlayerMovePredictionPacket(
                     tick=actor._tick - 1, pos=b.Vec3(x=x, y=y, z=z), on_ground=True)))
                 self.assertEqual(check(actor, blocks, rules, phase="claim", plan=proposal.plan), "pose")
+
+    async def test_prepared_gap_before_dig_reuses_search_cost_and_honors_veto(self):
+        await self.check_stride_before_dig(drop=False)
+
+    async def test_prepared_ledge_before_dig_reuses_search_cost_and_honors_veto(self):
+        await self.check_stride_before_dig(drop=True)
+
+    async def check_stride_before_dig(self, *, drop):
+        actor, blocks, bot, _, _ = self.fixture()
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        region.put_block(blocks, (0, 65, 0, 0), dirt)
+        if drop:
+            actor._positions.observe((.5, 69.62, .5), "Respawn")
+            actor._positions.set_origin(actor.position)
+            region.put_block(blocks, (0, 66, 0, 0), stone)
+            region.put_block(blocks, (0, 67, 0, 0), stone)
+        else:
+            region.put_block(blocks, (1, 65, 0, 0), air)
+        for x in range(-8, 10):
+            for z in (-1, 1):
+                for y in range(66, 70):
+                    region.put_block(blocks, (x, y, z, 0), stone)
+        target = (3, 66, 0)
+        region.put_block(blocks, (*target, 0), dirt)
+        rules = replace(region.RULES, vertical_radius=2 if drop else 0, max_digs=1, dig_blocks=("minecraft:dirt",))
+        with patch.object(NavigationInteractions, "resources",
+                          return_value=_NavigationEditResources(can_dig=lambda _: True)):
+            attempt = bot.navigation_attempt(rules=rules)
+            proposal = await attempt.prepare(BoxGoal(target, (3, 66, 1)))
+        self.assertEqual(proposal.plan.status, "found")
+        start = ((0, 68, 0), (1, 66, 0)) if drop else ((0, 66, 0),)
+        self.assertEqual(proposal.plan.nodes, (*start, (2, 66, 0), target))
+        self.assertEqual([edit.position for edit in proposal.plan.edits], [target])
+        self.assertFalse(proposal.executable)
+        self.assertTrue(proposal.can_execute_with_edits)
+        adopted = []
+
+        def guard(view):
+            if view.phase == "adopted":
+                adopted.append(view.plan)
+                return False
+            return True
+
+        with patch.object(NavigationInteractions, "resources",
+                          return_value=_NavigationEditResources(can_dig=lambda _: True)):
+            result = await attempt.execute(proposal, goal=FootGoal(target), allow_edits=True, route_guard=guard)
+        self.assertEqual(result.status, "stopped", result)
+        self.assertFalse(result.input_attempted)
+        self.assertEqual(result.edit_receipts, ())
+        self.assertEqual(result.expanded, proposal.plan.expanded)
+        self.assertEqual(len(adopted), 1)
+        self.assertEqual(adopted[0].goal, FootGoal(target))
+        self.assertTrue(adopted[0].reused)
+        self.assertEqual(adopted[0].cost, proposal.plan.cost)
+
+    async def test_cell_goal_can_lock_only_its_selected_endpoint(self):
+        actor, _, _, _, attempt = self.fixture()
+        proposal = await attempt.prepare(AllGoal((YGoal(66), BoxGoal((2,66,0), (3,66,0)))))
+        selected = FootGoal((2,66,0))
+        self.assertEqual(proposal.plan.endpoint, selected.position)
+        with self.assertRaises(ValueError):
+            await attempt.execute(proposal, goal=FootGoal((3,66,0)))
+        plans = []
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        with patch.object(actor, "_send_typed_input", side_effect=send):
+            result = await attempt.execute(proposal, goal=selected, on_plan=plans.append)
+        self.assertTrue(result.arrived, result)
+        self.assertEqual([plan.goal for plan in plans], [selected])
+        self.assertEqual(result.expanded, proposal.plan.expanded)
+
+    async def test_coordinate_distance_goal_cannot_drop_its_pose_requirement(self):
+        _, _, _, _, attempt = self.fixture()
+        proposal = await attempt.prepare(NearGoal((2.5,66,.5), .25))
+        self.assertTrue(proposal.executable)
+        with self.assertRaises(ValueError):
+            await attempt.execute(proposal, goal=FootGoal(proposal.plan.endpoint))
+        attempt.close()
 
     async def test_explicit_older_proposal_survives_independent_plans_and_charges_all_searches(self):
         actor, blocks, bot, rules, attempt = self.fixture()

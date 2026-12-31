@@ -648,63 +648,6 @@ class EditReceipts(IsolatedAsyncioTestCase):
     async def test_prepared_stair_narrows_to_the_chosen_landing(self):
         await self.check_confirmed_final_dig(block_next=False, rise=True, prepared=True)
 
-    async def test_prepared_gap_before_dig_reuses_search_cost_and_honors_veto(self):
-        await self.check_stride_before_dig(drop=False)
-
-    async def test_prepared_ledge_before_dig_reuses_search_cost_and_honors_veto(self):
-        await self.check_stride_before_dig(drop=True)
-
-    async def check_stride_before_dig(self, *, drop):
-        actor, blocks = RegionNativeModel().fixture(2259)
-        bot = Client("StrideBeforeDig", protocol=2259)
-        bot._live.movement, bot._live.blocks = actor, blocks
-        air, = _hashes_for_name("minecraft:air", protocol=2259)
-        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
-        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
-        put_block(blocks, (0, 65, 0, 0), dirt)
-        if drop:
-            actor._positions.observe((.5, 69.62, .5), "Respawn")
-            actor._positions.set_origin(actor.position)
-            put_block(blocks, (0, 66, 0, 0), stone)
-            put_block(blocks, (0, 67, 0, 0), stone)
-        else:
-            put_block(blocks, (1, 65, 0, 0), air)
-        for x in range(-8, 10):
-            for z in (-1, 1):
-                for y in range(66, 70):
-                    put_block(blocks, (x, y, z, 0), stone)
-        target = (3, 66, 0)
-        put_block(blocks, (*target, 0), dirt)
-        rules = replace(RULES, vertical_radius=2 if drop else 0, max_digs=1, dig_blocks=("minecraft:dirt",))
-        with patch.object(NavigationInteractions, "resources",
-                          return_value=_NavigationEditResources(can_dig=lambda _: True)):
-            attempt = bot.navigation_attempt(rules=rules)
-            proposal = await attempt.prepare(FootGoal(target))
-        self.assertEqual(proposal.plan.status, "found")
-        start = ((0, 68, 0), (1, 66, 0)) if drop else ((0, 66, 0),)
-        self.assertEqual(proposal.plan.nodes, (*start, (2, 66, 0), target))
-        self.assertEqual([edit.position for edit in proposal.plan.edits], [target])
-        self.assertFalse(proposal.executable)
-        self.assertTrue(proposal.can_execute_with_edits)
-        adopted = []
-
-        def guard(view):
-            if view.phase == "adopted":
-                adopted.append(view.plan)
-                return False
-            return True
-
-        with patch.object(NavigationInteractions, "resources",
-                          return_value=_NavigationEditResources(can_dig=lambda _: True)):
-            result = await attempt.execute(proposal, allow_edits=True, route_guard=guard)
-        self.assertEqual(result.status, "stopped", result)
-        self.assertFalse(result.input_attempted)
-        self.assertEqual(result.edit_receipts, ())
-        self.assertEqual(result.expanded, proposal.plan.expanded)
-        self.assertEqual(len(adopted), 1)
-        self.assertTrue(adopted[0].reused)
-        self.assertEqual(adopted[0].cost, proposal.plan.cost)
-
     async def check_confirmed_final_dig(self, *, block_next, rise=False, veto=False, prepared=False):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
             bot, wire = await self.play(protocol=2259)

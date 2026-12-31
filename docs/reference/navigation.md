@@ -99,6 +99,13 @@ async def visit_first(bot, destinations):
         attempt.close()
 ```
 
+When searching for a height or region, you can keep the exact destination
+you inspected. Pass `goal=FootGoal(proposal.plan.endpoint)` to `execute()`
+to keep replans aimed at that same cell. This works for found routes to
+`FootGoal`, `YGoal`, `BoxGoal`, `XZGoal`, `NearXZGoal` and combinations of
+those goals. A different cell in the region is not a valid substitution.
+Omit `goal` to let replans choose any destination matching the original goal.
+
 A search may consider digging and placement. When `proposal.executable`
 is true, the default execution disables terrain edits for the entire walk,
 including replans. An edited proposal requires separate permission.
