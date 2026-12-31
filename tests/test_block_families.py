@@ -83,7 +83,7 @@ class BlockFamilies(unittest.TestCase):
                 self.assertFalse(unknown)
                 self.assertAlmostEqual(bounds[0], expected, places=5)
 
-    def test_2225_fern_and_small_flower_clearance_requires_dry_observed_layers(self):
+    def test_2225_ground_cover_clearance_requires_dry_observed_layers(self):
         from endpilot.block_data import _hashes_for_name
         from native_ground import forget_block
 
@@ -92,18 +92,24 @@ class BlockFamilies(unittest.TestCase):
         def put(layer, name):
             put_block(blocks, (*pos, layer), _hashes_for_name("minecraft:" + name)[0])
 
-        for name in ("allium", "azure_bluet", "blue_orchid", "cornflower", "dandelion", "fern",
+        def sweep():
+            return blocks.terrain.flight_clearance((.5, 66., .5), (.6, 66., .5))
+
+        for name in ("allium", "azure_bluet", "blue_orchid", "cornflower", "dandelion", "fern", "leaf_litter",
                      "lily_of_the_valley", "orange_tulip", "oxeye_daisy", "pink_tulip",
                      "poppy", "red_tulip", "white_tulip"):
             with self.subTest(name=name):
                 put(0, name)
                 put(1, "air")
+                self.assertIs(sweep(), True)
                 self.assertEqual(blocks.observed_block_collision_boxes(pos), ())
                 self.assertEqual(actor.stationary_supported_feet(blocks), (.5, 66., .5))
                 put(1, "water")
+                self.assertIsNot(sweep(), True)
                 self.assertIsNone(blocks.observed_block_collision_boxes(pos))
                 self.assertIsNone(actor.stationary_supported_feet(blocks))
                 forget_block(blocks, (*pos, 1))
+                self.assertIsNot(sweep(), True)
                 self.assertIsNone(blocks.observed_block_collision_boxes(pos))
                 self.assertIsNone(actor.stationary_supported_feet(blocks))
 

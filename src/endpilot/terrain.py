@@ -196,9 +196,7 @@ class Terrain:
         extra = self.world.air(position, layer=1)
         return _terrain_verdict((body, extra))
 
-    def flight_collision_boxes(
-        self, state: VanillaBlockState, runtime_id: int,
-    ) -> tuple[tuple[float, ...], ...] | None:
+    def flight_collision_boxes(self, state: VanillaBlockState, runtime_id: int) -> BlockCollisionBoxes | None:
         name = state.name
         if self.world._protocol in _HASHED_REGISTRIES:
             return state.collision_boxes
@@ -291,19 +289,18 @@ class Terrain:
                         block = self.world.observed_block((x, y, z), layer=layer)
                         if block is not None and block.is_air is True:
                             continue
-                        runtime_id = None if block is None else block.runtime_id
-                        if runtime_id is None:
-                            known = False
-                            continue
-                        state = self.world._vanilla_state(runtime_id)
+                        state = self.world._observed_vanilla(block)
                         if state is None or state.piston_face is not None or state.name in (
                             "minecraft:moving_block", "minecraft:piston_arm_collision",
                             "minecraft:sticky_piston_arm_collision",
                         ) or state.name.endswith("_shulker_box"):
                             known = False
                             continue
-                        boxes = self.flight_collision_boxes(state, runtime_id)
-                        if boxes is None and layer == 0 and state.name == "minecraft:glass_pane":
+                        boxes = self.flight_collision_boxes(state, block.runtime_id)
+                        if boxes is None and layer == 0 and (
+                            state.name == "minecraft:glass_pane"
+                            or self.world._protocol == 2225 and _ordinary_dry_vegetation(state, 2225)
+                        ):
                             boxes = self.world._collision_boxes(block, state)
                         if boxes is None:
                             # Unresolved effects and in-cell shapes (such as fluids or doors).
