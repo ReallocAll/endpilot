@@ -374,8 +374,9 @@ class _GoalBounds:
         # of additional interaction or placement predicates. One unconstrained
         # alternative makes the combined distance bound unusable.
         composite_feet = ()
-        if (goal_xz is None and graph.rules.max_digs == graph.rules.max_placements == 0
-                and not graph.allow_parkour):
+        # Edits change passability and add cost, but cannot shorten the
+        # horizontal displacement to a required stance.
+        if goal_xz is None and not graph.allow_parkour:
             while len(state.children) == 1:
                 state = state.children[0]
             options = state.children if isinstance(state.goal, AnyGoal) else (state,)

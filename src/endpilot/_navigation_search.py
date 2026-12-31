@@ -235,16 +235,19 @@ class StandingSearch:
             self.capture_start_frontier()
             return NavigationPlan(*self.args, "unknown")
 
+        # The no-edit pass and the empty overlay share the exact same
+        # graph. Projected edits and recentered windows have their own
+        # graphs and bypass the memo in walk_edge.
+        rules = self.graph.rules
+        repeated_edges = self.resources.editable or isinstance(self.goal.goal, (FootGoal, NearXZGoal))
         self.ordinary_memo = (_OrdinaryPlanEdgeMemo(self.graph)
-                         if (type(self.graph.blocks) is Blocks and isinstance(self.goal.goal, (FootGoal, NearXZGoal))
-                             and self.graph.rules.max_digs == self.graph.rules.max_placements == 0
-                             and not (self.graph.rules.allow_open_doors or self.graph.rules.open_passages
-                                      or self.graph.rules.pressure_passages or self.graph.rules.allow_swimming or self.graph.rules.allow_parkour
-                                      or self.graph.allow_water or self.graph.allow_parkour)
-                             and not self.resources.editable
-                             and self.window.handoffs is None and not self.window.preferred_handoffs and self.window.follow_partial is None)
-                         else None)
-
+                              if (repeated_edges and type(self.graph.blocks) is Blocks
+                                  and not (rules.allow_open_doors or rules.open_passages or rules.pressure_passages
+                                           or rules.allow_swimming or rules.allow_parkour
+                                           or self.graph.allow_water or self.graph.allow_parkour)
+                                  and self.window.handoffs is None and not self.window.preferred_handoffs
+                                  and self.window.follow_partial is None)
+                              else None)
 
     def start_stance(self):
         if self.launch.entry_edge is not None:

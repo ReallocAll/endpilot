@@ -627,6 +627,12 @@ plan = await bot.plan_navigation_async(YGoal(63), rules=rules, timeout=5)
 print(plan.status, plan.cost, plan.expanded, plan.edits)
 ```
 
+The planner prefers a fully observed route without edits, even when a
+shortcut through a wall costs less. The adjacent edit preference can
+override that priority. For alternatives that each require a specific
+standing cell, the planner can use the closest required column to guide
+both searches. It still checks every selected goal against the terrain.
+
 The default weight of 1 preserves ordinary cost ordering. Above 1, the
 edit pass settles each distinct terrain state on its first expansion.
 This can favor a direct climb over a cheaper detour. Goals without a

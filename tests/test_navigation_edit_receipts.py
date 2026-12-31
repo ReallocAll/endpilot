@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 
 from endpilot import AnyGoal, Client, FootGoal, NavigationRules
 from endpilot._navigation_interactions import NavigationInteractions
+from endpilot._navigation_search import _OrdinaryPlanEdgeMemo
 from endpilot._route_edits import EditAttempt
 from endpilot import _navigation_edits
 from endpilot._navigation_edits import GraphEdits, _NO_EDITS
@@ -174,6 +175,83 @@ class EditReceipts(IsolatedAsyncioTestCase):
         self.assertLess(weighted.expanded, ranked.expanded)
         self.assertEqual((protected.status, protected.cost), ("found", 13))
         self.assertEqual(tuple(edit.position for edit in protected.edits), (row[-1],))
+
+    def test_walk_memo_respects_terrain_collectors_and_revisions(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        start, target = (0, 66, 0), (1, 66, 0)
+        graph = actor._navigation_graph(blocks, start, replace(RULES, max_digs=1))
+        memo = _OrdinaryPlanEdgeMemo(graph)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        first, second = blocks.terrain_proof(), blocks.terrain_proof()
+        with patch.object(type(graph), "edge", wraps=graph.edge) as edge:
+            with blocks._track_navigation_terrain(first):
+                self.assertIs(memo.edge(start, target), True)
+                self.assertIs(memo.edge(start, target), True)
+                self.assertEqual(edge.call_count, 1)
+                with blocks._track_missing_sections():
+                    self.assertIs(memo.edge(start, target), True)
+                self.assertEqual(edge.call_count, 2)
+            with blocks._track_navigation_terrain(second):
+                self.assertIs(memo.edge(start, target), True)
+                self.assertEqual(edge.call_count, 3)
+                put_block(blocks, (*target, 0), dirt)
+                self.assertIs(memo.edge(start, target), False)
+            self.assertFalse(first.current)
+            self.assertFalse(second.current)
+
+    def test_last_dig_still_allows_walking_but_no_more_edit_probes(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Miner", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        for z in range(-2, 3):
+            put_block(blocks, (1, 66, z, 0), dirt)
+        rules = replace(RULES, search_radius=2, max_expansions=500, max_digs=1,
+                        max_placements=0, dig_blocks=("minecraft:dirt",))
+        stock = _NavigationEditResources(can_dig=lambda _: True)
+        prepare = GraphEdits._prepare_edit
+
+        def probe(window, graph, source, destination, edits, *args, **kwargs):
+            self.assertEqual(edits.dig_count, 0)
+            return prepare(window, graph, source, destination, edits, *args, **kwargs)
+
+        goal = FootGoal((2, 66, 0))
+        with (patch.object(NavigationInteractions, "resources", return_value=stock),
+              patch.object(GraphEdits, "_prepare_edit", probe)):
+            with blocks._track_navigation_terrain(blocks.terrain_proof()):
+                route = bot.plan_navigation(goal, rules=rules)
+            self.assertEqual((route.status, route.cost), ("found", 10))
+            self.assertEqual([edit.position for edit in route.edits], [(1, 66, 0)])
+            put_block(blocks, (*goal.position, 0), dirt)
+            self.assertEqual(bot.plan_navigation(goal, rules=rules).status, "unreachable")
+        with patch.object(NavigationInteractions, "resources", return_value=stock):
+            both = bot.plan_navigation(goal, rules=replace(rules, max_digs=2))
+        self.assertEqual((both.status, both.cost, len(both.edits)), ("found", 18, 2))
+
+    def test_any_foot_goal_bound_with_authorized_dig(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Miner", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        targets = ((4, 66, 0), (0, 66, 5))
+        for position in targets:
+            put_block(blocks, (*position, 0), dirt)
+        goal = AnyGoal(tuple(FootGoal(position) for position in targets))
+        rules = replace(RULES, search_radius=5, vertical_radius=0, max_expansions=1500,
+                        max_digs=1, max_placements=0, dig_blocks=("minecraft:dirt",))
+        stock = _NavigationEditResources(can_dig=lambda _: True)
+        with (patch.object(NavigationInteractions, "resources", return_value=stock),
+              patch.object(actor, "_send_typed_input") as send):
+            full = bot.plan_navigation(goal, rules=rules)
+            tight = bot.plan_navigation(goal, rules=replace(rules, max_expansions=210))
+        send.assert_not_called()
+        self.assertEqual(full.status, "found")
+        self.assertEqual((full.goal, full.endpoint, full.cost), (goal, targets[0], 12))
+        self.assertEqual([(edit.kind, edit.position) for edit in full.edits], [("dig", targets[0])])
+        self.assertEqual(tight.status, "found")
+        self.assertEqual((tight.goal, tight.endpoint, tight.cost, tight.edits),
+                         (full.goal, full.endpoint, full.cost, full.edits))
+        self.assertLessEqual(tight.expanded, 210)
 
     def test_survival_placement_uses_reach_after_an_earlier_planned_edit(self):
         for protocol in (2193, 2225, 2259):

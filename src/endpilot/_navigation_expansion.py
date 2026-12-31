@@ -166,7 +166,7 @@ class SearchPass:
             node = Expansion(state, rank, cell, edits, origin, window, graph, is_start, entering)
             self.expand(node)
             if not entering:
-                if self.allow_edits and self.search.place_count and graph.rules.allow_tower:
+                if self.allow_edits and len(edits.placed) < self.search.place_count and graph.rules.allow_tower:
                     self.tower(node)
                 elif not self.allow_edits and graph._parkour_chains is not None:
                     result = self.parkour(node)
@@ -205,6 +205,12 @@ class SearchPass:
         # from the goal. Rank dominance and the search budget bound cycles.
         can_handoff = distance is not None and (
             self.search.window.detour or (cell not in self.search.window.window_origins and progressing))
+        # A spent overlay still has ordinary successors. Only a remaining
+        # action can make a dominated step reach a different terrain state.
+        dig_limit = graph.rules.max_digs
+        can_dig = self.search.dig_enabled and (dig_limit is None or edits.dig_count < dig_limit)
+        can_place = len(edits.placed) < self.search.place_count
+        can_edit = self.allow_edits and self.search.can_edit and not entering and (can_dig or can_place)
         for i, (dx, dz) in enumerate(_ENTRY_STEPS if entering else self.search.directions):
             for j, (neighbor, stride, cost) in enumerate(self.neighbor_moves(graph, cell, dx, dz, entering)):
                 dy = neighbor[1] - y
@@ -222,8 +228,8 @@ class SearchPass:
                         continue
                     cost += extra
                 candidate = rank.cost + cost
-                can_edit_step = (not entering and not (dx and dz) and self.allow_edits and self.search.can_edit and stride == 1
-                                 and (dy in (0, 1) or (dy == -1 and self.search.dig_enabled)))
+                can_edit_step = (can_edit and not (dx and dz) and stride == 1
+                                 and (dy in (0, 1) or (dy == -1 and can_dig)))
                 can_open = not entering and (neighbor in self.search.pressure_doors or graph.possible_passage_click(neighbor))
                 can_take_exit = can_handoff and graph._window_clips_edge(cell, neighbor, dx, dz)
                 old_rank = self.ranks.get(next_state)
