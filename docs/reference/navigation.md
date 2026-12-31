@@ -55,9 +55,10 @@ When a local search runs out of range, a feet goal can require walking
 away from the target first. The fallback searches for a complete dry route
 before taking its first segment. Swimming can stay enabled. Search charges
 all segments to the same expansion budget. A later segment that can
-reuse a level, cardinal section of the complete route reports
+reuse the original search, including a segment with a rise or drop, reports
 `reused=True`, zero new expansions and the cost of that segment.
-Each segment still goes through the route guard. The Python `goto` shortcut and MCP `navigate_to` both accept
+The bot checks its actual footing at departure and the route guard sees
+each new segment. A rolling exit still needs a clear, level corridor. The Python `goto` shortcut and MCP `navigate_to` both accept
 `detour_heuristic_weight`.
 
 On protocol 2259, a block update above a limited published column can

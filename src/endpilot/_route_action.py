@@ -347,7 +347,8 @@ class NavigationRun:
 
     def remember_window(self, candidate: RouteCandidate) -> None:
         # A search at the end of a moving prefix has no authority over input.
-        # Save one dry continuation for either a rolling exit or a turn at rest.
+        # Only a clear dry corridor qualifies for a rolling exit. Other
+        # continuations return to normal selection and movement dispatch.
         self.window_continuation = None
         if (candidate.handoffs or candidate.descent_certificate or candidate.expected_eye is not None
                 or self.has_passage_permissions or self.leases.opened_passages or self.leases.pressure_passages
@@ -361,20 +362,37 @@ class NavigationRun:
         if path is not None and path.reads.current:
             self.window_continuation = path.after(candidate.handoffs), path.capabilities
 
-    def take_window(self, current, goal) -> RouteCandidate | None:
+    def take_window(self, current, goal, *, rolling=False) -> RouteCandidate | None:
         saved, self.window_continuation = self.window_continuation, None
         if saved is None:
             return None
         candidate, capabilities = saved
         plan = candidate.plan
-        if (candidate.handoffs != self.edits.resume_handoffs
+        if (candidate.handoffs != self.edits.resume_handoffs or len(plan.nodes) < 2
                 or plan.start != current or plan.nodes[0] != current or plan.goal != goal.goal
                 or self.world.graph.origin != current or plan.dimension_id != self.world.dimension
                 or not candidate.activation_reads.current
-                or capabilities != route_capabilities(self.actor, self.world)
-                or not self.world.direct_corridor(plan.nodes)
-                or any(self.world.graph.edge(a, b) is not True for a, b in pairwise(plan.nodes))):
+                or capabilities != route_capabilities(self.actor, self.world)):
             return None
+        # A rolling exit has already entered the second cell. It cannot
+        # re-evaluate departure from the old stance or start a new jump.
+        if rolling:
+            if not self.world.direct_corridor(plan.nodes) or any(
+                    self.world.graph.edge(a, b) is not True for a, b in pairwise(plan.nodes)):
+                return None
+            return candidate
+
+        # The original terrain proof covers later edges. Recheck only the
+        # actual departure and any action-local exclusions acquired since
+        # planning. The normal movement drivers own later transitions.
+        deferred = self.walk_recovery.search_filter
+        if self._used_ascents or deferred is not None:
+            for edge in pairwise(plan.nodes):
+                if edge in self._used_ascents or (deferred and deferred(self.world.graph, edge)):
+                    return None
+        with self.world.blocks._track_navigation_terrain(candidate.activation_reads):
+            if self.edges.walks(current, plan.nodes[1], live_departure=True) is not True:
+                return None
         return candidate
 
     async def activate_crossing(self, handoff, *, local_crossing):
@@ -382,7 +400,7 @@ class NavigationRun:
         plan = handoff.plan
         continuation = None
         if local_crossing is not None and self.window_continuation is not None:
-            continuation = self.take_window(handoff.stance, self.cursor.current_goal)
+            continuation = self.take_window(handoff.stance, self.cursor.current_goal, rolling=True)
             if continuation is not None and continuation.plan is not plan:
                 continuation = None
         if local_crossing is not None and continuation is None and len(plan.nodes) > 2:

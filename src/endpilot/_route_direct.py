@@ -83,14 +83,16 @@ async def direct_window_handoff(owner, current, current_goal, destination, *, ap
         plan.status not in ("found", "partial")
         or plan.edits
         or plan.passages
-        or not owner.world.direct_corridor(plan.nodes)
-        or plan.nodes[0][1] != level
+        or len(plan.nodes) < 2
+        or plan.nodes[0] != stance
     ):
         return None
     if approach is not None:
         owner.remember_window(searched)
         if plan.nodes[1] != exit_cell:
             return None
+    if not owner.world.direct_corridor(plan.nodes):
+        return None
     return _DirectWindowHandoff(stance, exit_cell, plan), next_window
 
 def direct_handoff_clear(owner, level, start, end, handoff, next_window):

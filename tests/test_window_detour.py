@@ -26,14 +26,21 @@ class WindowDetour(IsolatedAsyncioTestCase):
             for y in (66, 67, 68):
                 put_block(blocks, (x, y, z, 0), stone)
 
+        # The middle of a later window changes elevation. A first search
+        # already paid for this rise as well as the flat approach and exit.
+        for x in range(8, 19):
+            for z in range(-12, 13):
+                put_block(blocks, (x, 66, z, 0), stone)
+
         async def send(packet, before_send=None):
             if before_send:
                 before_send()
 
         actor._send_typed_input = send
-        rules = replace(RULES, search_radius=3, max_expansions=6000, allow_swimming=True)
+        rules = replace(RULES, search_radius=3, vertical_radius=1, max_expansions=6000,
+                        allow_swimming=True, costs=replace(RULES.costs, up=2))
         plans = []
-        goal = FootGoal((15, 66, 0))
+        goal = FootGoal((15, 67, 0))
         result = await bot.navigate(goal, rules=rules, ticks=400, timeout=50, on_plan=plans.append)
         self.assertTrue(result.arrived, result)
         self.assertEqual(result.stand_position, goal.position)
@@ -47,4 +54,6 @@ class WindowDetour(IsolatedAsyncioTestCase):
             self.assertTrue(segment.reused)
             self.assertEqual(segment.expanded, 0)
             self.assertEqual(segment.start, previous.endpoint)
-            self.assertEqual(segment.cost, (len(segment.nodes) - 1) * rules.costs.walk)
+            rise = segment.endpoint[1] - segment.start[1]
+            self.assertEqual(segment.cost, (len(segment.nodes) - 1 - rise) * rules.costs.walk
+                             + rise * rules.costs.up)
