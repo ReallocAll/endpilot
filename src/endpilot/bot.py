@@ -34,6 +34,7 @@ class Inventory:
         self.open_container = client.open_container
         self.close_container = client.close_container
         self.wait_for_container_slots = client.wait_for_container_slots
+        self.wait_for_container_item = client.wait_for_container_item
         self.deposit = client.put_into_container
         self.withdraw = client.take_from_container
 

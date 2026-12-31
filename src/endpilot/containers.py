@@ -1531,15 +1531,15 @@ class Containers:
             self._progress_waiters.discard(waiter)
 
     async def wait_for_slots(
-        self, *, timeout: float = 15, _expected_window: ContainerWindow | None = None,
+        self, *, timeout: float = 15,
+        _expected_window: ContainerWindow | None = None, _matches: Callable[[dict[int, object]], bool] | None = None,
     ) -> dict[int, object]:
-        """Wait for authoritative contents of this window, not a client prediction."""
         window = self.window if _expected_window is None else _expected_window
         if window is None:
             raise RuntimeError("no container window is open")
         async with asyncio.timeout(timeout):
             while self.window is window:
-                if self._slots is not None:
+                if self._slots is not None and (_matches is None or _matches(self._slots)):
                     return dict(self._slots)
                 self._slots_updated.clear()
                 await self._slots_updated.wait()

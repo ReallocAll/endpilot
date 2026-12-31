@@ -255,7 +255,15 @@ the observed slots and use the operations listed for that window.
 | Anvil | Use `put_into_container()` for input `1` and material `2`. These are EndPilot's logical slots; the window's content packet lists the inputs at `0` and `1`. Call `apply_anvil()` with a confirmed empty main inventory slot as the destination. |
 
 Check the matching server verdict for a slot move. For ongoing processing,
-read `bot.furnace_progress` or `bot.brewing_progress` separately. See the item
+read `bot.furnace_progress` or `bot.brewing_progress` separately. To wait for a
+result, call `await bot.wait_for_container_item(2, item_id, count=amount)`
+while the furnace is open. The wait returns the observed stack once its item ID
+matches and the count is sufficient. It ends on timeout or replacement of the
+original window, including a new window reusing its ID. This wait does not move
+or reserve the stack. The facade exposes the same wait through
+`Bot.inventory.wait_for_container_item()`.
+
+See the item
 reference for [crafting grids](#craft-from-the-observed-recipe-book),
 [enchanting](#observe-enchanting-choices), and
 [anvil previews](#preview-anvil-costs). For villager

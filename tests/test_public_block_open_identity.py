@@ -4,6 +4,8 @@ import unittest
 from unittest.mock import patch
 
 from endpilot import Client
+from endpilot._mcp_script_worker import _Channel
+from endpilot._mcp_scripts import _snapshot
 from endpilot.block_data import _lookup_state_ids
 from endpilot.protocol import read_batch, write_batch
 
@@ -111,6 +113,40 @@ class PublicBlockWindowIdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sum(isinstance(p,b.InventoryTransactionPacket) for p in wire.sent),1)
                 self.assertEqual(sum(isinstance(p,b.ContainerClosePacket) and not p.server_initiated_close
                                      for p in wire.sent),1)
+
+    async def test_wait_for_container_item_observes_count_and_exact_window(self):
+        bot, wire, b, pos = await self.fixture(2259, "minecraft:furnace")
+        opening = self.start(bot.open_container(TARGET, face=4, timeout=2))
+        await wire.writing(lambda packet: isinstance(packet, b.InventoryTransactionPacket))
+        opened = b.ContainerOpenPacket(container_id=2, type=b.ContainerType.FURNACE,
+                                       pos=pos, entity_unique_id=-1)
+        empty = b.SerializedNetworkItemStackDescriptor()
+        await self.settle_packets(bot, wire, opened,
+                                  b.InventoryContentPacket(inventory_id=2, slots=[empty, empty, empty]))
+        first = await opening
+        waiting = self.start(bot.wait_for_container_item(2, 265, count=2, timeout=1))
+        for item_id, amount in ((266, 2), (265, 1), (265, 2)):
+            item = b.SerializedNetworkItemStackDescriptor(id=item_id, stack_size=amount, net_id_variant=51)
+            await self.settle_packets(bot, wire, b.InventorySlotPacket(inventory_id=2, slot=2, item=item))
+            if (item_id, amount) != (265, 2):
+                self.assertFalse(waiting.done())
+        observed = await waiting
+        self.assertEqual(observed.stack_size, 2)
+        value = _snapshot("wait_for_container_item", observed, bot.item_registry)
+        projected = _Channel.reply({"value": value}, "wait_for_container_item")
+        self.assertEqual((projected.item_id, projected.count, projected.user_data_bytes), (265, 2, b""))
+        self.assertEqual((await bot.wait_for_container_item(2, 265, timeout=0)).id, 265)
+        with self.assertRaises(TimeoutError):
+            await bot.wait_for_container_item(2, 265, count=3, timeout=0)
+        waiting = self.start(bot.wait_for_container_item(2, 265, count=3, timeout=1))
+        await asyncio.sleep(0)
+        bigger = b.SerializedNetworkItemStackDescriptor(id=265, stack_size=3, net_id_variant=51)
+        await self.settle_packets(bot, wire, opened,
+                                  b.InventoryContentPacket(inventory_id=2, slots=[empty, empty, bigger]))
+        self.assertEqual(first, bot.open_window)
+        self.assertIsNot(first, bot.open_window)
+        with self.assertRaisesRegex(RuntimeError, "closed or changed"):
+            await waiting
 
     async def test_same_id_new_instance_before_open_returns_is_not_claimed(self):
         for version,block_name,kind in ((2259,"minecraft:furnace","FURNACE"),(2225,"minecraft:chest","CONTAINER")):

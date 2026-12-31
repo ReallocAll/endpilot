@@ -238,7 +238,7 @@ def _project(value, registry=None):
 def _snapshot(name, value, registry):
     if name in _NATIVE_SLOT_MAPS and value is not None:
         value = {slot: _stack_snapshot(item) for slot, item in value.items()}
-    elif name == "offhand_item":
+    elif name in ("offhand_item", "wait_for_container_item"):
         value = _stack_snapshot(value)
     elif name in ("click_window_slot", "drop_cursor_item", "swap_window_slot_with_hotbar") and value is None:
         return None

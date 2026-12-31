@@ -9,7 +9,7 @@ from .anvil import AnvilPreview
 from .containers import BrewingProgress, ContainerSlotChange, ContainerWindow, FurnaceProgress
 from .enchanting import Enchanting, EnchantOption
 from .inventory import (
-    HeldItemStack, _TransferWrite, _stack_snapshot,
+    HeldItemStack, _TransferWrite, _stack_snapshot, _validate_inventory_timeout,
 )
 from ._transfer_receipts import _TransferProgress
 from .range_transfer import (
@@ -139,6 +139,33 @@ class ContainerAccess:
         """Wait for server-reported slots of the currently open container."""
         self._require_inventory_enabled()
         return await joined(self._live.containers).wait_for_slots(timeout=timeout)
+
+    async def wait_for_container_item(
+        self, slot: int, item_id: int, *, count: int = 1, timeout: float = 15,
+    ) -> object:
+        """Return a server-observed stack of the requested item in the current window.
+
+        Match an already observed stack or wait until the slot reports at least
+        count items. Raise TimeoutError if the deadline expires and RuntimeError
+        if the window closes or changes. This does not move or reserve the item.
+        """
+        self._require_inventory_enabled()
+        containers = joined(self._live.containers)
+        if type(slot) is not int or slot < 0:
+            raise ValueError("container slot must be a nonnegative integer")
+        if type(item_id) is not int or item_id == 0:
+            raise ValueError("item_id must be a nonzero integer")
+        if type(count) is not int or count < 1:
+            raise ValueError("count must be a positive integer")
+        _validate_inventory_timeout(timeout)
+
+        def matches(slots):
+            item = slots.get(slot)
+            return (item is not None and item.id == item_id and item.stack_size >= count
+                    and not containers._transfer_slot_is_unconfirmed(slot, containers._block_transfer_endpoint(slot)))
+
+        slots = await containers.wait_for_slots(timeout=timeout, _matches=matches)
+        return slots[slot]
 
     def preview_anvil(self, new_name: str | None = None) -> AnvilPreview | None:
         """Estimate the level cost and material count for the current anvil inputs.

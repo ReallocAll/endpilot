@@ -44,6 +44,17 @@ async def run(url: str, target: tuple[int, int, int] = (1, 100, 0), *, store: bo
             ):
                 await asyncio.sleep(0.1)
         initial = bot.inventory_slots
+        registry = bot.item_registry
+        if registry is None:
+            raise RuntimeError("item registry is unavailable")
+        ingredient_id = registry.id_for_name("minecraft:raw_iron")
+        fuel_id = registry.id_for_name("minecraft:coal")
+        output_id = registry.id_for_name("minecraft:iron_ingot")
+        if output_id is None or ingredient_id is None or fuel_id is None:
+            raise RuntimeError("raw iron, coal and iron ingots must be in the observed item registry")
+        if ((int(initial[0].id), int(initial[0].stack_size)) != (ingredient_id, 1)
+                or (int(initial[1].id), int(initial[1].stack_size)) != (fuel_id, 1)):
+            raise RuntimeError("expected exactly one raw iron and one coal in the first two hotbar slots")
         report("furnace_inputs=", ingredient_id=int(initial[0].id),
                fuel_id=int(initial[1].id),
                ingredient_count=int(initial[0].stack_size),
@@ -68,12 +79,7 @@ async def run(url: str, target: tuple[int, int, int] = (1, 100, 0), *, store: bo
             if response.result.name != "SUCCESS":
                 raise AssertionError("BDS rejected furnace " + name + " stage")
 
-        async with asyncio.timeout(30):
-            while True:
-                output = (bot.container_slots or {}).get(2)
-                if output is not None and int(output.id) != 0 and int(output.stack_size) > 0:
-                    break
-                await asyncio.sleep(0.2)
+        output = await bot.wait_for_container_item(2, output_id, timeout=30)
         report("furnace_output=", item_id=int(output.id),
                count=int(output.stack_size))
         receipt = await bot.take_from_container(2, 2)
