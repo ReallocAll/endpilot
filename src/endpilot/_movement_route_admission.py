@@ -505,7 +505,7 @@ class RouteAdmission:
                         return incomplete("budget")
                     proof = _RouteEvidence(blocks, reads, pose, launch.entry_edge is not None,
                                            launch.offset_tread, stop_state)
-                    return proof.publish(self, rules, plan)
+                    return proof.publish(self, rules, plan, graph)
                 await asyncio.sleep(0)
                 if expired():
                     return incomplete("budget")

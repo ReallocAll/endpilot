@@ -21,8 +21,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
     AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearXZGoal, Point, _fixed_route_step, _fixed_route_towers,
-    _matches_by_cell, _HORIZONTAL_STEPS, _singleton_goal,
+    NavigationPassage, NavigationPlan, NearXZGoal, Point, _matches_by_cell, _HORIZONTAL_STEPS, _singleton_goal,
 )
 from ._navigation_expansion import (
     SearchPass,
@@ -135,13 +134,11 @@ class StandingSearch:
             return None
         if self.select_passes() is not None:
             return None
-        prices = self.moves.adjacent
-        towers = _fixed_route_towers(expected)
+        towers = self.moves.tower_edges(expected)
         graph, edits = self.graph, _NO_EDITS
         offset, cost = 0, Fraction()
         for index, (a, b) in enumerate(pairwise(nodes)):
-            if (self.timed_out() or not _fixed_route_step(a, b, towers)
-                    or graph.check_goal(self.goal, a)[0] is not False):
+            if self.timed_out() or graph.check_goal(self.goal, a)[0] is not False:
                 return None
             first = index == 0
             if (a, b) in towers:
@@ -156,11 +153,13 @@ class StandingSearch:
                 cost += self.moves.tower_price(actions)
                 continue
             dy = b[1] - a[1]
-            if dy and (graph.allow_parkour or (a, b) in self.launch.used_ascents):
+            price = self.moves.dry_price(a, b)
+            if price is None or dy and (graph.allow_parkour or (a, b) in self.launch.used_ascents):
                 return None
             edge = self.walk_edge(graph, a, b, first=first)
             if offset < len(expected) and expected[offset].stance == a:
-                if edge is not False or not self.can_edit or (dy == -1 and not self.dig_enabled):
+                if (edge is not False or not self.can_edit or dy == -1 and not self.dig_enabled
+                        or abs(dy) > 1 or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1):
                     return None
                 result = self.graph._edit_step(
                     graph, a, b, edits, self.support, self.launch.start_eye if first else None,
@@ -178,7 +177,7 @@ class StandingSearch:
                 edge = self.walk_edge(graph, a, b, first=first)
             if edge is not True or not graph.blocks.terrain.cruise_stance(b):
                 return None
-            cost += prices[dy]
+            cost += price
         if offset != len(expected) or graph.check_goal(self.goal, nodes[-1]) != (True, ()):
             return None
         return cost

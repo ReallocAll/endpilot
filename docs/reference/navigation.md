@@ -141,9 +141,11 @@ adopted plan and the edits already confirmed in `view.edit_receipts`.
 The SDK rechecks the chosen edges and ordered edits against live terrain,
 resources and placement occupancy before using them. It charges the
 initial search once and shares the remaining budget with replans.
-A prepared edit route supports cardinal steps with at most one block of
-height change and same-column jump placements listed in the plan. An edited
-route that includes a multi-cell gap or a parkour flight remains preview-only.
+A prepared edit route can combine ordinary cardinal steps, a jump across
+a one-block gap, permitted dry ledge drops and planned jump placements.
+Replay uses the same movement costs as search. Digging and bridging still
+require an adjacent step with at most one block of height change. Longer
+parkour flights on edited routes remain preview-only.
 Live replay still checks support, departure and edit resources before any
 input. Inspect the result and its receipts before deciding whether another
 action is safe.

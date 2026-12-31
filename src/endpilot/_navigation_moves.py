@@ -36,11 +36,13 @@ class MoveSet:
         if graph.allow_gap and not self.ordinary:
             steps.append((0, 2, 2 * walk))
         self.entry = tuple(steps)
+        self.ledges = ()
         if not self.ordinary:
             if graph.allow_lower_slab_lane:
                 steps.extend((0, span, span * walk) for span in _LOWER_SLAB_STRIDES)
-            steps.extend((-height, 1, height * down) for height in _LEDGE_DROP_HEIGHTS
-                         if graph.permits_ledge(height))
+            self.ledges = tuple((-height, 1, height * down) for height in _LEDGE_DROP_HEIGHTS
+                                if graph.permits_ledge(height))
+            steps.extend(self.ledges)
             if graph.allow_gap and graph.allow_vertical:
                 for dy, span in ((1, 2), (2, 3), (-2, 3), (-1, 2)):
                     vertical = dy * up if dy > 0 else -dy * down
@@ -49,6 +51,24 @@ class MoveSet:
                 steps.extend((0, span, span * walk) for span in _WATER_SPANS)
         self.steps = tuple(steps)
         self.level_spans = frozenset(span for dy, span, _ in steps if dy == 0)
+
+    @staticmethod
+    def tower_edges(edits):
+        return {(edit.stance, landing) for edit in edits if (landing := edit._tower_landing) is not None}
+
+    def dry_price(self, source, destination):
+        """Price a fixed dry stride from the same candidates offered to search."""
+        dx = abs(destination[0] - source[0])
+        dz = abs(destination[2] - source[2])
+        dy = destination[1] - source[1]
+        span = dx + dz
+        if dx and dz:
+            return None
+        if span == 1 and dy in self.adjacent:
+            return self.adjacent[dy]
+        # Exclude strides needing additional flight, ladder, slab or water evidence.
+        return next((cost for rise, stride, cost in self.entry + self.ledges
+                     if rise == dy and stride == span), None)
 
     def edit_price(self, action):
         if action.kind == "place":
