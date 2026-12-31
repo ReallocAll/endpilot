@@ -89,6 +89,12 @@ least two ticks and at most eight. It does not guarantee release if observations
 or transport are delayed. The result is still `budget`, not arrival. If a safe
 release cannot be confirmed, it remains explicitly unconfirmed.
 
+On level approaches to ice, ordinary walking selects friction under the
+current feet and can apply opposing input to stop at the target. Budget
+for braking as well as forward movement. A release receipt describes
+input ownership. For a follow-up interaction, check the current position
+and velocity after any server correction.
+
 ## Optional region costs for ordinary routes
 
 The Python SDK can include static spatial preferences and exclusions in the existing standing-position search, analogous to Mineflayer Pathfinder's [movement exclusion costs](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/master/lib/movements.js). This is not a second planner or a combat policy.

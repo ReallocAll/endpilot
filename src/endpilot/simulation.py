@@ -59,6 +59,24 @@ def _manual_acceleration(speed: float, grounded: bool, sprinting: bool) -> float
     return speed * _GROUND_ACCELERATION if grounded else 0.026 if sprinting else 0.02
 
 
+def _ice_braking_speed(distance: float) -> float:
+    """Largest first step that can brake to rest within the remaining distance."""
+    if not math.isfinite(distance) or distance < 0:
+        raise ValueError("braking distance must be finite and nonnegative")
+    # With maximum opposing input each subsequent step is retention * v - a.
+    # Sum those affine terms until the next tick can cancel all residual motion.
+    weight = retention = 1.
+    loss = offset = 0.
+    while True:
+        speed = (distance + loss) / weight
+        retention *= _ICE_RETENTION
+        offset = _ICE_RETENTION * offset + _ICE_ACCELERATION
+        if retention * speed <= offset:
+            return speed
+        weight += retention
+        loss += offset
+
+
 def _horizontal_delta(strafe: float, forward: float, yaw: float, step: float, scale: float) -> tuple[float, float]:
     # Normalize full-strength diagonal motion without changing the raw inputs.
     step /= max(1.0, math.hypot(scale * strafe, scale * forward))

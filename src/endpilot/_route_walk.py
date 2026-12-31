@@ -133,7 +133,15 @@ async def steer(run: NavigationRun, step: RouteStep):
         if (-offset if low_side else offset) > .5 - _DOOR_PANEL_INSET:
             # First steer away from the panel while still outside the doorway.
             dx, dz = (-offset, 0) if axis == 0 else (0, -offset)
-    directions = run.surfaces.ground_directions(dx, dz)
+    # Friction follows the column under the current feet, even when the
+    # destination, previous step or next steering target uses another surface.
+    ice = (run.travel.use_ground_velocity and not step.descent_walk and not step.water_walk
+           and not step.deck_walk and not step.door_entry and not step.door_exit
+           and step.walk_input.ground.walk_height is None and not run.launch.parkour_ground_cells
+           and run.world.blocks.terrain.ice_stance(step.current))
+    if ice:
+        step.walk_input = replace(step.walk_input, ground=replace(step.walk_input.ground, ice_cruise=True))
+    directions = run.surfaces.ground_directions(dx, dz, ice=ice, brake=ice)
     if directions is None:
         return run.abandon("unreachable", "edge_unavailable")
     command = WalkCommand(directions)
@@ -269,6 +277,7 @@ async def submit_walk(run: NavigationRun, step: RouteStep, command: WalkCommand)
         (GroundSweep("cruise", partial(run.surfaces.check_cruise_coast, corridor=command.corridor))
          if command.corridor is not None and step.walk_input.ground.walk_height is None and not step.deck_walk else None))
     geometry = ReleaseGeometry(step.walk_input.ground.walk_height, release_sweep,
+                               ice=step.walk_input.ground.ice_cruise,
                                walkoff=bool(run.launch.parkour_ground_cells and max(map(abs, command.directions)) > .01))
     try:
         if not run.launch.parkour_ground_cells:

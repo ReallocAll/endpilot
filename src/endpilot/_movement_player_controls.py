@@ -21,6 +21,7 @@ from .navigation import (
 from .player_state import PlayerState
 from .simulation import (
     _GROUND_ACCELERATION,
+    _ice_braking_speed,
     _GROUND_FRICTION,
     _REST_SPEED,
 )
@@ -205,7 +206,7 @@ class ManualControls:
         return self._ground_target_directions(dx, dz, math.radians(self._rotation[1]), sneaking=sneaking) or vector
 
     def _ground_target_directions(
-        self, dx: float, dz: float, yaw: float, *, sneaking: bool | None = None, ice_cruise: bool = False,
+        self, dx: float, dz: float, yaw: float, *, sneaking: bool | None = None, ice_cruise: bool = False, brake: bool = False,
     ) -> tuple[float, float] | None:
         if sneaking is None:
             sneaking = self._sneaking
@@ -216,8 +217,11 @@ class ManualControls:
             return None
         # Steer for the total remaining ground travel, including the coasting
         # distance of the velocity carried into this input.
-        ax = (dx * (1 - retention) - self._motion.velocity[0]) / acceleration
-        az = (dz * (1 - retention) - self._motion.velocity[2]) / acceleration
+        factor = 1 - retention
+        if ice_cruise and brake and (distance := math.hypot(dx, dz)):
+            factor = _ice_braking_speed(distance) / distance
+        ax = (dx * factor - self._motion.velocity[0]) / acceleration
+        az = (dz * factor - self._motion.velocity[2]) / acceleration
         cap = max(1.0, math.hypot(ax, az))
         return ((ax * math.cos(yaw) + az * math.sin(yaw)) / cap,
                 (-ax * math.sin(yaw) + az * math.cos(yaw)) / cap)

@@ -1,0 +1,50 @@
+"""Active braking on an ordinary dry-to-ice approach."""
+from dataclasses import replace
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import patch
+
+from endpilot import Client, FootGoal
+from endpilot.block_data import _hashes_for_name
+from endpilot.simulation import _ice_braking_speed, _ICE_ACCELERATION, _ICE_RETENTION
+from native_ground import RULES, RegionNativeModel, put_block
+
+
+class IceProjection(TestCase):
+    def test_full_opposing_input_stops_at_the_requested_distance(self):
+        for distance in (0., .01, .1, .5, 1., 2.2, 18.):
+            step = _ice_braking_speed(distance)
+            covered = 0.
+            while step > 0:
+                covered += step
+                step = step * _ICE_RETENTION - _ICE_ACCELERATION
+            self.assertAlmostEqual(covered, distance)
+        for invalid in (float("nan"), float("inf"), -1.):
+            with self.assertRaises(ValueError):
+                _ice_braking_speed(invalid)
+
+
+class IceArrival(IsolatedAsyncioTestCase):
+    async def test_brakes_on_first_ice_cell_without_changing_the_requested_route(self):
+        for protocol in (2225, 2259):
+            with self.subTest(protocol=protocol):
+                actor, blocks = RegionNativeModel().fixture(protocol)
+                bot = Client("Ice", protocol=protocol)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                ice, = _hashes_for_name("minecraft:ice", protocol=protocol)
+                for x in (3, 4):
+                    put_block(blocks, (x, 65, 0, 0), ice)
+                inputs = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    inputs.append((actor.input_position, packet.move.y))
+
+                rules = replace(RULES, preserve_ordinary_route=True, prefer_feasible_ordinary=True)
+                with patch.object(actor, "_send_typed_input", side_effect=send):
+                    result = await bot.navigate(FootGoal((3, 66, 0)), rules=rules, ticks=100, timeout=6)
+                self.assertTrue(result.arrived, result)
+                self.assertTrue(any(position[0] >= 3 and forward < -.5 for position, forward in inputs))
+                self.assertAlmostEqual(bot.movement_state.feet_position[0], 3.5, delta=.01)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))

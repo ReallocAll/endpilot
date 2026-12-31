@@ -241,13 +241,13 @@ class SurfaceChecks:
             )
         )
 
-    def ground_directions(self, dx, dz, *, ice=False, sideways=False):
+    def ground_directions(self, dx, dz, *, ice=False, sideways=False, brake=False):
         yaw = math.atan2(-dx, dz)
         if sideways:
             yaw += math.pi / 2
         self.actor._set_facing(self.actor._rotation[0], math.degrees(yaw))
         if ice:
-            return self.actor._ground_target_directions(dx, dz, yaw, ice_cruise=True)
+            return self.actor._ground_target_directions(dx, dz, yaw, ice_cruise=True, brake=brake)
         return self.actor._ground_target_directions(dx, dz, yaw)
 
     def check_parkour_ground_step(self, origin, proposal):
