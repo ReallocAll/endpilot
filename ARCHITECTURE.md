@@ -229,7 +229,11 @@ the new plan and allow the guard to stop it before any further movement.
 Never wait for a search while coasting. [Mineflayer Pathfinder resumes its A* context across ticks](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L452-L458).
 At a settled boundary with input released, finish the current search
 before moving the graph origin. Recheck arrival and forecast validity
-after yielding. Only a usable path enters normal departure checks.
+after yielding. A correction on the incoming leg can leave a completed
+walk to a static goal usable from the forecast stance. Keep that route
+for a stop at the boundary and recheck its terrain, capabilities and
+actual departure there. Pending searches and rolling crossings still
+depend on the original approach.
 [Mineflayer Pathfinder filters updates near the path](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L408-L424).
 Each adopted route can try its rolling exit once. A global terrain
 revision cannot restart that attempt. The cursor carries a continuation

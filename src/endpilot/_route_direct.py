@@ -87,6 +87,9 @@ def window_approach(owner):
     cursor = owner.cursor
     if (stance := _window_stance(owner, preview=False)) is None:
         return None
+    if cursor.preview is not None and not cursor.preview.same_approach(owner):
+        # A corrected approach can still use the forecast at rest.
+        return None
     exit_cell = tuple(b + (b - a) for a, b in zip(cursor.anchor, stance, strict=True))
     # An adopted approach owns one rolling attempt. Unrelated terrain
     # updates cannot restart it. At rest the live search can still replan.
@@ -98,8 +101,8 @@ def window_approach(owner):
 def preview_stamp(owner):
     reports = owner.reports
     return (owner.cursor.current_goal.goal, owner.world.graph.origin, owner.actor._dimension_epoch,
-            reports.pose_generation, reports.last_correction_tick, reports.correction_count,
-            reports.teleport_pending, reports.external_motion_position_sequence, owner.actor._ray_pose_current,
+            reports.pose_generation, reports.teleport_pending, reports.external_motion_position_sequence,
+            owner.actor._ray_pose_current,
             window_capabilities(owner.actor, owner.world), owner.actor._movement_speed)
 
 
@@ -110,15 +113,29 @@ class WindowPreview:
     stance: Cell
     stamp: tuple
     job: SearchJob
+    correction: tuple
 
-    def current(self, owner):
-        return owner.walk_recovery.search_filter is None and self.stamp == preview_stamp(owner)
+    def same_approach(self, owner):
+        return self.correction == approach_stamp(owner)
+
+    def current(self, owner, *, for_stop=False):
+        if owner.walk_recovery.search_filter is not None or self.stamp != preview_stamp(owner):
+            return False
+        if self.same_approach(owner):
+            return True
+        # Only a completed walk proof is independent of the incoming leg.
+        return (for_stop and self.job.done and owner.cursor.current_goal.fixed_walk_goal()
+                and owner.window_ready(self.job.result))
+
+
+def approach_stamp(owner):
+    return owner.reports.last_correction_tick, owner.reports.correction_count
 
 
 def preview_window(owner):
     cursor = owner.cursor
     if cursor.preview is not None:
-        if owner.expired() or not cursor.preview.current(owner):
+        if owner.expired() or not cursor.preview.current(owner, for_stop=True):
             cursor.discard_preview()
         else:
             cursor.preview.job.advance()
@@ -136,16 +153,16 @@ def preview_window(owner):
     stamp = preview_stamp(owner)
     job = owner.start_search(
         stance, cursor.current_goal, None, window.rules, _NO_EDIT_RESOURCES,
-        staged_window=window, forecast=lambda: preview_stamp(owner),
+        staged_window=window, forecast=lambda: (preview_stamp(owner), approach_stamp(owner)),
     )
-    cursor.preview = WindowPreview(stance, stamp, job)
+    cursor.preview = WindowPreview(stance, stamp, job, approach_stamp(owner))
     cursor.preview.job.advance()
 
 
 async def settle_preview(owner, current) -> bool:
     """Finish a parked forecast before rebasing. Recheck arrival after yielding."""
     preview = owner.cursor.preview
-    if (preview is None or preview.stance != current or not preview.current(owner)
+    if (preview is None or preview.stance != current or not preview.current(owner, for_stop=True)
             or owner.cursor.continuation is not None):
         return False
     if not preview.job.done:

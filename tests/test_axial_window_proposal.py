@@ -170,6 +170,38 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertEqual(plan.endpoint, (6, 66, 1))
         self.assertNotIn((6, 66, 0), plan.nodes)
 
+    async def test_ground_correction_keeps_completed_turn_without_charging_it_twice(self):
+        actor, bot, _ = self.bent_window_fixture()
+        binding = bot.protocol.binding
+        original = RouteSearch.live_steps
+        forecasts, plans, corrections = [], [], []
+
+        def record(search, *args, **kwargs):
+            candidate = yield from original(search, *args, **kwargs)
+            if kwargs.get("forecast") is not None:
+                forecasts.append(candidate.plan)
+            return candidate
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            if forecasts and len(plans) == 1 and not corrections:
+                actor._on_packet(bot.protocol.encode(binding.CorrectPlayerMovePredictionPacket(
+                    tick=packet.client_tick, on_ground=True, pos=packet.pos,
+                    pos_delta=binding.Vec3(x=0., y=0., z=0.))))
+                self.assertEqual(actor._reports.last_correction_tick, packet.client_tick)
+                corrections.append(packet.client_tick)
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=4, max_expansions=128, prefer_feasible_ordinary=True)
+        with patch.object(RouteSearch, "live_steps", record):
+            result = await bot.navigate(NearGoal((8.5, 66.1, .5), radius=.3), rules=rules,
+                                        ticks=180, timeout=15, on_plan=plans.append)
+        self.assertTrue(corrections)
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(forecasts, [plans[1]])
+        self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
+
     async def test_changed_preview_is_discarded_without_refunding_its_search(self):
         for goal in (FootGoal((8, 66, 0)), NearGoal((8.5, 66.1, .5), radius=.3)):
             with self.subTest(goal=goal):
