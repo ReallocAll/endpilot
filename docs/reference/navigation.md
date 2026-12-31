@@ -38,7 +38,11 @@ route. If a verified prefix leads out of the local window, execution can
 recenter the horizontal search and continue toward the same goal. The
 vertical bounds stay relative to the original start. On verified dry,
 level routes, the bot can keep walking across a window boundary when the
-next route and stopping path are clear.
+next route and stopping path are clear. When only the exit edge is active,
+the published plan is partial until the next window adopts its own route.
+On protocol 2259, a block update above a limited published column can
+make that section and its immediate headroom eligible for observation.
+The server's section response still supplies the terrain evidence.
 
 Ordinary one-block jumps can start or end in dry ground cover such as
 short grass or ferns when the protocol's terrain data confirms clearance.

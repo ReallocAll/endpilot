@@ -48,6 +48,21 @@ def _request_limit(packet, protocol):
     return None
 
 
+def _section_requestable(column, section, protocol, bounds) -> bool:
+    """Use column announcements and newer observations to authorize a request."""
+    if column is None:
+        return False
+    if section in column.requestable_sections:
+        return True
+    # Stock 2259 can build above a limited column announcement without
+    # announcing it again. Changes there justify requesting that section
+    # and its immediate headroom. Neither is proved by request eligibility.
+    return (protocol == 2259 and bool(column.requestable_sections)
+            and bounds is not None and bounds[0] <= section < bounds[1]
+            and (bool(column.updates.get(section) or column.updates.get(section - 1))
+                 or column.received.get(section - 1) is not None))
+
+
 def _decode_sub_chunk_actor(binding, data: bytes, offset: int):
     """Read one network compound with the v2225 block-actor codec."""
     decode, packet = binding.decode, binding.BlockActorDataPacket

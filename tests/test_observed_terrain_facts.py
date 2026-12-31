@@ -4,11 +4,39 @@ import unittest
 from native_ground import forget_block, put_block
 from endpilot import Client, FootGoal, NavigationRules
 from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
+from endpilot.subchunks import SubChunk, _PalettedStorage
 from endpilot.navigation_terrain_facts import TerrainFacts, dry_air, dry_cube, dry_stand, footprint_cells
 from native_ground import RegionNativeModel
 
 
 class TerrainFactContracts(unittest.TestCase):
+    def test_sparse_build_above_limited_column_allows_bounded_observation(self):
+        _, blocks = RegionNativeModel().fixture(2259)
+        b = blocks.packets.protocol.binding
+        cell, head, distant = (48, 110, 0), (48, 112, 0), (48, 128, 0)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        announcement = b.LevelChunkPacket(pos=b.ChunkPos(x=3, z=0), sub_chunks_count=0,
+                                          client_request_sub_chunk_limit=1)
+        blocks._observe_column(announcement)
+        self.assertIsNone(blocks._requestable_column(cell))
+        self.assertIsNone(blocks._requestable_column(head))
+        put_block(blocks, (*cell, 0), stone)
+        self.assertIsNotNone(blocks._requestable_column(cell))
+        self.assertIsNotNone(blocks._requestable_column(head))
+        self.assertIsNone(blocks._requestable_column(distant))
+        self.assertFalse(blocks._section_observed((3, 6, 0)))
+        self.assertIsNone(blocks.observed_block_name(head))
+
+        chunk = SubChunk((_PalettedStorage(0, b"", (stone,)),))
+        blocks._set_sub_chunk((3, 6, 0), chunk)
+        self.assertTrue(blocks._section_observed((3, 6, 0)))
+        self.assertIsNotNone(blocks._requestable_column(head))
+        self.assertFalse(blocks._section_observed((3, 7, 0)))
+        self.assertIsNone(blocks.observed_block_name(head))
+        blocks._set_sub_chunk((3, 7, 0), None)
+        self.assertTrue(blocks._section_observed((3, 7, 0)))
+        self.assertIsNone(blocks._requestable_column(distant))
+
     def test_wading_crossing_matches_planner_and_rechecks_both_layers(self):
         for protocol in (2225, 2259):
             with self.subTest(protocol=protocol):

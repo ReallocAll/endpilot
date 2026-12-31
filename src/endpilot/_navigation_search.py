@@ -597,7 +597,7 @@ class StandingSearch:
         goal = self.goal.goal
         origins = self.window.window_origins
         if (not rules.prefer_feasible_ordinary or rules._ordinary_steps_only
-                or origins is None or self.start != graph.origin
+                or origins is None
                 or not isinstance(goal, FootGoal) or graph.in_bounds(goal.position)
                 or self.stance is not True or self.launch.entry_edge is not None
                 or rules.max_digs != 0 or rules.max_placements != 0
@@ -624,18 +624,27 @@ class StandingSearch:
             a, _, b = source
             destination = (a + dx, y, b + dz)
             self.expanded += 1
-            if not graph.blocks.terrain.cruise_stance(destination):
+            in_window = graph.in_bounds(destination)
+            blocks = graph.blocks
+            with blocks._track_missing_sections() as missing:
+                edge = self.walk_edge(graph, source, destination, first=source == self.start, bounded=in_window)
+            if edge is None and self.accept_terrain is not None:
+                sections = frozenset(key for key in missing if not blocks._section_observed(key)
+                                     and blocks._requestable_column(tuple(axis << 4 for axis in key)) is not None)
+                if sections and self.accept_terrain(_TerrainFrontier(
+                    tuple(nodes), self.walk * (len(nodes) - 1), sections, destination
+                )):
+                    return NavigationPlan(*self.args, "unknown", expanded=self.expanded)
+            if edge is not True or not blocks.terrain.cruise_stance(destination):
                 return
-            if not graph.in_bounds(destination):
-                if (len(nodes) < 2 or source in origins or metric(source) >= metric(self.start)
+            if not in_window:
+                if (len(nodes) < 2 or source in origins or metric(source) >= min(metric(self.start), metric(graph.origin))
                         or not graph._window_handoff_open(source, destination, dx, dz)):
                     return
                 if self.timed_out():
                     return self.budget_result()
                 return NavigationPlan(*self.args, "partial", tuple(nodes),
                                       cost=self.walk * (len(nodes) - 1), expanded=self.expanded)
-            if self.walk_edge(graph, source, destination, first=source == self.start) is not True:
-                return
             nodes.append(destination)
 
     def feasible_ordinary(self):

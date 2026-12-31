@@ -37,7 +37,7 @@ from .block_raycast import (
 from .compression import PacketConnection
 from .protocol import RawPacket, _supports_feature
 from .recoverable_error import RecoverableError
-from .subchunks import _request_limit, _section_entries, SubChunk, _PalettedStorage, _decode_sub_chunk_actor, parse_biome_sections, parse_sub_chunk_prefix
+from .subchunks import _request_limit, _section_requestable, _section_entries, SubChunk, _PalettedStorage, _decode_sub_chunk_actor, parse_biome_sections, parse_sub_chunk_prefix
 from .terrain_storage import TerrainSectionData, _TerrainEncoder, _TerrainWriter, _cell_key, _state_bytes
 
 _ORDINARY_MINING_REACH = 4.5
@@ -1736,8 +1736,8 @@ class Blocks(BlockView):
         x, y, z = position
         column = (x >> 4, z >> 4)
         self._read_navigation_coverage(column)
-        state = self._columns.get(column)
-        return state if state is not None and y >> 4 in state.requestable_sections else None
+        state = self._columns.get(column) if self._column_is_published(*column) else None
+        return state if _section_requestable(state, y >> 4, self._protocol, self._section_range(self.dimension_id)) else None
 
     def _section_observed(self, section: tuple[int, int, int]) -> bool:
         x, y, z = section
