@@ -13,6 +13,7 @@ from ._route_state import CONTROL_RELEASE, ReleaseGeometry
 from ._route_state import GroundSweep
 from ._movement_intent import FrameIntent, JumpIntent, Steering, SubmissionChecks
 from ._parkour_motion import (
+    _parkour_lane,
     _parkour_goal_stop,
     _parkour_predict_jump,
     _parkour_top_support,
@@ -29,7 +30,6 @@ from ._route_motion import (
     _walking_footprint,
 )
 from .navigation import NavigationResult
-from ._navigation_goals import _parkour_lane
 from .simulation import _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _REST_SPEED
 
 

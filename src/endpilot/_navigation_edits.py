@@ -15,6 +15,7 @@ from .block_raycast import (
 from .block_data import BlockObservation
 from .block_view import BlockState, BlockView
 from .terrain import Terrain, _RoofedWaterShore, _WadingShore
+from ._parkour_motion import _parkour_lane
 from .passages import _passage_hit, _read_passage
 
 from typing import TYPE_CHECKING
@@ -25,7 +26,7 @@ from .navigation import (
 )
 from ._navigation_goals import (
     PlacementProbe, _block_placement_probe, _is_lower_slab_lane,
-    _ladder_descent_geometry, _parkour_lane, _tower_column, _tower_top_probe,
+    _ladder_descent_geometry, _tower_column, _tower_top_probe,
     _water_crossing_span,
 )
 

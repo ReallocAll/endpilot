@@ -33,10 +33,11 @@ from ._navigation_search import (
     SearchLaunch, SearchWindow, StandingSearch,
 )
 from ._navigation_goals import (
-    _GoalState, _LadderDescent, _ParkourChain, _is_gap_jump, _is_ladder_climb, _is_lower_slab_lane,
+    _GoalState, _LadderDescent, _is_gap_jump, _is_ladder_climb, _is_lower_slab_lane,
     _ladder_descent_geometry, _ladder_platform_geometry, _ladder_platform_jump,
-    _parkour_lane, _water_crossing_span,
+    _water_crossing_span,
 )
+from ._parkour_motion import _ParkourChain, _parkour_lane
 
 
 class _StandingGraph(GraphEdits):

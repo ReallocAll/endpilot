@@ -8,7 +8,7 @@ from endpilot.entity_state import _actor_motion_data
 from endpilot.protocol import Protocol
 from endpilot.subchunks import _request_limit, _section_entries
 from native_ground import RegionNativeModel, put_block
-from endpilot._navigation_search import _parkour_candidate_search
+from endpilot._parkour_search import _parkour_candidate_search
 
 
 class BlockFamilies(unittest.TestCase):

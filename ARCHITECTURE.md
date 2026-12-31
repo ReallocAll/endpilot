@@ -20,6 +20,19 @@ Follow a public action from a script or MCP through Client to its owner. The tra
 | Actor and pickup | `entities` tracks instances. `PickupWindow` binds new appearances to own Takes over a caller-selected interval. Keep source attribution and inventory changes separate. `PickupInventory` pairs original single-item Takes with adjacent main inventory changes in one connection and dimension. | `Client.collect_drop` returns ItemPickup. Inspect PickupProgress on exceptional exit. Runtime IDs can be reused. |
 | Item request | Inventory owns pending requests and ordinary within-inventory or within-container two-slot settlement. Containers owns the current window instance. | Range transfers and recipes use the applicable slot layout. A window ID alone cannot identify a reopened window. |
 
+## Parkour search
+
+[Baritone’s MovementParkour](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementParkour.java#L63-L166)
+and [Mineflayer Pathfinder’s getMoveParkourForward](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/movements.js#L597-L649)
+check the gap and landing geometry before committing to a jump. Both use
+directional probes. EndPilot also considers turns between jumps, so
+`_parkour_search` enumerates the first landing within its predicted reach,
+then considers a second landing only across another gap. For a fixed target,
+both jumps must fit their respective reach bounds. Keep the x/z ordering
+stable for equal candidates. The bounds reject impossible distances.
+`_parkour_motion` still checks runway, contact, clearance and braking
+using Bedrock inputs. A geometric match alone cannot authorize a jump.
+
 ## SDK and application boundaries
 
 `Bot` binds its domain handles to one `Client`. A handle may outlive a

@@ -39,7 +39,8 @@ from .navigation import (
     _require_goal,
 )
 from ._navigation_goals import PlacementProbe, _GoalState, _resolve_goal, _VisibilityScanBudget
-from ._navigation_search import _parkour_candidate_search, SearchLaunch, SearchWindow
+from ._navigation_search import SearchLaunch, SearchWindow
+from ._parkour_search import _parkour_candidate_search
 from ._navigation_graph import _StandingGraph
 
 if TYPE_CHECKING:

@@ -9,7 +9,7 @@ from typing import Literal
 
 from ._route_motion import _SPRINT_FORWARD_THRESHOLD, _block_column, _walking_footprint
 from .blocks import Blocks
-from .navigation import Cell, Point
+from .navigation import Cell, Point, _PARKOUR_STRIDE
 from .simulation import (
     _GROUND_FRICTION,
     _JUMP_TAKEOFF_SPEED,
@@ -177,6 +177,24 @@ def _parkour_chain_finish(
 
 def _parkour_supported_footprint(blocks, landing, point):
     return all(blocks._parkour_support(cell) is True for cell in _walking_footprint(landing[1] - 1, point[0], point[2]))
+
+
+def _parkour_lane(source: Cell, landing: Cell) -> tuple[Cell, ...] | None:
+    x, y, z = source
+    dx, dz = landing[0] - x, landing[2] - z
+    if y != landing[1] or (abs(dx), abs(dz)) not in ((_PARKOUR_STRIDE, 0), (0, _PARKOUR_STRIDE)):
+        return None
+    dx, dz = dx // _PARKOUR_STRIDE, dz // _PARKOUR_STRIDE
+    return tuple((x + i * dx, y, z + i * dz) for i in range(_PARKOUR_STRIDE + 2))
+
+
+@dataclass(frozen=True, slots=True)
+class _ParkourChain:
+    runway: tuple[Cell, ...]
+    middle: Cell
+    landing: Cell
+    second_drive_limit: int = 1
+    first_yaw: float | None = None
 
 
 def _parkour_launch_yaws(point, pad):

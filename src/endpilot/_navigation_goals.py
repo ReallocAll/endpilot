@@ -24,7 +24,7 @@ from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
     BlockPlacementGoal, BlockPlacementMatch, BoxGoal, Cell, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationGoal,
     NearGoal, NearXZGoal, Point, XZGoal, YGoal, _HORIZONTAL_FACES, _HORIZONTAL_STEPS, _LADDER_APPROACH,
-    _CellGoal, _constrained_click, _LADDER_STRIDE, _LOWER_SLAB_STRIDES, _OutlineAt, _PARKOUR_STRIDE, _STANDING_HEAD_HEIGHT,
+    _CellGoal, _constrained_click, _LADDER_STRIDE, _LOWER_SLAB_STRIDES, _OutlineAt, _STANDING_HEAD_HEIGHT,
 )
 
 
@@ -684,24 +684,6 @@ def _is_gap_jump(source: Cell, landing: Cell) -> bool:
 def _is_lower_slab_lane(source: Cell, destination: Cell) -> bool:
     dx, dz = abs(destination[0] - source[0]), abs(destination[2] - source[2])
     return destination[1] == source[1] and (dx == 0 or dz == 0) and dx + dz in _LOWER_SLAB_STRIDES
-
-
-def _parkour_lane(source: Cell, landing: Cell) -> tuple[Cell, ...] | None:
-    x, y, z = source
-    dx, dz = landing[0] - x, landing[2] - z
-    if y != landing[1] or (abs(dx), abs(dz)) not in ((_PARKOUR_STRIDE, 0), (0, _PARKOUR_STRIDE)):
-        return None
-    dx, dz = dx // _PARKOUR_STRIDE, dz // _PARKOUR_STRIDE
-    return tuple((x + i * dx, y, z + i * dz) for i in range(_PARKOUR_STRIDE + 2))
-
-
-@dataclass(frozen=True, slots=True)
-class _ParkourChain:
-    runway: tuple[Cell, ...]
-    middle: Cell
-    landing: Cell
-    second_drive_limit: int = 1
-    first_yaw: float | None = None
 
 
 def _water_crossing_span(source: Cell, landing: Cell) -> int | None:
