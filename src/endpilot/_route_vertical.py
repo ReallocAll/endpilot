@@ -56,7 +56,9 @@ def moving_step(run, step, route):
     vx, vy, vz = run.motion.velocity
     graph = run.world.graph
     if (run.cursor.anchor[1] != y or abs(dx) + abs(dz) != 1 or abs(dy) != 1
-            or landing != (x + dx, y + dy, z + dz) or exit_cell != (x + 2 * dx, y + dy, z + 2 * dz)
+            or landing != (x + dx, y + dy, z + dz)
+            or (exit_cell[0], exit_cell[2]) != (x + 2 * dx, z + 2 * dz)
+            or (exit_cell[1] != landing[1] and not (dy == 1 and exit_cell[1] == y + 2))
             or vy or vx * dx + vz * dz < _REST_SPEED or abs(vx * dz - vz * dx) >= _REST_SPEED
             or not graph.dry_steps((source, landing, exit_cell), level=False)
             or graph.edge(source, landing, allow_ordinary=False) is not True

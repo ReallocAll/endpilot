@@ -90,6 +90,33 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                 else:
                     self.assertTrue(result.arrived, result)
 
+    async def test_moving_launch_can_stop_on_the_first_of_two_rises(self):
+        actor, blocks, bot, rules = self.fixture()
+        actor._reports.observed_ground = None
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for x in range(3, 10):
+            for z in range(-5, 6):
+                for y in range(66, 67 if x == 3 else 68):
+                    region.put_block(blocks, (x, y, z, 0), stone)
+        launches = []
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        def guard(view):
+            if view.phase == "executing" and view.nodes and view.nodes[0] == (3, 67, 0):
+                launches.append(bot.movement_state.velocity[0])
+            return True
+
+        actor._send_typed_input = send
+        result = await bot.navigate(FootGoal((6, 68, 0)), ticks=100, timeout=10,
+                                    rules=replace(rules, vertical_radius=2, search_radius=7),
+                                    route_guard=guard)
+        self.assertTrue(result.arrived, result)
+        self.assertGreater(launches[0], .01)
+        self.assertFalse(result.input_release_unconfirmed)
+
     async def test_preserved_turn_follows_both_edges_without_waiting_for_rest(self):
         for regions in ((), (NavigationRegion((-3., 66., -3.), .5, forbidden=True),)):
             with self.subTest(regions=regions):

@@ -456,7 +456,8 @@ report `unknown` with reason `edge_unavailable` without repeating the same
 takeoff check. A changed observation can reopen that departure.
 On a straight dry route, the bot can start climbing or descending one
 block while still moving toward the center of the takeoff cell. This
-requires a level step beyond the landing and a simulated safe stop.
+requires a simulated safe stop and a level step beyond the landing,
+or another straight one-block rise after a climb.
 The bot can also keep moving across the landing into the next selected
 step, including on a preserved route. If the server omits its ground flag,
 the bot checks the predicted landing against observed dry support. This
