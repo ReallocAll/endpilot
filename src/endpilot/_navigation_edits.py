@@ -104,6 +104,16 @@ class _EditedBlockView(BlockView):
         self._custom_blocks = source._custom_blocks
         self._opened = dict(edits.opened)
 
+    @classmethod
+    def with_support(cls, source: BlockView, cell: Cell, name: str):
+        """Project one stable, full-cube family into known dry air."""
+        if source.air(cell) is not True or source.air(cell, layer=1) is not True:
+            return None
+        state = source._navigation_support_state(name, ordinary_friction=True)
+        if state is None:
+            return None
+        return cls(source, _EditState(placed=frozenset({(cell, state.runtime_id)})), ((state, 1),))
+
     @property
     def _navigation_revision(self):
         return self._source._navigation_revision

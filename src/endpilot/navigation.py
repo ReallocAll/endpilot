@@ -225,6 +225,15 @@ class BlockFaceGoal:
         object.__setattr__(self, "position", _cell(self.position))
 
 
+def _center_faces(faces: tuple[int, ...] | None) -> tuple[int, ...] | None:
+    if faces is None:
+        return None
+    faces = tuple(faces)
+    if not faces or any(type(face) is not int or not 0 <= face <= 5 for face in faces):
+        raise ValueError("expected one or more block faces from 0 to 5")
+    return tuple(dict.fromkeys(faces))
+
+
 @dataclass(frozen=True, slots=True)
 class BlockInteractionGoal:
     """Stand where a supported face sample first hits the requested block in range."""
@@ -239,11 +248,7 @@ class BlockInteractionGoal:
         distance = float(self.max_distance)
         _validate_distance(distance)
         object.__setattr__(self, "max_distance", distance)
-        if self.center_faces is not None:
-            faces = tuple(self.center_faces)
-            if not faces or any(type(face) is not int or not 0 <= face <= 5 for face in faces):
-                raise ValueError("expected one or more block faces from 0 to 5")
-            object.__setattr__(self, "center_faces", tuple(dict.fromkeys(faces)))
+        object.__setattr__(self, "center_faces", _center_faces(self.center_faces))
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +257,7 @@ class BlockPlacementGoal:
 
     destination: Cell
     max_distance: float | None = None
+    center_faces: tuple[int, ...] | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         object.__setattr__(self, "destination", _cell(self.destination))
@@ -259,6 +265,7 @@ class BlockPlacementGoal:
             distance = float(self.max_distance)
             _validate_distance(distance)
             object.__setattr__(self, "max_distance", distance)
+        object.__setattr__(self, "center_faces", _center_faces(self.center_faces))
 
 
 @dataclass(frozen=True, slots=True)

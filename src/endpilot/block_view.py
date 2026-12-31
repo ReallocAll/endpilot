@@ -587,6 +587,23 @@ class BlockView(ABC):
             return False
         return extra
 
+    def _dry_exits(self, source):
+        x, y, z = source
+        start = (x + .5, float(y), z + .5)
+        with self._cache_navigation_blocks():
+            if not self.terrain.cruise_stance(source):
+                return None
+            exits = []
+            for a, b in ((x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)):
+                level, upper = (a, y, b), (a, y + 1, b)
+                if self.terrain.cruise_stance(level):
+                    end = (a + .5, float(y), b + .5)
+                    if self.terrain.level_walk_clearance(start, end) is True:
+                        exits.append(level)
+                elif self.terrain.cruise_stance(upper) and self.terrain.ascent_step(source, upper) is True:
+                    exits.append(upper)
+        return tuple(exits)
+
     def _parkour_support(self, position: tuple[int, int, int]) -> bool | None:
         floor = self.observed_block(position)
         if floor is not None and floor.is_air is True:

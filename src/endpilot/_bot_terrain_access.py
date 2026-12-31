@@ -19,6 +19,7 @@ from .game_hp_estimate import (
 from .movement import (
     Movement,
 )
+from ._navigation_edits import _EditedBlockView
 from ._navigation_goals import _water_crossing_span
 from .signs import SignEditor, SignObservation, SignSide
 from .terrain_storage import TerrainColumnSnapshot, _validate_column
@@ -70,6 +71,29 @@ class TerrainAccess:
             blocks.terrain.level_walk_clearance(center, center),
         )
         return False if False in proofs else True if all(p is True for p in proofs) else None
+
+    def observed_dry_exits(
+        self, position: tuple[int, int, int], *, placement: tuple[tuple[int, int, int], str] | None = None,
+    ) -> tuple[tuple[int, int, int], ...] | None:
+        """List confirmed level and uphill steps from a centered dry stance.
+
+        Optionally model a full cube at (cell, block name) without changing
+        observations. None means the source or projection is unavailable.
+        Missing neighbors are omitted. This does not prove placement, actual
+        launch readiness or a complete path.
+        """
+        source = _cell(position, label="standing position")
+        blocks = self._live.blocks
+        if blocks is None or self.session_end is not None or blocks.movement._changing_dimension:
+            return None
+        if placement is not None:
+            cell, name = placement
+            if not isinstance(name, str) or not name:
+                raise ValueError("expected a block name")
+            blocks = _EditedBlockView.with_support(blocks, _cell(cell, label="placement"), name)
+            if blocks is None:
+                return None
+        return blocks._dry_exits(source)
 
     def observed_wading_crossing(
         self, source: tuple[int, int, int], landing: tuple[int, int, int],

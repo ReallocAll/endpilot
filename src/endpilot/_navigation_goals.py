@@ -434,6 +434,8 @@ def _block_placement_probe(goal: BlockPlacementGoal, blocks, *, track_terrain=Fa
     candidates = []
     x, y, z = goal.destination
     for face, (dx, dy, dz) in FACE_OFFSETS.items():
+        if goal.center_faces is not None and face not in goal.center_faces:
+            continue
         support = (x - dx, y - dy, z - dz)
         with blocks._track_missing_sections() if track_terrain else nullcontext(frozenset()) as support_missing:
             supported = blocks._placement_support(support)
@@ -450,7 +452,7 @@ def _block_placement_probe(goal: BlockPlacementGoal, blocks, *, track_terrain=Fa
                     return _UNIT_BOX, False
                 return blocks._outline_at(position)
         probe = _interaction_face_probe(blocks, support, max_distance, outline_at, face=face, use_block=True,
-                                        track_terrain=track_terrain)
+                                        track_terrain=track_terrain, center_faces=goal.center_faces)
         candidates.append((confirmed, probe, destination_missing | support_missing))
 
     if not candidates:
