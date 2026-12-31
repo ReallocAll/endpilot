@@ -59,7 +59,11 @@ class _StandingGraph(GraphEdits):
         self.allow_vertical = allow_vertical
         self.allow_gap = allow_gap
         self.allow_parkour = allow_parkour and not rules._ordinary_steps_only
-        self._parkour_chains = ParkourSearch(blocks) if self.allow_parkour else None
+        # The second launch depends on contact timing and carried velocity.
+        # Only the single jump to a settled landing is calibrated on 2259.
+        self._parkour_chains = (
+            ParkourSearch(blocks) if self.allow_parkour and blocks._protocol == 2225 else None
+        )
         self.allow_dry_ledge_drop = allow_dry_ledge_drop and not rules._ordinary_steps_only
         self.allow_ladder = allow_ladder and not rules._ordinary_steps_only
         dimension = blocks.dimension_bounds if self.allow_ladder else None

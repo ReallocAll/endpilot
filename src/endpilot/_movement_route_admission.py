@@ -260,7 +260,7 @@ class RouteAdmission:
         )
         hunger = None if self._navigation_hunger is None else self._navigation_hunger()
         flags = self.packets.protocol.binding.ActorFlags
-        return (blocks._protocol == 2225 and blocks._player_game_type in ("ADVENTURE", "SURVIVAL") and speed
+        return (blocks._protocol in (2225, 2259) and blocks._player_game_type in ("ADVENTURE", "SURVIVAL") and speed
                 and hunger is not None and math.isfinite(hunger) and hunger > 6
                 and self._gap_jump_allowed is not None and self._gap_jump_allowed()
                 and self._input_source is None and not self._sneaking

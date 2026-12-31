@@ -583,3 +583,18 @@ checks before each strike. Eight server confirmations ended in death and an
 own pickup of two raw mutton, verified by a fresh server-side inventory
 query. The default caller, a partially observed landing, and an
 uncontrolled fall did not count as a completed hunt.
+
+### Single sprint jump on 2259
+
+In two fresh vanilla 1.26.71.1 Survival worlds over NetherNet HTTP, a
+script used ordinary mining to remove three consecutive grass blocks.
+The trench was one block deep. The original planner chose to descend
+and climb out. With sprint jumps enabled, the same approach and goal
+produced one six-block edge, including the run-up. The reverse test
+started two blocks beyond the first landing to provide another runway.
+
+Both directions took 21 movement frames with no correction or outstanding
+input release. BDS `querytarget` reported landing X values of -86.5041
+and -82.4959 at Z 264.5, within 0.001 blocks of prediction. The server
+checks establish the endpoints. The client recorded the chosen edges.
+This controlled crossing does not verify a second jump without settling.

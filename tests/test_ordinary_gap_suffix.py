@@ -1,5 +1,6 @@
 """Retain one adopted dry gap route for equivalent cell goals."""
 
+from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
@@ -9,6 +10,29 @@ from native_ground import RegionNativeModel, RULES, put_block
 
 
 class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
+    def test_sprint_gap_respects_permission_hunger_and_runout(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("SprintGap", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        for x in (3, 4, 5):
+            put_block(blocks, (x, 65, 0, 0), air)
+        rules = replace(RULES, allow_parkour=True, allow_sprinting=True)
+        source, landing = (0, 66, 0), (6, 66, 0)
+
+        def path(policy=rules):
+            return bot.plan_navigation(FootGoal(landing), rules=policy).nodes
+
+        actor._navigation_hunger = lambda: 20
+        self.assertEqual(path(), (source, landing))
+        self.assertNotEqual(path(replace(rules, allow_sprinting=False)), (source, landing))
+        self.assertNotEqual(path(replace(rules, allow_parkour=False)), (source, landing))
+        actor._navigation_hunger = lambda: 6
+        self.assertNotEqual(path(), (source, landing))
+        actor._navigation_hunger = lambda: 20
+        put_block(blocks, (7, 65, 0, 0), air)
+        self.assertNotEqual(path(), (source, landing))
+
     @staticmethod
     def fixture():
         actor, blocks = RegionNativeModel().fixture()

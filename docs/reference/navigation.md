@@ -153,7 +153,8 @@ A prepared edit route can combine ordinary cardinal steps, a jump across
 a one-block gap, permitted dry ledge drops and planned jump placements.
 Replay uses the same movement costs as search. Digging and bridging still
 require an adjacent step with at most one block of height change. Longer
-parkour flights on edited routes remain preview-only.
+parkour flights on edited routes remain preview-only for
+`NavigationAttempt.execute()`.
 Live replay still checks support, departure and edit resources before any
 input. Inspect the result and its receipts before deciding whether another
 action is safe.
@@ -953,15 +954,21 @@ have fractional standing heights. On 2193 and 2259, ordinary walking
 can cross red, orange, pink and white tulips on verified dry ground.
 The same flower with a liquid in the second layer does not qualify.
 
-On protocol 2225, verified routes can use source-water crossings, calibrated
-parkour gaps and connected level jumps, and supported lily pads. Water
+On 2225 and 2259, a straight sprint jump can cross three missing floor
+blocks. The route needs two blocks of approach after the start, overhead
+clearance, a supported landing and a supported block beyond it for braking.
+On 2259, the player settles before another launch. Connected jumps that
+carry momentum across a landing remain calibrated on 2225 only.
+
+On protocol 2225, verified routes can also use source-water crossings
+and supported lily pads. Water
 crossings need known source water and extra-layer air, submerged clearance,
 dry exit footing and room to stop. Execution checks the observed air supply
 and remaining budgets before entering. Parkour requires ordinary Adventure or
 Survival movement and sprinting permission. Setting `allow_parkour=False`
 preserves ordinary jumps.
 
-On 2225, a route inside one search window can include a parkour gap
+With `Client.navigate()`, a route inside one search window can include a parkour gap
 before a permitted dig or placement. The runway and landing must already
 exist. A planned edit cannot supply a future parkour landing. After the
 jump, navigation checks the remaining approach again. A stale plan can
