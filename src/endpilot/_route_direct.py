@@ -60,7 +60,7 @@ def _window_stance(owner, *, preview):
     stance = cursor.route[-1]
     if (stance != cursor.plan.endpoint
             or (not preview and not cursor.current_goal.permits_height(stance[1], stance[1]))
-            or not owner.world.dry_steps((cursor.anchor, *cursor.route), level=not preview)):
+            or not owner.world.graph.dry_steps((cursor.anchor, *cursor.route), level=not preview)):
         return None
     return stance
 

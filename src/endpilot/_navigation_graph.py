@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator
 from contextlib import nullcontext
 from fractions import Fraction
+from itertools import pairwise
 import math
 from typing import Literal
 
@@ -349,6 +350,16 @@ class _StandingGraph(GraphEdits):
         if available < (length if backstop else 2):
             return False
         return available, backstop, shallow_entry
+
+    def dry_steps(self, nodes, *, level: bool) -> bool:
+        """Classify an already verified path for dry shortcuts and rolling movement."""
+        return (
+            not self.rules._ordinary_steps_only
+            and len(nodes) > 1
+            and all(abs(a[1] - b[1]) <= (0 if level else 1)
+                    and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1 for a, b in pairwise(nodes))
+            and all(map(self.blocks.terrain.cruise_stance, nodes))
+        )
 
     def _window_metric(self, goal: _GoalState, *, start: Cell | None = None,
                        static_progress: bool = False) -> Callable[[Cell], int | Fraction] | None:

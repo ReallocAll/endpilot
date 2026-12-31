@@ -118,6 +118,11 @@ For a fixed feet cell, box, horizontal column or horizontal radius, the bot
 can start planning the next window while walking toward a bend or a
 one-block step on dry ground. The next window can start at a different
 height from the goal.
+The `Bot.goto` and MCP `navigate_to` shortcuts enable
+`prefer_feasible_ordinary` when neither digging nor placement is allowed.
+The lower-level `NavigationRules` default remains off. Swimming permission
+does not prevent dry proposals. A wet approach uses the general search.
+
 With `prefer_feasible_ordinary`, a straight exit can be proposed when the
 entire target lies beyond a side of the window. For a target beyond
 two sides, the planner tries the axis with the larger distance to the

@@ -511,7 +511,7 @@ class StandingSearch:
                 or not _matches_by_cell(goal)
                 or self.stance is not True or self.launch.entry_edge is not None
                 or rules.max_digs != 0 or rules.max_placements != 0
-                or self.can_edit or self.water or self.can_use_passages
+                or self.can_edit or self.can_use_passages
                 or self.window.handoffs is not None
                 or self.window.preferred_handoffs or self.launch.defer_walk_edge is not None):
             return
@@ -542,6 +542,9 @@ class StandingSearch:
                 pending.append(result)
             elif result is not None:
                 return result
+        # A missing dry exit must not preempt a usable swimming route.
+        if self.water:
+            return
         for frontier in pending:
             if self.accept_terrain(frontier):
                 return NavigationPlan(*self.args, "unknown", expanded=self.expanded)

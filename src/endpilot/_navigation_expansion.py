@@ -213,7 +213,10 @@ class SearchPass:
                 nodes, _, _ = yield from self.search.route_to(state, self.previous)
                 if self.search.timed_out():
                     return self.search.budget_result()
-                return NavigationPlan(*self.search.args, "partial", nodes, cost=rank.cost, expanded=self.search.expanded)
+                # A dry exit can follow a swim. Only accelerate an ordinary
+                # approach when water travel is available to this search.
+                if not self.search.water or graph.dry_steps(nodes, level=False):
+                    return NavigationPlan(*self.search.args, "partial", nodes, cost=rank.cost, expanded=self.search.expanded)
 
             node = Expansion(state, rank, cell, edits, origin, window, graph, is_start, entering)
             self.expand(node)

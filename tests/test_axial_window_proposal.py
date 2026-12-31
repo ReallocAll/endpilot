@@ -320,6 +320,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 actor, blocks = RegionNativeModel().fixture(2259)
                 bot = Client("EndPilot", protocol=2259)
                 bot._live.movement, bot._live.blocks = actor, blocks
+                actor._navigation_air_supply = lambda: 300
                 if mode in ("blocked", "detour"):
                     stone, = _hashes_for_name("minecraft:stone", protocol=2259)
                     put_block(blocks, (2, 66, 0, 0), stone)
@@ -328,7 +329,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 elif mode == "unobserved_exit":
                     forget_block(blocks, (5, 65, 0, 0))
                 rules = replace(RULES, search_radius=4, max_expansions=512 if mode == "detour" else 5,
-                                prefer_feasible_ordinary=mode != "opted_out")
+                                allow_swimming=True, prefer_feasible_ordinary=mode != "opted_out")
                 plans = []
                 goal = FootGoal((9, 66, {"offset": 1, "both_outside": 9, "detour": 1}.get(mode, 0)))
                 result = await bot.navigate(goal, rules=rules, ticks=80,

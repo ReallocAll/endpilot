@@ -121,6 +121,7 @@ async def goto(client: Client, x: int, y: int, z: int, *, timeout: float = 15,
     if type(allow_dig) is not bool or type(allow_place) is not bool:
         raise TypeError("terrain permissions must be bool")
     rules = NavigationRules(max_digs=None if allow_dig else 0, max_placements=None if allow_place else 0,
+                            prefer_feasible_ordinary=not (allow_dig or allow_place),
                             edit_heuristic_weight=edit_heuristic_weight,
                             detour_heuristic_weight=detour_heuristic_weight, edit_policy=edit_policy)
     return await client.navigate(FootGoal((x, y, z)), rules=rules, ticks=ticks, timeout=timeout)

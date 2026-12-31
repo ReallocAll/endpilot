@@ -41,6 +41,7 @@ class PlayerApi(IsolatedAsyncioTestCase):
                     self.assertEqual(navigate.await_args.args, (FootGoal((1, 2, 3)),))
                     rules = navigate.await_args.kwargs["rules"]
                     self.assertEqual((rules.max_digs, rules.max_placements), (0, 0))
+                    self.assertTrue(rules.prefer_feasible_ordinary and rules.allow_swimming)
                     await bot.goto(1, 2, 3, allow_dig=True, edit_heuristic_weight=3, detour_heuristic_weight=1)
                     self.assertEqual(navigate.await_args.kwargs["rules"].detour_heuristic_weight, 1)
                     self.assertEqual(navigate.await_args.kwargs["rules"].edit_heuristic_weight, 3)

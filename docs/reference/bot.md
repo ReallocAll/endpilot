@@ -22,6 +22,11 @@ Use the coordinates of the feet cell above a floor block. The observed player
 position can use a different vertical reference. Pick a nearby, loaded target.
 The shortcut uses the SDK's local search budget and prohibits digging and
 placement unless you explicitly set `allow_dig=True` or `allow_place=True`.
+For longer trips without edits, both shortcuts prefer a verified dry exit
+toward the target. A later window can still reveal a dead end. Swimming
+remains available when a dry approach fails. For full control over route
+selection, use [Client.navigate](navigation.md) with explicit rules.
+
 Both `goto` and MCP `navigate_to` accept `edit_policy="avoid"` (the default),
 `"cost"`, or `"adjacent"` to select how permitted edits are considered. The
 policy grants no permission to dig or place. They also accept
