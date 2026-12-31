@@ -385,7 +385,7 @@ class RouteWorld:
         return self.graph.allow_gap
 
     def direct_corridor(self, nodes) -> bool:
-        return self.graph.dry_steps(nodes, level=True)
+        return not self.graph.rules._ordinary_steps_only and self.graph.dry_steps(nodes, level=True)
 
     def advance_window(self, cell: Cell) -> None:
         self.window_origins.add(cell)

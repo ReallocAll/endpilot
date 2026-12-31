@@ -518,6 +518,20 @@ server's form callback to confirm it handled the response.
 [Form reference](display.md#answer-player-forms) · [Action-form MCP extension](../../examples/form_extension/README.md)
 
 
+## Check segmented ordinary routes
+
+On stock 1.26.71.1 over NetherNet HTTP in fresh Peaceful survival, an
+eight-block trip with radius 3, 90 expansions, `preserve_ordinary_route`
+and `prefer_feasible_ordinary` stopped after its first segment before
+the change. Repeating the MCP script on the same seed reached the target
+using 4, 4 and 3 expansions in successive windows. A separate walk with
+radius 8 targeted a column 48 blocks away with a two-block tolerance.
+It finished 46 columns from spawn in 214 movement frames, then returned
+to the exact starting cell in 213 frames. Each direction used six
+segments. Server positions agreed with predicted X/Z within 0.001 blocks.
+This covers dry steps on one seed. The excluded-region detour uses
+controlled terrain in `test_axial_window_proposal.py`.
+
 ## Navigate through ground cover
 
 On stock 1.26.71.1 over NetherNet HTTP, a fresh Peaceful survival player

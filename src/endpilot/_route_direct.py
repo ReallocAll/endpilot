@@ -58,11 +58,14 @@ def _window_stance(owner, *, preview):
             or not _matches_by_cell(cursor.current_goal.goal)):
         return None
     stance = cursor.route[-1]
-    if (stance != cursor.plan.endpoint
-            or (not preview and not cursor.current_goal.permits_height(stance[1], stance[1]))
-            or not owner.world.graph.dry_steps((cursor.anchor, *cursor.route), level=not preview)):
+    if stance != cursor.plan.endpoint:
         return None
-    return stance
+    nodes = (cursor.anchor, *cursor.route)
+    if preview:
+        return stance if owner.world.graph.dry_steps(nodes, level=False) else None
+    if cursor.current_goal.permits_height(stance[1], stance[1]) and owner.world.direct_corridor(nodes):
+        return stance
+    return None
 
 
 def window_approach(owner):

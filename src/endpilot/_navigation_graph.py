@@ -352,10 +352,9 @@ class _StandingGraph(GraphEdits):
         return available, backstop, shallow_entry
 
     def dry_steps(self, nodes, *, level: bool) -> bool:
-        """Classify an already verified path for dry shortcuts and rolling movement."""
+        """Classify the geometry of a verified path independently of movement policy."""
         return (
-            not self.rules._ordinary_steps_only
-            and len(nodes) > 1
+            len(nodes) > 1
             and all(abs(a[1] - b[1]) <= (0 if level else 1)
                     and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1 for a, b in pairwise(nodes))
             and all(map(self.blocks.terrain.cruise_stance, nodes))

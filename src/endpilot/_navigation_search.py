@@ -534,7 +534,9 @@ class StandingSearch:
         graph, rules = self.graph, self.graph.rules
         goal = self.goal.goal
         origins = self.window.window_origins
-        if (not rules.prefer_feasible_ordinary or rules._ordinary_steps_only
+        # The probe checks every adjacent edge, including hard exclusions.
+        # Priced regions need the full cost comparison in the ordinary pass.
+        if (not rules.prefer_feasible_ordinary or any(region.extra_cost for region in rules.step_regions)
                 or origins is None
                 or not _matches_by_cell(goal)
                 or self.stance is not True or self.launch.entry_edge is not None

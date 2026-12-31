@@ -236,7 +236,13 @@ walk can survive changes on discarded branches, including a partial
 route with a verified exit. The bot still checks the crossing at the
 boundary and rechecks the selected route.
 
-On dry ground the bot can keep walking across a window boundary when the
+With `preserve_ordinary_route` or `step_regions`, the bot can preview
+the next window while executing the selected steps. It still stops at
+the boundary and rechecks the next departure. With feasible-first search
+enabled, hard exclusions apply to each proposed step. Regions with
+extra costs retain the full cost comparison.
+
+On unrestricted dry routes the bot can keep walking across a window boundary when the
 next route and stopping path are clear. After a one-block climb or drop,
 it can carry speed into a completed preview once grounded if the next
 step continues straight and level. A turn can reuse the same search

@@ -4,7 +4,7 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from endpilot import BoxGoal, Client, FootGoal, NearXZGoal, XZGoal
+from endpilot import BoxGoal, Client, FootGoal, NavigationRegion, NearXZGoal, XZGoal
 from endpilot.block_data import _hashes_for_name
 from endpilot._route_search import RouteSearch
 from endpilot.simulation import _REST_SPEED
@@ -27,7 +27,17 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
             with self.subTest(goal=goal):
                 await self.staged_walk(goal)
 
-    async def staged_walk(self, goal):
+    async def test_preview_preserves_steps_and_exclusions_until_live_adoption(self):
+        goal = FootGoal((8, 66, 0))
+        forbidden = NavigationRegion((6.5, 66., 1.5), .45, forbidden=True)
+        for policy in (dict(preserve_ordinary_route=True), dict(step_regions=(forbidden,))):
+            with self.subTest(policy=policy):
+                second = await self.staged_walk(goal, max_expansions=20, **policy)
+                self.assertEqual(second.cost, 6)
+                if "step_regions" in policy:
+                    self.assertNotIn((6, 66, 1), second.nodes)
+
+    async def staged_walk(self, goal, *, max_expansions=128, **policy):
         actor, bot, _ = self.bent_window_fixture()
         frames, samples, plans, completed = [], [], [], []
         original = RouteSearch.live_steps
@@ -52,7 +62,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 steps.close()
 
         actor._send_typed_input = send
-        rules = replace(RULES, search_radius=4, max_expansions=128, prefer_feasible_ordinary=True)
+        rules = replace(RULES, search_radius=4, max_expansions=max_expansions, prefer_feasible_ordinary=True, **policy)
         with patch.object(RouteSearch, "live_steps", record), patch(
             "endpilot._route_action._NAVIGATION_SEARCH_SLICE_NS", 1
         ):
@@ -70,6 +80,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         # Begin on the straight approach, before the last two cells.
         self.assertLess(samples[0][1], first.endpoint[0] - 1.5)
         self.assertGreater(samples[-1][0], samples[0][0])
+        return second
 
     async def test_overlapping_regions_stop_at_the_first_matching_window_edge(self):
         for goal in (BoxGoal((-7, 66, 0), (-4, 66, 0)), NearXZGoal((-6, 0), radius=2.5)):
