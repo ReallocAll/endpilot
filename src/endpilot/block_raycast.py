@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Context, Decimal
 from fractions import Fraction
-from functools import cache
+from functools import cache, lru_cache
 from itertools import product
 from math import atan2, copysign, cos, degrees, floor, hypot, inf, isfinite, nextafter, radians, remainder, sin, sqrt, tan
 from struct import Struct
@@ -376,6 +376,20 @@ def trace_mining_face(
     return MiningFaceResult("hit", dimension_id, position, hit.face, hit.click_pos, hit.distance)
 
 
+@lru_cache(maxsize=256)
+def _target_face_geometry(position, bounds, resolved):
+    """The exact sample grid depends only on the target's outline."""
+    low = tuple(cell + Fraction(bound) for cell, bound in zip(position, bounds[:3], strict=True))
+    high = tuple(cell + Fraction(bound) for cell, bound in zip(position, bounds[3:], strict=True))
+    if not resolved:
+        return low, high, ()
+    samples = tuple(
+        (_face_samples(low, high, axis, low[axis]), _face_samples(low, high, axis, high[axis]))
+        for axis in range(3)
+    )
+    return low, high, samples
+
+
 def _target_face_probe(
     position: Position, *, dimension_id: int, max_distance: float,
     outline_at: Callable[[Position], OutlineObservation], prove_known_screen: bool,
@@ -391,12 +405,7 @@ def _target_face_probe(
         bounds = (-1, -1, -1, 2, 2, 2) if overhang else _UNIT_BOX
     else:
         bounds = outline
-    low = tuple(cell + Fraction(bound) for cell, bound in zip(position, bounds[:3], strict=True))
-    high = tuple(cell + Fraction(bound) for cell, bound in zip(position, bounds[3:], strict=True))
-    samples = (() if outline is None else tuple(
-        (_face_samples(low, high, axis, low[axis]), _face_samples(low, high, axis, high[axis]))
-        for axis in range(3)
-    ))
+    low, high, samples = _target_face_geometry(position, bounds, outline is not None)
     reach_squared = Fraction(max_distance) ** 2
 
     @cache
