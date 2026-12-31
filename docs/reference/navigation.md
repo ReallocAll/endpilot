@@ -38,8 +38,11 @@ route. If a verified prefix leads out of the local window, execution can
 recenter the horizontal search and continue toward the same goal. The
 vertical bounds stay relative to the original start. On verified dry,
 level routes, the bot can keep walking across a window boundary when the
-next route and stopping path are clear. When only the exit edge is active,
-the published plan is partial until the next window adopts its own route.
+next route and stopping path are clear. A turn can reuse the same search
+when the bot reaches the boundary. The route guard sees the adopted
+continuation before further input. If the supporting observations change,
+navigation discards the continuation and replans within the original
+budget. A crossing without a current continuation covers only the exit edge.
 On protocol 2259, a block update above a limited published column can
 make that section and its immediate headroom eligible for observation.
 The server's section response still supplies the terrain evidence.

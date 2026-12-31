@@ -118,3 +118,57 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(plans, [])
                     self.assertEqual(result.status, "budget")
+
+    async def test_turn_at_or_after_a_window_boundary_reuses_one_search(self):
+        for mode in ("turn", "roll", "reject", "changed", "unrelated"):
+            with self.subTest(mode=mode):
+                actor, blocks = RegionNativeModel().fixture(2259)
+                bot = Client("Walker", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+
+                def wall(x, z):
+                    for y in (66, 67):
+                        put_block(blocks, (x, y, z, 0), stone)
+
+                wall(6, 0)
+                if mode in ("roll", "reject"):
+                    # The next window must enter the exit before turning.
+                    wall(4, 1)
+                    wall(4, -1)
+                plans, sent = [], []
+                goal = FootGoal((8, 66, 0))
+                rules = replace(RULES, search_radius=4, prefer_feasible_ordinary=True,
+                                max_expansions=128 if mode == "changed" else 48)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    sent.append(packet.pos.x)
+
+                def observe(plan):
+                    plans.append(plan)
+                    if len(plans) == 2:
+                        if mode == "changed":
+                            wall(6, plan.nodes[3][2])
+                        elif mode == "unrelated":
+                            wall(-6, -6)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(goal, rules=rules, ticks=180, timeout=15, on_plan=observe,
+                                            route_guard=lambda view: not (
+                                                mode == "reject" and len(plans) == 2 and view.phase == "adopted"))
+                self.assertLessEqual(result.expanded, rules.max_expansions)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertEqual(plans[1].start, plans[0].endpoint)
+                self.assertEqual(plans[1].endpoint, goal.position)
+                if mode == "reject":
+                    self.assertEqual(result.status, "stopped")
+                    self.assertLess(max(sent), 6)
+                elif mode == "changed":
+                    self.assertNotIn(plans[1].nodes[3], plans[-1].nodes)
+                    self.assertTrue(result.arrived, result)
+                else:
+                    self.assertTrue(result.arrived, result)
+                    self.assertEqual(len(plans), 2)
+                    self.assertEqual(result.expanded, sum(p.expanded for p in plans))

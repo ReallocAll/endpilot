@@ -68,10 +68,12 @@ async def direct_window_handoff(owner, current, current_goal, destination, *, ap
     if owner.expired() or owner.budget.expanded >= owner.world.rules.max_expansions:
         return owner.outcome("budget")
     owner.cursor.staging_window = True
-    searched = await owner.search_live(
-        stance, current_goal, None, next_window.rules, _NO_EDIT_RESOURCES, staged_window=next_window
-    )
-    owner.cursor.staging_window = False
+    try:
+        searched = await owner.search_live(
+            stance, current_goal, None, next_window.rules, _NO_EDIT_RESOURCES, staged_window=next_window
+        )
+    finally:
+        owner.cursor.staging_window = False
     if searched is None:
         return None
     plan = searched.plan
@@ -83,9 +85,12 @@ async def direct_window_handoff(owner, current, current_goal, destination, *, ap
         or plan.passages
         or not owner.world.direct_corridor(plan.nodes)
         or plan.nodes[0][1] != level
-        or (approach is not None and plan.nodes[1] != exit_cell)
     ):
         return None
+    if approach is not None:
+        owner.remember_window(searched)
+        if plan.nodes[1] != exit_cell:
+            return None
     return _DirectWindowHandoff(stance, exit_cell, plan), next_window
 
 def direct_handoff_clear(owner, level, start, end, handoff, next_window):

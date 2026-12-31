@@ -8,6 +8,7 @@ import math
 from collections.abc import Callable
 from contextlib import asynccontextmanager, closing
 from fractions import Fraction
+from itertools import pairwise
 
 
 
@@ -18,7 +19,7 @@ from ._route_clearance import PassageChecks
 
 from ._route_edges import RouteEdges
 from ._route_execution import _RouteActivationStamp
-from ._route_recovery import RouteRecovery
+from ._route_recovery import RouteRecovery, route_capabilities
 
 from ._route_footing import SurfaceChecks
 
@@ -155,6 +156,7 @@ class NavigationRun:
         self.world.graph.shared_passages = self.leases.shared_passages
         self.has_passage_permissions = bool(self.world.rules.allow_open_doors or self.world.rules.open_passages or self.world.rules.pressure_passages)
         self.local_window_attempt = None
+        self.window_continuation = None
         if self.world.rules.pressure_passages and self.actor._supported_pressure_carpet_start(self.world.graph, self.world.start):
             self.controls.bind_contact(self.actor._idle_motion.unreported_reference(
                 self.world.blocks,self.actor._unreported_ground_pose(self.world.blocks),self.actor.input_position))
@@ -341,15 +343,47 @@ class NavigationRun:
         await self.finish_supported_frame(slot, receipt)
         return receipt
 
+    def remember_window(self, candidate: RouteCandidate) -> None:
+        # A search at the end of a moving prefix has no authority over input.
+        # Save one dry continuation for either a rolling exit or a turn at rest.
+        self.window_continuation = None
+        if (candidate.handoffs or candidate.descent_certificate or candidate.expected_eye is not None
+                or self.has_passage_permissions or self.leases.opened_passages or self.leases.pressure_passages
+                or candidate.activation_reads is None or not candidate.activation_reads.current):
+            return
+        self.window_continuation = candidate, route_capabilities(self.actor, self.world)
+
+    def take_window(self, current, goal) -> RouteCandidate | None:
+        saved, self.window_continuation = self.window_continuation, None
+        if saved is None:
+            return None
+        candidate, capabilities = saved
+        plan = candidate.plan
+        if (plan.start != current or plan.nodes[0] != current or plan.goal != goal.goal
+                or self.world.graph.origin != current or plan.dimension_id != self.world.dimension
+                or not candidate.activation_reads.current
+                or capabilities != route_capabilities(self.actor, self.world)
+                or not self.world.direct_corridor(plan.nodes)
+                or any(self.world.graph.edge(a, b) is not True for a, b in pairwise(plan.nodes))):
+            return None
+        return candidate
+
     async def activate_crossing(self, handoff, *, local_crossing):
         self.world.advance_window(handoff.stance)
         plan = handoff.plan
-        if local_crossing is not None and len(plan.nodes) > 2:
-            # The bounded crossing commits its exit only, including when the
-            # staged next-window search happens to have found the full goal.
+        continuation = None
+        if local_crossing is not None and self.window_continuation is not None:
+            continuation = self.take_window(handoff.stance, self.cursor.current_goal)
+            if continuation is not None and continuation.plan is not plan:
+                continuation = None
+        if local_crossing is not None and continuation is None and len(plan.nodes) > 2:
+            # Without a current continuation, commit only the verified exit.
             plan = replace(plan, status="partial", nodes=plan.nodes[:2], matches=(),
                            cost=Fraction(plan.rules.costs.walk))
-        active = self.cursor.adopt(RouteCandidate(plan), None, crossing=local_crossing is not None)
+        if continuation is not None:
+            active = self.cursor.adopt(continuation, self.leases.opened_passages)
+        else:
+            active = self.cursor.adopt(RouteCandidate(plan), None, crossing=local_crossing is not None)
         if local_crossing is not None:
             if not self.cursor.consume(active, handoff.stance):
                 return "position_changed"
@@ -422,6 +456,11 @@ class NavigationRun:
             with blocks._track_navigation_terrain(prepared._proof.terrain):
                 proof = self.planner.prepared_route(prepared, current, goal, start_eye, bounds,
                                                     entry_edge=entry_edge, offset_tread=offset_tread)
+        if (proof is None and start_confirmed and entry_edge is None and not offset_tread
+                and not self.edits.resume_handoffs):
+            proof = self.take_window(current, goal)
+        else:
+            self.window_continuation = None
         if proof is None:
             proof = await self.search_live(
                 current,
@@ -592,6 +631,7 @@ class NavigationRun:
         return NavigationResult(status, self.budget.submitted, self.budget.expanded, cell, matches, reason)
 
     def invalidate(self, reason, *, preserve_cruise=False):
+        self.window_continuation = None
         # A new target can replace the path while the current footprint still
         # straddles a cell from the previous, already checked cruise.
         if self.cursor.route is not None and (preserve_cruise or (self.goal_spec.follow_wake is not None and reason == "goal_unmatched")):
