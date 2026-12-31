@@ -12,7 +12,7 @@ from ._route_state import CONTROL_RELEASE
 from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering
 
 from ._route_motion import _WATER_PHASE_TICKS, _StraightWalkUnsafe, _walking_footprint
-from .terrain import _RoofedWaterShore, _WadingShore
+from ._water_terrain import _OpenWaterShore, _RoofedWaterShore, _WadingShore
 from .navigation import _WATER_SHORT_SPAN
 from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _REST_SPEED, _manual_acceleration
 
@@ -66,8 +66,9 @@ class SwimCrossing:
         self.roofed = isinstance(self.shore, _RoofedWaterShore)
         if self.roofed:
             self.length, self.backstop, shallow_entry = 1, True, False
-        elif isinstance(self.shore, tuple):
-            self.length, self.backstop, shallow_entry = self.shore
+        elif isinstance(self.shore, _OpenWaterShore):
+            self.length, self.backstop = self.shore.length, self.shore.backstop
+            shallow_entry = self.shore.shallow_entry
         else:
             return self.owner.abandon(self.owner.surfaces.stance_failure(self.shore), "edge_unavailable")
         self.active_entry = shallow_entry or self.backstop
@@ -426,9 +427,7 @@ class SwimCrossing:
                 return self.owner.abandon("unknown", "position_changed")
             air = self.owner.actor._navigation_air_supply()
             current_shore = self.owner.world.graph._water_shore(self.source, self.landing, self.span)
-            clear = (
-                current_shore == self.shore if isinstance(current_shore, (tuple, _RoofedWaterShore)) else current_shore
-            )
+            clear = None if current_shore is None else current_shore == self.shore
             status = self.owner.surfaces.stance_failure(
                 clear,
                 self.owner.actor._standard_motion(self.owner.world.blocks, owns_sprint=self.owns_sprint, owns_sneak=self.owns_sneak),
@@ -617,6 +616,22 @@ class WadingCrossing:
             and self.shelf_start - 0.5 + _PLAYER_HALF_WIDTH <= self.along(position) <= self.bed_face(self.span) + 0.001
         )
 
+    def at_lip(self):
+        return self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.10
+
+    def supported_at_lip(self, ground):
+        # A falling correction can end exactly on the shallow bed without
+        # the grounded bit. Predict support only once the whole footprint
+        # has stopped at the bank. Never overwrite the reported pose.
+        _, _, position, velocity = ground
+        return (velocity[1] <= 0 and self.in_bank_contact(position)
+                and self.in_bank_contact(self.owner.actor.input_position)
+                and self.owner.surfaces.horizontal_speed() < _REST_SPEED)
+
+    def in_bank_contact(self, position):
+        return (self.on_wet_shelf(position)
+                and abs(self.along(position) - self.bed_face(self.span)) <= 0.001)
+
     def entering_shelf(self, ground):
         # The center can already be over the last shallow block while the
         # trailing edge still overhangs deeper water. Jump only from a fresh
@@ -632,6 +647,15 @@ class WadingCrossing:
             and self.shelf_start - 0.5 <= self.along(position) < self.shelf_start - 0.5 + _PLAYER_HALF_WIDTH
         )
 
+    def entering_deck(self, ground):
+        # A correction can ground the center over the bank while the rear
+        # still overlaps water. Finish the stride before claiming dry support.
+        position = ground[2]
+        return (self.owner.actor.input_position is position
+                and abs(position[1] - self.eye_y) <= 0.001
+                and 0 <= self.along(position) - (self.span - 0.5) <= _PLAYER_HALF_WIDTH
+                and self.dx * ground[3][0] + self.dz * ground[3][2] >= 0)
+
     def upper_footing(self, position):
         x, y, z = position
         if abs(y - self.eye_y) > 0.001:
@@ -639,6 +663,77 @@ class WadingCrossing:
         vx, _, vz = self.owner.motion.velocity
         cells = frozenset(footprint_cells(x, self.sy, z, vx / (1 - _GROUND_FRICTION), vz / (1 - _GROUND_FRICTION)))
         return cells if cells <= self.deck else None
+
+    def advance_exit(self, ground):
+        """Follow the observed shelf, then transfer support to the dry bank."""
+        if (
+            self.phase in ("rise", "await_shelf")
+            and self.owner.actor._swimming is False
+            and self.owner.actor._swim_metadata_tick > self.swim_confirmed
+        ):
+            recent = ground is not None and ground[0] >= self.swim_tick
+            if (
+                recent
+                and ground[1]
+                and self.owner.reports.observed_ground is True
+                and (self.on_wet_shelf(ground[2]) or self.entering_shelf(ground))
+            ):
+                self.approach_jump = not self.on_wet_shelf(ground[2])
+                self.owner.actor.accept_shelf_report(ground)
+                self.jump_sequence = self.owner.actor._positions.sequence
+                self.owner.actor.steer_sprint(False)
+                self.phase = "jump" if self.approach_jump else "shelf_approach"
+            elif (
+                abs(self.owner.actor.input_position[1] - (self.eye_y - 1)) <= 0.05
+                and self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.001
+            ):
+                self.owner.actor.steer_sprint(False)
+                if recent and self.supported_at_lip(ground):
+                    self.jump_sequence = self.owner.actor._positions.sequence
+                    self.phase = "shelf"
+                elif self.waiting_for_shelf >= 12:
+                    return self.owner.abandon("unknown", "edge_unavailable")
+                else:
+                    self.phase = "await_shelf"
+        if self.phase in ("shelf_approach", "shelf"):
+            if self.owner.actor._swimming is not False or not self.on_wet_shelf(self.owner.actor.input_position):
+                return self.owner.abandon("unknown", "position_changed")
+            if self.owner.actor._positions.sequence != self.jump_sequence:
+                if ground is None or not ground[1] or not self.on_wet_shelf(ground[2]):
+                    return self.owner.abandon("unknown", "position_changed")
+                self.owner.actor.accept_shelf_report(ground)
+                self.jump_sequence, self.wet_ticks = self.owner.actor._positions.sequence, 0
+            if self.phase == "shelf_approach" and self.at_lip():
+                self.phase = "shelf"
+        if self.phase == "shelf":
+            if (
+                self.wet_ticks >= 6
+                and self.owner.surfaces.horizontal_speed() < _REST_SPEED
+                and math.isclose(self.owner.actor._movement_speed, 0.1, abs_tol=1e-6)
+            ):
+                # The server may accept the whole shelf walk without
+                # correcting the predicted stop against the dry lip.
+                if ground is None or not self.on_wet_shelf(ground[2]):
+                    return self.owner.abandon("unknown", "edge_unavailable")
+                self.phase = "jump"
+        if self.phase == "air" and self.owner.actor._positions.sequence != self.jump_sequence:
+            if ground is None or not ground[1] or ground[0] < self.jump_tick:
+                return self.owner.abandon("unknown", "position_changed")
+            if self.upper_footing(self.owner.actor.input_position):
+                self.phase = "stop"
+            elif (self.approach_jump and self.owner.reports.observed_ground is True
+                  and ground[2] is self.owner.actor.input_position
+                  and self.on_wet_shelf(ground[2])):
+                # A grounded approach may still have shallows ahead.
+                # Walk the remaining shelf before the settled launch.
+                self.owner.actor.accept_shelf_report(ground)
+                self.approach_jump = False
+                self.phase = "shelf" if self.at_lip() else "shelf_approach"
+            elif not self.entering_deck(ground):
+                return self.owner.abandon("unknown", "position_changed")
+            self.jump_sequence = self.owner.actor._positions.sequence
+        if self.phase == "air" and self.owner.motion.jump.floor is None and self.upper_footing(self.owner.actor.input_position):
+            self.phase = "stop"
 
     async def drive(self):
         self.owner.travel.use_ground_velocity = True
@@ -656,7 +751,7 @@ class WadingCrossing:
                     return self.owner.abandon("unknown", "position_changed")
                 current = self.owner.world.graph._water_shore(self.source, self.landing, self.span)
                 status = self.owner.surfaces.stance_failure(
-                    current == self.shore if isinstance(current, _WadingShore) else current,
+                    None if current is None else current == self.shore,
                     self.owner.actor._standard_motion(self.owner.world.blocks, owns_sprint=self.held_sprint, owns_sneak=self.held_sneak),
                 )
                 if status is not None:
@@ -695,70 +790,9 @@ class WadingCrossing:
                     )
                 ):
                     self.phase = "rise"
-                if (
-                    self.phase in ("rise", "await_shelf")
-                    and self.owner.actor._swimming is False
-                    and self.owner.actor._swim_metadata_tick > self.swim_confirmed
-                ):
-                    if (
-                        confirmed
-                        and ground[0] >= self.swim_tick
-                        and ground[1]
-                        and self.owner.reports.observed_ground is True
-                        and (self.on_wet_shelf(ground[2]) or self.entering_shelf(ground))
-                    ):
-                        self.approach_jump = not self.on_wet_shelf(ground[2])
-                        self.owner.actor.accept_shelf_report(ground)
-                        self.jump_sequence = self.owner.actor._positions.sequence
-                        self.owner.actor.steer_sprint(False)
-                        self.phase = "jump" if self.approach_jump else "shelf_approach"
-                    elif (
-                        abs(self.owner.actor.input_position[1] - (self.eye_y - 1)) <= 0.05
-                        and self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.001
-                    ):
-                        if self.waiting_for_shelf >= 12:
-                            return self.owner.abandon("unknown", "edge_unavailable")
-                        self.owner.actor.steer_sprint(False)
-                        self.phase = "await_shelf"
-                if self.phase in ("shelf_approach", "shelf"):
-                    if self.owner.actor._swimming is not False or not self.on_wet_shelf(self.owner.actor.input_position):
-                        return self.owner.abandon("unknown", "position_changed")
-                    if self.owner.actor._positions.sequence != self.jump_sequence:
-                        if not confirmed or not ground[1] or not self.on_wet_shelf(ground[2]):
-                            return self.owner.abandon("unknown", "position_changed")
-                        self.owner.actor.accept_shelf_report(ground)
-                        self.jump_sequence, self.wet_ticks = self.owner.actor._positions.sequence, 0
-                    if self.phase == "shelf_approach" and self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.10:
-                        self.phase = "shelf"
-                if self.phase == "shelf":
-                    if (
-                        self.wet_ticks >= 6
-                        and self.owner.surfaces.horizontal_speed() < _REST_SPEED
-                        and math.isclose(self.owner.actor._movement_speed, 0.1, abs_tol=1e-6)
-                    ):
-                        # The grounded approach does not license a leap
-                        # from a different contact that BDS has never confirmed.
-                        if not confirmed or not ground[1] or self.along(ground[2]) < self.bed_face(self.span) - 0.10:
-                            return self.owner.abandon("unknown", "edge_unavailable")
-                        self.phase = "jump"
-                if self.phase == "air" and self.owner.actor._positions.sequence != self.jump_sequence:
-                    if not confirmed or not ground[1] or ground[0] < self.jump_tick:
-                        return self.owner.abandon("unknown", "position_changed")
-                    if self.upper_footing(self.owner.actor.input_position):
-                        self.phase = "stop"
-                    elif (self.approach_jump and self.owner.reports.observed_ground is True
-                          and ground[2] is self.owner.actor.input_position
-                          and self.on_wet_shelf(ground[2]) and self.along(ground[2]) >= self.bed_face(self.span) - 0.10):
-                        # The approach landed against the lip. Require the
-                        # usual settled shelf launch from this new contact.
-                        self.owner.actor.accept_shelf_report(ground)
-                        self.approach_jump = False
-                        self.phase = "shelf"
-                    else:
-                        return self.owner.abandon("unknown", "position_changed")
-                    self.jump_sequence = self.owner.actor._positions.sequence
-                if self.phase == "air" and self.owner.motion.jump.floor is None and self.upper_footing(self.owner.actor.input_position):
-                    self.phase = "stop"
+                failure = self.advance_exit(ground if confirmed else None)
+                if failure is not None:
+                    return failure
                 if self.phase == "stop":
                     contact = self.upper_footing(self.owner.actor.input_position)
                     if self.owner.actor._positions.sequence != self.jump_sequence or not contact:

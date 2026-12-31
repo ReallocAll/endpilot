@@ -22,7 +22,7 @@ from ._route_state import (
     EditState,
     RouteTarget, RouteWorld,
 )
-from .terrain import _RoofedWaterShore, _WadingShore
+from ._water_terrain import _WadingShore, _WaterShore
 from .navigation import Cell, NavigationRules, _matches_by_cell
 from ._navigation_goals import PlacementProbe, _VisibilityScanBudget, _water_crossing_span
 from ._navigation_edits import _TerrainFrontier
@@ -124,7 +124,7 @@ class RouteSearch:
         if span is None or graph.parkour_edge(source, landing) is not False:
             return False
         shore = graph._water_shore(source, landing, span)
-        return isinstance(shore, (tuple, _RoofedWaterShore, _WadingShore)) and self.water_entry_fits(shore)
+        return isinstance(shore, _WaterShore) and self.water_entry_fits(shore)
 
     def resolve_search_goal(self, target, *, track_terrain=False):
         if self.target.pickup is not None:

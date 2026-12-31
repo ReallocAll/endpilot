@@ -214,6 +214,17 @@ stop within the launch and landing columns. Only the landing column can
 supply a lower contact. The long driver always rechecks its full lane
 before submission, even when the shorter maneuver would still be possible.
 
+`_water_terrain` describes open, roofed and wading crossings. Recheck
+the same type and geometry during execution. A different valid crossing
+can require different inputs. Wading keeps the continuous one-block-deep
+shelf in the depth profile. After a grounded landing on that shelf, the
+driver can predict the walk to the bank while the support and pose hold.
+A new correction supersedes that prediction. A descending correction
+at the exact bed height against the lip can also supply a predicted
+launch after settling. Keep the original ground flag. On the upper bank,
+a corrected center can still leave the rear footprint over water. Finish
+that stride before handing off to dry movement.
+
 After a water crossing, a found route to a fixed cell can keep its dry
 suffix once swimming ends and the player stops. A current grounded
 landing report permits a normal departure. Without a final correction,

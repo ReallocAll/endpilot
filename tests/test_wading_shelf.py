@@ -25,6 +25,63 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
     async def test_grounded_wading_exit_keeps_dry_suffix(self):
         await self.cross("grounded_shelf", continuation=True)
 
+    async def test_two_cell_shelf_continues_without_wall_report(self):
+        for changed in (False, True):
+            with self.subTest(changed_support=changed):
+                await self.cross("grounded_shelf", wide_shelf=True, lost_shelf=changed)
+
+    async def test_ungrounded_shelf_contact_and_partial_bank_landing(self):
+        for airborne in (False, True):
+            with self.subTest(airborne=airborne):
+                bot, actor, _, _, _ = self.channel(continuation=False, wide_shelf=True)
+                protocol, binding = actor.packets.protocol, actor.packets.protocol.binding
+                drive = WadingCrossing.drive
+                packets, jumps, corrections = [], [], []
+                jump_flag = binding.PlayerAuthInputPacket.InputData.JUMP_PRESSED_RAW
+
+                def correct(tick, position, delta, grounded):
+                    actor._on_packet(protocol.encode(binding.CorrectPlayerMovePredictionPacket(
+                        tick=tick, on_ground=grounded,
+                        pos=binding.Vec3(x=position[0], y=position[1], z=position[2]),
+                        pos_delta=binding.Vec3(x=delta[0], y=delta[1], z=delta[2]),
+                    )))
+
+                async def at_swim_exit(crossing):
+                    crossing.phase = "rise"
+                    crossing.swim_tick, crossing.swim_confirmed = 157, 158
+                    actor._swim_metadata_tick = 170
+                    actor._swimming = False
+                    actor._tick += 2
+                    correct(actor._tick - 1, (12.699997, 66.620010 + .03 * airborne, .507004),
+                            (0., -.005, 0.), False)
+                    return await drive(crossing)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packet = protocol.decode(protocol.encode(packet))
+                    packets.append(packet)
+                    tick = int(packet.client_tick)
+                    if jump_flag in packet.input_data:
+                        jumps.append(tick)
+                    if jumps and tick == jumps[0] + 5 and not airborne:
+                        corrections.append(tick)
+                        asyncio.get_running_loop().call_soon(
+                            correct, tick, (13.258, 67.62, .507004), (.078, 0., 0.), True)
+
+                rules = replace(RULES, search_radius=15, vertical_radius=0, allow_swimming=True)
+                with patch.object(WadingCrossing, "drive", at_swim_exit), patch.object(actor, "_send_typed_input", send):
+                    result = await bot.navigate(FootGoal(LANDING), rules=rules, ticks=220, timeout=12)
+                if airborne:
+                    self.assertEqual(jumps, [])
+                    self.assertFalse(result.arrived)
+                else:
+                    self.assertEqual(len(jumps), 1)
+                    self.assertEqual(len(corrections), 1)
+                    self.assertTrue(any(int(p.client_tick) > corrections[0] and (p.move.x or p.move.y) for p in packets))
+                    self.assertTrue(result.arrived, result)
+                    self.assertGreater(bot.movement_state.feet_position[0], 13.3)
+
     async def test_settled_shore_keeps_dry_suffix_without_a_final_correction(self):
         await self.cross("grounded_shelf", continuation=True, observed_exit=False)
 
@@ -105,7 +162,7 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                     self.assertEqual(len(plans), 1)
                     self.assertEqual(result.status, "budget")
 
-    def channel(self, *, continuation):
+    def channel(self, *, continuation, wide_shelf=False):
         actor, blocks = RegionNativeModel().fixture(protocol=2259)
         actor._navigation_air_supply = lambda: 300
         actor._tick = 177
@@ -113,7 +170,8 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
         bot._live.movement, bot._live.blocks = actor, blocks
         air, = _hashes_for_name("minecraft:air", protocol=2259)
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
-        depths = (0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 2, 1, 0, 0)
+        depths = (0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 2 if wide_shelf else 3,
+                  1 if wide_shelf else 2, 1, 0, 0)
         for x, depth in enumerate(depths):
             for y in range(62, 70):
                 runtime = stone if y < SOURCE[1] - depth else _SOURCE_WATER_HASH if y < SOURCE[1] else air
@@ -130,8 +188,8 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
         return bot, actor, blocks, air, stone
 
     async def cross(self, response, *, continuation=False, changed=False, veto=False, observed_exit=True,
-                    windowed=False, lost_floor=False):
-        bot, actor, blocks, air, stone = self.channel(continuation=continuation)
+                    windowed=False, lost_floor=False, wide_shelf=False, lost_shelf=False):
+        bot, actor, blocks, air, stone = self.channel(continuation=continuation, wide_shelf=wide_shelf)
         protocol = actor.packets.protocol
         binding = protocol.binding
 
@@ -154,7 +212,8 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
             crossing.swim_confirmed = 158
             actor._swim_metadata_tick = 170
             actor._tick += 2
-            correct(actor._tick - (2 if response == "stale_initial" else 1), (12.232124, 66.620010, .507004), (.191516, -.005, 0.))
+            correct(actor._tick - (2 if response == "stale_initial" else 1),
+                    (11.232124 if wide_shelf else 12.232124, 66.620010, .507004), (.191516, -.005, 0.))
             initial_contact = bot.position_observation
             return await drive(crossing)
 
@@ -178,10 +237,10 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                 correct(tick, (packet.pos.x, 67.62, packet.pos.z), (0., 0., 0.))
             if jumps and tick == jumps[0] + 5:
                 correction_tick = jumps[0] - 1 if response == "stale_air" else tick
-                position = (12.699997, 66.620010, .8 if response == "outside_lane" else .507004)
+                position = (12.26 if wide_shelf else 12.699997, 66.620010, .8 if response == "outside_lane" else .507004)
                 def contradict():
                     correct(correction_tick, position, (0., -.005, 0.))
-                    if response == "changed_support":
+                    if response == "changed_support" or lost_shelf:
                         put_block(blocks, (12, 64, 0, 0), air)
 
                 asyncio.get_running_loop().call_soon(contradict)
@@ -215,6 +274,16 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
         self.assertIsNotNone(correction_tick, (result, len(packets), jumps, bot.movement_state))
         self.assertIsNotNone(initial_contact)
         if response == "grounded_shelf":
+            if wide_shelf:
+                if lost_shelf:
+                    self.assertEqual(len(jumps), 1)
+                    self.assertFalse(result.arrived)
+                else:
+                    self.assertTrue(any(q.move.x or q.move.y for q in packets if int(q.client_tick) > correction_tick))
+                    self.assertEqual(len(jumps), 2)
+                    self.assertGreater(jumps[1], correction_tick)
+                    self.assertTrue(result.arrived, result)
+                return
             self.assertEqual(len(jumps), 2)
             self.assertGreater(jumps[1], correction_tick)
             settling = [q for q in packets if correction_tick < int(q.client_tick) < jumps[1]]

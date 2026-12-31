@@ -14,7 +14,8 @@ from .block_raycast import (
 )
 from .block_data import BlockObservation, _ORDINARY_STATE_FREE_DRY_VEGETATION
 from .block_view import BlockState, BlockView
-from .terrain import Terrain, _RoofedWaterShore, _WadingShore
+from .terrain import Terrain
+from ._water_terrain import _WaterShore
 from ._parkour_motion import _parkour_lane
 from .passages import _passage_hit, _read_passage
 
@@ -209,7 +210,7 @@ class GraphEdits:
         if (span := _water_crossing_span(source, destination)) is not None:
             if (self._water_shore(source, destination, span) is False
                     and isinstance(self._water_shore(source, destination, span, bounded=False),
-                                   (tuple, _RoofedWaterShore, _WadingShore))):
+                                   _WaterShore)):
                 return True
         if _is_dry_ledge_drop(source, destination):
             extra = 2

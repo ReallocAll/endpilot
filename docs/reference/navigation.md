@@ -1046,11 +1046,12 @@ and remaining budgets before entering. Parkour requires ordinary Adventure or
 Survival movement and sprinting permission. Setting `allow_parkour=False`
 preserves ordinary jumps.
 
-With `Client.navigate()`, a route inside one search window can include a parkour gap
-before a permitted dig or placement. The runway and landing must already
-exist. A planned edit cannot supply a future parkour landing. After the
-jump, navigation checks the remaining approach again. A stale plan can
-require another search within the original budget.
+With `Client.navigate()`, a route inside one search window can include a
+straight sprint jump before or after a permitted dig or placement.
+The planner checks the projected runway, gap, headroom and landing.
+After the edit, navigation checks the remaining route against live terrain.
+A changed landing can require another search within the original budget.
+A chain of jumps still needs observed terrain.
 
 `bot.observed_wading_crossing(source, landing)` checks cached geometry for a
 straight, same-height wading edge on supported hashed palettes for protocols
@@ -1061,11 +1062,14 @@ an unsupported palette, and `None` when the terrain or shelf evidence is
 insufficient. It sends no packets. Navigation separately checks the current
 pose, air supply, search bounds and action budget.
 
-Protocol 2259 also supports straight crossings with a verified shallow
-exit. A grounded correction at the edge of the shallow block can start
-an approach jump. If the server reports a new landing against the bank,
-the bot waits for a settled shelf contact before jumping up. A stale
-contact or a position outside the lane cannot authorize that jump.
+A straight crossing can end in several adjacent columns of water
+one block deep. On protocol 2259, a grounded correction at the edge of the
+shallows can start an approach jump. If the server reports a landing
+in the shallows, the bot walks the remaining supported distance and
+settles before jumping onto the bank. That walk can finish without a
+second position report. If a downward correction ends exactly on the
+shallow bed against the bank, the bot can also predict contact after
+settling there. Losing support or leaving the lane stops the crossing.
 After stopping on the bank, the bot can keep a planned level walk
 without another position report if the landing footprint still has dry
 support. It rechecks the next step separately. A blocked step can trigger

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from ._route_motion import (
     _walking_footprint,
 )
-from .terrain import _RoofedWaterShore, _WadingShore
+from ._water_terrain import _WaterShore
 from .navigation import FootGoal, NavigationEdit, NavigationResult, _aim_point
 from ._navigation_goals import (
     _is_gap_jump, _is_lower_slab_lane, _ladder_descent_geometry, _water_crossing_span,
@@ -251,7 +251,7 @@ async def choose(run: NavigationRun, step: RouteStep):
         crossing = partial(cross_parkour, run)
     elif ((span := _water_crossing_span(source, landing)) is not None
           and (not _is_lower_slab_lane(source, landing)
-               or isinstance(graph._water_shore(source, landing, span), (tuple, _RoofedWaterShore, _WadingShore)))):
+               or isinstance(graph._water_shore(source, landing, span), _WaterShore))):
         mode = "water"
         crossing = SwimCrossing(run).run
     elif _is_lower_slab_lane(source, landing):
@@ -278,7 +278,7 @@ async def choose(run: NavigationRun, step: RouteStep):
         return RECHECK
     if mode == "water":
         shore = run.world.graph._water_shore(source, landing, span)
-        if isinstance(shore, (tuple, _RoofedWaterShore, _WadingShore)) and not run.planner.water_entry_fits(shore):
+        if isinstance(shore, _WaterShore) and not run.planner.water_entry_fits(shore):
             run.invalidate("edge_unavailable")
             return RECHECK
     if contact is not None:

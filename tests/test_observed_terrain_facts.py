@@ -72,7 +72,7 @@ class TerrainFactContracts(unittest.TestCase):
                 put_block(blocks, submerged, air)
                 put_block(blocks, (10, 63, 0, 0), stone)
                 put_block(blocks, (11, 64, 0, 0), stone)
-                self.assertIsNone(bot.observed_wading_crossing(source, far))
+                self.assertIs(bot.observed_wading_crossing(source, far), True)
 
     def test_name_projection_matches_actual_vanilla_snapshot_on_both_protocols(self):
         for protocol in (2225,2259):

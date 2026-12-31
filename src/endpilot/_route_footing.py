@@ -19,7 +19,7 @@ from ._route_motion import (
     _walking_footprint,
     _walking_segment_cells,
 )
-from .terrain import _UNSTABLE_WATER_FOOTING
+from ._water_terrain import _UNSTABLE_WATER_FOOTING
 from ._navigation_goals import _placement_blocked
 from .simulation import _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _REST_SPEED, _horizontal_velocity
 

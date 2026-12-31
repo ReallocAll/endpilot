@@ -19,7 +19,7 @@ from .block_raycast import (
     _UNIT_BOX,
 )
 from .block_view import BlockView, _terrain_verdict
-from .terrain import _RoofedWaterShore, _WadingShore
+from ._water_terrain import _OpenWaterShore, _RoofedWaterShore, _WadingShore, _WaterShore
 from .passages import _direct_passage_target, _fence_gate, _read_passage
 
 from .navigation import (
@@ -337,19 +337,18 @@ class _StandingGraph(GraphEdits):
         if isinstance(shore, _WadingShore):
             return shore if not bounded or (self.in_bounds(landing)
                                              and self.in_bounds((x + dx, y, z + dz))) else False
-        if not bounded or not isinstance(shore, tuple):
+        if not bounded or not isinstance(shore, _OpenWaterShore):
             return shore
-        length, backstop, shallow_entry = shore
         available = 0
-        for offset in range(length):
+        for offset in range(shore.length):
             if not self.in_bounds((x + dx * offset, y, z + dz * offset)):
                 break
             available += 1
         # An open landing spans the lip and the next supported cell. A
         # blocked landing must keep its actual stopping face in the model.
-        if available < (length if backstop else 2):
+        if available < (shore.length if shore.backstop else 2):
             return False
-        return available, backstop, shallow_entry
+        return _OpenWaterShore(available, shore.backstop, shore.shallow_entry)
 
     def dry_steps(self, nodes, *, level: bool) -> bool:
         """Classify the geometry of a verified path independently of movement policy."""
@@ -601,7 +600,7 @@ class _StandingGraph(GraphEdits):
             return None if direct is None and centered is False else centered
         if (span := _water_crossing_span(source, destination)) is not None:
             shore = self._water_shore(source, destination, span, bounded=bounded)
-            if isinstance(shore, (tuple, _RoofedWaterShore, _WadingShore)):
+            if isinstance(shore, _WaterShore):
                 if self._water_entry_filter is None or self._water_entry_filter(shore):
                     return True
                 shore = False
