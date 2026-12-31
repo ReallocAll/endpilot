@@ -305,7 +305,7 @@ class GapCrossing:
         self.wire_height_step = math.ldexp(1.0, math.frexp(self.wire_eye_y)[1] - 24)
         self.entry_tick = self.owner.actor._tick
         self.jump_tick = None
-        self.forward_frames = 0
+        self.forward_remaining = 0
         self.rest = LandingRest()
         self.before_alignment = None
         self.launch_stamp = self.descent_floor = None
@@ -354,7 +354,7 @@ class GapCrossing:
             reported = (grounding is not None and grounding[1]
                         and self.owner.actor.position is grounding[2]
                         and self.owner.actor._positions.sequence != self.owner.reports.external_motion_position_sequence
-                        and self.jump_tick + _GAP_FORWARD_FRAMES <= grounding[0] < self.owner.actor._tick)
+                        and self.jump_tick <= grounding[0] < self.owner.actor._tick)
             if reported and not self.on_landing(grounding[2]):
                 return self.owner.abandon("unreachable", "position_changed")
             resting = (reported and self.owner.reports.observed_ground is True
@@ -398,7 +398,11 @@ class GapCrossing:
 
             if self.owner.budget.remaining <= 0:
                 return self.owner.outcome("budget")
-            forward = self.forward_frames < _GAP_FORWARD_FRAMES
+            # A grounded correction on the bank can precede the last
+            # predicted forward frame. Start braking from that actual contact.
+            if reported:
+                self.forward_remaining = 0
+            forward = self.forward_remaining > 0
             if forward:
                 self.owner.actor._set_facing(self.owner.actor._rotation[0], self.heading)
             floor = self.owner.motion.jump.floor
@@ -413,7 +417,7 @@ class GapCrossing:
             )
             await self.owner.send_input(FrameIntent(steering=Steering(move_vector=(0.0, float(forward)))))
             if forward:
-                self.forward_frames += 1
+                self.forward_remaining -= 1
             else:
                 self.rest.neutral_sent()
             if not forward and silent_resting:
@@ -563,6 +567,6 @@ class GapCrossing:
         except _StraightWalkUnsafe:
             return self.owner.abandon("unknown", "edge_unavailable")
         self.owner.travel.use_ground_velocity = True
-        self.forward_frames = 1
+        self.forward_remaining = _GAP_FORWARD_FRAMES - 1
         await asyncio.sleep(0.05)
         return None

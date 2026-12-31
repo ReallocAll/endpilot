@@ -422,6 +422,9 @@ takeoff check. A changed observation can reopen that departure.
 For a supported descent, the executor checks the landing and launch again
 after releasing previous input. A missing landing can trigger a new search
 before any drop input is sent.
+On a one-block gap, a grounded server correction for the current jump can
+start braking before the predicted forward inputs run out. The player still
+has to settle on the intended bank before continuing the route.
 A failed gap jump leaves adjacent walking steps available, whether the bot
 is approaching a pickup or navigating to a feet goal. If the same launch
 still lacks evidence after trying alternatives, navigation can return

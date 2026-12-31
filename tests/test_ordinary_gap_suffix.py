@@ -1,5 +1,6 @@
 """Retain one adopted dry gap route for equivalent cell goals."""
 
+import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -92,6 +93,45 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
                 if corrected_z is not None:
                     self.assertEqual(corrections, ["CorrectPlayerMovePrediction"])
                 self.assertFalse(result.input_release_unconfirmed)
+
+    async def test_early_ground_correction_ends_gap_drive_only_on_the_selected_bank(self):
+        for x in (2.17, .5):
+            with self.subTest(corrected_x=x):
+                actor, blocks = RegionNativeModel().fixture(2259)
+                bot = Client("Bank", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                for z in range(-4, 5):
+                    put_block(blocks, (1, 65, z, 0), air)
+                b = bot.protocol.binding
+                launch = None
+                after = []
+
+                async def send(packet, before_send=None):
+                    nonlocal launch
+                    if before_send:
+                        before_send()
+                    if b.PlayerAuthInputPacket.InputData.START_JUMPING in packet.input_data:
+                        launch = packet.client_tick
+                    if launch is not None and packet.client_tick == launch + 10:
+                        correction = b.CorrectPlayerMovePredictionPacket(
+                            tick=packet.client_tick, on_ground=True,
+                            pos=b.Vec3(x=x, y=67.62, z=.5),
+                            pos_delta=b.Vec3(x=.02, y=-.0784, z=0.))
+                        asyncio.get_running_loop().call_soon(actor._on_packet, bot.protocol.encode(correction))
+                    elif launch is not None and packet.client_tick > launch + 10:
+                        after.append(abs(packet.move.x) + abs(packet.move.y))
+
+                actor._send_typed_input = send
+                goal = FootGoal((3, 66, 0))
+                result = await bot.navigate(goal, rules=replace(RULES, vertical_radius=2), ticks=55, timeout=6)
+                self.assertTrue(after)
+                self.assertAlmostEqual(after[0], 0.)
+                self.assertEqual(result.arrived, x > 2, result)
+                self.assertFalse(result.input_release_unconfirmed)
+                if x < 1:
+                    self.assertEqual(result.reason, "position_changed")
+                    self.assertFalse(any(after))
 
     async def test_gap_after_a_walk_without_a_ground_report(self):
         for material, lose_bank in (("grass_block", False), ("stone", False), ("grass_block", True)):
