@@ -25,14 +25,21 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
     async def test_grounded_wading_exit_keeps_dry_suffix(self):
         await self.cross("grounded_shelf", continuation=True)
 
-    async def test_modeled_only_shore_replans(self):
+    async def test_settled_shore_keeps_dry_suffix_without_a_final_correction(self):
         await self.cross("grounded_shelf", continuation=True, observed_exit=False)
 
     async def test_changed_shore_suffix_replans(self):
-        await self.cross("grounded_shelf", continuation=True, changed=True)
+        for observed in (True, False):
+            with self.subTest(observed_exit=observed):
+                await self.cross("grounded_shelf", continuation=True, changed=True, observed_exit=observed)
+
+    async def test_settled_shore_loses_footing_when_contact_disappears(self):
+        await self.cross("grounded_shelf", continuation=True, observed_exit=False, lost_floor=True)
 
     async def test_guard_can_stop_after_wading_exit(self):
-        await self.cross("grounded_shelf", continuation=True, veto=True)
+        for observed in (True, False):
+            with self.subTest(observed_exit=observed):
+                await self.cross("grounded_shelf", continuation=True, veto=True, observed_exit=observed)
 
     async def test_wading_can_advance_to_a_dry_window_exit(self):
         for changed in (False, True):
@@ -123,7 +130,7 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
         return bot, actor, blocks, air, stone
 
     async def cross(self, response, *, continuation=False, changed=False, veto=False, observed_exit=True,
-                    windowed=False):
+                    windowed=False, lost_floor=False):
         bot, actor, blocks, air, stone = self.channel(continuation=continuation)
         protocol = actor.packets.protocol
         binding = protocol.binding
@@ -190,6 +197,8 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                 water_completed = True
                 if changed:
                     put_block(blocks, (14, 66, 0, 0), stone)
+                if lost_floor:
+                    put_block(blocks, (13, 65, 0, 0), air)
 
         def guard(view):
             return not (veto and water_completed and view.phase == "executing")
@@ -211,6 +220,12 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
             settling = [q for q in packets if correction_tick < int(q.client_tick) < jumps[1]]
             self.assertGreaterEqual(len(settling), 6)
             self.assertTrue(all(not q.move.x and not q.move.y for q in settling))
+            if lost_floor:
+                self.assertTrue(water_completed)
+                self.assertEqual((result.status, result.reason), ("unknown", "edge_unavailable"))
+                self.assertEqual(len(plans), 1)
+                self.assertFalse(result.input_release_unconfirmed)
+                return
             if veto:
                 self.assertEqual(result.status, "stopped")
                 self.assertEqual(len(plans), 1)
@@ -228,10 +243,9 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(plans[1].start, LANDING)
                     self.assertTrue(all((14, 66, 0) not in plan.nodes for plan in plans[1:]))
-            elif changed or not observed_exit:
+            elif changed:
                 self.assertGreaterEqual(len(plans), 2)
-                if changed:
-                    self.assertNotIn((14, 66, 0), plans[-1].nodes)
+                self.assertNotIn((14, 66, 0), plans[-1].nodes)
             elif continuation:
                 self.assertEqual(len(plans), 1)
                 self.assertEqual(result.expanded, plans[0].expanded)

@@ -212,9 +212,12 @@ supply a lower contact. The long driver always rechecks its full lane
 before submission, even when the shorter maneuver would still be possible.
 
 After a water crossing, a found route to a fixed cell can keep its dry
-suffix when the current server report confirms the landing and swimming
-has ended. Recheck the next edge and the route guard before moving. A
-modeled shore contact alone still requires a new plan.
+suffix once swimming ends and the player stops. A current grounded
+landing report permits a normal departure. Without a final correction,
+the same action can use its dry deck and footprint checks for a level
+next step while the grounded flag and position sequence remain valid.
+Recheck the next edge and the route guard before moving. This local
+support evidence never becomes a server report or a terminal receipt.
 
 [Baritone plans from the end of the current segment before deciding whether to splice](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L176-L238).
 On dry ground the forecast depends on the endpoint. The approach may

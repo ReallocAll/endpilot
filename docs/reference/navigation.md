@@ -1066,6 +1066,11 @@ exit. A grounded correction at the edge of the shallow block can start
 an approach jump. If the server reports a new landing against the bank,
 the bot waits for a settled shelf contact before jumping up. A stale
 contact or a position outside the lane cannot authorize that jump.
+After stopping on the bank, the bot can keep a planned level walk
+without another position report if the landing footprint still has dry
+support. It rechecks the next step separately. A blocked step can trigger
+a detour, while missing support prevents departure.
+
 Swimming can use a sprint input to enter the swim even when straight
 dry sprinting is disabled. Disable swimming to exclude these routes.
 

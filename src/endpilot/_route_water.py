@@ -635,9 +635,10 @@ class WadingCrossing:
     def upper_footing(self, position):
         x, y, z = position
         if abs(y - self.eye_y) > 0.001:
-            return False
+            return None
         vx, _, vz = self.owner.motion.velocity
-        return self.deck.issuperset(footprint_cells(x, self.sy, z, vx / (1 - _GROUND_FRICTION), vz / (1 - _GROUND_FRICTION)))
+        cells = frozenset(footprint_cells(x, self.sy, z, vx / (1 - _GROUND_FRICTION), vz / (1 - _GROUND_FRICTION)))
+        return cells if cells <= self.deck else None
 
     async def drive(self):
         self.owner.travel.use_ground_velocity = True
@@ -759,11 +760,14 @@ class WadingCrossing:
                 if self.phase == "air" and self.owner.motion.jump.floor is None and self.upper_footing(self.owner.actor.input_position):
                     self.phase = "stop"
                 if self.phase == "stop":
-                    if self.owner.actor._positions.sequence != self.jump_sequence or not self.upper_footing(self.owner.actor.input_position):
+                    contact = self.upper_footing(self.owner.actor.input_position)
+                    if self.owner.actor._positions.sequence != self.jump_sequence or not contact:
                         return self.owner.abandon("unknown", "position_changed")
                     if self.settled >= 2 and self.owner.surfaces.horizontal_speed() < _REST_SPEED:
                         if not (confirmed and ground[1] and ground[0] >= self.jump_tick and self.upper_footing(ground[2])):
-                            self.owner.travel.water_footing = self.generation, self.jump_sequence, self.deck
+                            # Keep support under the remaining coast. The next step
+                            # checks its own clearance even if the runout changes.
+                            self.owner.travel.water_footing = self.generation, self.jump_sequence, contact
                         self.owner.settled_controls()
                         return None
                 if self.owner.budget.remaining <= 2:

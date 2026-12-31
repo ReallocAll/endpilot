@@ -59,7 +59,7 @@ def ordinary_transition_arrival_proven(owner, landing, *, settling=False):
     feet = x, eye_y - 1.62, z
     return owner.world.blocks.terrain.level_walk_clearance(feet, feet) is True
 
-def _can_carry_transition(owner):
+def _can_carry_transition(owner, *, water=False):
     return not (
         owner.cursor.passage_pause
         or owner.leases.passage_hold
@@ -70,7 +70,7 @@ def _can_carry_transition(owner):
         or owner.goal_spec.follow_wake is not None
         or owner.launch.parkour_ground_cells
         or owner.travel.ladder_deck is not None
-        or owner.travel.water_footing is not None
+        or (not water and owner.travel.water_footing is not None)
     )
 
 
@@ -251,6 +251,19 @@ def _current_edit_approach(owner, active, source, landing):
     return planner.edit_proof_current(active.candidate.stamp, latest, resources)
 
 
+def _shore_ready(owner, landing, suffix):
+    if owner.reports.observed_ground is not True or owner.actor._swimming is not False:
+        return False
+    if owner.travel.water_footing is not None:
+        # A stopped dry deck can continue the walk. It cannot establish
+        # terminal arrival or authorize a new change of height.
+        return (suffix is not None and owner.cursor.route[1][1] == landing[1]
+                and owner.surfaces.water_has_footing(landing[1]))
+    ground = owner.reports.server_grounding
+    return (ground is not None and ground[1] and ground[2] is owner.actor.position
+            and ground[2] == owner.actor.input_position)
+
+
 async def retain_ordinary_transition_arrival(owner, source, landing, *, completion_stamp, water=False):
     if not water and await retain_transition_window_arrival(owner,landing):
         return True
@@ -259,17 +272,13 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     active = owner.cursor.route
     suffix = active.remaining_suffix(landing) if active is not None else None
     fixed = _matches_by_cell(owner.cursor.goal)
-    grounding = owner.reports.server_grounding if water else None
     terminal = (fixed and active is not None and len(active) == 1 and active[0] == landing
                 and active.plan.status == "found" and active.plan.goal == owner.cursor.goal
                 and not (active.plan.edits or active.plan.passages))
     if (
         (water and (not fixed or active is None or active.plan.status != "found"
                     or owner.cursor.handoffs or owner.cursor.action is not None
-                    or owner.reports.observed_ground is not True or owner.actor._swimming is not False
-                    or grounding is None or not grounding[1]
-                    or grounding[2] is not owner.actor.position
-                    or grounding[2] != owner.actor.input_position))
+                    or not _shore_ready(owner, landing, suffix)))
         or (not water and abs(source[1] - landing[1]) != 1)
         or not (fixed or block_face or interaction or isinstance(owner.cursor.goal, (NearGoal, EntityNearGoal)))
         or owner.cursor.preferred_goal is not None
@@ -278,7 +287,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
         # Keep the verified walk suffix. Later windows must still pass
         # their own admission checks before crossing.
         or (owner.cursor.handoffs and not active.candidate.current_detour_segment)
-        or not _can_carry_transition(owner)
+        or not _can_carry_transition(owner, water=water)
         or completion_stamp.changed_reason(transition_completion_stamp(owner)) is not None
     ):
         return False
