@@ -388,8 +388,15 @@ class RouteWorld:
     def calibrated(self):
         return self.graph.allow_gap
 
-    def direct_corridor(self, nodes) -> bool:
-        return not self.graph.rules._ordinary_steps_only and self.graph.dry_steps(nodes, level=True)
+    def direct_corridor(self, nodes, *, local_exit=False) -> bool:
+        if self.graph.rules._ordinary_steps_only:
+            return False
+        # A local handoff transfers control in the first outside cell.
+        # Keep its braking step level. Later changes of height belong to
+        # the ordinary route drivers, not the straight crossing.
+        if local_exit and any(cell[1] != nodes[0][1] for cell in nodes[1:3]):
+            return False
+        return self.graph.dry_steps(nodes, level=not local_exit)
 
     def advance_window(self, cell: Cell) -> None:
         self.window_origins.add(cell)

@@ -594,6 +594,38 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
             self.assertNotIn((2, 66, 0), plan.nodes)
             self.assertEqual(plan.endpoint, (4, 66, -1))
 
+    async def test_rolling_exit_needs_level_runout_but_not_a_level_destination(self):
+        for rise, step in ((7, 1), (7, -1), (6, 1)):
+            with self.subTest(rise=rise, step=step):
+                actor, blocks = RegionNativeModel().fixture(2259)
+                bot = Client("Walker", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                material = "minecraft:stone" if step > 0 else "minecraft:air"
+                support, = _hashes_for_name(material, protocol=2259)
+                for x in range(rise, 12):
+                    for z in range(-8, 9):
+                        put_block(blocks, (x, 66 if step > 0 else 65, z, 0), support)
+                arrivals = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                def adopted(plan):
+                    arrivals.append((plan.start, actor.state.velocity[0]))
+
+                actor._send_typed_input = send
+                rules = replace(RULES, search_radius=4, vertical_radius=1, prefer_feasible_ordinary=True)
+                result = await bot.navigate(FootGoal((8, 66 + step, 0)), rules=rules,
+                                            ticks=120, timeout=10, on_plan=adopted)
+                self.assertTrue(result.arrived, result)
+                self.assertEqual([start[0] for start, _ in arrivals], [0, 4])
+                speed = arrivals[1][1]
+                if rise == 6:
+                    self.assertLess(abs(speed), _REST_SPEED)
+                else:
+                    self.assertGreater(speed, _REST_SPEED)
+
     async def test_grounded_step_carries_speed_into_the_next_approved_window(self):
         for step, veto in ((-1, False), (1, False), (-1, True)):
             with self.subTest(step=step, veto=veto):

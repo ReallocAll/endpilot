@@ -69,7 +69,7 @@ def _window_stance(owner, *, preview):
     nodes = (cursor.anchor, *cursor.route)
     if preview:
         return stance if owner.world.graph.dry_steps(nodes, level=False) else None
-    if cursor.current_goal.permits_height(stance[1], stance[1]) and owner.world.direct_corridor(nodes):
+    if owner.world.direct_corridor(nodes):
         return stance
     return None
 
@@ -237,21 +237,9 @@ async def direct_window_handoff(owner, current, current_goal, destination, *, ap
         owner.remember_window(searched)
         if plan.nodes[1] != exit_cell:
             return None
-    if not owner.world.direct_corridor(plan.nodes):
+    if not owner.world.direct_corridor(plan.nodes, local_exit=approach is not None):
         return None
     return _DirectWindowHandoff(stance, exit_cell, plan), next_window
-
-def direct_handoff_clear(owner, level, start, end, handoff, next_window):
-    crossing = _direct_window_exit(owner.world.graph, level, start, end)
-    if (
-        crossing is None
-        or crossing[:2] != (handoff.stance, handoff.next_cell)
-        or not direct_exit_open(owner,owner.world.graph, next_window, handoff.stance, handoff.next_cell)
-        or not owner.world.direct_corridor(handoff.plan.nodes)
-        or any(next_window.edge(a, b) is not True for a, b in pairwise(handoff.plan.nodes))
-    ):
-        return False
-    return direct_window_clear(owner,level, start, end, next_window)
 
 def outside_direct_line(owner, line, x, z):
     ox, oz, dx, dz = line
@@ -354,6 +342,19 @@ class DirectLeg:
         self.sent = False
         self.verified_line = self.verified_revision = self.verified_pose = self.current_goal = None
 
+    def handoff_clear(self, start):
+        world, handoff = self.owner.world, self.handoff
+        crossing = _direct_window_exit(world.graph, self.level, start, self.target)
+        if (
+            crossing is None
+            or crossing[:2] != (handoff.stance, handoff.next_cell)
+            or not direct_exit_open(self.owner, world.graph, self.next_window, handoff.stance, handoff.next_cell)
+            or not world.direct_corridor(handoff.plan.nodes, local_exit=self.local_crossing is not None)
+            or any(self.next_window.edge(a, b) is not True for a, b in pairwise(handoff.plan.nodes))
+        ):
+            return False
+        return direct_window_clear(self.owner, self.level, start, self.target, self.next_window)
+
     def within_verified_windows(self, cell):
         return self.owner.world.graph.in_bounds(cell) or (self.next_window is not None and self.next_window.in_bounds(cell))
 
@@ -437,7 +438,7 @@ class DirectLeg:
                 return await self.failed()
             self.handoff, self.next_window = staged
         if revision != self.verified_revision or pose != self.verified_pose or outside_direct_line(core,self.verified_line,x,z):
-            if not (direct_handoff_clear(core,self.level,(x,z),self.target,self.handoff,self.next_window)
+            if not (self.handoff_clear((x, z))
                     if self.handoff else surfaces.direct_clear(self.level,x,z,dx,dz,checked,ice=self.ice)):
                 return await self.failed()
             self.verified_revision, self.verified_pose, self.verified_line = revision, pose, (x,z,dx,dz)
@@ -500,8 +501,7 @@ class DirectLeg:
                 or self.local_crossing is not None and core.actor._foot_cell(position)!=self.handoff.next_cell
                 or (core.reports.pose_generation,core.reports.last_correction_tick)!=pose
                 or not surfaces.direct_grounded(self.level)
-                or core.world.blocks._navigation_revision!=revision and not direct_handoff_clear(core,
-                    self.level,(x,z),self.target,self.handoff,self.next_window)):
+                or core.world.blocks._navigation_revision!=revision and not self.handoff_clear((x, z))):
             return await self.failed("position_changed")
         crossed = self.handoff
         self.handoff = self.next_window = self.verified_revision = None

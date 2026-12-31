@@ -300,7 +300,9 @@ enabled, hard exclusions apply to each proposed step. Regions with
 extra costs retain the full cost comparison.
 
 On unrestricted dry routes the bot can keep walking across a window boundary when the
-next route and stopping path are clear. After a one-block climb or drop,
+exit and stopping path are clear and level. A dry climb or drop later
+in the next segment can still use this approach, even when the goal is
+on a different level. After a one-block climb or drop,
 it can carry speed into a completed preview once grounded if the next
 step continues straight and level. A turn can reuse the same search
 when the bot reaches the boundary. The route guard sees the adopted

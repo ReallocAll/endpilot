@@ -13,7 +13,7 @@ Follow a public action from a script or MCP through Client to its owner. The tra
 | Window proposals | `_GoalBounds.axial_exits` ranks outward directions for a distant cell or region. `StandingSearch` verifies dry edges and the exit in both windows. | Each probe shares the search allowance. Prefer a known exit over a terrain request. Preserve the original goal and let ordinary search handle failed proposals. |
 | Window preview | A route cursor owns one forecast on a separate graph. The walk clock advances its SearchJob one slice between inputs. At the crossing, claim that same job or retire it before replanning. | Model a centered future launch. Recheck actual departure or rolling clearance at adoption. Close the iterator on retirement or cancellation and before starting a new search against the same expansion budget. |
 | Post-edit routing | After a confirmed edit, `EditState` retains a one-use route hint. `RouteSearch.route_after_edit` builds a fresh launch. `StandingSearch.recheck_route` verifies the same edges and ordered edits using current resources and terrain. | Never reuse edit authorization or projected blocks. Keep receipts and the shared budget. Publish the new plan through normal adoption and guard checks. |
-| Route continuation | `_route_search` retains terrain reads for the next segment and `_route_execution.DetourPath` slices a full detour at its window exits. | `_route_action` consumes a continuation once. Check the origin, goal, capabilities and live departure before normal adoption. Rolling exits require a clear, level corridor. Charge only new search work. |
+| Route continuation | `_route_search` retains terrain reads for the next segment and `_route_execution.DetourPath` slices a full detour at its window exits. | `_route_action` consumes a continuation once. Check the origin, goal, capabilities and live departure before normal adoption. Rolling exits require a clear, level crossing and braking area. Charge only new search work. |
 | Local movement failure | `_route_recovery` remembers refused launches within one action. Terrain reads, player reports, pose and movement capabilities determine when a refusal expires. | Search can prefer another edge. A refusal never authorizes movement or confirms an effect. |
 | Placement | `placement` checks the target and correlates the click with independent block and selected-slot observations. | `Client.place_block` returns these observations separately from navigation arrival and input release. |
 | Moving drops | `PickupTarget` resolves a supported point on the bound actor. Route admission widens vertical bounds relative to the original launch and retains the current search window origin. | Release against the old graph before switching descent capabilities. A changed anchor before jump submission invalidates the launch. Actor replacement ends pursuit. Keep the same action budget. |
@@ -256,7 +256,11 @@ A rolling exit attempt closes that opportunity for this approach.
 A level approach can cross directly. For a sphere or block target,
 `_GoalState.can_forecast` checks the entire window for possible early
 arrival. Rolling adds the exit column and one more for braking. Recheck
-actual feet or the eye ray at arrival. A grounded one-block rise or drop can carry speed into
+actual feet or the eye ray at arrival. A local crossing transfers control
+in the first cell outside the window. Its exit and next step must stay
+level. Later dry steps can climb or descend under their own movement
+drivers. A direct leg spanning windows needs the whole corridor level.
+A grounded one-block rise or drop can carry speed into
 a completed forecast if its first step continues straight on dry ground.
 Claim the forecast through the ordinary window departure checks. Publish
 the new plan and allow the guard to stop it before any further movement.
