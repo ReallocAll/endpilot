@@ -276,6 +276,9 @@ class RouteAdmission:
                 and not (self._actor_flag(flags.SNEAKING) or self._actor_flag(flags.USINGITEM))
                 and (sprint_start is not None or not (self._sprint_key or self._sprinting)))
 
+    def _can_plan_parkour(self, blocks, rules) -> bool:
+        return rules.allow_parkour and rules.allow_sprinting and self._parkour_motion(blocks)
+
     def _navigation_graph(self, blocks, start, rules, *, pickup=None) -> _StandingGraph:
         calibrated = self._standard_ground_motion(blocks)
         return _StandingGraph(
@@ -288,7 +291,7 @@ class RouteAdmission:
             grass_path_walking=partial(self._standard_ground_motion, blocks),
             carpet_walking=calibrated,
             ascent_jump_boost=self._navigation_ascent_boost(blocks),
-            allow_parkour=rules.allow_parkour and rules.allow_sprinting and self._parkour_motion(blocks),
+            allow_parkour=self._can_plan_parkour(blocks, rules),
         )
 
     def _search_launch(self, graph, *, start_eye, entry_edge, offset_tread, ordinary_start,
@@ -395,7 +398,7 @@ class RouteAdmission:
                 if visibility is None else visibility, self._action_lock.locked() != owned,
                 self._sprint_key, self._sneaking, standard_ground,
                 self._navigation_ascent_boost(blocks), self._water_ready() if rules.allow_swimming else None,
-                self._parkour_motion(blocks) if rules.allow_parkour and rules.allow_sprinting else None,
+                self._can_plan_parkour(blocks, rules),
                 self._navigation_ordinary_start(blocks), self._motion.unconfirmed_ground_release_tick,
                 reports.external_motion_position_sequence, self._awaiting_dismount_pose,
                 self._idle_motion.contact is not None, self._motion.predicted_jump is not None,

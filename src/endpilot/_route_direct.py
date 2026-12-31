@@ -10,7 +10,7 @@ from ._movement_intent import FrameIntent, GroundConstraints
 from ._route_contracts import _NO_EDIT_RESOURCES
 from ._route_motion import _direct_window_exit, _DirectWindowHandoff, _PassageRunoutBlocked, _StraightWalkUnsafe
 from ._route_passages import passage_motion_released, wait_passage_frame
-from ._route_recovery import route_capabilities
+from ._route_recovery import window_capabilities
 from ._route_search import SearchJob
 from ._route_state import GroundSweep, ReleaseGeometry, RECHECK
 from .navigation import Cell, FootGoal, NavigationResult, _CellGoal
@@ -67,7 +67,7 @@ def window_approach(owner, *, preview=False):
             and owner.local_window_attempt[0] is cursor.plan and owner.window_continuation is not None):
         saved, capabilities = owner.window_continuation
         if (saved.plan.start == stance and saved.plan.goal == cursor.current_goal.goal
-                and saved.activation_reads.current and capabilities == route_capabilities(owner.actor, owner.world)):
+                and saved.activation_reads.current and capabilities == window_capabilities(owner.actor, owner.world)):
             return None
     source = cursor.route[-2] if preview else cursor.anchor
     # Start early on the final straight leg. Before a bend, leave the
@@ -88,7 +88,7 @@ def preview_stamp(owner):
     return (owner.cursor.current_goal.goal, owner.world.graph.origin, owner.actor._dimension_epoch,
             reports.pose_generation, reports.last_correction_tick, reports.correction_count,
             reports.teleport_pending, reports.external_motion_position_sequence, owner.actor._ray_pose_current,
-            route_capabilities(owner.actor, owner.world), owner.actor._movement_speed)
+            window_capabilities(owner.actor, owner.world), owner.actor._movement_speed)
 
 
 @dataclass(slots=True)

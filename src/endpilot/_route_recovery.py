@@ -19,6 +19,10 @@ def route_capabilities(actor, world, *, owns_sneak=False):
             actor._water_ready() if world.rules.allow_swimming else None)
 
 
+def window_capabilities(actor, world):
+    return route_capabilities(actor, world), actor._can_plan_parkour(world.blocks, world.rules)
+
+
 def walk_failure_stamp(actor, world, graph, pose):
     return _WalkFailureStamp(graph.origin, graph.allow_gap, graph.allow_short_descent,
                                 graph.allow_parkour, route_capabilities(actor, world), pose)

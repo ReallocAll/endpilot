@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 from ._route_contracts import _NO_EDIT_RESOURCES, _EditResources, _FollowNearState, _StandingNearState
 from ._route_execution import DetourPath, RouteCandidate, _FollowSearchEvidence, selected_walk_reads
-from ._route_recovery import route_capabilities
+from ._route_recovery import route_capabilities, window_capabilities
 from ._route_motion import _WATER_MIN_TICKS
 from ._route_state import (
     EditState,
@@ -441,7 +441,7 @@ class RouteSearch:
             detour = None
             if full_detour is not None:
                 detour = DetourPath(replace(full_detour, rules=self.plan_rules), terrain_reads,
-                                    route_capabilities(self.actor, self.world),
+                                    window_capabilities(self.actor, self.world),
                                     (resources.stamp, launch.placements) if full_detour.edits else None)
             activation = terrain_reads if staged_window is not None or (detour and detour.edit_proof) else None
             if not self.target.instances and (plan.status == "found" or (

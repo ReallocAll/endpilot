@@ -272,6 +272,10 @@ async def choose(run: NavigationRun, step: RouteStep):
     decision = await prepare_crossing(run, step, mode)
     if decision is not None:
         return decision
+    if mode == "flight" and not run.actor._can_plan_parkour(run.world.blocks, run.world.rules):
+        # Still on the runway. Once sprint starts the flight driver owns recovery.
+        run.invalidate("edge_unavailable")
+        return RECHECK
     if mode == "water":
         shore = run.world.graph._water_shore(source, landing, span)
         if isinstance(shore, (tuple, _RoofedWaterShore, _WadingShore)) and not run.planner.water_entry_fits(shore):

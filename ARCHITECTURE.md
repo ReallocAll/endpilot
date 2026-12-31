@@ -49,6 +49,12 @@ must register its own dependencies. Recentered windows can reuse pad facts,
 but their reachable chains depend on the window origin. Missing-section
 probes and hypothetical edits read their own views.
 
+[Baritone rechecks movement feasibility before cancellation](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/path/PathExecutor.java#L200-L216)
+and [Mineflayer Pathfinder selects sprint and jump from live physics](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L625-L637).
+Window previews and handoffs include the same sprint-jump eligibility as
+search. If hunger or pose prevents a planned jump at departure, replan
+before sending sprint input. After launch the flight driver owns recovery.
+
 ## SDK and application boundaries
 
 `Bot` binds its domain handles to one `Client`. A handle may outlive a

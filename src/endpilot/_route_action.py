@@ -19,7 +19,7 @@ from ._route_clearance import PassageChecks
 
 from ._route_edges import RouteEdges
 from ._route_execution import _RouteActivationStamp
-from ._route_recovery import RouteRecovery, route_capabilities
+from ._route_recovery import RouteRecovery, window_capabilities
 
 from ._route_footing import SurfaceChecks
 
@@ -360,7 +360,7 @@ class NavigationRun:
                 or self.has_passage_permissions or self.leases.opened_passages or self.leases.pressure_passages
                 or candidate.activation_reads is None or not candidate.activation_reads.current):
             return
-        self.window_continuation = candidate, route_capabilities(self.actor, self.world)
+        self.window_continuation = candidate, window_capabilities(self.actor, self.world)
 
     def detour_current(self, path, resources=None):
         if path is None or path.edit_proof is None:
@@ -389,7 +389,7 @@ class NavigationRun:
                 or plan.start != current or plan.nodes[0] != current or plan.goal != goal.goal
                 or self.world.graph.origin != current or plan.dimension_id != self.world.dimension
                 or not candidate.activation_reads.current
-                or capabilities != route_capabilities(self.actor, self.world)):
+                or capabilities != window_capabilities(self.actor, self.world)):
             return None
         if not self.detour_current(candidate.detour, resources):
             return None
