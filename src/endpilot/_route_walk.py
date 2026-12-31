@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import replace
 from ._movement_intent import FrameIntent, GroundConstraints, Steering
+from ._route_arrival import rejoin_corrected_walk
 from ._route_direct import preview_window, sidestep_passage
 from ._route_input import (
     brake_sprint,
@@ -305,6 +306,8 @@ async def submit_walk(run: NavigationRun, step: RouteStep, command: WalkCommand)
             return run.abandon("unknown", "edge_unavailable")
         if run.surfaces.recoverable_sprint() and (command.passage_validate is not None or (
                 step.walk_input.ground.walk_height is None and run.clearance.is_passage_runout(_walking_footprint(step.current_y, step.x, step.z)))):
+            return RECHECK
+        if track_walk and run.actor._tick == frame_tick and rejoin_corrected_walk(run):
             return RECHECK
         if step.wide_corner:
             run.travel.skipped_corner = (run.cursor.anchor, run.cursor.route[0])

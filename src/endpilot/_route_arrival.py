@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from itertools import pairwise
+
+from ._movement_types import _fresh_walk_correction
 
 from ._route_execution import _RouteActivationStamp
-from ._route_state import RECHECK
+from ._route_state import GroundSweep, ReleaseGeometry, RECHECK
 from ._route_motion import _OrdinaryAscentLanding
 from ._route_input import can_release_input, release as release_route_input
 
@@ -78,9 +81,61 @@ def transition_completion_stamp(owner):
     return _RouteActivationStamp.capture(owner.actor, owner.world.blocks)
 
 
+def rejoin_corrected_walk(owner):
+    """Advance an existing dry walk to an authoritative stop on its suffix."""
+    active = owner.cursor.route
+    actor = owner.actor
+    if (not active or len(active) < 3 or actor.input_position is None
+            or not owner.unassisted_route or owner.has_passage_permissions
+            or not isinstance(owner.cursor.goal, _CellGoal) or active.plan.goal != owner.cursor.goal
+            or owner.goal_spec.pickup is not None or owner.goal_spec.follow_wake is not None
+            or active.pending_exit is not None or owner.cursor.passage_pause
+            or active.movement_frames_at_adoption == owner.budget.movement_frames_handed_off
+            or owner.travel.sprint_start is not None or owner.launch.parkour_ground_cells
+            or owner.controls.geometry.height is not None or owner.controls.geometry.ice
+            or owner.reports.observed_ground is not True or owner.motion.fall_velocity is not None):
+        return False
+    landing = actor._foot_cell(actor.input_position)
+    if (landing in (active.anchor, active[0], active[-1])
+            or not _fresh_walk_correction(actor.position_observation, actor.input_position,
+                                         owner.route_observation_sequence, (), landing,
+                                         remaining=owner.budget.remaining, expired=owner.expired(),
+                                         stopped=actor._stop_requested)
+            or owner.surfaces.horizontal_speed() >= _REST_SPEED
+            or not ordinary_transition_arrival_proven(owner, landing, settling=True)):
+        return False
+    # Never rewind or skip an action. Later edges still pass normal admission
+    # and the flat watch keeps every dirty column until then.
+    if active.plan.nodes.count(landing) != 1 or landing not in active:
+        return False
+    offset = active.plan.nodes.index(landing) - active.index
+    prefix = (active.anchor, *active[:offset + 1])
+    if (any(a[1] != b[1] or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1 for a, b in pairwise(prefix))
+            or not all(map(owner.world.blocks.terrain.cruise_stance, prefix))
+            or owner.edges.walks(landing, active[offset + 1], live_departure=True) is not True
+            or not owner.cursor.consume(active, landing)):
+        return False
+    owner.route_observation_sequence = actor._positions.sequence
+    owner.cursor.discard_preview()
+    owner.window_continuation = None
+    owner.launch.begin_approach()
+    owner.travel.dry_paced_step = None
+    _reset_walk_evidence(owner)
+    if owner.controls.release_input:
+        owner.controls.select_release_geometry(ReleaseGeometry(
+            sweep=GroundSweep("planning", owner.surfaces.check_dry_planning_coast), direct=True))
+    if owner.callbacks.guard is not None:
+        owner.callbacks.guard.check()
+    return True
+
+
 def anchor_transition_suffix(owner, landing):
     # Keep the landing at the head for the normal arrival and next-edge checks.
     owner.cursor.land(landing)
+    _reset_walk_evidence(owner)
+
+
+def _reset_walk_evidence(owner):
     owner.cursor.aimed_cell = None
     owner.travel.reset_walk()
     owner.launch.gap_walk_origin = None

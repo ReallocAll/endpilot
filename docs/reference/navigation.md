@@ -135,6 +135,13 @@ A change at the first input submission can stop the action with
 `edge_unavailable`. A crossing without a current continuation covers
 only the exit edge.
 
+A server correction can put a stopped player farther along a dry walk
+to a fixed cell or region. If the new stance uniquely identifies a later
+step and departure is clear, navigation can advance the existing cursor.
+The guard sees the same plan ID and a higher index before further input.
+This does not replay actions or replenish the search budget. An off-route
+correction or a blocked remaining path can still require a new search.
+
 When a local search runs out of range, reaching a fixed cell or region
 can require walking away from the target first. The fallback searches for a complete dry route
 before taking its first segment. Swimming can stay enabled. Search charges

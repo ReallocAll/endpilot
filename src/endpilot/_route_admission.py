@@ -2,7 +2,7 @@
 from __future__ import annotations
 from ._movement_intent import FrameIntent
 from ._route_approach import can_start as can_start_approach, prepare_gap, verified_prefix
-from ._route_arrival import cross
+from ._route_arrival import cross, rejoin_corrected_walk
 from ._route_direct import walk_direct
 from ._route_edits import EditAttempt
 from ._route_follow import park_outside, resume as resume_follow
@@ -507,6 +507,8 @@ async def revalidate(run: NavigationRun, step: RouteStep):
                     else abs(step.z - (run.cursor.anchor[2] + 0.5)))
         if (run.reports.teleport_pending is not None or step.current not in (run.cursor.anchor, next_cell)
                 or (run.travel.corner_corridor is None and run.cursor.anchor != next_cell and off_axis > 0.12)):
+            if rejoin_corrected_walk(run):
+                return RECHECK
             run.invalidate("position_changed")
         elif (edge := run.edges.walks(run.cursor.anchor, next_cell, live_departure=step.current == run.cursor.anchor)) is not True:
             stopped = run.walk_recovery.invalidate_walk_leg(run.cursor.anchor, next_cell, edge, live_departure=step.current == run.cursor.anchor)
