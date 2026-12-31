@@ -64,6 +64,44 @@ class LandedContactReceipt(IsolatedAsyncioTestCase):
             self.assertEqual([item async for item in stream], [])
             send.assert_not_called()
 
+    async def test_passive_support_wait_requires_two_live_samples_from_one_life(self):
+        class ModelClient(Client):
+            packets = object()
+
+        bot = ModelClient("Support", protocol=2259)
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        bot._live.player_state = SimpleNamespace(health=20.)
+        p = actor.packets.protocol
+        b = p.binding
+        def report(x):
+            actor._on_packet(p.encode(b.MovePlayerPacket(
+                player_id=1, pos=b.Vec3(x=x, y=67.62, z=.5),
+                rot=b.Vec2(x=0, y=0), on_ground=True, reset_position=0)))
+
+        report(.5)
+        sequence = bot.position_observation.sequence
+        samples = []
+        def shift():
+            samples.append(bot.feet_position)
+            if len(samples) in (2, 3):
+                report(.5 + len(samples) * .05)
+
+        with patch.object(actor, "_send_typed_input") as send:
+            wait = bot.wait_for_stationary_support
+            self.assertIsNone(await wait(timeout=0))
+            stance = await wait(timeout=1, interval=.01, after_sequence=sequence, before_sample=shift)
+            self.assertEqual(len(samples), 4)
+            self.assertIs(stance.movement.position_observation, bot.position_observation)
+            self.assertEqual(stance.supported_feet, bot.feet_position)
+            def change_life():
+                if samples:
+                    samples.clear()
+                else:
+                    blocks.life_epoch += 1
+            self.assertIsNone(await wait(timeout=1, interval=.01, before_sample=change_life))
+            send.assert_not_called()
+
     async def test_old_airborne_report_does_not_lose_valid_contact_on_neutral_mining(self):
         p=Protocol(2259);b=p.binding
         wire=SimpleNamespace(protocol=p,subscribe_raw=lambda _:lambda:None,

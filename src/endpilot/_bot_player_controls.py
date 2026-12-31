@@ -156,6 +156,34 @@ class PlayerControls:
             if monotonic() >= deadline:
                 return
 
+    async def wait_for_stationary_support(
+        self, *, timeout: float = 5., interval: float = .1, after_sequence: int | None = None,
+        before_sample: Callable[[], object] | None = None,
+    ) -> StanceSnapshot | None:
+        """Wait passively for two samples of the same stationary, supported feet.
+
+        Both samples must belong to this life and, when requested, have a
+        position report newer than after_sequence. No new report is required
+        between samples. Local support does not assert server grounding.
+        """
+        if after_sequence is not None and type(after_sequence) is not int:
+            raise ValueError("after_sequence must be a report sequence")
+        blocks = self._live.blocks
+        life = None if blocks is None else blocks.life_epoch
+        previous = None
+        async for stance in self.observe_stances(timeout=timeout, interval=interval, before_sample=before_sample):
+            if blocks is None or self._live.blocks is not blocks or blocks.life_epoch != life:
+                return None
+            report = stance.movement.position_observation
+            feet = stance.supported_feet
+            if feet is None or report is None or (after_sequence is not None and report.sequence <= after_sequence):
+                previous = None
+                continue
+            if feet == previous:
+                return stance
+            previous = feet
+        return None
+
     @property
     def movement_prediction_enabled(self) -> bool:
         """Read this session's setting, or the setting for the next join."""

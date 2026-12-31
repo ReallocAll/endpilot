@@ -60,6 +60,22 @@ switching connections also ends the stream. A synchronous `before_sample`
 callback can raise to interrupt the wait. Sampling sends no inputs and
 leaves no background task. Successive samples can share the same report.
 
+To wait for dry footing after movement, use
+`client.wait_for_stationary_support()` or
+`bot.movement.wait_for_stationary_support()`.
+
+```python
+stance = await client.wait_for_stationary_support(timeout=2)
+if stance is not None:
+    print(stance.supported_feet, stance.movement.on_ground, stance.interaction_idle)
+```
+
+Two consecutive samples must agree on stationary, supported feet. Both can
+share a server report. Use `after_sequence=report.sequence` to require a
+newer report before counting samples. This wait sends no inputs. It returns
+`None` on timeout, loss of observation, respawn or a dimension change.
+Support alone does not establish arrival or permission to interact.
+
 ## Pause local movement prediction
 
 Create `Client(movement_prediction_enabled=False)` for stationary input from the

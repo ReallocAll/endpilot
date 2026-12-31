@@ -85,6 +85,7 @@ class Movement:
     def __init__(self, client: Client):
         self.move_to = client.move_to
         self.move_to_and_wait = client.move_to_and_wait
+        self.wait_for_stationary_support = client.wait_for_stationary_support
         self.walk_forward = client.walk_forward
         self.walk_backward = client.walk_backward
         self.look_at = client.look_at
