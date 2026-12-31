@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ._navigation_search import SearchLaunch, SearchWindow, StandingSearch
 from contextlib import closing
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from time import perf_counter_ns
@@ -52,6 +52,32 @@ class TerrainObservations:
 class SearchHistory:
     used_ascents: frozenset
     deferred_walk: Callable | None
+
+
+@dataclass(slots=True)
+class SearchJob:
+    """One cooperative search. A forecast and its eventual driver share the same work."""
+
+    steps: Generator[None, None, RouteCandidate | None]
+    staged: bool
+    done: bool = False
+    result: RouteCandidate | None = None
+
+    def advance(self) -> bool:
+        """Run one slice and report whether more work remains."""
+        if self.done:
+            return False
+        try:
+            next(self.steps)
+        except StopIteration as end:
+            self.done = True
+            self.result = end.value
+            return False
+        return True
+
+    def close(self):
+        self.steps.close()
+        self.done = True
 
 
 @dataclass(slots=True, kw_only=True)

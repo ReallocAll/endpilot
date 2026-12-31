@@ -178,7 +178,7 @@ class RouteCursor:
 
     def discard_preview(self):
         if self.preview is not None:
-            self.preview.steps.close()
+            self.preview.job.close()
             self.preview = None
 
     def __post_init__(self):

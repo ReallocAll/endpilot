@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Generator
 from dataclasses import dataclass
 from itertools import pairwise
 
 from ._movement_intent import FrameIntent, GroundConstraints
 from ._route_contracts import _NO_EDIT_RESOURCES
-from ._route_execution import RouteCandidate
 from ._route_motion import _direct_window_exit, _DirectWindowHandoff, _PassageRunoutBlocked, _StraightWalkUnsafe
 from ._route_passages import passage_motion_released, wait_passage_frame
 from ._route_recovery import route_capabilities
-from ._route_search import SearchHistory
+from ._route_search import SearchJob
 from ._route_state import GroundSweep, ReleaseGeometry, RECHECK
 from .navigation import Cell, FootGoal, NavigationResult, _CellGoal
 from .simulation import _REST_SPEED
@@ -99,26 +97,19 @@ class WindowPreview:
 
     approach: tuple[Cell, Cell]
     stamp: tuple
-    steps: Generator[None, None, RouteCandidate | None]
-    done: bool = False
-    result: RouteCandidate | None = None
+    job: SearchJob
 
-    def advance(self):
-        if not self.done:
-            try:
-                next(self.steps)
-            except StopIteration as end:
-                self.done = True
-                self.result = end.value
+    def current(self, owner):
+        return owner.walk_recovery.search_filter is None and self.stamp == preview_stamp(owner)
 
 
 def preview_window(owner):
     cursor = owner.cursor
     if cursor.preview is not None:
-        if owner.expired() or cursor.preview.stamp != preview_stamp(owner):
+        if owner.expired() or not cursor.preview.current(owner):
             cursor.discard_preview()
         else:
-            cursor.preview.advance()
+            cursor.preview.job.advance()
         return
     if (owner.has_passage_permissions or owner.expired()
             or owner.budget.expanded >= owner.world.rules.max_expansions
@@ -140,13 +131,38 @@ def preview_window(owner):
     if not direct_exit_open(owner, graph, window, stance, exit_cell):
         return
     stamp = preview_stamp(owner)
-    steps = owner.planner.live_steps(
+    job = owner.start_search(
         stance, cursor.current_goal, None, window.rules, _NO_EDIT_RESOURCES,
-        history=SearchHistory(frozenset(owner._used_ascents), None),
         staged_window=window, forecast=lambda: preview_stamp(owner),
     )
-    cursor.preview = WindowPreview((stance, exit_cell), stamp, steps)
-    cursor.preview.advance()
+    cursor.preview = WindowPreview((stance, exit_cell), stamp, job)
+    cursor.preview.job.advance()
+
+
+async def claim_window(owner, approach, goal, window, crossing_clear):
+    """Transfer the cursor's job once. A stale branch can spend only the remaining budget."""
+    cursor = owner.cursor
+    preview = cursor.preview
+    cursor.staging_window = True
+    try:
+        if preview is not None and preview.approach == approach and preview.current(owner):
+            cursor.preview = None
+            candidate = await owner.finish_search(preview.job)
+            if not preview.current(owner):
+                return None
+            if candidate is not None and candidate.activation_reads.current:
+                return candidate
+            if not crossing_clear():
+                return None
+        else:
+            cursor.discard_preview()
+        if owner.expired() or owner.budget.expanded >= owner.world.rules.max_expansions:
+            return owner.outcome("budget")
+        return await owner.search_live(
+            window.origin, goal, None, window.rules, _NO_EDIT_RESOURCES, staged_window=window
+        )
+    finally:
+        cursor.staging_window = False
 
 
 async def direct_window_handoff(owner, current, current_goal, destination, *, approach=None):
@@ -165,38 +181,18 @@ async def direct_window_handoff(owner, current, current_goal, destination, *, ap
     ):
         return None
     next_window = owner.world.graph._with_origin(stance)
-    if (not direct_exit_open(owner, owner.world.graph, next_window, stance, exit_cell)
-            or not direct_window_clear(owner, level, start, end, next_window)):
+
+    def crossing_clear():
+        return (direct_exit_open(owner, owner.world.graph, next_window, stance, exit_cell)
+                and direct_window_clear(owner, level, start, end, next_window))
+
+    if not crossing_clear():
         return None
     if owner.expired():
         return owner.outcome("budget")
-    preview = owner.cursor.preview
-    searched = None
-    owner.cursor.staging_window = True
-    try:
-        if (preview is not None and preview.approach == approach and preview.stamp == preview_stamp(owner)
-                and owner.walk_recovery.search_filter is None):
-            owner.cursor.preview = None
-            searched = preview.result if preview.done else await owner.finish_search(preview.steps, staged=True)
-            if preview.stamp != preview_stamp(owner):
-                return None
-            if searched is None or not searched.activation_reads.current:
-                # A terrain change can invalidate a side branch without
-                # blocking the crossing. Keep the existing handoff attempt.
-                if (not direct_exit_open(owner, owner.world.graph, next_window, stance, exit_cell)
-                        or not direct_window_clear(owner, level, start, end, next_window)):
-                    return None
-                searched = None
-        if searched is None:
-            if owner.expired() or owner.budget.expanded >= owner.world.rules.max_expansions:
-                return owner.outcome("budget")
-            searched = await owner.search_live(
-                stance, current_goal, None, next_window.rules, _NO_EDIT_RESOURCES, staged_window=next_window
-            )
-    finally:
-        owner.cursor.staging_window = False
-    if searched is None:
-        return None
+    searched = await claim_window(owner, approach, current_goal, next_window, crossing_clear)
+    if searched is None or isinstance(searched, NavigationResult):
+        return searched
     plan = searched.plan
     if plan.status == "budget" or owner.expired():
         return owner.outcome("budget")

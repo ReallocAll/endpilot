@@ -31,7 +31,7 @@ from ._route_motion import (
 )
 
 
-from ._route_search import RouteSearch, SearchHistory, TerrainObservations
+from ._route_search import RouteSearch, SearchHistory, SearchJob, TerrainObservations
 
 from ._movement_intent import FrameIntent
 from ._movement_wire import InputReceipt
@@ -445,29 +445,29 @@ class NavigationRun:
             return False
         return await release_route_input(self,budgeted=budgeted)
 
-    async def search_live(self, *args, staged_window=None, **options):
-        """Drive the search budget and pacing. Probes cannot publish a graph or a route."""
+    def start_search(self, *args, staged_window=None, **options) -> SearchJob:
+        """Retire any forecast before charging a new search to this action."""
         self.cursor.discard_preview()
         history = SearchHistory(frozenset(self._used_ascents), self.walk_recovery.search_filter)
         steps = self.planner.live_steps(*args, history=history, staged_window=staged_window, **options)
-        return await self.finish_search(steps, staged=staged_window is not None)
+        return SearchJob(steps, staged=staged_window is not None)
 
-    async def finish_search(self, steps, *, staged):
-        with closing(steps):
-            while True:
-                try:
-                    next(steps)
-                except StopIteration as done:
-                    return done.value
+    async def search_live(self, *args, **options):
+        return await self.finish_search(self.start_search(*args, **options))
+
+    async def finish_search(self, job: SearchJob) -> RouteCandidate | None:
+        with closing(job):
+            while job.advance():
                 # A staged window has no authority to interrupt the live
                 # certified coast. Ordinary planning relinquishes input.
-                if not staged and self.controls.release_input:
-                    await release_route_input(self,planning=True)
+                if not job.staged and self.controls.release_input:
+                    await release_route_input(self, planning=True)
                     self.check_active()
                 await asyncio.sleep(0)
                 self.check_active()
                 if self.actor.input_position is None or not self.actor._ray_pose_current:
                     raise _WalkInterrupted(self.abandon("unknown", "position_changed"))
+            return job.result
 
     async def select_candidate(
         self,
