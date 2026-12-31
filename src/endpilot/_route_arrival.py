@@ -210,19 +210,26 @@ def _current_edit_approach(owner, active, source, landing):
     return planner.edit_proof_current(active.candidate.stamp, latest, resources)
 
 
-async def retain_ordinary_transition_arrival(owner, source, landing, *, completion_stamp):
-    if await retain_transition_window_arrival(owner,landing):
+async def retain_ordinary_transition_arrival(owner, source, landing, *, completion_stamp, water=False):
+    if not water and await retain_transition_window_arrival(owner,landing):
         return True
     block_face = isinstance(owner.cursor.goal, BlockFaceGoal)
     _, interaction = _constrained_click(owner.cursor.goal)
     active = owner.cursor.route
     suffix = active.remaining_suffix(landing) if active is not None else None
     fixed = _matches_by_cell(owner.cursor.goal)
+    grounding = owner.reports.server_grounding if water else None
     terminal = (fixed and active is not None and len(active) == 1 and active[0] == landing
                 and active.plan.status == "found" and active.plan.goal == owner.cursor.goal
                 and not (active.plan.edits or active.plan.passages))
     if (
-        abs(source[1] - landing[1]) != 1
+        (water and (not fixed or active is None or active.plan.status != "found"
+                    or owner.cursor.handoffs or owner.cursor.action is not None
+                    or owner.reports.observed_ground is not True or owner.actor._swimming is not False
+                    or grounding is None or not grounding[1]
+                    or grounding[2] is not owner.actor.position
+                    or grounding[2] != owner.actor.input_position))
+        or (not water and abs(source[1] - landing[1]) != 1)
         or not (fixed or block_face or interaction or isinstance(owner.cursor.goal, (NearGoal, EntityNearGoal)))
         or owner.cursor.preferred_goal is not None
         or owner.cursor.terrain_prefix
@@ -441,6 +448,9 @@ async def cross(owner, mode, movement, *, prefix=None):
             return stop
         if not owner.cursor.consume(active, prefix[-1], retain=True):
             return owner.abandon("unknown", "position_changed")
+        return RECHECK
+    if mode == "water" and await retain_ordinary_transition_arrival(
+            owner, source, landing, completion_stamp=completion, water=True):
         return RECHECK
     if ordinary or (mode in ("rise", "drop") and owner.ascent_grounding is None
                     and (landing != active.plan.endpoint

@@ -162,6 +162,11 @@ the new support and actual contact.
 
 ## Planning across bends and steps
 
+After a water crossing, a found route to a fixed cell can keep its dry
+suffix when the current server report confirms the landing and swimming
+has ended. Recheck the next edge and the route guard before moving. A
+modeled shore contact alone still requires a new plan.
+
 [Baritone plans from the end of the current segment before deciding whether to splice](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L176-L238).
 On dry ground the forecast depends on the endpoint. The approach may
 include turns, climbs and drops between adjacent cells. Use spare time
