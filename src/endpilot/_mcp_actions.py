@@ -177,6 +177,8 @@ class _Search(TypedDict):
 
 class _Player(TypedDict):
     player_id: int
+    feet_position: tuple[float, float, float] | None
+    position_sequence: int | None
     position: tuple[float, float, float] | None
     health: float | None
     hunger: float | None
@@ -253,9 +255,14 @@ class _Armor(TypedDict):
 
 class PlayerActions:
     async def get_player_state(self) -> _Player:
-        """Read the last reported position, health and hunger. Missing observations are null."""
+        """Use predicted feet_position for nearby searches. position is the last server protocol report."""
         bot = self.connected_bot()
-        return {"player_id": bot.player_id, "position": bot.position, "health": bot.health, "hunger": bot.hunger}
+        motion = bot.movement_state
+        report = motion.position_observation
+        return {"player_id": bot.player_id, "feet_position": motion.feet_position,
+                "position": report.position if report else None,
+                "position_sequence": report.sequence if report else None,
+                "health": bot.health, "hunger": bot.hunger}
 
     async def get_inventory(self) -> _Inventory:
         """Read observed slots including empty slots. Missing slots are unknown."""
@@ -277,7 +284,7 @@ class PlayerActions:
                 "total": len(actors)}
 
     async def find_blocks(self, name: str, radius: int = 16, limit: int = 16) -> _Search:
-        """Search cached terrain by namespaced block name. Check complete before inferring absence."""
+        """Search cached terrain around predicted feet by block name. Check complete before inferring absence."""
         return asdict(self.connected_bot().find_blocks(name, radius=radius, limit=limit))
 
     async def navigate_to(self, x: StrictInt, y: StrictInt, z: StrictInt, ticks: StrictInt = 160,

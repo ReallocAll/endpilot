@@ -407,7 +407,9 @@ ignition source and the actual future explosion position are unknown.
 
 After position sync, `find_blocks()` searches the current dimension's
 cached primary-layer blocks in an inclusive sphere centered on the bot's
-floored position. Pass a block name or several names. Bare names use the
+floored predicted feet. This follows local movement even when the server
+has not sent a new position. Pass an explicit `center=(x, y, z)` to search
+around a fixed point. Each component is floored. Pass a block name or several names. Bare names use the
 `minecraft` namespace.
 
 You can also pass a runtime ID, an iterable of runtime IDs, or only a

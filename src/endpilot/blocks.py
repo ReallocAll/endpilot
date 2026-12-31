@@ -1474,7 +1474,7 @@ class Blocks(BlockView):
             if not wanted_names and not wanted_ids:
                 raise ValueError("at least one block name or runtime ID is required")
         if center is None:
-            position = self.movement.position
+            position = self.movement.nearby_origin
             if position is None:
                 raise RuntimeError("player position has not synchronized")
         else:

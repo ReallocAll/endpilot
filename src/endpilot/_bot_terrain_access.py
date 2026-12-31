@@ -303,7 +303,7 @@ class TerrainAccess:
         """Search cached primary-layer blocks in the current dimension.
 
         Each coordinate of center is floored to a block coordinate. Omit center
-        to use the player's synchronized position.
+        to use the player's current predicted feet.
 
         Pass a name, a Bedrock session runtime ID, an iterable of names, or an
         iterable of IDs. Bare names use the minecraft namespace. Hash sessions

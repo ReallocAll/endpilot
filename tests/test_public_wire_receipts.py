@@ -802,6 +802,27 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(bot.mining_target)
 
 
+    async def test_nearby_queries_share_predicted_feet_between_server_reports(self):
+        bot, wire = await self.play()
+        original = bot.last_server_position
+        await self.applied(bot, wire, self.drop(191, position=(-2.5, 100., 3.5)),
+                           self.drop(192, position=(2.5, 100., 3.5)))
+        self.assertEqual(bot.nearest_entity().runtime_id, 191)
+        position = bot._live.movement._positions
+        self.assertTrue(position.commit_input(position.input_origin, (2.5, original[1], 3.5)))
+        self.assertEqual(bot.last_server_position, original)
+        self.assertEqual(bot.nearest_entity().runtime_id, 192)
+        self.assertEqual(bot.nearest_entity(lambda actor: actor.runtime_id == 191).runtime_id, 191)
+        self.assertEqual(bot.find_blocks("air", radius=0).center, (2, 100, 3))
+        from endpilot.mcp_server import create_server
+        players = []
+        server = create_server(lambda server, player: players.append(player))
+        with patch.object(players[0], "connected_bot", return_value=bot):
+            state = (await server.call_tool("get_player_state", {})).structured_content
+        self.assertEqual(tuple(state["feet_position"]), bot.feet_position)
+        self.assertEqual(tuple(state["position"]), original)
+        self.assertEqual(state["position_sequence"], bot.position_observation.sequence)
+
     async def test_counted_collection_replaces_only_a_settled_lost_drop(self):
         from endpilot.block_data import _hashes_for_name
 

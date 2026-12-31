@@ -309,23 +309,23 @@ class EntityAccess:
     def nearest_player(self, match: Callable[[EntityState], bool] | None = None) -> EntityState | None:
         """Return the nearest observed remote player matching an optional predicate.
 
-        Return None when the local feet position is unknown or there is no match.
+        Rank from predicted local feet. Return None without a current origin or match.
         """
         joined(self._live.entities, self._live.movement)
-        return self._live.entities.actors.nearest_player(self._live.movement.observed_feet_position, match)
+        return self._live.entities.actors.nearest_player(self._live.movement.nearby_origin, match)
 
     def nearest_entity(self, match: Callable[[EntityState], bool] | None = None) -> EntityState | None:
         """Return the nearest observed entity in the current dimension, excluding yourself.
 
-        Compare three-dimensional distance using observed player feet and the
-        observed position of other entities. A tie uses the smaller unique ID.
+        Compare from predicted local feet to observed remote player feet or
+        the reported position of other actors. A tie uses the smaller unique ID.
         An optional synchronous predicate receives each eligible snapshot.
         Return None if the local feet position is unknown or there is no match.
         This query sends no packets.
         """
         if self._live.entities is None or self._live.movement is None:
             return None
-        return self._live.entities.actors.nearest_entity(self._live.movement.observed_feet_position, match)
+        return self._live.entities.actors.nearest_entity(self._live.movement.nearby_origin, match)
 
     @property
     def observed_drops(self) -> tuple[EntityState, ...]:

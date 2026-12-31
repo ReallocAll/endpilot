@@ -47,6 +47,14 @@ class StationaryInput:
         return x, y - 1.62, z
 
     @property
+    def nearby_origin(self) -> Point | None:
+        """Rank nearby observations from the current synchronized input feet."""
+        if self.observed_feet_position is None:
+            return None
+        feet = self._input_feet()
+        return feet if feet is not None and all(map(math.isfinite, feet)) else None
+
+    @property
     def swimming(self) -> bool | None:
         return self._swimming
 

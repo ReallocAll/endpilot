@@ -431,8 +431,9 @@ gains when inspecting an interruption.
 uses the block selectors from `find_blocks` and a separate session item
 network ID for the expected drop. Look up `oak_log_id` with
 `bot.item_registry.id_for_name("minecraft:oak_log")` once the registry is
-available. At the start of the call, it snapshots
-observed matching blocks inside `radius` in distance order. It tries each
+available. At the start of the call, it snapshots observed matching
+blocks within `radius` of the floored predicted feet in distance order.
+Candidate refreshes keep that same center even after movement. It tries each
 coordinate once and skips a block if its observation changes before START in
 the same world generation. An unreachable or range-limited face search
 before any movement, storage trip or mining input also skips that candidate.

@@ -916,7 +916,7 @@ class _Run:
                 # The public methods have different behavior before joining.
                 return {"result": member(*bound.args, **bound.kwargs)}
             scan = entities.actors._nearest_entity_scan(
-                movement.observed_feet_position, players_only=name == "nearest_player",
+                movement.nearby_origin, players_only=name == "nearest_player",
                 max_candidates=_MAX_ENTITY_FILTER_CANDIDATES,
             )
         return self._filter_page(uuid4().hex, scan, [], request_id, starting=True)

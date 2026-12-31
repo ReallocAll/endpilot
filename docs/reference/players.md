@@ -785,8 +785,9 @@ explicit zero vector. The reported value can persist until the next report
 or the end of that visible instance.
 
 `bot.nearest_entity(match=None)` ranks actors in the current dimension, excluding
-the local player, by three-dimensional distance from the bot's synchronized
-feet. It uses known feet for remote players and the reported position for
+the local player, by three-dimensional distance from the bot's current
+predicted feet. Both this query and `nearest_player()` follow local movement
+between server reports. Distance uses known feet for remote players and the reported position for
 other actors. Players without known feet are skipped. An optional predicate
 filters the candidates, and ties use the smaller `entity_id`. The query returns
 `None` if the local feet are unknown or no candidate matches.

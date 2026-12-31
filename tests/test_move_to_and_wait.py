@@ -35,6 +35,8 @@ class DirectFeet(IsolatedAsyncioTestCase):
         self.assertEqual(feet, client.feet_position)
         self.assertFalse(client.movement_state.moving)
         self.assertEqual(initial, client.last_server_position)
+        self.assertEqual(client.find_blocks("air", radius=0).center, (1, 66, 0))
+        self.assertEqual(client.find_block("air", center=initial, radius=0).center, (0, 67, 0))
 
     async def test_server_requires_new_matching_report(self):
         client = self.client
