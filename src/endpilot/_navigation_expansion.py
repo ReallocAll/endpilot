@@ -52,7 +52,7 @@ class SearchPass:
         self.mixed = (allow_edits and not optimistic and not search.prove_across_windows
                       and search.graph.rules.edit_policy == "cost")
         self.collect_unedited = not allow_edits or self.mixed
-        self.needs_dig = allow_edits and search.dig_enabled and search.needs_dig
+        self.blocked_goals = search.blocked_goals if allow_edits and search.dig_enabled else frozenset()
         self.using_states = self.allow_edits or self.search.can_use_passages
         self.search_graph = search.graph._for_edit_pass() if allow_edits else search.graph
         # A flight can lead to the first edit on observed terrain. Keep
@@ -93,11 +93,15 @@ class SearchPass:
         # Equal f scores span whole rectangles on open ground. Keep door and
         # elevation preferences, then advance toward the goal before widening.
         score = rank.cost + self.estimate(cell)
-        if self.needs_dig:
-            # A queued dig already pays its full price. After the first
-            # break use the weaker movement bound, even on a different cell.
-            paid = (state.proposal.digs or state.proposal.before.dug
-                    if isinstance(state, PendingEdit) else state[1].dug)
+        if self.blocked_goals:
+            # One break may affect multiple cells. Pending edits already
+            # include their full cost, even before materializing the overlay.
+            if isinstance(state, PendingEdit):
+                proposal = state.proposal
+                paid = (not self.blocked_goals.isdisjoint(proposal.before.dug)
+                        or any(not self.blocked_goals.isdisjoint(cells) for _, cells in proposal.digs))
+            else:
+                paid = not self.blocked_goals.isdisjoint(state[1].dug)
             if not paid:
                 score += self.search.moves.dig
         # Weighted searches already prefer progress. Keep their cheaper

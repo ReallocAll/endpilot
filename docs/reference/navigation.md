@@ -319,6 +319,12 @@ block-interaction movement tools use this path. The feasible-first
 preference, region costs, and `preserve_ordinary_route=True` select
 policies within that executor.
 
+When all alternatives require breaking a known solid block at a target
+feet cell, the edit search includes one base dig cost in its estimate.
+Clearing an unrelated obstacle leaves that cost in the estimate. A proposed
+break that clears a target already includes its own price. The estimate
+never grants permission to dig.
+
 When several routes have the same estimated total cost, the unweighted
 search prefers unedited states under `edit_policy="cost"`, then fewer door
 openings and, for preserved ordinary routes, fewer

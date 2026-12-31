@@ -11,6 +11,7 @@ from endpilot._route_contracts import _NavigationEditResources
 from endpilot import AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, BoxGoal, Client, FootGoal, EntityNearGoal, NearGoal, NavigationCosts, NavigationRegion, YGoal
 from endpilot.entities import Entities
 from endpilot.block_data import _hashes_for_name
+from endpilot.blocks import HASHED_AIR_RUNTIME_ID
 import native_ground as region
 
 
@@ -22,6 +23,25 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         rules = replace(region.RULES, preserve_ordinary_route=True, max_expansions=max_expansions)
         return actor, blocks, bot, rules, bot.navigation_attempt(rules=rules, ticks=120, timeout=timeout)
 
+
+    async def test_intermediate_wall_does_not_pay_for_the_solid_destination(self):
+        _, blocks, bot, rules, _ = self.fixture(max_expansions=64)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        targets = ((5, 66, 0), (4, 66, 3))
+        wall = tuple((2, 66, z) for z in range(-5, 6))
+        for cell in wall + targets:
+            region.put_block(blocks, (*cell, 0), dirt)
+        goal = AnyGoal(tuple(map(FootGoal, targets)))
+        rules = replace(rules, search_radius=5, edit_policy="cost", preserve_ordinary_route=False,
+                        max_digs=2, dig_blocks=("minecraft:dirt",))
+        with patch.object(NavigationInteractions, "resources", return_value=_NavigationEditResources(can_dig=lambda _: True)):
+            solid = bot.plan_navigation(goal, rules=rules)
+            region.put_block(blocks, (*targets[1], 0), HASHED_AIR_RUNTIME_ID)
+            opened = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((solid.status, solid.cost, solid.endpoint), ("found", 21, targets[0]))
+        self.assertEqual([e.position for e in solid.edits], [(2, 66, 0), targets[0]])
+        self.assertEqual((opened.status, opened.cost, opened.endpoint), ("found", 15, targets[1]))
+        self.assertEqual(len(opened.edits), 1)
 
     async def test_region_grazing_a_step_preserves_the_inclusive_boundary(self):
         _, _, bot, rules, _ = self.fixture()

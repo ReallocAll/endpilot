@@ -177,8 +177,10 @@ class _GoalState:
         return self._filtered(lambda state: state.point is not None
                               or not isinstance(state.goal, (EntityNearGoal, EntityVisibilityGoal)))
 
-    def unedited_goal(self, graph, start: Cell) -> "_GoalState | None":
-        """Exclude known solid foot cells from the unedited distance estimate only."""
+    def unedited_goal(self, graph, start: Cell) -> "tuple[_GoalState | None, frozenset[Cell]]":
+        """Retain a dig lower bound only when every alternative needs a solid foot cell cleared."""
+        blocked = set()
+
         def possible(state):
             if not isinstance(state.goal, FootGoal):
                 return True
@@ -186,9 +188,13 @@ class _GoalState:
             if cell == start or not graph.in_bounds(cell):
                 return True
             target = graph.blocks._navigation_dig_target(cell)
-            return target is None or not target[0].unit_cube
+            if target is None or not target[0].unit_cube:
+                return True
+            blocked.add(cell)
+            return False
 
-        return self._filtered(possible)
+        remaining = self._filtered(possible)
+        return remaining, frozenset(blocked) if remaining is None else frozenset()
 
     def required_foot(self) -> Cell | None:
         if isinstance(self.goal, FootGoal):

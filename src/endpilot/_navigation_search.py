@@ -301,9 +301,9 @@ class StandingSearch:
         self.can_use_passages = self.graph.allow_door and bool(self.graph.rules.allow_open_doors or self.graph.rules.open_passages or self.pressure_doors)
         self.water = self.graph.allow_water
         unedited = self.goal
+        self.blocked_goals = frozenset()
         if self.goal_in_window and (self.dig_enabled or self.goal.children):
-            unedited = self.goal.unedited_goal(self.graph, self.start)
-        self.needs_dig = unedited is None
+            unedited, self.blocked_goals = self.goal.unedited_goal(self.graph, self.start)
         self.unedited_bounds = (self.goal_bounds if unedited is None or unedited is self.goal
                                 else _GoalBounds.resolve(self.graph, unedited))
         self.searches = [(False, False)]
@@ -311,7 +311,7 @@ class StandingSearch:
             if self.graph.rules.edit_policy == "cost":
                 # Empty and edited terrain states compete in one frontier.
                 self.searches = [(False, True)]
-            elif self.needs_dig and self.dig_enabled:
+            elif self.blocked_goals and self.dig_enabled:
                 # A solid destination needs a dig. Keep the ordinary pass
                 # for partial progress when editing fails.
                 self.searches.insert(0, (False, True))
