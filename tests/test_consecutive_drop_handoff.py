@@ -16,7 +16,10 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
                 with self.subTest(ground=ground, change=change):
                     await self.observe_departure(ground, change)
 
-    async def observe_departure(self, ground, change):
+    async def test_mixed_dry_floor_rechecks_runout_before_launch(self):
+        await self.observe_departure(True, "ice", mixed=True)
+
+    async def observe_departure(self, ground, change, *, mixed=False):
         actor, blocks = RegionNativeModel().fixture(2225)
         bot = Client("EndPilot", protocol=2225)
         bot._live.movement, bot._live.blocks = actor, blocks
@@ -33,6 +36,12 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
                 for y in range(60, 66):
                     put_block(blocks, (x, y, z, 0), stone if y <= top else air)
                     put_block(blocks, (x, y, z, 1), air)
+        if mixed:
+            dirt, = _hashes_for_name("minecraft:dirt", protocol=2225)
+            ice, = _hashes_for_name("minecraft:ice", protocol=2225)
+            for x, y in ((3, 62), (4, 60), (6, 60)):
+                for z in (-1, 0, 1):
+                    put_block(blocks, (x, y, z, 0), dirt)
         actor._reports.observed_ground = ground
         original_pose = actor.position_observation
         rules = replace(RULES, vertical_radius=5, prefer_feasible_ordinary=True)
@@ -56,7 +65,9 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
 
         async def send(packet, before_send=None):
             if dropping:
-                if change == "runout":
+                if change == "ice":
+                    put_block(blocks, (6, 60, 0, 0), ice)
+                elif change == "runout":
                     put_block(blocks, (6, 60, 0, 0), air)
                 elif change == "airborne":
                     actor._reports.observed_ground = False

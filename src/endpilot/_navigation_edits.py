@@ -8,7 +8,7 @@ from copy import copy
 from dataclasses import dataclass, replace
 from fractions import Fraction
 
-from .simulation import _is_stone_ledge_drop, _runout
+from .simulation import _is_dry_ledge_drop, _runout
 from .block_raycast import (
     trace_mining_face,
 )
@@ -211,7 +211,7 @@ class GraphEdits:
                     and isinstance(self._water_shore(source, destination, span, bounded=False),
                                    (tuple, _RoofedWaterShore, _WadingShore))):
                 return True
-        if _is_stone_ledge_drop(source, destination):
+        if _is_dry_ledge_drop(source, destination):
             extra = 2
         elif source[1] - y == 1:
             extra = 1

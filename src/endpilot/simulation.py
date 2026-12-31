@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from .blocks import Blocks
 
 
-_STONE_DROP_HEIGHTS = (2, 3)
+_LEDGE_DROP_HEIGHTS = (2, 3)
 _GROUND_FRICTION = 0.546
 _GROUND_ACCELERATION = 0.16277136 / _GROUND_FRICTION**3
 _REST_SPEED = 0.003
@@ -112,8 +112,8 @@ def _runout(source: tuple[int, int, int], landing: tuple[int, int, int]) -> tupl
     return 2 * landing[0] - source[0], landing[1], 2 * landing[2] - source[2]
 
 
-def _is_stone_ledge_drop(source: tuple[int, int, int], landing: tuple[int, int, int]) -> bool:
-    return (source[1] - landing[1] in _STONE_DROP_HEIGHTS
+def _is_dry_ledge_drop(source: tuple[int, int, int], landing: tuple[int, int, int]) -> bool:
+    return (source[1] - landing[1] in _LEDGE_DROP_HEIGHTS
             and abs(landing[0] - source[0]) + abs(landing[2] - source[2]) == 1)
 
 
@@ -625,10 +625,10 @@ def _ordinary_step_edge(
         if not (contact_ascent and math.isclose(height - state.feet_position[1], 1., abs_tol=.001)):
             return False
     if kind == "drop" and not .5 < state.feet_position[1] - height <= 1.0625:
-        if axial_source is None or not _is_stone_ledge_drop(axial_source,destination):
+        if axial_source is None or not _is_dry_ledge_drop(axial_source,destination):
             return False
         buffer=_runout(axial_source,destination)
-        proved=blocks.terrain.stone_ledge_drop(axial_source,(destination,buffer,_runout(destination,buffer)))
+        proved=blocks.terrain.dry_ledge_drop(axial_source,(destination,buffer,_runout(destination,buffer)))
         if proved is not True:
             return proved
     advance = _ordinary_step_memo(state)

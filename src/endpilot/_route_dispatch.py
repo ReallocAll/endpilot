@@ -10,7 +10,7 @@ from ._route_ladder_descent import LadderDescent
 from ._route_ordinary import OrdinaryCrossing
 from ._route_stairs import SlabLane, StairAscent, descend_stair, tread_run
 from ._route_tread import TreadCrossing
-from ._route_vertical import Descent, ascend, descend_stone_ledge, ordinary_contact_drop
+from ._route_vertical import Descent, ascend, descend_dry_ledge, ordinary_contact_drop
 from ._route_water import SwimCrossing
 from functools import partial
 from typing import TYPE_CHECKING
@@ -24,7 +24,7 @@ from ._navigation_goals import (
     _is_gap_jump, _is_lower_slab_lane, _ladder_descent_geometry, _water_crossing_span,
 )
 from .simulation import (
-    _is_stone_ledge_drop,
+    _is_dry_ledge_drop,
     _REST_SPEED,
     _OrdinaryEdge,
 )
@@ -241,9 +241,9 @@ async def choose(run: NavigationRun, step: RouteStep):
         crossing = partial(ParkourChain(run).run, chain=chain)
     elif _is_gap_jump(source, landing):
         crossing = GapCrossing(run).run
-    elif _is_stone_ledge_drop(source, landing):
+    elif _is_dry_ledge_drop(source, landing):
         mode = "ledge"
-        crossing = partial(descend_stone_ledge, run)
+        crossing = partial(descend_dry_ledge, run)
     elif run.edges.allows_parkour() and graph.parkour_edge(source, landing) is True:
         mode = "flight"
         crossing = partial(cross_parkour, run)

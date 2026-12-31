@@ -11,7 +11,7 @@ from typing import Literal
 
 from .stair_motion import Surface, _footprint, is_stair_ascent, stair_edge, tread_direct, tread_kind
 from .simulation import (
-    _is_stone_ledge_drop, _runout,
+    _is_dry_ledge_drop, _runout,
     PlayerSimulationState, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE,
     _OrdinaryEdge, _capture_terrain, _collision_pose, _feet_support, _ordinary_launch_pose, _ordinary_step_edge,
 )
@@ -44,7 +44,7 @@ from ._parkour_search import ParkourSearch
 
 class _StandingGraph(GraphEdits):
     def __init__(self, blocks, start: Cell, rules: NavigationRules, *, allow_vertical: bool,
-                 allow_gap: bool = False, allow_stone_ledge_drop: bool = False, allow_ladder: bool = False,
+                 allow_gap: bool = False, allow_dry_ledge_drop: bool = False, allow_ladder: bool = False,
                  allow_water: bool = False, allow_lower_slab_lane: bool = False,
                   allow_short_descent: bool = False, allow_door: bool = False,
                  pickup_descent: bool = False,
@@ -60,7 +60,7 @@ class _StandingGraph(GraphEdits):
         self.allow_gap = allow_gap
         self.allow_parkour = allow_parkour and not rules._ordinary_steps_only
         self._parkour_chains = ParkourSearch(blocks) if self.allow_parkour else None
-        self.allow_stone_ledge_drop = allow_stone_ledge_drop and not rules._ordinary_steps_only
+        self.allow_dry_ledge_drop = allow_dry_ledge_drop and not rules._ordinary_steps_only
         self.allow_ladder = allow_ladder and not rules._ordinary_steps_only
         dimension = blocks.dimension_bounds if self.allow_ladder else None
         self._ladder_min_y = self._min_y if dimension is None else max(self._min_y, dimension.min_y)
@@ -630,10 +630,10 @@ class _StandingGraph(GraphEdits):
         buffer_in_bounds = not bounded or self.in_bounds(buffer)
         if not buffer_in_bounds and not self.allow_short_descent:
             return False
-        if _is_stone_ledge_drop(source, destination):
+        if _is_dry_ledge_drop(source, destination):
             last = _runout(destination, buffer)
-            return self.blocks.terrain.stone_ledge_drop(source, (destination, buffer, last)) if (
-                self.allow_stone_ledge_drop and buffer_in_bounds and (not bounded or self.in_bounds(last))
+            return self.blocks.terrain.dry_ledge_drop(source, (destination, buffer, last)) if (
+                self.allow_dry_ledge_drop and buffer_in_bounds and (not bounded or self.in_bounds(last))
             ) else False
         if source[1] - destination[1] != 1:
             return False

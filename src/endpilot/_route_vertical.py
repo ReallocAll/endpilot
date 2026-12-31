@@ -15,9 +15,9 @@ from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steeri
 
 from ._route_motion import (
     LandingRest,
-    _STONE_DROP_FORWARD_FRAMES,
-    _STONE_DROP_MIN_TICKS,
-    _STONE_DROP_SETTLE_FRAMES,
+    _LEDGE_DROP_FORWARD_FRAMES,
+    _LEDGE_DROP_MIN_TICKS,
+    _LEDGE_DROP_SETTLE_FRAMES,
     _OrdinaryAscentLanding,
     _recent_dry_approach,
     _StraightWalkUnsafe,
@@ -26,7 +26,7 @@ from ._route_motion import (
 
 from .navigation import FootGoal, _CellGoal
 from .simulation import (
-    _is_stone_ledge_drop, _runout,
+    _is_dry_ledge_drop, _runout,
     _GROUND_ACCELERATION,
     _GROUND_FRICTION,
     _PLAYER_HALF_WIDTH,
@@ -44,7 +44,7 @@ from .simulation import (
 async def ordinary_contact_drop(owner, source, landing, contact):
     """Use the ordinary axial drop only from a still-current local contact."""
     runout = _runout(source, landing)
-    ledge = _is_stone_ledge_drop(source,landing)
+    ledge = _is_dry_ledge_drop(source,landing)
     if (
         not owner.unassisted_route
         or owner.leases.opened_passages or owner.leases.pressure_passages
@@ -373,7 +373,7 @@ async def ascend_ordinary(owner, source, landing, submit, *, transition_tick, de
             resting_frames += 1
         await asyncio.sleep(0.05)
 
-async def descend_stone_ledge(owner, source, landing):
+async def descend_dry_ledge(owner, source, landing):
     sx, sy, sz = source
     lx, ly, lz = landing
     dx, dz = lx - sx, lz - sz
@@ -444,7 +444,7 @@ async def descend_stone_ledge(owner, source, landing):
 
             x, y, z = owner.actor.input_position
             if step_tick is None:
-                if not owner.budget.fits(_STONE_DROP_MIN_TICKS):
+                if not owner.budget.fits(_LEDGE_DROP_MIN_TICKS):
                     return owner.outcome("budget")
                 observed = owner.actor.position
                 # A prior ground bit can outlive its coordinates. Prefer the
@@ -508,7 +508,7 @@ async def descend_stone_ledge(owner, source, landing):
                        and landed(owner.actor.position)
                        and owner.actor.input_position == owner.actor.position)
             rest.observe(owner.actor.position if resting else None)
-            if rest.frames >= _STONE_DROP_SETTLE_FRAMES:
+            if rest.frames >= _LEDGE_DROP_SETTLE_FRAMES:
                 owner.travel.land(ly)
                 owner.settled_controls()
                 return None
@@ -517,7 +517,7 @@ async def descend_stone_ledge(owner, source, landing):
                 return owner.outcome("budget")
             forward = (
                 air_tick is None
-                and forward_frames < _STONE_DROP_FORWARD_FRAMES
+                and forward_frames < _LEDGE_DROP_FORWARD_FRAMES
                 and progress(owner.actor.input_position) < 0.5 + _PLAYER_HALF_WIDTH
                 and y >= upper_eye - 0.05
             )

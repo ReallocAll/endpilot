@@ -394,7 +394,7 @@ class NavigationCosts:
     """Positive costs for directed standing steps and authorized edits.
 
     Digging adds dig_tick for each estimated mining tick. Set it to zero for fixed costs.
-    A gap jump costs two walks. A stone ledge drop costs one downward step per block.
+    A gap jump costs two walks. A dry ledge drop costs one downward step per block.
     A ladder traversal costs one upward or downward step per rung.
     A water crossing costs one walk per column of horizontal displacement.
     """

@@ -18,7 +18,7 @@ from ._route_contracts import _input_release_outcome
 from ._route_motion import _PredictedDescent, _StraightWalkUnsafe, _walking_footprint
 from .navigation import NavigationResult
 from .simulation import (
-    _is_stone_ledge_drop, _runout,
+    _is_dry_ledge_drop, _runout,
     _POSE_TOLERANCE,
     _REST_SPEED,
     PlayerSimulationControls,
@@ -101,7 +101,7 @@ class OrdinaryCrossing:
             or self.edge.kind != "drop" or self.axial_source is None or self.departure is None
             or self.owner.actor._foot_cell(self.contact.position) != self.axial_source
             or (self.axial_source[1] - self.landing[1] != 1
-                and not (_is_stone_ledge_drop(self.axial_source,self.landing)
+                and not (_is_dry_ledge_drop(self.axial_source,self.landing)
                          and self.owner.world.graph.edge(self.axial_source,self.landing,allow_ordinary=False) is True))
             or sum(abs(a - b) for a, b in zip(self.axial_source[::2], self.landing[::2])) != 1
         ):

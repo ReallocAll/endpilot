@@ -968,6 +968,12 @@ After a descent with no server ground flag, a turn onto a partial-height
 surface can start from a newly verified, stopped stance on a dry full
 block. Motion or loss of support prevents this handoff.
 
+For a two- or three-block ledge drop, the planner checks dry full blocks
+with ordinary friction under the launch, landing and two additional braking
+cells. These can be different materials, such as dirt and stone. Missing
+terrain, ice or a blocked fall column prevents this maneuver. A narrow pit
+without braking space still needs another way down.
+
 A two-block dry drop can follow a flat approach even when the server
 leaves the last reported position at the start. The bot checks the walked
 path and its current stationary support before stepping off. An explicit

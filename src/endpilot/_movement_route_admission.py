@@ -283,7 +283,7 @@ class RouteAdmission:
         calibrated = self._standard_ground_motion(blocks)
         return _StandingGraph(
             blocks, start, rules, allow_vertical=not (self._sprint_key or self._sneaking),
-            allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
+            allow_gap=calibrated, allow_dry_ledge_drop=calibrated, allow_ladder=calibrated,
             allow_lower_slab_lane=calibrated, allow_short_descent=calibrated and (pickup is None or pickup.descent),
             pickup_descent=pickup is not None and pickup.descent,
             allow_door=calibrated,

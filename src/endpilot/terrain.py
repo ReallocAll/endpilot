@@ -1031,13 +1031,15 @@ class Terrain:
             required.extend(self.stance_clearance((x, level, z)) for level in range(y, y + 4))
         return _terrain_verdict(required)
 
-    def stone_ledge_drop(
+    def dry_ledge_drop(
         self, source: tuple[int, int, int], runout: tuple[tuple[int, int, int], ...],
     ) -> bool | None:
+        """Check the entire landing and braking lane for ordinary dry footing."""
         sx, sy, sz = source
-        required = [self.ordinary_stone_support((sx, sy - 1, sz)),
+        support = self.world._dry_full_support
+        required = [support((sx, sy - 1, sz), ordinary_friction=True),
                     self.stance_clearance(source), self.stance_clearance((sx, sy + 1, sz))]
         for x, y, z in runout:
-            required.append(self.ordinary_stone_support((x, y - 1, z)))
+            required.append(support((x, y - 1, z), ordinary_friction=True))
             required.extend(self.stance_clearance((x, level, z)) for level in range(y, sy + 2))
         return _terrain_verdict(required)
