@@ -176,6 +176,56 @@ class EditReceipts(IsolatedAsyncioTestCase):
         self.assertEqual((protected.status, protected.cost), ("found", 13))
         self.assertEqual(tuple(edit.position for edit in protected.edits), (row[-1],))
 
+    def test_walk_memo_limits_default_capabilities_to_level_cardinal_edges(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        start, target, diagonal = (0, 66, 0), (1, 66, 0), (1, 66, 1)
+        rules = replace(RULES, allow_swimming=True, allow_parkour=True,
+                        allow_sprinting=True, max_digs=1)
+        graph = actor._navigation_graph(blocks, start, rules)
+        memo = _OrdinaryPlanEdgeMemo(graph, level_only=True)
+        proof = blocks.terrain_proof()
+        with patch.object(type(graph), "edge", wraps=graph.edge) as edge:
+            with blocks._track_navigation_terrain(proof):
+                expected = memo.edge(start, target)
+                self.assertIs(memo.edge(start, target), expected)
+                self.assertEqual(edge.call_count, 1)
+                memo.edge(start, diagonal)
+                memo.edge(start, diagonal)
+                self.assertEqual(edge.call_count, 3)
+                # A changed destination must not reuse the earlier dry result.
+                dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+                put_block(blocks, (*target, 0), dirt)
+            proof = blocks.terrain_proof()
+            with blocks._track_navigation_terrain(proof):
+                self.assertIs(memo.edge(start, target), False)
+                self.assertIs(memo.edge(start, target), False)
+                self.assertEqual(edge.call_count, 5)
+
+    def test_default_capability_memo_preserves_plan_and_cost(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Memo", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        rules = replace(RULES, allow_swimming=True, allow_parkour=True,
+                        allow_sprinting=True, max_digs=1, max_placements=0,
+                        edit_policy="cost", search_radius=5, max_expansions=128)
+        goal = FootGoal((3, 66, 0))
+        calls = []
+
+        class RecordingMemo(_OrdinaryPlanEdgeMemo):
+            def edge(self, source, destination):
+                calls.append((source, destination))
+                return super().edge(source, destination)
+
+        with patch.object(NavigationInteractions, "resources", return_value=_NavigationEditResources(can_dig=lambda _: True)):
+            with patch("endpilot._navigation_search._OrdinaryPlanEdgeMemo", return_value=None):
+                baseline = bot.plan_navigation(goal, rules=rules)
+            with patch("endpilot._navigation_search._OrdinaryPlanEdgeMemo", RecordingMemo):
+                result = bot.plan_navigation(goal, rules=rules)
+        self.assertTrue(calls)
+        self.assertEqual((result.status, result.nodes, result.cost, result.edits),
+                         (baseline.status, baseline.nodes, baseline.cost, baseline.edits))
+        self.assertEqual(result.expanded, baseline.expanded)
+
     def test_walk_memo_respects_terrain_collectors_and_revisions(self):
         actor, blocks = RegionNativeModel().fixture(2259)
         start, target = (0, 66, 0), (1, 66, 0)

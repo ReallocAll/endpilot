@@ -62,8 +62,9 @@ class SearchWindow:
 class _OrdinaryPlanEdgeMemo:
     """Definite non-entry geometry within one read-only plan and terrain collector."""
 
-    def __init__(self, graph):
+    def __init__(self, graph, *, level_only=False):
         self.graph = graph
+        self.level_only = level_only
         self._reads = None
         self._revision = None
         self._edges = {}
@@ -83,8 +84,13 @@ class _OrdinaryPlanEdgeMemo:
         key = source, destination
         if key in self._edges:
             return self._edges[key]
+        # With compound movement enabled, share only successful adjacent
+        # level edges on this exact graph. Do not add terrain reads to classify them.
+        if self.level_only and (source[1] != destination[1]
+                or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1):
+            return self.graph.edge(source, destination)
         result = self.graph.edge(source, destination)
-        if result is not None and len(self._edges) < 32768:
+        if (result is True or result is False and not self.level_only) and len(self._edges) < 32768:
             self._edges[key] = result
         return result
 
@@ -241,14 +247,14 @@ class StandingSearch:
         # graphs and bypass the memo in walk_edge.
         rules = self.graph.rules
         repeated_edges = self.resources.editable or isinstance(self.goal.goal, (FootGoal, NearXZGoal))
-        self.ordinary_memo = (_OrdinaryPlanEdgeMemo(self.graph)
-                              if (repeated_edges and type(self.graph.blocks) is Blocks
-                                  and not (rules.allow_open_doors or rules.open_passages or rules.pressure_passages
-                                           or rules.allow_swimming or rules.allow_parkour
-                                           or self.graph.allow_water or self.graph.allow_parkour)
-                                  and self.window.handoffs is None and not self.window.preferred_handoffs
-                                  and self.window.follow_partial is None)
-                              else None)
+        self.ordinary_memo = None
+        if (repeated_edges and type(self.graph.blocks) is Blocks
+                and not (rules.allow_open_doors or rules.open_passages or rules.pressure_passages)
+                and self.window.handoffs is None and not self.window.preferred_handoffs
+                and self.window.follow_partial is None):
+            level_only = (rules.allow_swimming or rules.allow_parkour
+                          or self.graph.allow_water or self.graph.allow_parkour)
+            self.ordinary_memo = _OrdinaryPlanEdgeMemo(self.graph, level_only=level_only)
 
     def start_stance(self):
         if self.launch.entry_edge is not None:
