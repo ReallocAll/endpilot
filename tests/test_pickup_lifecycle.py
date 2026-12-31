@@ -117,6 +117,55 @@ class PickupLifecycle(IsolatedAsyncioTestCase):
             self.assertEqual((route.result.expanded,route.result.charged_ticks),(0,0))
         self.assertEqual(bot.inventory_count(core.DIRT),0)
 
+    async def test_drop_approach_waits_for_landing_before_first_input(self):
+        await self.approach_in_air(cancel=False)
+
+    async def test_cancelled_airborne_pickup_cannot_move_after_landing(self):
+        await self.approach_in_air(cancel=True)
+
+    async def approach_in_air(self, *, cancel):
+        bot, wire, spawn = await self.fixture()
+        b = self.b
+
+        def pose(grounded):
+            return b.MovePlayerPacket(player_id=core.PLAYER, pos=b.Vec3(x=-2.5, y=101.62, z=3.5),
+                                      rot=b.Vec2(x=0, y=0), on_ground=grounded, reset_position=0)
+
+        await self.applied(bot, wire, pose(False), self.move(1.5))
+        baseline = len(self.auth(wire))
+        sampled = asyncio.Event()
+        movement = bot._live.movement
+        pickup_cell = movement._pickup_cell
+
+        def observe(blocks):
+            cell = pickup_cell(blocks)
+            if cell is None:
+                sampled.set()
+            return cell
+
+        with patch.object(movement, "_pickup_cell", observe):
+            pending = self.task(bot.collect_drop(191, ticks=60, timeout=4))
+            await asyncio.wait_for(sampled.wait(), 1)
+            self.assertEqual(len(self.auth(wire)), baseline)
+            if cancel:
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError) as caught:
+                    await pending
+                progress = caught.exception.pickup_progress
+                self.assertIs(progress.input_release_unconfirmed, False)
+                self.assertEqual(progress.charged_ticks, 0)
+                self.assertIsNone(progress.take)
+                await self.applied(bot, wire, pose(True))
+                self.assertEqual(len(self.auth(wire)), baseline)
+                self.assertIsNotNone(bot.stationary_supported_feet())
+                return
+            await self.applied(bot, wire, pose(True))
+            await asyncio.wait_for(wire.writing(lambda q: isinstance(q, b.PlayerAuthInputPacket)
+                                   and max(abs(q.move.x), abs(q.move.y)) > .001), 1)
+        self.assertFalse(pending.done())
+        await self.applied(bot, wire, b.TakeItemActorPacket(item_id=191, actor_id=core.PLAYER))
+        self.assertEqual((await pending).item_entity_id, spawn.id)
+
     async def test_same_instance_resumes_after_actual_move_but_needs_matching_take(self):
         bot,wire,spawn=await self.fixture()
         baseline=len(self.auth(wire))

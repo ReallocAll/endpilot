@@ -1,12 +1,14 @@
 """Entity Approach within one Movement input owner."""
 
+import asyncio
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+
 from ._drop_attempt import _DropAttempt
 from ._route_motion import _WalkInterrupted
 from ._navigation_attempt import NavigationBudget
 from ._movement_intent import FrameIntent, Steering, SubmissionChecks
-import math
-from collections.abc import Callable
-from dataclasses import dataclass, replace
 
 from .entities import Entities
 from .entity_state import EntityState
@@ -39,11 +41,12 @@ class PickupTarget:
     actors: object
     target: EntityState
     resolve: Callable
-    launch: Cell
+    launch: Cell | None
     descent: bool
     on_route_result: Callable | None
     endpoint: Cell | None = None
     on_parked: Callable[[], None] | None = None
+    on_route: Callable[[], None] | None = None
 
     def adopted(self, plan):
         self.endpoint = plan.endpoint
@@ -52,6 +55,30 @@ class PickupTarget:
         actor = self.resolve(self.target.runtime_id)
         if self.target.same_actor(actor):
             return actor
+
+    async def bind_launch(self, movement, wake, current, budget):
+        """Sample both ends under the motion lock, within the original pursuit deadline."""
+        while current() and not budget.expired():
+            wake.clear()
+            movement._require_follow_reader()
+            actor = self.live()
+            if actor is None:
+                return False
+            self.launch = movement._pickup_cell(self.blocks)
+            if self.launch is not None:
+                anchor, _ = self.actors.item_footing(actor)
+                self.descent = anchor is not None and _below_pickup_plane(anchor, self.launch[1])
+                if self.on_route is not None:
+                    self.on_route()
+                return True
+            if budget.deadline is None:
+                return False
+            try:
+                async with asyncio.timeout_at(budget.deadline):
+                    await wake.wait()
+            except TimeoutError:
+                return False
+        return False
 
     def supported(self, actor):
         anchor, grounded = self.actors.item_footing(actor)
@@ -256,20 +283,12 @@ class EntityApproach:
                              on_route_result: Callable[[NavigationResult, Cell | None], None] | None = None,
                              _pickup: _DropAttempt | None = None, on_parked: Callable[[], None] | None = None) -> None:
         self._require_prediction()
-        launch = self._pickup_cell(blocks)
-        if not target.entity_id or ticks <= 0 or launch is None:
+        if not target.entity_id or ticks <= 0 or not target.same_actor(resolve(target.runtime_id)):
             return
-        actor = resolve(target.runtime_id)
-        if not target.same_actor(actor):
-            return
-        anchor, _ = entities.actors.item_footing(actor)
         attempt = _pickup or _DropAttempt()
         attempt.budget = NavigationBudget(allowance=ticks, deadline=deadline)
-        pickup = PickupTarget(blocks, entities.actors, target, resolve, launch,
-                              anchor is not None and _below_pickup_plane(anchor, launch[1]),
-                              on_route_result, on_parked=on_parked)
-        if on_route is not None:
-            on_route()
+        pickup = PickupTarget(blocks, entities.actors, target, resolve, None, False,
+                              on_route_result, on_parked=on_parked, on_route=on_route)
         rules = _collection_rules(rules, 8 if search_radius is None else search_radius)
         await self._navigate_goal(blocks, EntityNearGoal(target.entity_id, _LEDGE_RADIUS),
                                   rules, attempt.budget, pickup=pickup, route_guard=route_guard,

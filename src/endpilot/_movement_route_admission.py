@@ -835,14 +835,8 @@ class RouteAdmission:
                 initial_attempts, initial_motion = self._input_attempts, self._motion_attempts
 
                 def account(result):
-                    return replace(result, input_attempted=self._input_attempts != initial_attempts,
-                                   movement_attempted=self._motion_attempts != initial_motion,
-                                   charged_ticks=budget.charged_ticks,
-                                   input_frames_handed_off=budget.input_frames_handed_off,
-                                   movement_frames_handed_off=budget.movement_frames_handed_off,
-                                   release_frames_handed_off=budget.release_frames_handed_off,
-                                   budget_ticks_charged=budget.budget_ticks_charged,
-                                   cleanup_ticks_charged=budget.cleanup_ticks_charged)
+                    return budget.account_result(result, input_attempted=self._input_attempts != initial_attempts,
+                                                 movement_attempted=self._motion_attempts != initial_motion)
 
                 def refusal(status, **facts):
                     return account(NavigationResult(status, 0, **facts))
@@ -881,13 +875,18 @@ class RouteAdmission:
                     return refusal("unknown")
                 if self._changing_dimension or blocks.dimension_id != dimension or self._dimension_epoch != epoch:
                     return refusal("unknown")
-                if not self._ray_pose_current:
-                    return refusal("unknown")
 
                 def speed_start_current():
                     return (not (self._stop_requested or self._server_disconnected or self._changing_dimension or self._closing)
                             and blocks.dimension_id == dimension and self._dimension_epoch == epoch
                             and (not follow or instances[goal.entity_id] is not None))
+
+                if pickup is not None:
+                    if not await pickup.bind_launch(self, wake, speed_start_current, budget):
+                        return refusal("stopped" if self._stop_requested else "unknown")
+                    self._require_ground_input()
+                if not self._ray_pose_current:
+                    return refusal("unknown")
 
                 while True:
                     if not self._confirm_ground_release_from_grounding():

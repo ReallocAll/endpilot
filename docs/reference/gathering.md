@@ -792,6 +792,11 @@ for a standard item, the bot checks for positive overlap with a known
 support at the exact resting height. This never establishes player footing
 or replaces the server pickup event.
 
+If you start the approach while airborne, the bot waits for a usable
+standing position within the original timeout. It checks the same item
+again on landing before planning from the new position. Waiting uses no
+movement ticks.
+
 If the same item falls into a pit after the player starts moving, the bot
 can widen its vertical search to include the new supported position. It
 keeps the original search, input and time budgets. A changed target just

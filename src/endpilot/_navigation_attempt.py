@@ -179,6 +179,15 @@ class NavigationBudget:
     def budget_ticks_charged(self) -> int:
         return self.charged_ticks-self.cleanup_ticks_charged
 
+    def account_result(self, result: NavigationResult, *, input_attempted: bool,
+                       movement_attempted: bool) -> NavigationResult:
+        """Attach this attempt's submission and handoff totals, including release."""
+        return replace(result, input_attempted=input_attempted, movement_attempted=movement_attempted,
+                       charged_ticks=self.charged_ticks, input_frames_handed_off=self.input_frames_handed_off,
+                       movement_frames_handed_off=self.movement_frames_handed_off,
+                       release_frames_handed_off=self.release_frames_handed_off,
+                       budget_ticks_charged=self.budget_ticks_charged, cleanup_ticks_charged=self.cleanup_ticks_charged)
+
     def expired(self) -> bool:
         return self.deadline is not None and self.loop.time() >= self.deadline
 
