@@ -55,6 +55,16 @@ Window previews and handoffs include the same sprint-jump eligibility as
 search. If hunger or pose prevents a planned jump at departure, replan
 before sending sprint input. After launch the flight driver owns recovery.
 
+## Following moving entities
+
+[Mineflayer’s GoalFollow](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/goals.js#L332-L373)
+filters small movements and [Baritone checks whether the endpoint still matches](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/utils/PathingControlManager.java#L153-L175).
+A failed search has no endpoint to check. For an unreachable entity in
+one unedited window with no approach, compare the matching stances against
+the search sample. Reuse the failure only while the terrain proof and
+player position hold. An inconclusive comparison wakes the planner.
+Item pursuit still uses the exact supported drop anchor.
+
 ## SDK and application boundaries
 
 `Bot` binds its domain handles to one `Client`. A handle may outlive a

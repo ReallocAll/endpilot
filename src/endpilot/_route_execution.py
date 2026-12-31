@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from ._terrain_proof import TerrainProof
     from .movement import Movement
     from ._navigation_graph import _StandingGraph
+    from ._navigation_goals import _GoalState
     from ._navigation_edits import _TerrainFrontier
 
 
@@ -377,13 +378,15 @@ class _FollowSearchEvidence:
     """The failure and optional approach belong to this exact search result."""
 
     plan: NavigationPlan
-    target: Point | None
+    goal: "_GoalState"
     terrain_reads: "TerrainProof"
     approach: NavigationPlan | None
     source_position: Point | None
+    equivalent_window: "_StandingGraph | None"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _FollowWait:
     search: _FollowSearchEvidence
     position: Point
+    checked_target: Point | None

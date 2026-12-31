@@ -421,10 +421,17 @@ class RouteSearch:
 
         def finish(answer, latest_goal):
             plan, expected_eye, handoffs, approach, descent_certificate, full_detour = answer
+            # Each changed sample already passed same_search_matches. Only a
+            # complete negative search has no approach or frontier to redirect.
+            equivalent_window = (
+                planning_graph if isinstance(latest_goal, _FollowNearState)
+                and plan.status == "unreachable" and approach is None and not editable
+                and not across_windows else None
+            )
             if (
                 latest_goal.moving_points() != points
                 and self.target.follow_wake is not None
-                and plan.status != "found"
+                and plan.status != "found" and equivalent_window is None
             ):
                 return None
             if latest_goal.moving_points() != points and plan.status == "partial":
@@ -433,7 +440,7 @@ class RouteSearch:
                     return None
             graph = planning_graph if staged_window is None else None
             follow = (
-                _FollowSearchEvidence(plan, latest_goal.point, terrain_reads, approach, search_position)
+                _FollowSearchEvidence(plan, latest_goal, terrain_reads, approach, search_position, equivalent_window)
                 if graph is not None and self.target.follow_wake is not None and not ignore_permissions
                 else None
             )

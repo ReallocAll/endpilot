@@ -526,7 +526,7 @@ async def revalidate(run: NavigationRun, step: RouteStep):
         elif run.flat_watch.blocked_suffix(run.cursor.anchor, run.cursor.route, run.edges.walks):
             run.invalidate("edge_unavailable", preserve_cruise=True)
         elif run.cursor.partial:
-            if run.cursor.approach is not None and run.cursor.current_goal.point != run.cursor.approach.target:
+            if run.cursor.approach is not None and run.cursor.current_goal.point != run.cursor.approach.goal.point:
                 run.invalidate("goal_unmatched", preserve_cruise=True)
             elif run.cursor.approach is None and not run.cursor.terrain_prefix and not run.partial_advances(run.cursor.current_goal, run.cursor.route[-1]):
                 run.invalidate("goal_unmatched")

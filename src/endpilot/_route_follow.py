@@ -85,13 +85,9 @@ def parked_status(owner):
     else:
         reason = None
     if owner.tracking.follow_wait is not None and reason == "goal_unmatched":
-        search = owner.tracking.follow_wait.search
-        if (
-            owner.planner.resolve_search_goal(owner.cursor.goal).point == search.target
-            and position == owner.tracking.follow_wait.position
-            and search.terrain_reads.current
-        ):
-            return owner.outcome(search.plan.status) if owner.expired() else None
+        wait = owner.tracking.follow_wait
+        if position == wait.position and still_unmatched(owner, wait, cell, edge_pose):
+            return owner.outcome(wait.search.plan.status) if owner.expired() else None
     if owner.goal_spec.pickup is not None and owner.goal_spec.pickup.anchor() is None:
         return owner.abandon("unknown", reason)
     if owner.expired():
@@ -99,6 +95,27 @@ def parked_status(owner):
     if owner.goal_spec.pickup is not None and reason is None:
         return owner.outcome("reached", cell)
     return reason
+
+
+def still_unmatched(owner, wait, cell, edge_pose):
+    search = wait.search
+    if not search.terrain_reads.current:
+        return False
+    current = owner.planner.resolve_search_goal(owner.cursor.goal)
+    if current.point == wait.checked_target:
+        return True
+    window = search.equivalent_window
+    if window is None:
+        return False
+    # Compare against the search sample, never a chain of recent positions.
+    with owner.world.blocks._track_navigation_terrain(search.terrain_reads):
+        if not owner.planner.same_search_matches(
+            search.goal, current, window, cell, wait.position, edge_pose=edge_pose
+        ):
+            return False
+    wait.checked_target = current.point
+    return True
+
 
 async def park_outside(owner, search, cell, *, approached=False):
     before, sequence = owner.actor.input_position, owner.actor._positions.sequence
@@ -136,10 +153,10 @@ async def park_outside(owner, search, cell, *, approached=False):
             and not owner.budget.input_frames_handed_off
             and search.plan.status in ("unknown", "unreachable") and search.terrain_reads.current):
         anchor, grounded = pickup.supported(pickup.live())
-        if grounded is True and anchor is not None and pickup.anchor() == search.target:
+        if grounded is True and anchor is not None and pickup.anchor() == search.goal.point:
             pickup.on_parked()
             return owner.outcome(search.plan.status, reason="pickup_parked")
-    owner.tracking.follow_wait = _FollowWait(search, position)
+    owner.tracking.follow_wait = _FollowWait(search, position, search.goal.point)
     owner.cursor.retire()
     owner.tracking.parked = True
     return None
