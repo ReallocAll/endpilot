@@ -21,7 +21,8 @@ class PlayerApi(IsolatedAsyncioTestCase):
                     self.assertEqual(navigate.await_args.args, (FootGoal((1, 2, 3)),))
                     rules = navigate.await_args.kwargs["rules"]
                     self.assertEqual((rules.max_digs, rules.max_placements), (0, 0))
-                    await bot.goto(1, 2, 3, allow_dig=True)
+                    await bot.goto(1, 2, 3, allow_dig=True, edit_heuristic_weight=3)
+                    self.assertEqual(navigate.await_args.kwargs["rules"].edit_heuristic_weight, 3)
                     self.assertIsNone(navigate.await_args.kwargs["rules"].max_digs)
                     self.assertEqual(navigate.await_args.kwargs["rules"].max_placements, 0)
                     raise RuntimeError("interrupted")
@@ -45,8 +46,12 @@ class PlayerApi(IsolatedAsyncioTestCase):
             with self.assertRaises(ToolError):
                 await server.call_tool("navigate_to", dict(point, allow_digs=True))
             navigate.assert_not_called()
-            await server.call_tool("navigate_to", point)
+            with self.assertRaises(ToolError):
+                await server.call_tool("navigate_to", dict(point, edit_heuristic_weight=.5))
+            await server.call_tool("navigate_to", dict(point, edit_heuristic_weight=4))
             await asyncio.sleep(0)
+            rules = navigate.await_args.kwargs["rules"]
+            self.assertEqual((rules.edit_heuristic_weight, rules.max_digs, rules.max_placements), (4, 0, 0))
             status = (await server.call_tool("get_walk_status", {})).structured_content
             self.assertEqual(status["status"], "stopped")
             self.assertTrue(status["input_release_unconfirmed"])

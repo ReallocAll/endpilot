@@ -66,12 +66,21 @@ class SearchPass:
         self.search_goal = self.search.terrain_goal if self.optimistic and self.search.terrain_goal is not None else self.search.goal
         self.lower_bound = self.search.goal_bounds.estimate_for(self.search.graph, self.search_graph, self.moves, self.search.up, self.search.down, self.search.walk,
                                           has_entry=self.search.launch.entry_edge is not None)
+        # Weight only the queue priority. Cost receipts and admissible pruning
+        # still use the original movement prices and lower bound.
+        weight = Fraction(self.search_graph.rules.edit_heuristic_weight) if allow_edits else 1
+        bound = self.lower_bound
+        self.estimate = bound if weight == 1 else lambda cell: weight * bound(cell)
+        # A weighted estimate can settle an expensive predecessor first.
+        # Freeze its full edit state so later paths cannot rewrite the cost
+        # or actions of its already expanded descendants.
+        self.closed = set() if weight != 1 else None
         self.moves_per_direction = len(self.moves) + int(self.search.water) + 3 * max(0, self.search.graph._ladder_max_y - self.search.graph._ladder_min_y + 1)
 
 
         start_rank = _RouteRank(Fraction(0), None, -1)
         self.initial = (self.search.start, _NO_EDITS, self.search.graph.origin) if self.using_states else self.search.start
-        self.queue = [(self.lower_bound(self.search.start), start_rank, self.initial)]
+        self.queue = [(self.estimate(self.search.start), start_rank, self.initial)]
         self.previous = {self.initial: None}
         self.ranks = {self.initial: start_rank}
         self.edits_by_arrival = {}
@@ -87,6 +96,8 @@ class SearchPass:
                 # Only proved arrivals participate in dominance and reconstruction.
                 pending = state
                 state = pending.arrival
+                if self.closed is not None and state in self.closed:
+                    continue
                 incumbent = self.ranks.get(state)
                 if incumbent is not None and not rank < incumbent:
                     continue
@@ -104,6 +115,8 @@ class SearchPass:
                 continue
             if self.search.exhausted():
                 return self.search.budget_result()
+            if self.closed is not None:
+                self.closed.add(state)
             self.search.expanded += 1
             cell, edits, origin = state if self.using_states else (state, _NO_EDITS, self.search.graph.origin)
             window = self.search_graph if origin == self.search.graph.origin else self.search_graph._with_origin(origin)
@@ -168,8 +181,10 @@ class SearchPass:
         self.ranks[arrival] = rank
 
     def relax(self, state, neighbor, arrival, rank, actions):
+        if self.closed is not None and arrival in self.closed:
+            return
         self.record(state, arrival, rank, actions)
-        heappush(self.queue, (rank.cost + self.lower_bound(neighbor), rank, arrival))
+        heappush(self.queue, (rank.cost + self.estimate(neighbor), rank, arrival))
 
     def expand(self, node: Expansion):
         state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
@@ -300,7 +315,7 @@ class SearchPass:
         priority = _RouteRank(cost, rank, move, rank.openings)
         incumbent = self.ranks.get(arrival)
         if incumbent is None or priority < incumbent:
-            heappush(self.queue, (cost + self.lower_bound(neighbor), priority, PendingEdit(state, arrival, proposal)))
+            heappush(self.queue, (cost + self.estimate(neighbor), priority, PendingEdit(state, arrival, proposal)))
 
     def tower(self, node: Expansion):
         state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin

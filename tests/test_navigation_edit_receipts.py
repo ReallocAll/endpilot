@@ -79,6 +79,30 @@ class EditReceipts(IsolatedAsyncioTestCase):
         self.assertEqual(edit.stance, plan.nodes[-2])
         self.assertNotEqual(edit.stance, plan.nodes[0])
 
+    def test_weighted_edit_search_keeps_real_cost_and_placement_limit(self):
+        from endpilot import YGoal
+
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Tower", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        for layer in (0, 1):
+            put_block(blocks, (0, 71, 0, layer), HASHED_AIR_RUNTIME_ID)
+        rules = NavigationRules(search_radius=1, vertical_radius=3, max_expansions=24,
+                                max_placements=2, max_digs=0, support_block="minecraft:dirt",
+                                allow_swimming=False, allow_parkour=False, allow_sprinting=False)
+        for invalid in (0, .9, True, float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                replace(rules, edit_heuristic_weight=invalid)
+        weighted = replace(rules, edit_heuristic_weight=9)
+        stock = _NavigationEditResources(placement_materials=(("minecraft:dirt", 2),))
+        with patch.object(NavigationInteractions, "resources", return_value=stock):
+            plan = bot.plan_navigation(YGoal(68), rules=weighted)
+            limited = bot.plan_navigation(YGoal(68), rules=replace(weighted, max_placements=1))
+        self.assertEqual(plan.status, "found")
+        self.assertEqual(plan.cost, 2 * (rules.costs.place + rules.costs.up))
+        self.assertEqual([action.kind for action in plan.edits], ["place", "place"])
+        self.assertNotEqual(limited.status, "found")
+
     def test_survival_placement_uses_reach_after_an_earlier_planned_edit(self):
         for protocol in (2193, 2225, 2259):
             with self.subTest(protocol=protocol):
@@ -105,7 +129,6 @@ class EditReceipts(IsolatedAsyncioTestCase):
                          [("place", (0, 66, 0)), ("place", (0, 67, 0))])
         self.assertIs(bot.observed_block((0, 66, 0)).is_air, True)
         self.assertNotEqual(plan(1).status, "found")
-        from dataclasses import replace
         self.assertTrue(rules.allow_tower)
         self.assertNotEqual(plan(2, selected_rules=replace(rules, allow_tower=False)).status, "found")
         with self.assertRaises(TypeError):
