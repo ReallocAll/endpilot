@@ -899,6 +899,14 @@ if plan is not None:
         print(item.name or item.item_id, item.aux_value, item.count)
 ```
 
+For manual grid staging, restrict the inputs by exact registry name.
+For example, to keep oak planks in reserve while making bowls, use
+`bot.plan_recipe_delta(recipe.net_id, allowed_items=("minecraft:birch_planks",))`.
+The filter applies to every input and leaves the outputs unchanged.
+An empty tuple permits no inputs. Omit it to consider all confirmed
+materials. The filter cannot establish membership in an unknown recipe
+tag. It neither reserves the items nor controls automatic crafting.
+
 The immutable plan includes the recipe, requested craft count, and
 `materials` grouped in `plan.recipe.ingredients` order. A group can
 contain different compatible variants across multiple crafts. For each

@@ -546,25 +546,25 @@ class Recipes:
                 and slot not in inventory._count_observation_gaps
                 and slot not in inventory._drop_key_counts)
 
-    def _observed_materials(self) -> Counter[tuple[str, int, int]]:
+    def _observed_materials(self, allowed_items=None) -> Counter[tuple[str, int, int]]:
         materials = Counter()
         for slot, stack in self.inventory.slots.items():
             if not 0 <= slot < _MAIN_INVENTORY_SIZE or not self._material_slot_is_observed(slot):
                 continue
             item_id = int(stack.id)
             name = self.item_names.get(item_id) if item_id else None
-            if name and stack.stack_size > 0:
+            if name and stack.stack_size > 0 and (allowed_items is None or name in allowed_items):
                 materials[name, int(stack.aux_value), item_id] += int(stack.stack_size)
         return materials
 
-    def plan_delta(self, recipe_id: str | int, times: int) -> RecipeDeltaPlan | None:
+    def plan_delta(self, recipe_id: str | int, times: int, allowed_items=None) -> RecipeDeltaPlan | None:
         recipe = self.get(recipe_id)
         if (recipe is None or self.inventory is None or recipe.kind not in _CRAFTING_GRID_KINDS
                 or recipe.tag != "crafting_table" or not recipe.ingredients or not recipe.results
                 or any(result.item_id == 0 or result.count <= 0 for result in recipe.results)):
             return None
 
-        allocation = self._allocate_materials(recipe, self._observed_materials(), times)
+        allocation = self._allocate_materials(recipe, self._observed_materials(allowed_items), times)
         if allocation is None:
             return None
         selected = tuple(

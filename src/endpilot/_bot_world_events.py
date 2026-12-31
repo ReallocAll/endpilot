@@ -282,9 +282,13 @@ class WorldEvents:
         """Find a server-issued recipe by string ID or network ID."""
         return self._require_recipe_catalog().get(recipe_id)
 
-    def plan_recipe_delta(self, recipe_id: str | int, *, times: int = 1) -> RecipeDeltaPlan | None:
+    def plan_recipe_delta(
+        self, recipe_id: str | int, *, times: int = 1, allowed_items: tuple[str, ...] | None = None,
+    ) -> RecipeDeltaPlan | None:
         """Estimate the main inventory change for one material assignment, without sending packets.
 
+        Restrict inputs to exact registry names with allowed_items. This
+        does not reserve inventory or constrain automatic crafting.
         Materials are grouped by Recipe.ingredients. Delta counts are signed
         and include every output and any variants that cancel to zero.
         Return None if the active catalog and observed inventory do not
@@ -293,10 +297,13 @@ class WorldEvents:
         """
         if not isinstance(times, int) or isinstance(times, bool) or times <= 0:
             raise ValueError("times must be a positive integer")
+        if allowed_items is not None and (not isinstance(allowed_items, tuple)
+                or any(not isinstance(name, str) or not name for name in allowed_items)):
+            raise ValueError("allowed_items must be a tuple of nonempty item names")
         state = self._get_session_end_state()
         if self._session is None or state is None or state.result is not None:
             return None
-        return self._require_recipe_catalog().plan_delta(recipe_id, times)
+        return self._require_recipe_catalog().plan_delta(recipe_id, times, allowed_items)
 
     @property
     def limited_crafting(self) -> bool | None:

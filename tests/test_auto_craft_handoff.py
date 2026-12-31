@@ -7,6 +7,40 @@ import test_public_wire_receipts as peer_contract
 
 
 class AutoCraftHandoff(unittest.IsolatedAsyncioTestCase):
+    async def test_material_filter_restricts_inputs_and_cannot_authorize_unverified_tags(self):
+        for number in (2225, 2259):
+            bot = self.bot(protocol=number)
+            wire = self.peer(bot)
+            b = wire.protocol.binding
+            await self.connect(bot, wire)
+            names = ("minecraft:oak_planks", "minecraft:birch_planks", "minecraft:bowl")
+            await self.applied(bot, wire,
+                b.ItemRegistryPacket(items=[b.ItemData(id=i, name=name) for i, name in enumerate(names, 1)]),
+                b.CraftingDataPacket(shapeless_recipes=[b.ShapelessRecipePayload(
+                    recipe_id="test:birch", net_id=19, tag="crafting_table",
+                    ingredients=[b.SerializedRecipeIngredient(descriptor={"name": names[1]},
+                                 stack_size=1) for _ in range(3)],
+                    results=[b.SerializedNetworkItemInstanceDescriptor(id=3, stack_size=4)]),
+                    b.ShapelessRecipePayload(recipe_id="test:tagged", net_id=20, tag="crafting_table",
+                    ingredients=[b.SerializedRecipeIngredient(descriptor={"item_tag": "minecraft:planks"},
+                                 stack_size=1) for _ in range(3)],
+                    results=[b.SerializedNetworkItemInstanceDescriptor(id=3, stack_size=4)])]),
+                *(b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=i,
+                    item=b.SerializedNetworkItemStackDescriptor(id=i, stack_size=count, net_id_variant=50+i))
+                  for i, count in ((1, 2), (2, 4))))
+            initial = bot.plan_recipe_delta(19)
+            self.assertIsNone(bot.plan_recipe_delta(20, allowed_items=names))
+            plan = bot.plan_recipe_delta(19, allowed_items=(names[1],))
+            self.assertEqual({(d.item_id, d.count) for d in plan.delta}, {(2, -3), (3, 4)})
+            self.assertIsNone(bot.plan_recipe_delta(19, allowed_items=(names[0],)))
+            self.assertIsNone(bot.plan_recipe_delta(19, allowed_items=()))
+            self.assertIsNone(bot.plan_recipe_delta(19, times=2, allowed_items=(names[1],)))
+            self.assertEqual(initial, plan)
+            self.assertEqual(bot.plan_recipe_delta(19), initial)
+            for invalid in ("minecraft:birch_planks", ("",), (None,)):
+                with self.assertRaises(ValueError):
+                    bot.plan_recipe_delta(19, allowed_items=invalid)
+
     bot = peer_contract.CoreContracts.bot
     peer = peer_contract.CoreContracts.peer
     connect = peer_contract.CoreContracts.connect
