@@ -9,6 +9,7 @@ import asyncio
 import math
 from contextlib import closing
 from dataclasses import dataclass, replace, field
+from itertools import pairwise
 from typing import Callable, Literal
 from weakref import WeakSet
 
@@ -286,8 +287,11 @@ class NavigationAttempt:
             self._active = False
 
     async def execute(self, proposal: NavigationProposal, *, goal: NavigationGoal | None = None,
-                      on_plan=None, on_event=None, route_guard=None,
+                      on_plan=None, on_event=None, route_guard=None, preserve_ordinary_route: bool = False,
                       ticks: int | None = None, timeout: float | None = None, max_expansions: int | None = None) -> NavigationResult:
+        """Walk one static proposal. Neither the first route nor replans can edit terrain."""
+        if type(preserve_ordinary_route) is not bool:
+            raise TypeError("preserve_ordinary_route must be a bool")
         if ticks is not None and (type(ticks) is not int or not 0 <= ticks <= self._budget.remaining):
             raise ValueError("execution ticks must fit the attempt")
         self._validate_limits(timeout, max_expansions)
@@ -315,7 +319,17 @@ class NavigationAttempt:
                         and (self._guard is None or self._guard(view) is True)
                         and (route_guard is None or route_guard(view) is True))
 
-            execution_rules = replace(self._rules, max_expansions=self.expanded+self._expansion_limit(max_expansions))
+            # The search can price edits. A walk consumes only the chosen
+            # edit-free route, including when a live obstruction forces a replan.
+            walk_rules = replace(self._rules, max_digs=0, max_placements=0,
+                                 preserve_ordinary_route=self._rules.preserve_ordinary_route or preserve_ordinary_route)
+            if preserve_ordinary_route and not self._rules._ordinary_steps_only:
+                if any(not walk_rules._ordinary_step(a, b) for a, b in pairwise(proposal.plan.nodes)):
+                    raise ValueError("the prepared route contains a compound step")
+            if walk_rules != self._rules:
+                plan = replace(proposal.plan, rules=walk_rules._bind_dimensions(self._world[0]))
+                proposal = replace(proposal, plan=plan)
+            execution_rules = replace(walk_rules, max_expansions=self.expanded+self._expansion_limit(max_expansions))
             self._budget.restrict(ticks, timeout)
             return await self._actor.navigate(
                 self._blocks, selected, execution_rules, self._budget,

@@ -293,8 +293,7 @@ class _StandingGraph(GraphEdits):
     def _region_step_cost(self, source: Cell, destination: Cell) -> Fraction | None:
         # Scope: ordinary adjacent dry steps. Long/vertical compound motion
         # cannot silently bypass the region estimate.
-        if (max(abs(a - b) for a, b in zip(source, destination, strict=True)) > 1
-                or (source != destination and source[::2] == destination[::2])):
+        if not self.rules._ordinary_step(source, destination):
             return None
         return self.rules._region_cost((source[0] + .5, source[1], source[2] + .5),
                                        (destination[0] + .5, destination[1], destination[2] + .5))

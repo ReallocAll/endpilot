@@ -492,8 +492,7 @@ class RouteAdmission:
                         plan = replace(plan, rules=public_rules)
                     if not issue_proof or plan.status != "found":
                         return NavigationProposal(plan, None)
-                    if (not plan.nodes or plan.edits or plan.passages or instances or points
-                            or not graph.rules.max_digs == graph.rules.max_placements == 0):
+                    if not plan.nodes or plan.edits or plan.passages or instances or points:
                         return NavigationProposal(plan, None, "not_static_readonly_route")
                     reads = selected_walk_reads(graph, current_goal, plan, initial, reads, expired) or reads
                     if expired():

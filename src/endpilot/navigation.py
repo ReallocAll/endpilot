@@ -572,6 +572,11 @@ class NavigationRules:
         """Enable every navigation action, including opening ordinary doors."""
         return cls(**({"allow_open_doors": True, "support_block": None} | overrides))
 
+    @staticmethod
+    def _ordinary_step(source: Cell, destination: Cell) -> bool:
+        return (max(abs(a - b) for a, b in zip(source, destination, strict=True)) <= 1
+                and (source == destination or source[::2] != destination[::2]))
+
     @property
     def _ordinary_steps_only(self) -> bool:
         return self.preserve_ordinary_route or bool(self.step_regions)
