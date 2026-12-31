@@ -659,7 +659,26 @@ class EditReceipts(IsolatedAsyncioTestCase):
     async def test_prepared_stair_narrows_to_the_chosen_landing(self):
         await self.check_confirmed_final_dig(block_next=False, rise=True, prepared=True)
 
-    async def check_confirmed_final_dig(self, *, block_next, rise=False, veto=False, prepared=False):
+    async def test_renewed_prepared_break_uses_the_rechecked_terrain_at_start(self):
+        drive = EditAttempt.drive
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+
+        async def change_neighbor(edit):
+            # A dry neighbor changed after adoption. The same dig can
+            # still be selected, but only with a fresh terrain check.
+            blocks = edit.owner.world.blocks
+            old = edit.owner.cursor.active.candidate.activation_reads
+            blocks._on_packet(blocks.packets.protocol.encode(self.block((-1, 100, 3), stone)))
+            self.assertFalse(old.current)
+            return await drive(edit)
+
+        with patch.object(EditAttempt, "drive", change_neighbor):
+            await self.check_confirmed_final_dig(block_next=True, prepared=True)
+
+    async def test_blocked_walk_during_prepared_break_keeps_receipt_without_entering(self):
+        await self.check_confirmed_final_dig(block_next=True, prepared=True, during_break=True)
+
+    async def check_confirmed_final_dig(self, *, block_next, rise=False, veto=False, prepared=False, during_break=False):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
             bot, wire = await self.play(protocol=2259)
         b = self.b
@@ -698,6 +717,12 @@ class EditReceipts(IsolatedAsyncioTestCase):
                 movement_after_block.append(packet)
             if ("START_DESTROY_BLOCK", target) in core.block_changes(packet):
                 breaks.append(packet.client_tick)
+                if during_break:
+                    blocked.append(target)
+                    await self.applied(bot, wire, self.block((-2, 101, 3), stone))
+                    return
+                await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID))
+            elif during_break and breaks and not core.block_changes(packet):
                 await self.applied(bot, wire, self.block(target, HASHED_AIR_RUNTIME_ID))
 
         def event(event):

@@ -221,7 +221,7 @@ class ActiveRoute(Sequence[Cell]):
         if not revised.plan.edits or revised.plan.edits[0] != self.action:
             raise ValueError("edit is outside the adopted phase")
         self.candidate = replace(self.candidate, stamp=revised.stamp, expected_eye=revised.expected_eye,
-                                 handoffs=revised.handoffs)
+                                 activation_reads=revised.activation_reads, handoffs=revised.handoffs)
 
     def _bound_phase(self, opened_passages: Collection[Cell]) -> None:
         plan = self.plan

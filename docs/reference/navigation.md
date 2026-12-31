@@ -960,6 +960,11 @@ with `unknown`. A known denial on an otherwise viable route can return
 operation can report a reason such as `inventory_move:ERROR` or
 `inventory_swap:ERROR`.
 
+While a dig is in progress, the bot rechecks the current footing, tool,
+target and surrounding hazards. A change that only blocks the later walk
+does not interrupt the break. The bot must still check the way forward
+before moving, even when the break succeeded.
+
 A submitted dig can end with `unknown` and `mining_timeout` when time
 or input ticks run out before a matching update, or
 `mining_conditions_changed` when the live stance, tool or target checks

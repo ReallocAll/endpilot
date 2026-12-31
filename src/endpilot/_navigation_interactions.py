@@ -519,7 +519,7 @@ class _EditInteraction:
             state = self.blocks._vanilla_state(update.runtime_id)
             return state is not None and state.is_air
 
-        async def advance_mining():
+        def check_mining():
             current_item = self.inventory._confirmed_action_slot(self.slot)
             if (
                 not self.current_edit()
@@ -530,7 +530,10 @@ class _EditInteraction:
                 or not self.eligible(current_item)
             ):
                 raise MiningFaceUnavailable("target_changed")
-            return await self.control.advance()
+
+        async def advance_mining():
+            check_mining()
+            return await self.control.advance(check_mining=check_mining)
 
         try:
             await self.blocks.mining.mine_block(

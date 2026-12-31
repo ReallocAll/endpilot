@@ -240,6 +240,9 @@ class NavigationRun:
                 raise _WalkInterrupted(self.outcome("budget"))
 
         def verify(tick):
+            # START itself still needs the adopted path. Its send callback
+            # marks the edit submitted, so sample ownership before that call.
+            holding_dig = not moving and self.edits.holding_dig
             if business:
                 allowance()
             if check is not None:
@@ -249,7 +252,7 @@ class NavigationRun:
                     if self.target_check is not None:
                         self.target_check()
             active = self.cursor.active
-            if (business and active is not None
+            if (business and not holding_dig and active is not None
                     and active.movement_frames_at_adoption == self.budget.movement_frames_handed_off):
                 reads = active.candidate.activation_reads
                 if reads is not None and not reads.current:

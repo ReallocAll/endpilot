@@ -319,6 +319,10 @@ class EditState:
     edit_submitted: bool = False
     receipts: tuple[NavigationEditReceipt, ...] = ()
 
+    @property
+    def holding_dig(self) -> bool:
+        return self.edit_submitted and self.receipts[-1].edit.kind == "dig"
+
     def submit(self, action: NavigationEdit, dimension_id: int) -> None:
         if not self.edit_submitted:
             self.receipts += (NavigationEditReceipt(action, dimension_id, "unconfirmed"),)

@@ -346,7 +346,7 @@ class EditAttempt:
                 self.tower_rest_frames += 1
         return tick
 
-    async def advance(self, *, takeoff=None):
+    async def advance(self, *, takeoff=None, check_mining=None):
         if self.tower is not None:
             try:
                 return await self.advance_tower(takeoff=takeoff)
@@ -360,7 +360,11 @@ class EditAttempt:
             raise TimeoutError("navigation edit input exhausted")
         if not self.valid_stance():
             raise TimeoutError("navigation edit stance changed")
-        return await self.owner.send_input(FrameIntent(steering=Steering(move_vector=(0.0, 0.0))))
+        # Recheck the held dig at transport time. A changed future walk
+        # needs a new route after the break, not an early mining release.
+        check = None if check_mining is None else lambda tick: check_mining()
+        return await self.owner.send_input(FrameIntent(
+            steering=Steering(move_vector=(0.0, 0.0)), hooks=SubmissionChecks(on_transport_send=check)))
 
     async def send_actions(self, actions, *, before_send, build_item_use):
         # START (even coalesced with a previous STOP) uses the business
