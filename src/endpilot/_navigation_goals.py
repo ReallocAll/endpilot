@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from functools import cache
 import math
@@ -57,6 +57,26 @@ class _GoalState:
     children: "tuple[_GoalState, ...]" = ()
     interaction_probe: Callable[[Point], BlockRaycastResult] | None = None
     visibility_probe: Callable[[Point, _OutlineAt | None], bool | None] | None = None
+
+    includes_near: bool = field(init=False, compare=False, repr=False)
+    _candidate_cells: frozenset[Cell] | None = field(init=False, default=None, compare=False, repr=False)
+
+    def __post_init__(self):
+        # Filtering replaces children without changing the public goal.
+        # Derive both shortcuts from the active alternatives each time.
+        near = isinstance(self.goal, (NearGoal, EntityNearGoal)) or any(c.includes_near for c in self.children)
+        object.__setattr__(self, "includes_near", near)
+        if not isinstance(self.goal, AnyGoal):
+            return
+        cells = set()
+        for child in self.children:
+            # Only skip branches that would reject the cell before any
+            # ray or visibility probe. Keep all matches at a shared stand.
+            first = child.children[0] if isinstance(child.goal, AllGoal) and child.children else child
+            if not isinstance(first.goal, FootGoal):
+                return
+            cells.add(first.goal.position)
+        object.__setattr__(self, "_candidate_cells", frozenset(cells))
 
     def fixed_walk_goal(self) -> bool:
         """Static geometry for a walk. A radius still needs actual feet at arrival."""
@@ -226,10 +246,6 @@ class _GoalState:
             return next((cell for child in self.children if (cell := child.required_foot()) is not None), None)
         return None
 
-    def has_near_goal(self) -> bool:
-        return (isinstance(self.goal, (NearGoal, EntityNearGoal))
-                or any(child.has_near_goal() for child in self.children))
-
     def cell_heights(self) -> tuple[int, int] | None:
         """Inclusive feet levels shared by window admission and cost estimates."""
         goal = self.goal
@@ -287,7 +303,7 @@ class _GoalState:
             if isinstance(goal, BlockPlacementGoal) and self.interaction_probe is None:
                 return None
             target = goal.destination if isinstance(goal, BlockPlacementGoal) else goal.position
-            return sum((a - b) ** 2 for a, b in zip(cell, target, strict=True))
+            return (x - target[0]) ** 2 + (y - target[1]) ** 2 + (z - target[2]) ** 2
         return None
 
     def check(
@@ -364,6 +380,8 @@ class _GoalState:
                 return True, (BlockInteractionMatch(hit.position, hit.face, hit.click_pos),)
             return (None if hit.status == "unknown" else False), ()
 
+        if self._candidate_cells is not None and cell not in self._candidate_cells:
+            return False, ()
         values = []
         for child in self.children:
             value = child.check(cell, eye=eye, visibility_standing=visibility_standing,
@@ -514,6 +532,26 @@ class _GoalBounds:
 
         return self._estimate(cost_per_block, column_unit, up, down, graph.rules._ordinary_steps_only)
 
+    def _pricing_bound(self):
+        """An exact stand can dominate the horizontal bounds of its clicks."""
+        if not self.require_all:
+            return self
+        stand = next((child for child in self.children if child.goal_xz is not None), None)
+        if stand is None:
+            return self
+        x, z = stand.goal_xz
+        for child in self.children:
+            if child is stand:
+                continue
+            if child.columns is None or child.near_bound is not None or child.heights is not None:
+                return self
+            left, right, near, far = child.columns
+            if not (left <= x <= right and near <= z <= far):
+                return self
+        # Distance to an enclosing box never exceeds distance to the stand
+        # at the same per-block price. Keep admission and ray checks intact.
+        return stand
+
     def _estimate(self, cost_per_block, column_unit, up, down, ordinary):
         if self.children:
             # Alternatives need just one child. Conjuncts share movement,
@@ -524,7 +562,8 @@ class _GoalBounds:
             # Compare integer distances before applying the rational price.
             groups = {}
             estimates = []
-            for child in self.children:
+            for branch in self.children:
+                child = branch._pricing_bound()
                 if child.goal_xz is not None:
                     groups.setdefault(child.heights, []).append(child)
                 else:

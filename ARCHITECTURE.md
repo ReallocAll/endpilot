@@ -295,7 +295,12 @@ Each search pass prices its available moves once. A nested `AnyGoal`
 takes the minimum child estimate. An `AllGoal` takes the maximum because
 one step can satisfy several predicates. An unconstrained child contributes
 zero. The matcher still evaluates the original predicates and preserves
-interaction results. Window hints enclose alternative columns and intersect
+interaction results. When every alternative begins with an exact feet
+check, index the active stands after filtering. A miss skips the group.
+A hit still evaluates every matching interaction in order. For pricing,
+the distance to a required stand dominates the distance to any enclosing
+click rectangle at the same rate. Keep independent height and radius
+bounds. Window hints enclose alternative columns and intersect
 required column ranges. Groups of cell-only predicates also support window
 previews, ordinary walk corrections and rechecking an edited path.
 

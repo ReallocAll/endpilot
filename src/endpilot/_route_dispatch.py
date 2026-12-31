@@ -364,7 +364,7 @@ async def cross_treads(run, step, treads=None, platforms=(), *, traversal=False)
     finishing = (not isinstance(run.cursor.action, NavigationEdit) and run.cursor.plan is not None
                  and run.cursor.plan.status == "found" and len(treads) == len(run.cursor.route)
                  and (run.world.graph.tread_kind(treads[-1]) is not None or traversal)
-                 and run.cursor.current_goal.has_near_goal())
+                 and run.cursor.current_goal.includes_near)
     movement = TreadCrossing(run).run(run.cursor.anchor, treads, platforms=platforms,
                                       arrival_goal=run.cursor.current_goal if finishing else None, traversal=traversal)
     return await cross(run, "tread", movement, prefix=treads)

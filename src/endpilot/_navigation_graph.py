@@ -305,7 +305,7 @@ class _StandingGraph(GraphEdits):
             return False, ()
         # Traversal over partial-height surfaces does not establish a block interaction stance.
         edited_blocks = self.blocks if isinstance(self.blocks, _EditedBlockView) else None
-        feet = self._goal_feet(cell, eye, edge_pose=edge_pose) if goal.has_near_goal() else None
+        feet = self._goal_feet(cell, eye, edge_pose=edge_pose) if goal.includes_near else None
         return goal.check(cell, eye=eye, visibility_standing=visibility_standing,
                           edited_blocks=edited_blocks,
                           interaction_stance=self._interaction_stance if self.grass_path_walking else None,

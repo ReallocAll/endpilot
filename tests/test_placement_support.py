@@ -54,6 +54,43 @@ class PlacementSupport(IsolatedAsyncioTestCase):
         self.assertTrue(valid)
         self.assertEqual(tuple(hit.destination for hit in hits), targets)
 
+    def test_alternative_stands_keep_shared_hits_and_filtered_membership(self):
+        from endpilot._navigation_goals import _resolve_goal
+
+        _, blocks = RegionNativeModel().fixture(2259)
+        stand = (0, 66, 0)
+        other = (2, 66, 0)
+        targets = ((0, 66, 1), (1, 66, 0))
+        choices = tuple(AllGoal((BlockPlacementGoal(p, center_faces=(1,)), FootGoal(stand)))
+                        for p in targets)
+        group = AnyGoal((*choices, FootGoal(other)))
+        state = _resolve_goal(group, blocks, self.fail, None)
+        self.assertEqual(state.check(other), (True, ()))
+        self.assertEqual(state.check(other, eye=(2.5, 67.62, .5), edge_pose=True), (False, ()))
+        filtered = state._filtered(lambda child: child.goal != FootGoal(other))
+        self.assertEqual(filtered.check(other), (False, ()))
+        self.assertEqual(filtered.check((0, 67, 0)), (False, ()))
+        valid, hits = filtered.check(stand)
+        self.assertTrue(valid)
+        self.assertEqual(tuple(hit.destination for hit in hits), targets)
+
+    def test_stand_pricing_keeps_independent_bounds(self):
+        from endpilot._navigation_goals import _GoalBounds
+
+        stand = _GoalBounds((3, 1), (), None, heights=(66, 66))
+        click = _GoalBounds(None, (), None, columns=(1, 5, -1, 3))
+        far = replace(stand, goal_xz=(18, 0))
+        for other in (click, replace(click, columns=(8, 10, 0, 2)),
+                      replace(click, heights=(70, 70)),
+                      replace(click, near_bound=NearXZGoal((3, 1), radius=2))):
+            group = _GoalBounds(None, (), None, (stand, other), True)
+            alternatives = _GoalBounds(None, (), None, (group, far))
+            prices = (1, 3, 2, 1, False)
+            estimate = alternatives._estimate(*prices)
+            a, b, c = (bound._estimate(*prices) for bound in (stand, other, far))
+            for cell in ((3, 66, 1), (4, 66, 5), (0, 68, 0), (14, 67, 2)):
+                self.assertEqual(estimate(cell), min(max(a(cell), b(cell)), c(cell)))
+
     def test_level_search_prices_only_possible_moves_to_required_stands(self):
         actor, blocks = RegionNativeModel().fixture(2259)
         bot = Client("Builder", protocol=2259)
