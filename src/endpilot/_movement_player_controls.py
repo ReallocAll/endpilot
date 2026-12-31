@@ -23,6 +23,7 @@ from .simulation import (
     _GROUND_ACCELERATION,
     _ice_braking_speed,
     _GROUND_FRICTION,
+    _SNEAK_SCALE,
     _PLAYER_HALF_WIDTH,
     _REST_SPEED,
 )
@@ -212,7 +213,7 @@ class ManualControls:
     ) -> tuple[float, float] | None:
         if sneaking is None:
             sneaking = self._sneaking
-        scale = 0.3 if sneaking else 1.0
+        scale = _SNEAK_SCALE if sneaking else 1.0
         acceleration = _ICE_ACCELERATION if ice_cruise else self._movement_speed * _GROUND_ACCELERATION * scale
         retention = _ICE_RETENTION if ice_cruise else _GROUND_FRICTION
         if acceleration <= 0:

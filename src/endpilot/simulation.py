@@ -29,6 +29,11 @@ _AIR_FRICTION = 0.91
 _JUMP_GRAVITY = 0.08
 _JUMP_VERTICAL_DRAG = 0.98
 _STEP_HEIGHT = 0.5
+_SNEAK_SCALE = 0.3  # Wire axes
+_SNEAK_IMPULSE = _SNEAK_SCALE * 0.98  # Dry prediction after input damping
+_SNEAK_INSET = 0.025
+_SNEAK_INCREMENT = 0.05
+_SNEAK_PROBE_DEPTH = (9 / 16) * 1.01
 _POSE_TOLERANCE = 0.00003
 _EPSILON = 1e-8
 _CAPTURE_WIDTH = 5
@@ -114,7 +119,7 @@ def _is_stone_ledge_drop(source: tuple[int, int, int], landing: tuple[int, int, 
 
 @dataclass(frozen=True, slots=True)
 class PlayerSimulationControls:
-    """One frame of local strafe and forward axes, each from -1 to 1, and a jump key.
+    """One frame of local movement axes, jump and sneak.
 
     Positive axes move left and forward relative to yaw. Supply a yaw in
     Bedrock degrees to turn for this frame. Omit it to retain the state's yaw.
@@ -124,12 +129,15 @@ class PlayerSimulationControls:
     forward: float = 0.0
     jump: bool = False
     yaw: float | None = None
+    sneak: bool = False
 
     def __post_init__(self):
         if not (-1 <= self.strafe <= 1 and -1 <= self.forward <= 1):
             raise ValueError("simulation axes must be finite and within [-1, 1]")
         if not isinstance(self.jump, bool):
             raise TypeError("simulation jump must be boolean")
+        if not isinstance(self.sneak, bool):
+            raise TypeError("simulation sneak must be boolean")
         if self.yaw is not None and not math.isfinite(self.yaw):
             raise ValueError("simulation yaw must be finite")
 
@@ -285,6 +293,34 @@ def _collision_pose(terrain: _Terrain, feet: tuple[float, float, float]) -> tupl
     return feet
 
 
+def _sneak_travel(terrain: _Terrain, body: _Box, dx: float, dz: float):
+    """Constrain carried and newly requested travel using observed support under the feet."""
+    left, feet, near, right, _, far = body
+    footprint = (left + _SNEAK_INSET, feet - _SNEAK_PROBE_DEPTH, near + _SNEAK_INSET,
+                 right - _SNEAK_INSET, feet, far - _SNEAK_INSET)
+    boxes = terrain.boxes(footprint, (dx, 0., dz))
+    if not isinstance(boxes, tuple):
+        return boxes
+    floors = [box for box, _ in boxes if _overlap(footprint, box, 1)]
+
+    def supported(x, z):
+        moved = _offset(_offset(footprint, 0, x), 2, z)
+        return any(_overlap(moved, box, 0) and _overlap(moved, box, 2) for box in floors)
+
+    def shorten(value):
+        return math.copysign(max(0., abs(value) - _SNEAK_INCREMENT), value)
+
+    # Preserve travel parallel to a ledge. Two individually supported
+    # components can still cross an exposed inside corner together.
+    while dx and not supported(dx, 0.):
+        dx = shorten(dx)
+    while dz and not supported(0., dz):
+        dz = shorten(dz)
+    while dx and dz and not supported(dx, dz):
+        dx, dz = shorten(dx), shorten(dz)
+    return dx, dz
+
+
 def _clip_step(terrain: _Terrain, body: _Box, delta: tuple[float, float, float]):
     boxes = terrain.boxes(body, delta)
     if not isinstance(boxes, tuple):
@@ -405,7 +441,8 @@ def _simulate_dry_step(
         return None
     ice = profile == "ice"
     acceleration = _ICE_ACCELERATION if ice else _manual_acceleration(0.1, state.on_ground, False)
-    dx, dz = _horizontal_delta(controls.strafe, controls.forward, math.radians(yaw), acceleration, 1.0)
+    scale = _SNEAK_IMPULSE if controls.sneak else 1.0
+    dx, dz = _horizontal_delta(controls.strafe, controls.forward, math.radians(yaw), acceleration * scale, scale)
     dx += vx
     dz += vz
     if state.on_ground and controls.jump:
@@ -415,6 +452,11 @@ def _simulate_dry_step(
 
     terrain = state._terrain
     body = terrain.body(state.feet_position)
+    if controls.sneak and state.on_ground and rise <= 0 and (dx or dz):
+        travel = _sneak_travel(terrain, body, dx, dz)
+        if not isinstance(travel, tuple):
+            return travel
+        dx, dz = travel
     clipped = _clip_step(terrain, body, (dx, rise, dz))
     if not isinstance(clipped, tuple):
         return clipped
@@ -550,8 +592,7 @@ def _ordinary_step_memo(launch):
     def advance(current, control):
         if current._terrain is not launch._terrain:
             return _simulate_dry_step(current, control)
-        key = (current.feet_position, current.velocity, current.on_ground, current.yaw,
-               control.strafe, control.forward, control.jump, control.yaw)
+        key = (current.feet_position, current.velocity, current.on_ground, current.yaw, control)
         if key in steps:
             return steps[key]
         result = _simulate_dry_step(current, control)

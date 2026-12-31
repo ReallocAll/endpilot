@@ -55,6 +55,19 @@ Window previews and handoffs include the same sprint-jump eligibility as
 search. If hunger or pose prevents a planned jump at departure, replan
 before sending sprint input. After launch the flight driver owns recovery.
 
+## Dry edge prediction
+
+[Prismarine Physics](https://github.com/PrismarineJS/prismarine-physics/blob/1667e81126f6bc372510b8a60d429948c7cdfe4e/index.js#L177-L206)
+checks each horizontal axis and then the combined displacement.
+[Bedboo](https://github.com/LiteLDev/bedboo/blob/1d8d2ae4e7b5c062f71a6373b7aede65d6810bb9/packages/bedboo/lib/physics/engine.js#L214-L243)
+provides Bedrock probe dimensions and an upstream
+[1.26.51.1 correction trace](https://github.com/LiteLDev/bedboo/blob/1d8d2ae4e7b5c062f71a6373b7aede65d6810bb9/packages/bedboo/test/fixtures/physics/sneakedge.json.gz).
+The snapshot model sweeps an inset footprint beneath the feet once and
+uses those shapes to shorten travel. Carry the adjusted velocity forward.
+Keep the sneak packet scale separate from damping in the simulator.
+Before using this for live placement, check held edges, turning, release
+and actual click reach against server positions on each supported protocol.
+
 ## Collection boundaries
 
 [Mineflayer CollectBlock dispatches block and entity targets separately](https://github.com/PrismarineJS/mineflayer-collectblock/blob/2e3a79cc1ba6d233272287cb8eb54cd74b599099/src/CollectBlock.ts#L16-L48).

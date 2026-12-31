@@ -590,6 +590,12 @@ Set `yaw` on an input to turn in Bedrock degrees while keeping the previous
 tick's world-space momentum. Omit it to keep the last yaw. Each returned state
 can start another branch, including after disconnect.
 
+Use `sneak=True` to predict reduced input and movement along a dry edge.
+While grounded, the model shortens unsupported travel before applying
+collision. It keeps standing headroom and cannot predict crouching under a
+low ceiling. Treat an edge position as a prediction only. This option does
+not send input, change live navigation or prove a block can be placed.
+
 In a script started with `run_script`, capture the state from `bot` and
 import `PlayerSimulationControls` and `simulate_player_step` inside the script.
 Native mode passes the actual `PlayerSimulationState`. Worker mode gets a
@@ -612,6 +618,7 @@ if state is not None:
     jump = PlayerSimulationControls(jump=True)
     ordinary = simulate_player_step(state, jump)
     lighter_gravity = simulate_player_step(state, jump, gravity=0.04)
+    sneaking = simulate_player_step(state, PlayerSimulationControls(forward=1, sneak=True))
     walking = simulate_player_step(state, PlayerSimulationControls(forward=1))
     if walking is not None:
         turned = simulate_player_step(walking, PlayerSimulationControls(forward=1, yaw=-90))

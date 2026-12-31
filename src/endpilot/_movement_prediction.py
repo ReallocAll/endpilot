@@ -14,6 +14,7 @@ from ._route_motion import (
 from .simulation import (
     _AIR_FRICTION,
     _GROUND_FRICTION,
+    _SNEAK_SCALE,
     _JUMP_TAKEOFF_SPEED,
     _horizontal_delta,
     _horizontal_retention,
@@ -108,7 +109,7 @@ def predict_ground(
     descent_dx = descent_dz = 0.0
     x, y, z = origin
     direction = 1 if forward else -1 if backward else 0
-    scale = 0.3 if drive.sneaking else 1.0
+    scale = _SNEAK_SCALE if drive.sneaking else 1.0
     if drive.vector is None:
         sprinting = drive.sprint_key and forward and not drive.sneaking
     else:
