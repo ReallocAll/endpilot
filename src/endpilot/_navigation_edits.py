@@ -375,6 +375,17 @@ class GraphEdits:
         if not digs and not place:
             return None
 
+        # Final collision depends on the set of edits, not their execution order.
+        # A blocked final edge cannot be rescued by a different ray ordering.
+        placed = edits.placed
+        if material_to_place is not None:
+            placed = placed | {(floor, material_to_place.runtime_id)}
+        completed = replace(edits, dug=edits.dug.union(*digs.values()),
+                            dig_count=edits.dig_count + len(digs), placed=placed)
+        edge = self._with_edits(completed, support).edge(source, destination, ascent_start=ascent_start)
+        if edge is False:
+            return None
+
         actions = []
         while digs:
             unresolved = None
@@ -407,11 +418,7 @@ class GraphEdits:
                 return None
             confirmed &= hit.status == "hit"
             actions.append(NavigationEdit("place", source, floor, material_to_place.name))
-            edits = replace(edits, placed=edits.placed | {(floor, material_to_place.runtime_id)})
-        edge = self._with_edits(edits, support).edge(source, destination, ascent_start=ascent_start)
-        if edge is False:
-            return None
-        return edits, tuple(actions), confirmed and edge is True
+        return completed, tuple(actions), confirmed and edge is True
 
     def _passage_step(self, graph, source, destination, edits, support, eye, ascent_start):
         if not self.in_bounds(destination):

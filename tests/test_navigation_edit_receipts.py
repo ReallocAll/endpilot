@@ -6,9 +6,10 @@ from types import SimpleNamespace as NS
 from endpilot import Client, FootGoal, NavigationRules
 from endpilot._navigation_interactions import NavigationInteractions
 from endpilot._route_edits import EditAttempt
-from endpilot._navigation_edits import GraphEdits
+from endpilot import _navigation_edits
+from endpilot._navigation_edits import GraphEdits, _NO_EDITS
 from endpilot._route_contracts import _NavigationEditResources
-from native_ground import RegionNativeModel, put_block
+from native_ground import RegionNativeModel, forget_block, put_block
 from endpilot.block_data import _hashes_for_name
 from endpilot.blocks import HASHED_AIR_RUNTIME_ID
 import test_public_wire_receipts as core
@@ -18,6 +19,37 @@ class EditReceipts(IsolatedAsyncioTestCase):
     bot, peer, connect, task, applied = (core.CoreContracts.bot,core.CoreContracts.peer,
         core.CoreContracts.connect,core.CoreContracts.task,core.CoreContracts.applied)
     play, block, slot = core.CoreContracts.play,core.CoreContracts.block,core.CoreContracts.slot
+
+    def test_edit_prefilters_only_a_definitely_blocked_final_edge(self):
+        actor, blocks = RegionNativeModel().fixture(2225)
+        source, lower = (0, 66, 0), (1, 65, 0)
+        floor = (1, 64, 0, 0)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2225)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2225)
+        put_block(blocks, (*lower, 0), dirt)
+        rules = NavigationRules(search_radius=2, vertical_radius=2, max_digs=1, max_placements=0,
+                                dig_blocks=("minecraft:dirt",), allow_swimming=False)
+        graph = actor._navigation_graph(blocks, source, rules)
+
+        for status in ("missing", "unknown", "supported"):
+            with self.subTest(status=status):
+                if status == "unknown":
+                    forget_block(blocks, floor)
+                else:
+                    put_block(blocks, floor, HASHED_AIR_RUNTIME_ID if status == "missing" else stone)
+                with patch.object(_navigation_edits, "trace_mining_face",
+                                  wraps=_navigation_edits.trace_mining_face) as ray:
+                    result = graph._edit_step(graph, source, lower, _NO_EDITS, (), None,
+                                              lambda _: True, 0, None, lambda _: False)
+                if status == "missing":
+                    self.assertIsNone(result)
+                    ray.assert_not_called()
+                else:
+                    self.assertIsNotNone(result)
+                    ray.assert_called_once()
+                    _, (edit,), confirmed = result
+                    self.assertEqual((edit.kind, edit.position), ("dig", lower))
+                    self.assertEqual(confirmed, status == "supported")
 
     def test_survival_placement_uses_reach_after_an_earlier_planned_edit(self):
         for protocol in (2193, 2225, 2259):
