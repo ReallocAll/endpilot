@@ -4,6 +4,36 @@
 
 EndPilot is a Python SDK for headless Bedrock players. Scripts and MCP tools share the same player actions. Network joins default to the advertised Bedrock protocol. The fallback is 2259 (Minecraft Bedrock 1.26.7x). The SDK also supports protocol 2225.
 
+## SDK scope and navigation
+
+- Keep the SDK consumer-agnostic. Public APIs, MCP tools, tests, examples,
+  CI and documentation must stand alone. Express downstream failures as
+  independent SDK cases. Accept goals, constraints and callbacks without
+  knowing the caller's identity, mission, memory or decision system.
+- Own protocol, live observations, physics, navigation, game interactions
+  and action receipts. Include useful bounded combinations in the normal
+  installation when an independent script can describe and verify the
+  operation. Leave resource priorities, long-term plans and checkpoint
+  policy to callers. Keep Bot and MCP on the same Client implementation.
+- For substantial changes, first check the relevant mature implementation.
+  Use Mineflayer for API design, Mineflayer Pathfinder and Baritone for
+  movement, costs, execution and recovery. Adapt ideas independently to
+  Python and Bedrock. Respect licenses when reusing code. Use Evario for
+  consequential tradeoffs. Source static game data only from EndstoneMC/bedrock-data.
+- Optimize for reaching the requested goal. Allow continuous input,
+  prediction, partial paths, harmless deviations and local replanning.
+  Revalidate changed prerequisites at execution boundaries. Avoid requiring
+  a stop or an independent server report at every intermediate node.
+- Separate estimated cost, search slices, actual input and caller limits.
+  Distinguish missing observations, exhausted search and unreachable goals.
+  Prefer configurable movement costs and permissions for gameplay choices.
+  Explain the physical or protocol reason for hard limits and what evidence
+  would let us remove temporary ones. Never widen edit permissions on retry.
+- Preserve partial effects, cancellation, exclusive input and release
+  obligations. Reconcile uncertain writes before replay. Test instrumentation
+  stays outside normal execution. Keep independent BDS evidence for claims
+  about actual movement and record the closest counterexample.
+
 ## Build and test
 
 Use Python 3.12 or later. Follow the [installation guide](docs/getting-started/install.md) for the native codec and transport dependencies, then run these commands from the repository root.
