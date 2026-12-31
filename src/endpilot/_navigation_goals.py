@@ -556,6 +556,20 @@ def _interaction_face_probe(blocks, position, max_distance, outline_at, *, face=
     return trace
 
 
+def _placement_anchors(goal, blocks, *, track_terrain=False):
+    """Enumerate potential supports without constructing ray probes."""
+    x, y, z = goal.destination
+    for face, (dx, dy, dz) in FACE_OFFSETS.items():
+        if goal.center_faces is not None and face not in goal.center_faces:
+            continue
+        support = (x - dx, y - dy, z - dz)
+        with blocks._track_missing_sections() if track_terrain else nullcontext(frozenset()) as support_missing:
+            supported = blocks._placement_support(support)
+        if supported is False:
+            continue
+        yield face, support, supported, support_missing
+
+
 def _block_placement_probe(goal: BlockPlacementGoal, blocks, *, track_terrain=False) -> Callable[[Point], BlockRaycastResult] | None:
     dimension = blocks.dimension_id
     miss = BlockRaycastResult("miss", dimension)
@@ -569,15 +583,7 @@ def _block_placement_probe(goal: BlockPlacementGoal, blocks, *, track_terrain=Fa
     max_distance = (blocks.ordinary_placement_selection_range if goal.max_distance is None
                     else goal.max_distance)
     candidates = []
-    x, y, z = goal.destination
-    for face, (dx, dy, dz) in FACE_OFFSETS.items():
-        if goal.center_faces is not None and face not in goal.center_faces:
-            continue
-        support = (x - dx, y - dy, z - dz)
-        with blocks._track_missing_sections() if track_terrain else nullcontext(frozenset()) as support_missing:
-            supported = blocks._placement_support(support)
-        if supported is False:
-            continue
+    for face, support, supported, support_missing in _placement_anchors(goal, blocks, track_terrain=track_terrain):
         confirmed = destination_known and supported is True
         outline_at = blocks._outline_at
         if not confirmed:

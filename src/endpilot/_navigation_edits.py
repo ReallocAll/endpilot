@@ -25,7 +25,7 @@ from .navigation import (
     BlockPlacementGoal, Cell, NavigationEdit, NavigationPassage, Point, _LADDER_STRIDE,
 )
 from ._navigation_goals import (
-    PlacementProbe, _block_placement_probe, _is_lower_slab_lane,
+    PlacementProbe, _block_placement_probe, _placement_anchors, _is_lower_slab_lane,
     _ladder_descent_geometry, _tower_column, _tower_top_probe,
     _water_crossing_span,
 )
@@ -356,22 +356,32 @@ class GraphEdits:
             confirmed &= all(extra)
             digs[edit] = affected
 
-        place = not descending and blocks._stance_support(floor) is False
-        material_to_place = None
-        if place:
-            if (not support or len(edits.placed) >= place_count or floor in edits.dug
-                    or blocks.air(floor) is not True
-                    or occupied(floor)):
+        placements = []
+        if not descending and blocks._stance_support(floor) is False:
+            remaining = place_count - len(edits.placed)
+            if not support or remaining < 1 or floor in edits.dug or blocks.air(floor) is not True or occupied(floor):
                 return None
+            positions = (floor,)
+            # A rise can need a second support below the step. Prefer a
+            # direct click whenever the destination already has an anchor.
+            if rising and remaining >= 2 and not any(_placement_anchors(BlockPlacementGoal(floor), blocks)):
+                base = x, y - 2, z
+                if (base in edits.dug or blocks.air(base) is not True
+                        or blocks.air(base, layer=1) is not True or occupied(base)):
+                    return None
+                positions = (base, floor)
             counts = Counter(runtime_id for _, runtime_id in edits.placed)
-            material_to_place = next((state for state, count in support if counts[state.runtime_id] < count), None)
-            if material_to_place is None:
-                return None
-        if not digs and not place:
+            for position in positions:
+                material = next((state for state, count in support if counts[state.runtime_id] < count), None)
+                if material is None:
+                    return None
+                placements.append((position, material))
+                counts[material.runtime_id] += 1
+        if not digs and not placements:
             return None
 
         return _EditProposal(self, source, destination, edits, support, eye, ascent_start,
-                             tuple(digs.items()), material_to_place, confirmed)
+                             tuple(digs.items()), tuple(placements), confirmed)
 
     def _passage_step(self, graph, source, destination, edits, support, eye, ascent_start):
         if not self.in_bounds(destination):
@@ -425,16 +435,15 @@ class _EditProposal:
     eye: Point
     ascent_start: tuple[Point, tuple[float, float]] | None
     digs: tuple[tuple[NavigationEdit, tuple[Cell, ...]], ...]
-    material: BlockState | None
+    placements: tuple[tuple[Cell, BlockState], ...]
     confirmed: bool
 
     def resulting_state(self) -> _EditState:
         # Share the parent's immutable sets while queued. Only a competitive
         # proposal needs a new terrain state for dominance and collision.
         placed, dug = self.before.placed, self.before.dug
-        if self.material is not None:
-            x, y, z = self.destination
-            placed = placed | {((x, y - 1, z), self.material.runtime_id)}
+        if self.placements:
+            placed = placed.union((cell, state.runtime_id) for cell, state in self.placements)
         if self.digs:
             dug = dug.union(*(cells for _, cells in self.digs))
         return replace(self.before, placed=placed, dug=dug, dig_count=self.before.dig_count + len(self.digs))
@@ -445,9 +454,7 @@ class _EditProposal:
         if completed is None:
             completed = self.resulting_state()
         ascent_start, confirmed = self.ascent_start, self.confirmed
-        digs, material_to_place = dict(self.digs), self.material
-        x, y, z = destination
-        floor = x, y - 1, z
+        digs = dict(self.digs)
         edge = self.window._with_edits(completed, support).edge(source, destination, ascent_start=ascent_start)
         if edge is False:
             return None
@@ -476,13 +483,16 @@ class _EditProposal:
             actions.append(edit)
             edits = replace(edits, dug=edits.dug.union(affected), dig_count=edits.dig_count + 1)
             blocks = self.window._with_edits(edits, support).blocks
-        if material_to_place is not None:
-            probe = _block_placement_probe(BlockPlacementGoal(floor), blocks)
+        for index, (cell, material) in enumerate(self.placements):
+            probe = _block_placement_probe(BlockPlacementGoal(cell), blocks)
             if probe is None:
                 return None
             hit = probe(eye)
             if hit.status == "miss":
                 return None
             confirmed &= hit.status == "hit"
-            actions.append(NavigationEdit("place", source, floor, material_to_place.name))
+            actions.append(NavigationEdit("place", source, cell, material.name))
+            if index + 1 < len(self.placements):
+                edits = replace(edits, placed=edits.placed | {(cell, material.runtime_id)})
+                blocks = self.window._with_edits(edits, support).blocks
         return completed, tuple(actions), confirmed and edge is True

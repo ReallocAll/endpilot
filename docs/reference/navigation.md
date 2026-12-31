@@ -591,6 +591,12 @@ Active door, gate and linked pressure-plate operation require permission.
 All actions still depend on world observations, available inventory,
 game mode and server permissions.
 
+An adjacent step up can require two placements from one stance. If the
+step has no existing anchor, the planner can place a base and then click
+its top face to build the step. Both placements count against inventory
+and `max_placements`. This does not require `allow_tower`, which controls
+jumping and placing a block directly under the player.
+
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `search_radius` | `8` | Horizontal radius in blocks along each axis for one search window. |

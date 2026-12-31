@@ -55,6 +55,17 @@ Window previews and handoffs include the same sprint-jump eligibility as
 search. If hunger or pose prevents a planned jump at departure, replan
 before sending sprint input. After launch the flight driver owns recovery.
 
+## Planning supports for a rise
+
+[Mineflayer Pathfinder queues a foundation before an elevated step](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/movements.js#L319-L346).
+[Baritone checks adjacent anchors before backplacing](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementTraverse.java#L126-L169).
+EndPilot prefers an existing anchor. When none exists, an adjacent rise
+can reserve two supports from the same stance. The queue prices both
+placements before comparing candidates. Each click uses the terrain
+projected after the previous edit. A hidden face still fails its ray.
+Execution submits one edit at a time and rechecks the remainder against
+observations. The projected blocks never enter the live world.
+
 ## Following moving entities
 
 [Mineflayer’s GoalFollow](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/goals.js#L332-L373)

@@ -318,8 +318,8 @@ class SearchPass:
     def enqueue_edit(self, state, proposal, cost, rank):
         if proposal.digs:
             cost += len(proposal.digs) * self.search.edit_costs["dig"]
-        if proposal.material is not None:
-            cost += self.search.edit_costs["place"]
+        if proposal.placements:
+            cost += len(proposal.placements) * self.search.edit_costs["place"]
         priority = _RouteRank(cost, rank.openings)
         heappush(self.queue, self.queue_entry(proposal.destination, priority, PendingEdit(state, proposal)))
 
