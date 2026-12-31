@@ -282,7 +282,7 @@ async def cross(owner, mode, movement, *, prefix=None):
     ordinary = mode in ("ordinary", "ordinary_gap", "supported_rise")
     gap_stamp = None
     pose = owner.actor.input_position
-    if (mode == "ordinary_gap" and len(active) > 1 and isinstance(owner.cursor.goal, FootGoal)
+    if (mode == "ordinary_gap" and len(active) > 1 and isinstance(owner.cursor.goal, _CellGoal)
             and owner.unassisted_route and active.plan.status == "found"
             and not (active.action or owner.edits.edit_submitted or owner.cursor.passage_pause
                      or owner.leases.passage_hold or owner.leases.opened_passages or owner.leases.pressure_passages
@@ -322,7 +322,9 @@ async def cross(owner, mode, movement, *, prefix=None):
         if not owner.cursor.consume(active, prefix[-1], retain=True):
             return owner.abandon("unknown", "position_changed")
         return RECHECK
-    if ordinary or (mode in ("rise", "drop") and owner.ascent_grounding is None and landing != active.plan.endpoint):
+    if ordinary or (mode in ("rise", "drop") and owner.ascent_grounding is None
+                    and (landing != active.plan.endpoint
+                         or active.plan.status == "found" and isinstance(owner.cursor.goal, _CellGoal))):
         if await retain_ordinary_transition_arrival(owner, source, landing, completion_stamp=completion):
             return RECHECK
     if not ordinary and owner.cursor.partial:

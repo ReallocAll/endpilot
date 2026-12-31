@@ -66,7 +66,7 @@ async def ordinary_contact_drop(owner, source, landing, contact):
             return None
         return actor._navigation_ordinary_start(owner.world.blocks, idle_contact=True)
 
-    allow_ice = owner.world.blocks.terrain.ice_descent(landing, runout)
+    allow_ice = owner.world.blocks.terrain.ice_descent(source, landing)
     launch = _ordinary_launch_pose(owner.world.blocks,source,departure,allow_ice=allow_ice,
                                    drop_floor=landing[1] if ledge else None)
     if not isinstance(launch, PlayerSimulationState):
@@ -132,7 +132,7 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
 
     launch_reads = owner.world.blocks.terrain_proof()
     with owner.world.blocks._track_navigation_terrain(launch_reads):
-        allow_ice = owner.world.blocks.terrain.ice_descent(landing, buffer)
+        allow_ice = owner.world.blocks.terrain.ice_descent(source, landing)
         launch = _ordinary_launch_pose(owner.world.blocks, source, descent_departure, allow_ice=allow_ice)
     partial_drop = suffix if owner.cursor.partial else None
 
@@ -160,7 +160,7 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
             return result
         if partial_drop is not None and not current_partial_drop():
             return owner.abandon("unknown", "edge_unavailable")
-        departure, edge, reads = owner.edges.supported_descent(source, landing, runout=buffer)
+        departure, edge, reads = owner.edges.supported_descent(source, landing, axial=True)
         if not isinstance(edge, _OrdinaryEdge):
             return owner.walk_recovery.reject_launch(source, landing, reads)
         return await OrdinaryCrossing(owner).run(
@@ -204,6 +204,7 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
             )
         ) is not None:
             return result
+        allow_ice = owner.world.blocks.terrain.ice_descent(source, landing)
         launch = _ordinary_launch_pose(owner.world.blocks, source, descent_departure, allow_ice=allow_ice)
         if not isinstance(launch, PlayerSimulationState):
             return owner.abandon("unknown", "edge_unavailable")

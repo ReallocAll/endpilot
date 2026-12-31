@@ -99,7 +99,9 @@ Use `Client.navigate()` on a normally joined bot for application routes.
 The default executor rechecks movement and replans as conditions change.
 After an ordinary ascent or descent, it can keep the remaining route to a
 feet cell, box, column, horizontal radius or height. It checks the endpoint,
-the landing and the next departure before continuing. The
+the landing and the next departure before continuing. An ordinary gap
+crossing can also keep that route when the landing still supports the next
+step. A new position report at the landing can require a fresh search. The
 [furnace tutorial](../tutorials/navigation.md),
 [follow example](../../examples/follow_navigation.py), and the MCP
 block-interaction movement tools use this path. The feasible-first
@@ -128,10 +130,13 @@ for braking as well as forward movement. A release receipt describes
 input ownership. For a follow-up interaction, check the current position
 and velocity after any server correction.
 
-On protocols 2225 and 2259 a single-step descent can use ice friction
-when both the landing and the space to coast beyond it have dry ice or
-packed ice underfoot. The movement model checks support throughout the
-crossing. A changed surface can invalidate the planned stop.
+On protocols 2225 and 2259 a one-block descent can leave or land on dry
+ice or packed ice. The two banks and the space beyond the landing can
+have different friction. The simulator uses the surface beneath the feet
+each tick and reserves enough time to coast to a stop. A change to the
+landing surface can invalidate the planned stop before takeoff. A single
+footprint that simultaneously rests on ice and ordinary ground still has
+no supported friction model for this maneuver.
 
 When a route continues from a stopped ice surface onto a shallow step,
 the current movement owner can recheck the floor and body clearance

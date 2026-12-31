@@ -141,7 +141,11 @@ class OrdinaryCrossing:
         self.launch_sequence = self.owner.actor._positions.sequence
         self.jump_submitted = False
         self.corrected_release = None
-        self.floor = min(self.owner.actor.input_position[1] - 1.62, self.edge.frames[-1][1].feet_position[1])
+        end = self.edge.frames[-1][1]
+        self.floor = min(self.owner.actor.input_position[1] - 1.62, end.feet_position[1])
+        # A new landing material can invalidate the reserved braking time
+        # before the next frame even touches the lower bank.
+        self.ice_landing = self.axial_source is not None and _ordinary_ground_profile(end) == "ice"
         # Keep the takeoff and landing floors in bounds when refreshing at the apex.
         self.terrain_origin = self.edge.frames[0][1]._terrain.origin
         reserved = self.edge.stop_frames + 2
@@ -263,8 +267,7 @@ class OrdinaryCrossing:
             self.axial_source is None
             or not (control.forward or control.strafe)
             or (
-                (not self.edge.allow_ice or self.owner.world.blocks.terrain.ice_descent(self.landing,
-                                                         _runout(self.axial_source, self.landing)))
+                (self.aligning or self.owner.world.blocks.terrain.ice_stance(self.landing) == self.ice_landing)
                 and self.owner.world.blocks.terrain.descent_landing(_runout(self.axial_source, self.landing), runout=True) is True
                 and self.owner.world.graph.edge(self.axial_source, self.landing, allow_ordinary=False, check_descent_source=False)
                 is True

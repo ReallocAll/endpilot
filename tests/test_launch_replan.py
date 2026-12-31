@@ -10,15 +10,15 @@ from native_ground import RegionNativeModel, RULES, put_block
 
 class LaunchReplan(IsolatedAsyncioTestCase):
     async def trial(self, mode):
-        protocol = 2225
+        protocol = 2225 if mode == "mixed" else 2193
         actor, blocks = RegionNativeModel().fixture(protocol)
         bot = Client("Walker", protocol=protocol)
         bot._live.movement, bot._live.blocks = actor, blocks
         air, = _hashes_for_name("minecraft:air", protocol=protocol)
         ice, = _hashes_for_name("minecraft:packed_ice", protocol=protocol)
         stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
-        # From ice down to stone the default launch solver cannot establish
-        # an ordinary takeoff. Adjacent stone-to-stone descents remain usable.
+        # The earlier protocol lacks a validated ice drop. On 2225 the
+        # same banks permit a direct descent under per-contact friction.
         for x in range(3, 11):
             for z in range(-7, 8):
                 put_block(blocks, (x, 65, z, 0), air)
@@ -47,6 +47,12 @@ class LaunchReplan(IsolatedAsyncioTestCase):
         result = await bot.navigate(FootGoal((5, 65, 0)), rules=rules, ticks=200, timeout=12,
                                     on_plan=lambda plan: plans.append(plan.nodes), on_event=event,
                                     route_guard=lambda view: not (mode == "deny" and failures and view.phase == "adopted"))
+        if mode == "mixed":
+            self.assertTrue(result.arrived, result)
+            self.assertFalse(failures)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0][2:4], ((2, 66, 0), (3, 65, 0)))
+            return
         self.assertEqual(failures[0], "edge_unavailable")
         self.assertEqual(plans[0][2:4], ((2, 66, 0), (3, 65, 0)))
         self.assertFalse(result.input_release_unconfirmed)
@@ -65,7 +71,7 @@ class LaunchReplan(IsolatedAsyncioTestCase):
             self.assertEqual(plans[1][1] == (3, 65, 0), mode == "changed")
 
     async def test_launch_replacement(self):
-        for mode in ("detour", "sealed", "deny", "changed"):
+        for mode in ("mixed", "detour", "sealed", "deny", "changed"):
             with self.subTest(mode=mode):
                 await self.trial(mode)
 

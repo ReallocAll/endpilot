@@ -42,6 +42,70 @@ class IceProjection(TestCase):
 
 
 class IceArrival(IsolatedAsyncioTestCase):
+    async def test_descent_profiles_follow_each_bank_independently(self):
+        for protocol in (2225, 2259):
+            for upper, lower in (("packed_ice", "stone"), ("stone", "ice"), ("ice", "packed_ice")):
+                with self.subTest(protocol=protocol, upper=upper, lower=lower):
+                    actor, blocks = RegionNativeModel().fixture(protocol)
+                    bot = Client("Banks", protocol=protocol)
+                    bot._live.movement, bot._live.blocks = actor, blocks
+                    air, first, last = (_hashes_for_name("minecraft:" + name, protocol=protocol)[0]
+                                        for name in ("air", upper, lower))
+                    put_block(blocks, (0, 65, 0, 0), first)
+                    for x in range(1, 6):
+                        put_block(blocks, (x, 65, 0, 0), air)
+                    # The reserved runout stays stone even when landing on ice.
+                    put_block(blocks, (1, 64, 0, 0), last)
+                    plans, inputs = [], []
+
+                    async def send(packet, before_send=None):
+                        if before_send:
+                            before_send()
+                        inputs.append(packet.client_tick)
+
+                    actor._send_typed_input = send
+                    rules = replace(RULES, vertical_radius=2, search_radius=4, preserve_ordinary_route=True)
+                    goal = FootGoal((1, 65, 0))
+                    result = await bot.navigate(goal, rules=rules, ticks=120, timeout=10,
+                                                on_plan=lambda plan: plans.append(plan.nodes))
+                    self.assertTrue(result.arrived, result)
+                    self.assertEqual(plans, [((0, 66, 0), goal.position)])
+                    self.assertEqual(result.stand_position, goal.position)
+                    self.assertTrue(inputs)
+                    self.assertEqual(result.input_frames_handed_off, len(inputs))
+                    self.assertEqual(actor.state.velocity, (0., 0., 0.))
+
+    async def test_frozen_landing_revokes_stone_braking_before_first_input(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Banks", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        air, ice = (_hashes_for_name("minecraft:" + name, protocol=2259)[0] for name in ("air", "ice"))
+        put_block(blocks, (0, 65, 0, 0), ice)
+        for x in range(1, 6):
+            put_block(blocks, (x, 65, 0, 0), air)
+        changed = False
+        submitted = []
+
+        async def send(packet, before_send=None):
+            nonlocal changed
+            if not changed and (packet.move.x or packet.move.y):
+                changed = True
+                put_block(blocks, (1, 64, 0, 0), ice)
+            if before_send:
+                before_send()
+            submitted.append(packet.client_tick)
+
+        actor._send_typed_input = send
+        result = await bot.navigate(
+            FootGoal((1, 65, 0)), ticks=120, timeout=8,
+            rules=replace(RULES, vertical_radius=2, search_radius=4, preserve_ordinary_route=True),
+            route_guard=lambda view: not (changed and view.phase == "adopted"),
+        )
+        self.assertTrue(changed)
+        self.assertFalse(result.arrived)
+        self.assertEqual(submitted, [])
+        self.assertEqual(result.input_frames_handed_off, 0)
+
     async def test_drop_and_brake_on_known_ice(self):
         for protocol, floor in ((2225, "ice"), (2225, "packed_ice"), (2259, "ice")):
             with self.subTest(protocol=protocol, floor=floor):

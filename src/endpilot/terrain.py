@@ -72,8 +72,8 @@ class Terrain:
         return (state is not None and state.ice_surface and self.world.air(floor, layer=1) is True
                 and self.flat_stance(cell) is True)
 
-    def ice_descent(self, landing, runout):
-        return self.world._protocol in (2225, 2259) and self.ice_stance(landing) and self.ice_stance(runout)
+    def ice_descent(self, source, landing):
+        return self.world._protocol in (2225, 2259) and (self.ice_stance(source) or self.ice_stance(landing))
 
     def simulation_cell(self, cell, *, ordinary, ladder, allow_ice):
         """Capture collision and ground material together for immutable tick simulation."""

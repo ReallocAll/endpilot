@@ -40,7 +40,7 @@ class RouteEdges:
             self.cursor.plan is None or not self.cursor.plan.edits
         )
 
-    def supported_descent(self, source, landing, *, runout=None):
+    def supported_descent(self, source, landing, *, axial=False):
         """Bind a released departure and its trajectory to one fresh terrain read set."""
         blocks = self.world.blocks
         reads = blocks.terrain_proof()
@@ -48,13 +48,13 @@ class RouteEdges:
             departure = self._supported_drop_departure(source, landing)
             if departure is None:
                 return None, None, reads
-            if runout is None:
+            if not axial:
                 edge = self.world.graph.ordinary_edge(source, landing, start=departure, supported_launch=True)
             else:
                 # The neutral frame can change support or friction on either bank.
                 if self.world.graph.edge(source, landing, allow_ordinary=False) is not True:
                     return departure, None, reads
-                ice = blocks.terrain.ice_descent(landing, runout)
+                ice = blocks.terrain.ice_descent(source, landing)
                 launch = _ordinary_launch_pose(blocks, source, departure, allow_ice=ice)
                 if not isinstance(launch, PlayerSimulationState):
                     return departure, None, reads
