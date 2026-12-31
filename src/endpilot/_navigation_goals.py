@@ -427,6 +427,11 @@ class _GoalBounds:
             x, _, z = destination.lower
             high_x, _, high_z = destination.upper
             columns = (x, high_x, z, high_z)
+        elif isinstance(destination, BlockInteractionGoal):
+            # The ray may touch an overhang in a neighboring voxel. Allow
+            # that extra block and an off-center eye anywhere in the cell.
+            x, _, z = destination.position
+            columns = cls._radius_columns(x, z, math.floor(destination.max_distance) + 2)
         elif near_bound is not None:
             columns = cls._radius_columns(*near_bound.position, math.floor(near_bound.radius))
         return cls(goal_xz, face_cells, near_bound, heights=state.cell_heights(), columns=columns)

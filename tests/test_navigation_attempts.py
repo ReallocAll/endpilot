@@ -614,6 +614,21 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         plan = await bot.plan_navigation_async(AnyGoal((missing, alternative)), rules=rules)
         self.assertEqual((plan.status, plan.endpoint), ("found", alternative.position))
 
+    async def test_interaction_search_uses_reach_for_single_and_alternative_targets(self):
+        _, blocks, bot, rules, _ = self.fixture(max_expansions=24)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        targets = [(10, 66, z) for z in (-6, -3, 0, 3, 6)]
+        for position in targets:
+            region.put_block(blocks, (*position, 0), stone)
+        for reach, distance in ((3.25, 7), (5., 5), (6.7, 3)):
+            choices = tuple(BlockInteractionGoal(p, max_distance=reach) for p in targets)
+            for goal in (choices[2], AnyGoal(choices)):
+                with self.subTest(goal=goal):
+                    plan = await bot.plan_navigation_async(goal, rules=rules)
+                    self.assertEqual((plan.status, plan.cost, plan.endpoint),
+                                     ("found", distance, (distance, 66, 0)))
+                    self.assertEqual([match.position for match in plan.matches], [targets[2]])
+
     async def test_face_and_click_find_the_same_legal_side_within_a_small_budget(self):
         _, blocks, bot, rules, _ = self.fixture(max_expansions=32)
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
