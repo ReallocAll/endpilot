@@ -711,6 +711,40 @@ A failed launch never confirms ground contact. Direct movement, replanning
 and the final approach share the original movement and timeout budgets.
 Pass `ticks=0` to wait for the pickup without walking.
 
+### Observe pickups during another action
+
+Use `PickupWindow` when a player may pick up and spend the same material
+during one action. Open the window before the drops appear and keep it
+open through any wait for the player to settle. It sends no input.
+
+```python
+from endpilot import PickupWindow
+
+async def observe_route(client, goal, rules, item_id):
+    with PickupWindow(client, item_id) as window:
+        result = await client.navigate(goal, rules=rules)
+        pickups = window.read()
+    if pickups is not None:
+        for pickup in pickups:
+            print(pickup.appearance.position, pickup.take.item_runtime_id)
+    return result, pickups
+```
+
+Each read returns a snapshot in pickup order. An empty tuple means no
+matching Take was observed. A record binds the first appearance to the
+local player's Take of that same actor and stack. Other players' Takes
+and known unrelated materials are ignored. An unknown own Take, a matching
+item already visible at the start, or ambiguous actor reuse can invalidate
+the interval. An invalid or closed window returns `None`. Dimension changes
+and session end close it automatically. Use a short context because the
+window remembers item identities until it closes.
+
+An appearance position alone cannot establish which action produced a
+drop. Check the action receipts separately. To reconcile a material
+balance, compare the starting count plus observed pickups minus confirmed
+spending against the final inventory. Account for other changes to that
+material before drawing conclusions.
+
 ### Match a pickup to an inventory gain
 
 Use `PickupInventory` when a single-item drop must explain a specific
