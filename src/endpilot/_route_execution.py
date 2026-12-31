@@ -28,28 +28,16 @@ def selected_walk_reads(graph, goal, plan, initial, searched, expired):
     """
     if initial is None or not searched.current or len(plan.nodes) < 2:
         return None
-    return verify_dry_walk(graph, goal, plan, initial, expired)
-
-
-def verify_dry_walk(graph, goal, plan, reads, expired, *, launch=None):
-    """Only the current launch can establish a new rise or drop after an edit."""
     blocks = graph.blocks
-    with blocks._track_navigation_terrain(reads), blocks._cache_navigation_blocks():
+    with blocks._track_navigation_terrain(initial), blocks._cache_navigation_blocks():
         if not blocks.terrain.cruise_stance(plan.start):
             return None
-        for index, (a, b) in enumerate(pairwise(plan.nodes)):
-            if (expired() or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1
-                    or not blocks.terrain.cruise_stance(b)):
-                return None
-            if a[1] != b[1] and (launch is None or abs(a[1] - b[1]) != 1
-                                 or (a, b) in launch.used_ascents or graph.allow_parkour):
-                return None
-            first = launch if index == 0 else None
-            if graph.edge(a, b, ascent_start=first.ascent_start if first else None,
-                          ordinary_start=first.ordinary_start if first else None) is not True:
+        for a, b in pairwise(plan.nodes):
+            if (expired() or a[1] != b[1] or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1
+                    or not blocks.terrain.cruise_stance(b) or graph.edge(a, b) is not True):
                 return None
         matched, faces = graph.check_goal(goal, plan.endpoint)
-        return reads if matched is True and faces == plan.matches else None
+        return initial if matched is True and faces == plan.matches else None
 
 
 @dataclass(frozen=True, slots=True)

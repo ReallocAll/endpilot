@@ -40,9 +40,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
-    AnyGoal, BlockFaceGoal, BoxGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearGoal, NearXZGoal, Point, XZGoal, YGoal, _CellGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _LADDER_STRIDE,
-    _LOWER_SLAB_STRIDES, _PARKOUR_VERTICAL_COST, _WATER_SPANS, _constrained_click, _singleton_goal,
+    AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
+    NavigationPassage, NavigationPlan, NearXZGoal, Point, _CellGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS,
+    _LOWER_SLAB_STRIDES, _PARKOUR_VERTICAL_COST, _WATER_SPANS, _singleton_goal,
 )
 from ._navigation_expansion import (
     SearchPass,
@@ -51,7 +51,7 @@ from ._navigation_edits import (
     _NO_EDITS, _TerrainFrontier, _WindowHandoff,
 )
 from ._navigation_goals import (
-    PlacementProbe, _block_face_cells,
+    PlacementProbe, _GoalBounds, _block_face_cells,
 )
 
 
@@ -110,146 +110,6 @@ class _OrdinaryPlanEdgeMemo:
         return result
 
 
-@dataclass(frozen=True, slots=True)
-class _GoalBounds:
-    """Separate window admission from admissible search hints.
-
-    A required foot or face constraint can tighten cost estimates without
-    excluding a window or committing to an interaction face.
-    """
-
-    goal_xz: tuple[int, int] | None
-    face_cells: tuple[Cell, ...]
-    near_bound: NearXZGoal | None
-    composite_feet: tuple[tuple[int, int], ...]
-    required_face_cells: tuple[Cell, ...] = ()
-    height: int | None = None
-    # Inclusive horizontal enclosure. The actual matcher still checks
-    # height, radius and live stance at each candidate.
-    columns: tuple[int, int, int, int] | None = None
-
-    @classmethod
-    def resolve(cls, graph, destination, state):
-        point = state.point
-        if isinstance(destination, FootGoal):
-            goal_xz = (destination.position[0], destination.position[2])
-        elif isinstance(destination, XZGoal):
-            goal_xz = destination.position
-        else:
-            goal_xz = None
-        # A face goal can match any of the four exact horizontal foot cells.
-        # Their geometry and availability are still checked by the goal and
-        # edges, including after permitted edits. Do not pick a single face.
-        face_cells = tuple(_block_face_cells(destination.position)) if isinstance(destination, BlockFaceGoal) else ()
-        near_bound = None
-        if graph.rules.max_digs == graph.rules.max_placements == 0 and not graph.allow_water:
-            if isinstance(destination, NearXZGoal):
-                near_bound = destination
-            elif isinstance(destination, (NearGoal, EntityNearGoal)) and point is not None:
-                # A 3-D match differs by at most ceil(radius) columns on
-                # either axis, including fractional targets and edge poses.
-                # Only the cost estimate uses this enclosing square.
-                near_bound = NearXZGoal((math.floor(point[0]), math.floor(point[2])), math.ceil(destination.radius))
-        # Every successful alternative must reach its required feet, regardless
-        # of additional interaction or placement predicates. One unconstrained
-        # alternative makes the combined distance bound unusable.
-        composite_feet = ()
-        if (goal_xz is None and graph.rules.max_digs == graph.rules.max_placements == 0
-                and not graph.allow_parkour):
-            while len(state.children) == 1:
-                state = state.children[0]
-            options = state.children if isinstance(state.goal, AnyGoal) else (state,)
-            feet = tuple(option.required_foot() for option in options)
-            if None not in feet:
-                composite_feet = tuple(dict.fromkeys((x, z) for x, _, z in feet))
-        # A matching click conjunction still has to stand at a face. Keep
-        # those columns out of the bare-face window admission check.
-        constraint, _ = _constrained_click(destination)
-        required_face_cells = (tuple(_block_face_cells(constraint.position))
-                               if isinstance(constraint, BlockFaceGoal) else ())
-        height = destination.y if isinstance(destination, YGoal) else None
-        if isinstance(destination, FootGoal):
-            height = destination.position[1]
-        columns = None
-        if isinstance(destination, BoxGoal):
-            x, _, z = destination.lower
-            high_x, _, high_z = destination.upper
-            columns = (x, high_x, z, high_z)
-        elif near_bound is not None:
-            x, z = near_bound.position
-            radius = math.floor(near_bound.radius)
-            columns = (x - radius, x + radius, z - radius, z + radius)
-        return cls(goal_xz, face_cells, near_bound, composite_feet, required_face_cells, height, columns)
-
-    def axial_exit(self, origin, radius):
-        """Propose an axis only if the entire target lies beyond that window face."""
-        if self.goal_xz is not None:
-            x, z = self.goal_xz
-            bounds = x, x, z, z
-        elif self.columns is not None:
-            bounds = self.columns
-        else:
-            return None
-        x, _, z = origin
-        left, right, near, far = bounds
-        dx = (left > x + radius) - (right < x - radius)
-        dz = (near > z + radius) - (far < z - radius)
-        return (dx, dz) if abs(dx) + abs(dz) == 1 else None
-
-    def estimate_for(self, graph, search_graph, moves, up, down, walk, *, has_entry):
-        goal_xz, composite_feet = self.goal_xz, self.composite_feet
-        columns, face_cells = self.columns, self.face_cells or self.required_face_cells
-        # Bound horizontal travel with the cheapest cost per block in this search.
-        # A level-only search cannot traverse a rung or spend cheaper
-        # ascent/descent costs. Include only moves that fit the height range.
-        span = graph._max_y - graph._min_y
-        column_unit = cost_per_block = min(cost / stride for dy, stride, cost in moves if abs(dy) <= span)
-        ladders = graph.allow_ladder and graph.allow_vertical and span > 0
-        if search_graph.allow_parkour:
-            if graph.allow_short_descent or has_entry:
-                cost_per_block = min(cost_per_block, (down + walk) / 2)
-        elif ladders:
-            cost_per_block = min(cost_per_block, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
-        # Chebyshev displacement is bounded by the stride of each move,
-        # including diagonal entries and side ladder approaches.
-        if ladders:
-            column_unit = min(column_unit, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
-
-        def lower_bound(cell):
-            if columns is not None:
-                left, right, near, far = columns
-                dx = max(left - cell[0], 0, cell[0] - right)
-                dz = max(near - cell[2], 0, cell[2] - far)
-                if self.near_bound is None:
-                    # Minimum of the existing exact-column estimates over
-                    # every column in the box, without enumerating its area.
-                    return cost_per_block * (dx + dz)
-                return column_unit * (dx + dz if graph.rules._ordinary_steps_only else max(dx, dz))
-            if face_cells:
-                return column_unit * min(max(abs(cell[0] - x), abs(cell[2] - z))
-                                         for x, _, z in face_cells)
-            if composite_feet:
-                return cost_per_block * min(abs(cell[0] - x) + abs(cell[2] - z) for x, z in composite_feet)
-            if goal_xz is None:
-                return 0
-            return cost_per_block * (abs(cell[0] - goal_xz[0]) + abs(cell[2] - goal_xz[1]))
-
-        height = self.height
-        if height is None:
-            return lower_bound
-
-        def directed_bound(cell):
-            # Steps, ladders and multi-block drops pay at least the directed
-            # rate per level. The same edge can also advance horizontally.
-            delta = height - cell[1]
-            horizontal = lower_bound(cell)
-            if not delta:
-                return horizontal
-            return max(horizontal, delta * up if delta > 0 else -delta * down)
-
-        return directed_bound
-
-
 class StandingSearch:
     """One budget and observation history across all passes of a search."""
 
@@ -272,6 +132,48 @@ class StandingSearch:
 
     def budget_result(self):
         return NavigationPlan(*self.args, "budget", expanded=self.expanded)
+
+    def recheck_route(self, nodes, expected):
+        """Reprice a fixed sequence without expanding alternatives or trusting old edits."""
+        if (self.admit() is not None or self.stance is not True or self.tread_start
+                or self.traversal_start or not self.graph.blocks.terrain.cruise_stance(self.start)):
+            return None
+        self.price_moves()
+        if self.select_passes() is not None:
+            return None
+        prices = {0: self.walk, 1: self.up, -1: self.down}
+        graph, edits = self.graph, _NO_EDITS
+        offset, cost = 0, Fraction()
+        for index, (a, b) in enumerate(pairwise(nodes)):
+            dy = b[1] - a[1]
+            if (self.timed_out() or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1
+                    or dy not in prices or (dy and (graph.allow_parkour or (a, b) in self.launch.used_ascents))
+                    or graph.check_goal(self.goal, a)[0] is not False):
+                return None
+            first = index == 0
+            edge = self.walk_edge(graph, a, b, first=first)
+            if offset < len(expected) and expected[offset].stance == a:
+                if edge is not False or not self.can_edit or (dy == -1 and not self.dig_enabled):
+                    return None
+                result = self.graph._edit_step(
+                    graph, a, b, edits, self.support, self.launch.start_eye if first else None,
+                    self.resources.can_dig, self.place_count, self.launch.ascent_start if first else None,
+                    self.launch.placements, clear_runout=dy == -1 and not graph.allow_short_descent)
+                if result is None:
+                    return None
+                edits, actions, confirmed = result
+                if not confirmed or not actions or tuple(actions) != expected[offset:offset + len(actions)]:
+                    return None
+                offset += len(actions)
+                cost += sum(self.edit_costs[action.kind] for action in actions)
+                graph = self.graph._with_edits(edits, self.support)
+                edge = self.walk_edge(graph, a, b, first=first)
+            if edge is not True or not graph.blocks.terrain.cruise_stance(b):
+                return None
+            cost += prices[dy]
+        if offset != len(expected) or graph.check_goal(self.goal, nodes[-1]) != (True, ()):
+            return None
+        return cost
 
     def plans(self) -> Generator[int, None, NavigationPlan]:
         rejected = self.admit()

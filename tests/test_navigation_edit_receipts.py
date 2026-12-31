@@ -318,6 +318,77 @@ class EditReceipts(IsolatedAsyncioTestCase):
     async def test_actual_mining_input_handoff_is_billed_once(self):
         await self.check_mining_handoff()
 
+    async def test_two_confirmed_adjacent_digs_reuse_each_suffix(self):
+        await self.check_two_adjacent_digs(change_second=False)
+
+    async def test_two_adjacent_digs_do_not_replay_changed_second(self):
+        await self.check_two_adjacent_digs(change_second=True)
+
+    async def check_two_adjacent_digs(self, *, change_second):
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            bot, wire = await self.play(protocol=2259)
+        b = self.b
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        target, head = (-2, 100, 3), (-2, 101, 3)
+        await self.applied(bot, wire,
+            *(self.block((x, y, z), stone if y == 99 else HASHED_AIR_RUNTIME_ID)
+              for x in range(-5, 2) for y in range(99, 104) for z in range(0, 7)),
+            *(self.block((x, y, z), HASHED_AIR_RUNTIME_ID, layer=1)
+              for x in range(-5, 2) for y in range(99, 104) for z in range(0, 7)),
+            self.block(target, dirt), self.block(head, dirt),
+            b.UpdateAbilitiesPacket(data=b.SerializedAbilitiesData(
+                target_player=core.PLAYER, layers=[b.SerializedAbilitiesData.SerializedLayer(
+                    abilities_set=1 << int(b.AbilitiesIndex.WALK_SPEED), ability_values=0, walk_speed=.1)])))
+        rules = NavigationRules(search_radius=1, vertical_radius=0, max_expansions=80 if change_second else 2,
+                                max_digs=2, max_placements=0, dig_blocks=("minecraft:dirt",),
+                                allow_swimming=False, allow_parkour=False, allow_sprinting=False,
+                                prefer_adjacent_edit=True)
+        plans, starts, changed = [], [], []
+
+        async def confirm(packet):
+            if not isinstance(packet, b.PlayerAuthInputPacket):
+                return
+            for action, position in core.block_changes(packet):
+                if action == "START_DESTROY_BLOCK":
+                    starts.append(position)
+                    await self.applied(bot, wire, self.block(position, HASHED_AIR_RUNTIME_ID))
+
+        def event(event):
+            if change_second and event.kind == "transition_completed" and not changed:
+                remaining = next(position for position in (target, head) if position not in starts)
+                changed.append(remaining)
+                bot._live.blocks._on_packet(wire.protocol.encode(self.block(remaining, stone)))
+
+        wire.on_send = confirm
+        result = await bot.navigate(FootGoal(target), rules=rules, ticks=100, timeout=8,
+                                    on_plan=plans.append, on_event=event)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertLessEqual(result.budget_ticks_charged, 100)
+        if change_second:
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(len(changed), 1)
+            self.assertFalse(result.arrived)
+            self.assertEqual([(r.edit.position, r.effect) for r in result.edit_receipts],
+                             [(starts[0], "confirmed")])
+            self.assertFalse(any(plan.reused for plan in plans[1:]))
+        else:
+            self.assertTrue(result.arrived, result)
+            self.assertEqual(result.stand_position, target)
+            self.assertEqual(len(starts), 2)
+            self.assertEqual(set(starts), {target, head})
+            self.assertEqual([(r.edit.position, r.effect) for r in result.edit_receipts],
+                             [(position, "confirmed") for position in starts])
+            self.assertEqual(len(plans), 3, plans)
+            original, second, walk = plans
+            self.assertEqual([edit.position for edit in original.edits], starts)
+            self.assertEqual([edit.position for edit in second.edits], starts[1:])
+            self.assertEqual(walk.edits, ())
+            self.assertTrue(second.reused and walk.reused)
+            self.assertEqual((second.expanded, walk.expanded), (0, 0))
+            self.assertEqual(result.expanded, original.expanded)
+            self.assertLessEqual(result.expanded, rules.max_expansions)
+
     async def test_confirmed_final_dig_continues_without_replanning(self):
         await self.check_confirmed_final_dig(block_next=False)
 

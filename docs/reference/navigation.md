@@ -641,14 +641,18 @@ can prove the remaining route through observed exits across multiple
 windows. It rechecks the stance, goal, resources and placement clearance
 before each edit and equips from observed inventory when necessary.
 
-After the last confirmed edit, the bot can reuse a dry walk to a fixed
-cell or region, including alternatives in an `AnyGoal`. It rechecks the
-remaining steps and goal against live blocks. A successful check publishes
-a movement-only plan with `reused=True`, zero new expansions and the cost
-of the remaining walk. The guard can decline that plan before movement.
-The edit stays in `edit_receipts`. If the walk cannot be verified, the bot
-searches again within the remaining budget. A corrected landing can still
-need a separate centering plan.
+After a confirmed edit, the bot can reuse a dry route to a fixed cell or
+region, including alternatives in an `AnyGoal`. For example, clearing the
+upper block of a doorway can leave one dig and a walk. The bot checks the
+remaining steps, edits and goal against current blocks, inventory and
+permissions. The next dig still needs a valid interaction from the actual
+pose.
+
+A successful check publishes a plan with `reused=True`, zero new search
+expansions and the cost of the remaining actions. The guard can decline
+the plan before it runs. Completed edits stay in `edit_receipts`. If the
+route cannot be verified, the bot searches again within the remaining
+budget. A corrected landing may need a separate centering plan.
 
 For a fixed `FootGoal` or `YGoal`, a confirmed one-block
 rise can preserve the approach to the next edit while the terrain,

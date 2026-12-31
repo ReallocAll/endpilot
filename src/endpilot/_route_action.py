@@ -490,12 +490,12 @@ class NavigationRun:
             with blocks._track_navigation_terrain(prepared._proof.terrain):
                 proof = self.planner.prepared_route(prepared, current, goal, start_eye, bounds,
                                                     entry_edge=entry_edge, offset_tread=offset_tread)
-        hint, self.edits.walk_hint = self.edits.walk_hint, None
+        hint, self.edits.route_hint = self.edits.route_hint, None
         if proof is None and start_confirmed and entry_edge is None and not offset_tread:
             proof = self.take_window(current, goal)
             if (proof is None and hint is not None and start_eye is not None
                     and self.walk_recovery.search_filter is None and not self.has_passage_permissions):
-                proof = self.planner.walk_after_edit(hint, current, goal, bounds, start_eye, self._used_ascents)
+                proof = self.planner.route_after_edit(hint, current, goal, bounds, start_eye, self._used_ascents, resources)
         else:
             self.window_continuation = None
         if proof is None:
