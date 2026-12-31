@@ -97,6 +97,11 @@ for braking as well as forward movement. A release receipt describes
 input ownership. For a follow-up interaction, check the current position
 and velocity after any server correction.
 
+On protocols 2225 and 2259 a single-step descent can use ice friction
+when both the landing and the space to coast beyond it have dry ice or
+packed ice underfoot. The movement model checks support throughout the
+crossing. A changed surface can invalidate the planned stop.
+
 When a route continues from a stopped ice surface onto a shallow step,
 the current movement owner can recheck the floor and body clearance
 without a new server ground report. The step uses its own stopping

@@ -212,7 +212,7 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
         if math.hypot(end.feet_position[0] - source[0] - 0.5, end.feet_position[2] - source[2] - 0.5) > 0.01:
             return owner.abandon("unknown", "edge_unavailable")
         frames = ((control, step),) + (coast or ((PlayerSimulationControls(), end),))
-        alignment = _OrdinaryEdge("walk", frames, stop_frames=len(frames))
+        alignment = _OrdinaryEdge("walk", frames, stop_frames=len(frames), allow_ice=allow_ice)
         if (
             result := await OrdinaryCrossing(owner).run(
                 alignment, landing, axial_source=source, departure=descent_departure

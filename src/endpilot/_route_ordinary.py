@@ -129,8 +129,7 @@ class OrdinaryCrossing:
         self.drop_pose = self.owner.actor._unreported_ground_pose(self.owner.world.blocks) if self.launch == "supported_drop" else None
         if self.launch == "supported_drop" and (self.edge.kind != "drop" or self.departure is None or self.drop_pose is None):
             return "edge_unavailable"
-        self.ice_motion = _ordinary_ground_profile(self.edge.frames[-1][1]) == "ice"
-        self.witnessed = (self.ice_motion or self.contact is not None or self.from_descent or self.axial_source is not None
+        self.witnessed = (self.edge.allow_ice or self.contact is not None or self.from_descent or self.axial_source is not None
                           or self.contact_hop or self.launch == "supported_drop" or self.owner.goal_spec.pickup_descent)
         self.ground_hit = None
         self.predicted = None
@@ -235,15 +234,19 @@ class OrdinaryCrossing:
                 self.owner.actor._rotation[1],
                 ordinary=True,
                 on_ground=grounded,
-                terrain_origin=self.terrain_origin, allow_ice=self.ice_motion,
+                terrain_origin=self.terrain_origin, allow_ice=self.edge.allow_ice,
                 velocity=(vx, 0.0 if grounded else vy, vz),
             )
 
-    def matches(self, expected, actual):
+    @staticmethod
+    def matches(expected, actual):
         return (
             isinstance(actual, PlayerSimulationState)
             and actual.on_ground == expected.on_ground
-            and (not self.ice_motion or _ordinary_ground_profile(actual) == _ordinary_ground_profile(expected))
+            and (not expected.on_ground or (
+                (surface := _ordinary_ground_profile(expected)) is not None
+                and _ordinary_ground_profile(actual) == surface
+            ))
             and math.dist(actual.feet_position, expected.feet_position) <= _POSE_TOLERANCE
             and math.dist(actual.velocity, expected.velocity) <= _POSE_TOLERANCE
         )
@@ -260,7 +263,7 @@ class OrdinaryCrossing:
             self.axial_source is None
             or not (control.forward or control.strafe)
             or (
-                (not self.ice_motion or self.owner.world.blocks.terrain.ice_descent(self.landing,
+                (not self.edge.allow_ice or self.owner.world.blocks.terrain.ice_descent(self.landing,
                                                          _runout(self.axial_source, self.landing)))
                 and self.owner.world.blocks.terrain.descent_landing(_runout(self.axial_source, self.landing), runout=True) is True
                 and self.owner.world.graph.edge(self.axial_source, self.landing, allow_ordinary=False, check_descent_source=False)
@@ -334,7 +337,7 @@ class OrdinaryCrossing:
             ordinary=True,
             on_ground=before.on_ground,
             velocity=before.velocity,
-            terrain_origin=self.terrain_origin, allow_ice=self.ice_motion,
+            terrain_origin=self.terrain_origin, allow_ice=self.edge.allow_ice,
         )
         if not self.matches(before, current):
             return False

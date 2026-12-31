@@ -5,11 +5,29 @@ from unittest.mock import patch
 
 from endpilot import AnyGoal, Client, FootGoal
 from endpilot.block_data import _hashes_for_name
-from endpilot.simulation import _ice_braking_speed, _ICE_ACCELERATION, _ICE_RETENTION
+from endpilot._route_ordinary import OrdinaryCrossing
+from endpilot.simulation import _capture_pose, _ice_braking_speed, _ICE_ACCELERATION, _ICE_RETENTION
 from native_ground import RULES, RegionNativeModel, put_block
 
 
 class IceProjection(TestCase):
+    def test_equal_pose_does_not_hide_replaced_support(self):
+        _, blocks = RegionNativeModel().fixture(2225)
+        ice, = _hashes_for_name("minecraft:ice", protocol=2225)
+
+        def capture():
+            return _capture_pose(blocks, (.5, 66., .5), (.6, 1.8), 0.,
+                                 ordinary=True, allow_ice=True)
+
+        dry = capture()
+        self.assertTrue(OrdinaryCrossing.matches(dry, capture()))
+        put_block(blocks, (0, 65, 0, 0), ice)
+        frozen = capture()
+        self.assertTrue(OrdinaryCrossing.matches(frozen, capture()))
+        self.assertFalse(OrdinaryCrossing.matches(dry, frozen))
+        self.assertFalse(OrdinaryCrossing.matches(frozen, dry))
+
+
     def test_full_opposing_input_stops_at_the_requested_distance(self):
         for distance in (0., .01, .1, .5, 1., 2.2, 18.):
             step = _ice_braking_speed(distance)
@@ -24,6 +42,32 @@ class IceProjection(TestCase):
 
 
 class IceArrival(IsolatedAsyncioTestCase):
+    async def test_drop_and_brake_on_known_ice(self):
+        for protocol, floor in ((2225, "ice"), (2225, "packed_ice"), (2259, "ice")):
+            with self.subTest(protocol=protocol, floor=floor):
+                actor, blocks = RegionNativeModel().fixture(protocol)
+                bot = Client("Ice", protocol=protocol)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                ice, = _hashes_for_name("minecraft:" + floor, protocol=protocol)
+                air, = _hashes_for_name("minecraft:air", protocol=protocol)
+                for x in range(-3, 9):
+                    put_block(blocks, (x, 65, 0, 0), ice if x < 3 else air)
+                    if x >= 3:
+                        put_block(blocks, (x, 64, 0, 0), ice)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                rules = replace(RULES, vertical_radius=2, search_radius=4,
+                                preserve_ordinary_route=True, prefer_feasible_ordinary=True)
+                goal = FootGoal((4, 65, 0))
+                with patch.object(actor, "_send_typed_input", side_effect=send):
+                    result = await bot.navigate(goal, rules=rules, ticks=160, timeout=12)
+                self.assertTrue(result.arrived, result)
+                self.assertEqual(result.stand_position, goal.position)
+                self.assertFalse(result.input_release_unconfirmed)
+
     async def test_brakes_on_first_ice_cell_without_changing_the_requested_route(self):
         for protocol in (2225, 2259):
             with self.subTest(protocol=protocol):

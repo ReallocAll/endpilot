@@ -13,7 +13,7 @@ _STONE_DROP_HEIGHTS = (2, 3)
 _GROUND_FRICTION = 0.546
 _GROUND_ACCELERATION = 0.16277136 / _GROUND_FRICTION**3
 _REST_SPEED = 0.003
-# Existing protocol 2225 dry ice calibration, also a 2259 transition candidate.
+# Dry ice and packed ice share a friction profile.
 _ICE_RETENTION = 0.8918
 _ICE_ACCELERATION = 0.02249064
 _ICE_REST_SPEED = 0.001 * (1 - _ICE_RETENTION)
@@ -451,6 +451,7 @@ class _OrdinaryEdge:
     frames: tuple[tuple[PlayerSimulationControls, PlayerSimulationState], ...] = ()
     path: tuple[tuple[float, float, float], ...] = ()
     stop_frames: int = 0
+    allow_ice: bool = False
 
 
 def _ordinary_pose_cell(state: PlayerSimulationState) -> tuple[int, int, int]:
@@ -642,7 +643,7 @@ def _ordinary_step_edge(
                 if landing(landed) and (kind == "drop" or launched or jump):
                     # Send a release even if a clipping contact removed all carried speed.
                     sequence = tuple(frames) + (coast or ((PlayerSimulationControls(), landed),))
-                    return _OrdinaryEdge(kind, sequence, stop_frames=stop_frames)
+                    return _OrdinaryEdge(kind, sequence, stop_frames=stop_frames, allow_ice=allow_ice)
                 current = proposed
                 launched |= jump
     return None if unknown else False

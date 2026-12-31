@@ -73,7 +73,7 @@ class Terrain:
                 and self.flat_stance(cell) is True)
 
     def ice_descent(self, landing, runout):
-        return self.world._protocol == 2259 and self.ice_stance(landing) and self.ice_stance(runout)
+        return self.world._protocol in (2225, 2259) and self.ice_stance(landing) and self.ice_stance(runout)
 
     def simulation_cell(self, cell, *, ordinary, ladder, allow_ice):
         """Capture collision and ground material together for immutable tick simulation."""
@@ -103,7 +103,7 @@ class Terrain:
             support = (state.ordinary_friction and state.name not in (
                 "minecraft:cactus", "minecraft:campfire", "minecraft:soul_campfire",
             ) and all(0 < box[4] <= 1 for box in boxes))
-            if allow_ice and world._protocol == 2259 and state.ice_surface and boxes == (_UNIT_BOX,):
+            if allow_ice and state.ice_surface and boxes == (_UNIT_BOX,):
                 support = "ice"
         else:
             support = state.name in _ORDINARY_SUPPORT or (ladder and (
