@@ -2,12 +2,57 @@
 import json
 from unittest import IsolatedAsyncioTestCase
 
-from endpilot import AnyGoal, BlockInteractionGoal, BlockPlacementGoal, Client
+from endpilot import AllGoal, AnyGoal, BlockInteractionGoal, BlockPlacementGoal, Client, FootGoal
 from endpilot.block_data import _hashes_for_name
 from native_ground import RULES, RegionNativeModel, put_block
 
 
 class PlacementSupport(IsolatedAsyncioTestCase):
+    async def test_prepared_placement_alternatives_execute_selected_child(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Builder", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        children = tuple(
+            AllGoal((FootGoal(stand), BlockPlacementGoal(destination, center_faces=(1,))))
+            for stand, destination in (((2, 66, 0), (3, 66, 0)), ((0, 66, 3), (0, 66, 4)))
+        )
+        goal = AnyGoal(children)
+        packets, plans = [], []
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            packets.append(packet)
+
+        actor._send_typed_input = send
+        attempt = bot.navigation_attempt(rules=RULES, ticks=120, timeout=12)
+        try:
+            proposal = await attempt.prepare(goal)
+            self.assertTrue(proposal.executable, proposal)
+            self.assertEqual(proposal.plan.goal, goal)
+            self.assertEqual(len(proposal.plan.matches), 1)
+            selected = next(child for child in children if child.goals[0].position == proposal.plan.endpoint)
+            match, = proposal.plan.matches
+            destination = selected.goals[1].destination
+            self.assertEqual(match.destination, destination)
+            self.assertEqual(match.position, (destination[0], destination[1] - 1, destination[2]))
+            self.assertEqual((match.face, match.click_pos), (1, (.5, 1., .5)))
+            self.assertEqual(packets, [])
+
+            result = await attempt.execute(proposal, goal=selected, max_expansions=0, on_plan=plans.append)
+            self.assertTrue(result.arrived, result)
+            self.assertEqual(result.stand_position, selected.goals[0].position)
+            self.assertEqual(result.matches, proposal.plan.matches)
+            self.assertFalse(result.input_release_unconfirmed)
+            self.assertEqual(len(plans), 1)
+            self.assertTrue(plans[0].reused)
+            self.assertEqual(plans[0].goal, selected)
+            self.assertEqual(plans[0].nodes, proposal.plan.nodes)
+            self.assertEqual(result.expanded, proposal.plan.expanded)
+            self.assertTrue(packets)
+        finally:
+            attempt.close()
+
     async def test_placement_can_use_another_face_beside_a_workbench(self):
         for version in (2225, 2259):
             with self.subTest(protocol=version):
