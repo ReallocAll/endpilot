@@ -535,8 +535,8 @@ class StandingSearch:
 
 
     def feasible_axial_window(self):
-        # A fully observed axial approach has the farthest possible progress
-        # in this window. A blocked or unknown leg stays with the normal search.
+        # Try straight dry prefixes before exploring the entire area.
+        # A goal beyond a corner offers two separate cardinal exits.
         graph, rules = self.graph, self.graph.rules
         goal = self.goal.goal
         origins = self.window.window_origins
@@ -545,20 +545,34 @@ class StandingSearch:
                 or not isinstance(goal, _CellGoal) or not self.goal.permits_height(self.start[1], self.start[1])
                 or self.stance is not True or self.launch.entry_edge is not None
                 or rules.max_digs != 0 or rules.max_placements != 0
-                or self.can_edit or self.water or self.can_use_passages or graph.allow_parkour
+                or self.can_edit or self.water or self.can_use_passages
                 or self.window.handoffs is not None
                 or self.window.preferred_handoffs or self.launch.defer_walk_edge is not None):
             return
-        y = self.start[1]
-        delta = self.goal_bounds.axial_exit(graph.origin, rules.search_radius)
-        if delta is None:
+        exits = self.goal_bounds.axial_exits(graph.origin, rules.search_radius)
+        if not exits:
             return
         metric = graph._window_metric(self.goal)
         if metric is None or not graph.blocks.terrain.cruise_stance(self.start):
             return
 
+        # A missing column on one axis must not force an observation when
+        # another verified exit can already advance the same goal.
+        pending = []
+        for dx, dz in exits:
+            result = yield from self.probe_axial_exit(dx, dz, metric)
+            if isinstance(result, _TerrainFrontier):
+                pending.append(result)
+            elif result is not None:
+                return result
+        for frontier in pending:
+            if self.accept_terrain(frontier):
+                return NavigationPlan(*self.args, "unknown", expanded=self.expanded)
+
+    def probe_axial_exit(self, dx, dz, metric):
+        graph = self.graph
+        y = self.start[1]
         nodes = [self.start]
-        dx, dz = delta
         while True:
             yield from self.pause()
             if self.exhausted():
@@ -574,14 +588,12 @@ class StandingSearch:
             if edge is None and self.accept_terrain is not None:
                 sections = frozenset(key for key in missing if not blocks._section_observed(key)
                                      and blocks._requestable_column(tuple(axis << 4 for axis in key)) is not None)
-                if sections and self.accept_terrain(_TerrainFrontier(
-                    tuple(nodes), self.walk * (len(nodes) - 1), sections, destination
-                )):
-                    return NavigationPlan(*self.args, "unknown", expanded=self.expanded)
+                if sections:
+                    return _TerrainFrontier(tuple(nodes), self.walk * (len(nodes) - 1), sections, destination)
             if edge is not True or not blocks.terrain.cruise_stance(destination):
                 return
             if not in_window:
-                if (len(nodes) < 2 or source in origins or metric(source) >= min(metric(self.start), metric(graph.origin))
+                if (len(nodes) < 2 or source in self.window.window_origins or metric(source) >= min(metric(self.start), metric(graph.origin))
                         or not graph._window_handoff_open(source, destination, dx, dz)):
                     return
                 if self.timed_out():

@@ -110,8 +110,11 @@ For a fixed feet cell, box, horizontal column or horizontal radius, the bot
 can start planning the next window as soon as it walks the final straight,
 dry approach. On a bend it can still begin during the last two dry steps.
 With `prefer_feasible_ordinary`, a straight exit can be proposed when the
-entire target lies beyond one side of the window. The search keeps the
-original goal, so it can choose another cell in the region if the nearest
+entire target lies beyond a side of the window. For a target beyond
+two sides, the planner tries the axis with the larger distance to the
+target region first (X on a tie). If that path is blocked or unknown,
+it can use the other verified exit before requesting more terrain.
+Each crossing follows one axis. The search keeps the original goal, so it can choose another cell in the region if the nearest
 cell is blocked. It uses spare time between inputs and resumes the same
 search at the boundary if necessary. This preview
 cannot send movement or edit blocks. It shares the action's expansion
@@ -562,7 +565,7 @@ game mode and server permissions.
 | `search_radius` | `8` | Horizontal radius in blocks along each axis for one search window. |
 | `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
-| `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. For `FootGoal`, `XZGoal`, `BoxGoal` and `NearXZGoal`, a target wholly beyond the window on exactly one horizontal axis can use an observed level prefix with a verified exit. Other searches use the complete planner. |
+| `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. For `FootGoal`, `XZGoal`, `BoxGoal` and `NearXZGoal`, a target wholly beyond the window on one or both horizontal axes can use an observed level prefix with a verified exit. Other searches use the complete planner. |
 | `prefer_adjacent_edit` | `False` | For a `FootGoal` or a flat `AnyGoal` of adjacent feet cells, try open steps before local digs. See [adjacent alternatives](#adjacent-alternatives). |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |

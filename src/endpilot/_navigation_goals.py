@@ -402,20 +402,21 @@ class _GoalBounds:
             columns = (x - radius, x + radius, z - radius, z + radius)
         return cls(goal_xz, face_cells, near_bound, composite_feet, required_face_cells, height, columns)
 
-    def axial_exit(self, origin, radius):
-        """Propose an axis only if the entire target lies beyond that window face."""
+    def axial_exits(self, origin, radius):
+        """Rank cardinal exits by distance to the nearest target extent."""
         if self.goal_xz is not None:
             x, z = self.goal_xz
             bounds = x, x, z, z
         elif self.columns is not None:
             bounds = self.columns
         else:
-            return None
+            return ()
         x, _, z = origin
         left, right, near, far = bounds
-        dx = (left > x + radius) - (right < x - radius)
-        dz = (near > z + radius) - (far < z - radius)
-        return (dx, dz) if abs(dx) + abs(dz) == 1 else None
+        distances = ((left - x, (1, 0)), (x - right, (-1, 0)),
+                     (near - z, (0, 1)), (z - far, (0, -1)))
+        return tuple(axis for distance, axis in sorted(distances, key=lambda item: -item[0])
+                     if distance > radius)
 
     def estimate_for(self, graph, search_graph, moves, up, down, walk, *, has_entry):
         goal_xz, composite_feet = self.goal_xz, self.composite_feet

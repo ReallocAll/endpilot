@@ -328,7 +328,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                                             timeout=5, on_plan=plans.append,
                                             route_guard=lambda view: view.phase != "adopted")
                 self.assertFalse(result.movement_attempted)
-                if mode in ("observed", "offset"):
+                if mode in ("observed", "offset", "both_outside"):
                     (plan,) = plans
                     self.assertEqual(plan.goal, goal)
                     self.assertEqual(plan.status, "partial")
@@ -342,6 +342,108 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(plans, [])
                     self.assertEqual(result.status, "budget")
+
+    async def test_walk_across_two_axes_keeps_one_search_allowance(self):
+        actor, blocks = RegionNativeModel().fixture(2225)
+        bot = Client("Walker", protocol=2225)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        plans = []
+        goal = FootGoal((7, 66, 7))
+        rules = replace(RULES, search_radius=3, max_expansions=48, prefer_feasible_ordinary=True,
+                        allow_parkour=True, allow_sprinting=True)
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        actor._send_typed_input = send
+        result = await bot.navigate(goal, rules=rules, ticks=240, timeout=15, on_plan=plans.append)
+        self.assertTrue(result.arrived, result)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertLessEqual(result.expanded, rules.max_expansions)
+        self.assertLessEqual(result.charged_ticks, 240)
+        self.assertGreater(len(plans), 1)
+        self.assertTrue(all(plan.goal == goal for plan in plans))
+        self.assertEqual(plans[-1].endpoint, goal.position)
+
+    async def test_missing_primary_section_does_not_delay_an_observed_second_axis(self):
+        actor, blocks, bot, rules, air = self.missing_section_fixture()
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for z in range(4, 7):
+            for y in range(64, 71):
+                put_block(blocks, (14, y, z, 0), stone if y <= 65 else air)
+                put_block(blocks, (14, y, z, 1), air)
+        plans = []
+        with patch.object(actor, "_observe_navigation_terrain", new_callable=AsyncMock) as observe:
+            result = await bot.navigate(FootGoal((24, 66, 9)), rules=rules, ticks=80, timeout=5,
+                                        on_plan=plans.append, route_guard=lambda view: view.phase != "adopted")
+        observe.assert_not_awaited()
+        self.assertFalse(result.movement_attempted)
+        plan, = plans
+        self.assertEqual(plan.nodes, tuple((14, 66, z) for z in range(5)))
+
+    async def test_two_axis_window_prefers_larger_extent_and_x_on_tie(self):
+        cases = (
+            (FootGoal((9, 66, 9)), (1, 0)),
+            (XZGoal((12, 9)), (1, 0)),
+            (BoxGoal((-9, 66, -13), (-8, 66, -12)), (0, -1)),
+            (NearXZGoal((9, -12), radius=1), (0, -1)),
+            (FootGoal((-9, 66, -9)), (-1, 0)),
+        )
+        for goal, (dx, dz) in cases:
+            with self.subTest(goal=goal):
+                actor, blocks = RegionNativeModel().fixture(2259)
+                bot = Client("Walker", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                rules = replace(RULES, search_radius=4, max_expansions=5, prefer_feasible_ordinary=True)
+                plans = []
+                with patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send:
+                    result = await bot.navigate(goal, rules=rules, ticks=80, timeout=5, on_plan=plans.append,
+                                                route_guard=lambda view: view.phase != "adopted")
+                send.assert_not_awaited()
+                self.assertFalse(result.movement_attempted)
+                self.assertLessEqual(result.expanded, 5)
+                plan, = plans
+                self.assertEqual((plan.goal, plan.status), (goal, "partial"))
+                self.assertEqual(plan.nodes, tuple((i * dx, 66, i * dz) for i in range(5)))
+
+    async def test_two_axis_blocked_primary_uses_proved_other_axis(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Walker", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        put_block(blocks, (2, 66, 0, 0), stone)
+        rules = replace(RULES, search_radius=4, max_expansions=8, prefer_feasible_ordinary=True)
+        plans = []
+        with patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send:
+            result = await bot.navigate(FootGoal((9, 66, 9)), rules=rules, ticks=80, timeout=5,
+                                        on_plan=plans.append, route_guard=lambda view: view.phase != "adopted")
+        send.assert_not_awaited()
+        self.assertFalse(result.movement_attempted)
+        self.assertLessEqual(result.expanded, rules.max_expansions)
+        plan, = plans
+        self.assertEqual(plan.status, "partial")
+        self.assertEqual(plan.nodes, tuple((0, 66, i) for i in range(5)))
+
+    async def test_two_axis_opted_out_or_unknown_does_not_move(self):
+        for mode in ("opted_out", "unknown"):
+            with self.subTest(mode=mode):
+                actor, blocks = RegionNativeModel().fixture(2259)
+                bot = Client("Walker", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                if mode == "unknown":
+                    forget_block(blocks, (2, 66, 0, 0))
+                    forget_block(blocks, (0, 66, 2, 0))
+                rules = replace(RULES, search_radius=4, max_expansions=5,
+                                prefer_feasible_ordinary=mode != "opted_out")
+                plans = []
+                with patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send:
+                    result = await bot.navigate(FootGoal((9, 66, 9)), rules=rules, ticks=80, timeout=5,
+                                                on_plan=plans.append, route_guard=lambda view: view.phase != "adopted")
+                send.assert_not_awaited()
+                self.assertFalse(result.movement_attempted)
+                self.assertEqual(plans, [])
+                self.assertLessEqual(result.expanded, rules.max_expansions)
 
     async def test_turn_at_or_after_a_window_boundary_reuses_one_search(self):
         for mode in ("turn", "roll", "reject", "exit", "changed", "wire", "unrelated"):
