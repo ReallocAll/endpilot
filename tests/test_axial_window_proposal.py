@@ -6,10 +6,135 @@ from unittest.mock import AsyncMock, patch
 
 from endpilot import Client, FootGoal
 from endpilot.block_data import _hashes_for_name
+from endpilot._route_search import RouteSearch
 from native_ground import RegionNativeModel, RULES, forget_block, put_block
 
 
 class AxialWindowProposal(IsolatedAsyncioTestCase):
+    def bent_window_fixture(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Walker", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for y in (66, 67):
+            put_block(blocks, (6, y, 0, 0), stone)
+        return actor, bot, blocks
+
+    async def test_staged_window_search_advances_during_paced_walk(self):
+        actor, bot, _ = self.bent_window_fixture()
+        frames, samples, plans, completed = [], [], [], []
+        original = RouteSearch.live_steps
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            frames.append(packet.pos.x)
+
+        def record(search, *args, **kwargs):
+            steps = original(search, *args, **kwargs)
+            if kwargs.get("forecast") is None:
+                return (yield from steps)
+            try:
+                while True:
+                    samples.append((len(frames), actor.input_position[0]))
+                    yield next(steps)
+            except StopIteration as done:
+                completed.append(done.value.plan)
+                return done.value
+            finally:
+                steps.close()
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=4, max_expansions=128, prefer_feasible_ordinary=True)
+        with patch.object(RouteSearch, "live_steps", record), patch(
+            "endpilot._route_action._NAVIGATION_SEARCH_SLICE_NS", 1
+        ):
+            result = await bot.navigate(FootGoal((8, 66, 0)), rules=rules, ticks=180,
+                                        timeout=15, on_plan=plans.append)
+
+        self.assertTrue(result.arrived, result)
+        self.assertFalse(result.input_release_unconfirmed)
+        first, second = plans
+        self.assertEqual(second.start, first.endpoint)
+        self.assertEqual(completed, [second])
+        self.assertEqual(result.expanded, first.expanded + second.expanded)
+        # At least one cell remains to the endpoint center at first yield.
+        self.assertLessEqual(samples[0][1], first.endpoint[0] - .5)
+        self.assertGreater(samples[-1][0], samples[0][0])
+
+    async def test_changed_preview_is_discarded_without_refunding_its_search(self):
+        actor, bot, blocks = self.bent_window_fixture()
+        original = RouteSearch.live_steps
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        plans, invalidated, retried = [], [], []
+
+        def obstruct(search, *args, **kwargs):
+            candidate = yield from original(search, *args, **kwargs)
+            if kwargs.get("forecast") is not None and not invalidated:
+                invalidated.append(candidate.plan)
+                x, y, z = candidate.plan.nodes[3]
+                for level in (y, y + 1):
+                    put_block(blocks, (x, level, z, 0), stone)
+                self.assertFalse(candidate.activation_reads.current)
+            elif kwargs.get("staged_window") is not None and invalidated:
+                retried.append(candidate.plan)
+            return candidate
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=4, max_expansions=128, prefer_feasible_ordinary=True)
+        with patch.object(RouteSearch, "live_steps", obstruct):
+            result = await bot.navigate(FootGoal((8, 66, 0)), rules=rules, ticks=180,
+                                        timeout=15, on_plan=plans.append)
+        self.assertTrue(result.arrived, result)
+        rejected, = invalidated
+        self.assertEqual(retried, [plans[1]])
+        self.assertTrue(all(rejected.nodes[3] not in plan.nodes for plan in plans))
+        self.assertEqual(result.expanded, rejected.expanded + sum(p.expanded for p in plans))
+
+    async def test_cancel_during_preview_closes_search_before_return(self):
+        actor, bot, _ = self.bent_window_fixture()
+        entered, closed = asyncio.Event(), asyncio.Event()
+        original = RouteSearch.live_steps
+        plans = []
+
+        def suspend(search, *args, **kwargs):
+            steps = original(search, *args, **kwargs)
+            if kwargs.get("forecast") is None:
+                return (yield from steps)
+            try:
+                next(steps)
+                entered.set()
+                yield
+                return (yield from steps)
+            finally:
+                steps.close()
+                closed.set()
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=4, prefer_feasible_ordinary=True)
+        with patch.object(RouteSearch, "live_steps", suspend), patch(
+            "endpilot._route_action._NAVIGATION_SEARCH_SLICE_NS", 1
+        ):
+            action = asyncio.create_task(bot.navigate(FootGoal((8, 66, 0)), rules=rules, ticks=180,
+                                                      timeout=15, on_plan=plans.append))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+            finally:
+                action.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await action
+        self.assertTrue(closed.is_set())
+        self.assertEqual(len(plans), 1)
+        self.assertFalse(actor._action_lock.locked())
+
     def missing_section_fixture(self):
         actor, blocks = RegionNativeModel().fixture(2259)
         bot = Client("EndPilot", protocol=2259)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ._navigation_search import SearchWindow
+from ._navigation_search import SearchLaunch, SearchWindow
 from contextlib import closing
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -24,7 +24,7 @@ from ._route_state import (
 )
 from .terrain import _WadingShore
 from .navigation import AnyGoal, Cell, FootGoal, NavigationRules
-from ._navigation_goals import _VisibilityScanBudget
+from ._navigation_goals import PlacementProbe, _VisibilityScanBudget
 from ._navigation_edits import _TerrainFrontier
 
 
@@ -352,9 +352,14 @@ class RouteSearch:
 
     def live_steps(
         self, current, current_goal, start_eye, bounds, resources, *, history, staged_window=None,
-        entry_edge=None, offset_tread=False, **options
+        entry_edge=None, offset_tread=False, forecast=None, **options
     ):
         """Yield cooperative checkpoints without performing movement or installing a graph."""
+        if forecast is not None and (staged_window is None or not isinstance(current_goal.goal, FootGoal)
+                                     or start_eye is not None or entry_edge is not None or offset_tread
+                                     or resources is not _NO_EDIT_RESOURCES or self.target.pickup is not None
+                                     or self.target.follow_wake is not None):
+            raise ValueError("a window forecast requires a fixed feet goal without edits")
         if staged_window is None:
             # All replans use current abilities and keep the original vertical bounds.
             planning_graph = self.actor._navigation_graph(
@@ -366,15 +371,18 @@ class RouteSearch:
             planning_graph = staged_window
             origins = self.world.window_origins | {planning_graph.origin}
         planning_graph.shared_passages = self.world.graph.shared_passages
+        track_edits = self.edit_resources is not None and forecast is None
         terrain_reads = self.world.blocks.terrain_proof()
         ignore_permissions = options.get("ignore_permissions", False)
         with self.world.blocks._track_navigation_terrain(terrain_reads):
             current_goal = self.resolve_search_goal(
                 current_goal.goal, track_terrain=options.get("accept_terrain") is not None
             )
-            observations = self.edit_observations(current_goal, resources) if self.edit_resources is not None else None
+            observations = self.edit_observations(current_goal, resources) if track_edits else None
 
         def pose_stamp():
+            if forecast is not None:
+                return forecast()
             return self.actor._planning_pose(
                 self.world.blocks, self.world.rules, owned=True,
                 visibility=self.visibility_standing())
@@ -397,7 +405,7 @@ class RouteSearch:
                 if graph is not None and self.target.follow_wake is not None and not ignore_permissions
                 else None
             )
-            proof = (terrain_reads, observations, launch.placements) if self.edit_resources is not None else None
+            proof = (terrain_reads, observations, launch.placements) if track_edits else None
             detour = None
             if full_detour is not None:
                 detour = DetourPath(replace(full_detour, rules=self.plan_rules), terrain_reads,
@@ -416,12 +424,17 @@ class RouteSearch:
         latest_goal = current_goal
         available = resources if ignore_permissions else resources.permitted()
         editable = available.editable
-        launch = self.actor._search_launch(
-            planning_graph, start_eye=start_eye, entry_edge=entry_edge,
-            offset_tread=offset_tread, used_ascents=history.used_ascents, read_only=False,
-            ordinary_start=(self.world.ordinary_departure if self.actor._foot_cell(search_position) == current else None),
-            visibility=self.visibility_standing,
-        )
+        if forecast is not None:
+            # No current velocity or live contact hooks at a hypothetical stance.
+            launch = SearchLaunch(placements=PlacementProbe(lambda: self.actor._navigation_placement_boxes(self.world.blocks)),
+                                  used_ascents=history.used_ascents)
+        else:
+            launch = self.actor._search_launch(
+                planning_graph, start_eye=start_eye, entry_edge=entry_edge,
+                offset_tread=offset_tread, used_ascents=history.used_ascents, read_only=False,
+                ordinary_start=(self.world.ordinary_departure if self.actor._foot_cell(search_position) == current else None),
+                visibility=self.visibility_standing,
+            )
         across_windows = self.world.window_origins is not None and (editable or (options.get("resume") and self.budget.remaining > 0))
         slice_end = perf_counter_ns() + self.slice_ns
         steps = self.search_steps(
@@ -468,7 +481,7 @@ class RouteSearch:
                                 return None
                     latest_goal = updated_goal
                 if (
-                    self.edit_resources is not None
+                    track_edits
                     and self.edit_observations(latest_goal, self.edit_resources(bounds, None))[1:] != observations[1:]
                 ):
                     return None

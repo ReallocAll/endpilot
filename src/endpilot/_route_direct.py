@@ -1,18 +1,21 @@
 """Execute direct dry legs and validate their handoff into an observed route."""
 
 from __future__ import annotations
-from ._movement_intent import FrameIntent, GroundConstraints
-from ._route_passages import passage_motion_released, wait_passage_frame
 
 import math
+from collections.abc import Generator
+from dataclasses import dataclass
 from itertools import pairwise
 
-from ._route_state import GroundSweep
+from ._movement_intent import FrameIntent, GroundConstraints
 from ._route_contracts import _NO_EDIT_RESOURCES
-from ._route_state import ReleaseGeometry, RECHECK
+from ._route_execution import RouteCandidate
 from ._route_motion import _direct_window_exit, _DirectWindowHandoff, _PassageRunoutBlocked, _StraightWalkUnsafe
-
-from .navigation import FootGoal, NavigationResult
+from ._route_passages import passage_motion_released, wait_passage_frame
+from ._route_recovery import route_capabilities
+from ._route_search import SearchHistory
+from ._route_state import GroundSweep, ReleaseGeometry, RECHECK
+from .navigation import Cell, FootGoal, NavigationResult
 from .simulation import _REST_SPEED
 
 
@@ -45,6 +48,86 @@ def direct_window_clear(owner, level, start, end, next_window):
         in_bounds=lambda cell: owner.world.graph.in_bounds(cell) or next_window.in_bounds(cell),
     )
 
+def window_approach(owner, remaining):
+    """Identify the same dry boundary edge before and during its final approach."""
+    cursor = owner.cursor
+    if (not cursor.partial or len(cursor.route) != remaining or not owner.unassisted_route
+            or owner.world.window_origins is None or cursor.passage_pause or owner.budget.remaining <= 0
+            or owner.travel.sprint_start is not None or not owner.travel.use_ground_velocity
+            or owner.goal_spec.pickup is not None or owner.goal_spec.follow_wake is not None
+            or not isinstance(cursor.current_goal.goal, FootGoal)):
+        return None
+    nodes = (cursor.anchor, *cursor.route)
+    source, stance = nodes[-2:]
+    if (stance != cursor.plan.endpoint or cursor.current_goal.goal.position[1] != stance[1]
+            or not owner.world.direct_corridor(nodes)):
+        return None
+    exit_cell = tuple(b + (b - a) for a, b in zip(source, stance, strict=True))
+    return None if owner.world.graph.in_bounds(exit_cell) else (stance, exit_cell)
+
+
+def preview_stamp(owner):
+    reports = owner.reports
+    return (owner.cursor.current_goal.goal, owner.world.graph.origin, owner.actor._dimension_epoch,
+            reports.pose_generation, reports.last_correction_tick, reports.correction_count,
+            reports.teleport_pending, reports.external_motion_position_sequence, owner.actor._ray_pose_current,
+            route_capabilities(owner.actor, owner.world), owner.actor._movement_speed)
+
+
+@dataclass(slots=True)
+class WindowPreview:
+    """One cursor owns the only suspended search against the action budget."""
+
+    approach: tuple[Cell, Cell]
+    stamp: tuple
+    steps: Generator[None, None, RouteCandidate | None]
+    done: bool = False
+    result: RouteCandidate | None = None
+
+    def advance(self):
+        if not self.done:
+            try:
+                next(self.steps)
+            except StopIteration as end:
+                self.done = True
+                self.result = end.value
+
+
+def preview_window(owner):
+    cursor = owner.cursor
+    if cursor.preview is not None:
+        if owner.expired() or cursor.preview.stamp != preview_stamp(owner):
+            cursor.discard_preview()
+        else:
+            cursor.preview.advance()
+        return
+    approach = window_approach(owner, 2)
+    if (approach is None or owner.has_passage_permissions or owner.expired()
+            or owner.budget.expanded >= owner.world.rules.max_expansions
+            or owner.walk_recovery.search_filter is not None):
+        return
+    stance, exit_cell = approach
+    source = cursor.route[0]
+    graph = owner.world.graph
+    if stance in owner.world.window_origins:
+        return
+    metric = graph._window_metric(cursor.current_goal, start=source)
+    if metric is None or metric(stance) >= min(metric(graph.origin), metric(source)):
+        return
+    window = owner.actor._navigation_graph(owner.world.blocks, owner.world.start, graph.rules)
+    window.origin = stance
+    if not direct_exit_open(owner, graph, window, stance, exit_cell):
+        return
+    stamp = preview_stamp(owner)
+    steps = owner.planner.live_steps(
+        stance, cursor.current_goal, None, window.rules, _NO_EDIT_RESOURCES,
+        history=SearchHistory(frozenset(owner._used_ascents), None),
+        staged_window=window, forecast=lambda: preview_stamp(owner),
+    )
+    cursor.preview = WindowPreview((stance, exit_cell), stamp, steps)
+    cursor.preview.advance()
+
+
 async def direct_window_handoff(owner, current, current_goal, destination, *, approach=None):
     x, _, z = owner.actor.input_position
     start, end = (x, z), (destination[0] + 0.5, destination[2] + 0.5)
@@ -61,17 +144,34 @@ async def direct_window_handoff(owner, current, current_goal, destination, *, ap
     ):
         return None
     next_window = owner.world.graph._with_origin(stance)
-    if not direct_exit_open(owner,owner.world.graph, next_window, stance, exit_cell) or not direct_window_clear(owner,
-        level, start, end, next_window
-    ):
+    if (not direct_exit_open(owner, owner.world.graph, next_window, stance, exit_cell)
+            or not direct_window_clear(owner, level, start, end, next_window)):
         return None
-    if owner.expired() or owner.budget.expanded >= owner.world.rules.max_expansions:
+    if owner.expired():
         return owner.outcome("budget")
+    preview = owner.cursor.preview
+    searched = None
     owner.cursor.staging_window = True
     try:
-        searched = await owner.search_live(
-            stance, current_goal, None, next_window.rules, _NO_EDIT_RESOURCES, staged_window=next_window
-        )
+        if (preview is not None and preview.approach == approach and preview.stamp == preview_stamp(owner)
+                and owner.walk_recovery.search_filter is None):
+            owner.cursor.preview = None
+            searched = preview.result if preview.done else await owner.finish_search(preview.steps, staged=True)
+            if preview.stamp != preview_stamp(owner):
+                return None
+            if searched is None or not searched.activation_reads.current:
+                # A terrain change can invalidate a side branch without
+                # blocking the crossing. Keep the existing handoff attempt.
+                if (not direct_exit_open(owner, owner.world.graph, next_window, stance, exit_cell)
+                        or not direct_window_clear(owner, level, start, end, next_window)):
+                    return None
+                searched = None
+        if searched is None:
+            if owner.expired() or owner.budget.expanded >= owner.world.rules.max_expansions:
+                return owner.outcome("budget")
+            searched = await owner.search_live(
+                stance, current_goal, None, next_window.rules, _NO_EDIT_RESOURCES, staged_window=next_window
+            )
     finally:
         owner.cursor.staging_window = False
     if searched is None:

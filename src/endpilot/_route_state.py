@@ -11,6 +11,7 @@ from itertools import pairwise
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from ._route_direct import WindowPreview
     from ._movement_idle import UnreportedGroundContact
     from ._movement_entity_approach import PickupTarget
 
@@ -173,6 +174,12 @@ class RouteCursor:
     current_goal: _GoalState | None = None
     aimed_cell: Cell | None = None
     staging_window: bool = False
+    preview: WindowPreview | None = None
+
+    def discard_preview(self):
+        if self.preview is not None:
+            self.preview.steps.close()
+            self.preview = None
 
     def __post_init__(self):
         self.goal = self.target.goal
@@ -204,6 +211,7 @@ class RouteCursor:
     def adopt(self, candidate: RouteCandidate, opened, *, crossing=False) -> ActiveRoute:
         active = ActiveRoute(candidate, self._serial + 1, opened, crossing=crossing)
         self._serial = active.identity
+        self.discard_preview()
         self.active = active
         self.aimed_cell = None
         return active
@@ -241,6 +249,7 @@ class RouteCursor:
 
     def retire(self) -> NavigationPlan | None:
         """Silently relinquish a plan at a completed transition or handoff."""
+        self.discard_preview()
         plan = self.plan
         self.active = None
         self.aimed_cell = None

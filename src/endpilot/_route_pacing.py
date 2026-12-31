@@ -37,6 +37,10 @@ class WalkPacing:
         self._completed_ns = perf_counter_ns()
         self._slot_ns = _next_input_slot(submitted_slot_ns, self._completed_ns)
 
+    def has_slack(self, slice_ns: int) -> bool:
+        # Leave another slice for the last expansion and input preparation.
+        return self._slot_ns is not None and self._slot_ns - perf_counter_ns() > 2 * slice_ns
+
     async def await_next(self) -> None:
         if self._slot_ns is not None:
             self._slot_ns = await wait_walk_slot(self._slot_ns)

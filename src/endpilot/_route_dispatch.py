@@ -1,7 +1,7 @@
 """One execution cycle. Return RECHECK for a new observation, None to advance, or a terminal receipt."""
 from __future__ import annotations
 from ._route_arrival import cross
-from ._route_direct import direct_window_handoff, walk_direct
+from ._route_direct import direct_window_handoff, walk_direct, window_approach
 from ._route_input import brake_sprint, release as release_route_input
 from ._route_jumps import GapCrossing, cross_parkour, recenter_gap_entry
 from ._route_parkour import ParkourChain
@@ -162,19 +162,14 @@ async def advance(run: NavigationRun, step: RouteStep):
             return RECHECK
         step.extra = run.surfaces.cruise_target(run.cursor.anchor, run.cursor.route)
 
-    if (run.travel.use_ground_velocity and run.budget.remaining > 0 and run.world.window_origins is not None
-            and run.unassisted_route and run.cursor.partial and not run.cursor.passage_pause
-            and run.travel.sprint_start is None and run.goal_spec.pickup is None and run.goal_spec.follow_wake is None
-            and isinstance(run.cursor.current_goal.goal, FootGoal) and run.cursor.current_goal.goal.position[1] == step.current_y
-            and len(run.cursor.route) == 1 and run.cursor.route[0] == run.cursor.plan.endpoint
-            and run.world.direct_corridor((run.cursor.anchor, run.cursor.route[0])) and run.surfaces.direct_grounded(step.current_y)):
-        step.stance = run.cursor.route[0]
-        exit_cell = tuple(b + (b - a) for a, b in zip(run.cursor.anchor, step.stance, strict=True))
+    approach = window_approach(run, 1)
+    if approach is not None and approach[0][1] == step.current_y and run.surfaces.direct_grounded(step.current_y):
+        step.stance, exit_cell = approach
         attempt = run.cursor.plan, run.world.blocks._navigation_revision
-        if run.local_window_attempt != attempt and not run.world.graph.in_bounds(exit_cell):
+        if run.local_window_attempt != attempt:
             run.local_window_attempt = attempt
             staged = await direct_window_handoff(run,step.current, run.cursor.current_goal, exit_cell,
-                                                 approach=(step.stance, exit_cell))
+                                                 approach=approach)
             if isinstance(staged, NavigationResult):
                 return staged
             if staged is None:

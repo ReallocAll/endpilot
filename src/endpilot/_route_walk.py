@@ -2,7 +2,7 @@
 from __future__ import annotations
 from dataclasses import replace
 from ._movement_intent import FrameIntent, GroundConstraints, Steering
-from ._route_direct import sidestep_passage
+from ._route_direct import preview_window, sidestep_passage
 from ._route_input import (
     brake_sprint,
     check_door_step,
@@ -395,6 +395,8 @@ async def pace(run: NavigationRun, step: RouteStep):
         if ending_walk:
             await run.travel.pacing.finish()
         else:
+            if run.travel.pacing.has_slack(run.planner.slice_ns):
+                preview_window(run)
             await run.travel.pacing.await_next()
             if (step.walk_pose != (run.reports.last_correction_tick, run.reports.pose_generation)
                     or run.reports.teleport_pending is not None):

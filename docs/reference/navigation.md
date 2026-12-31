@@ -36,8 +36,16 @@ terrain and rechecks the goal at arrival. It can request missing announced
 sections and replan on newly observed terrain or a change to the remaining
 route. If a verified prefix leads out of the local window, execution can
 recenter the horizontal search and continue toward the same goal. The
-vertical bounds stay relative to the original start. On verified dry,
-level routes, the bot can keep walking across a window boundary when the
+vertical bounds stay relative to the original start.
+
+For a fixed feet goal, the bot can start planning the next window while
+walking the last two dry steps. It uses spare time between inputs and
+resumes the same search at the boundary if necessary. This preview
+cannot send movement or edit blocks. It shares the action's expansion
+budget, including work discarded after a terrain change. Corrections
+and changed movement abilities can invalidate the preview.
+
+On verified dry, level routes, the bot can keep walking across a window boundary when the
 next route and stopping path are clear. A turn can reuse the same search
 when the bot reaches the boundary. The route guard sees the adopted
 continuation before further input. While crossing a window boundary,

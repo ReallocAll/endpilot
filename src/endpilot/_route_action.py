@@ -117,6 +117,7 @@ class NavigationRun:
                 error.navigation_edit_receipts = tuple(self.edits.receipts)
             raise
         finally:
+            self.cursor.discard_preview()
             unresolved = (self.controls.release_input or self.controls.release_sneak
                           or self.motion.unconfirmed_ground_release_tick is not None)
             if unresolved and self.dimension_is_current():
@@ -429,8 +430,13 @@ class NavigationRun:
 
     async def search_live(self, *args, staged_window=None, **options):
         """Drive the search budget and pacing. Probes cannot publish a graph or a route."""
+        self.cursor.discard_preview()
         history = SearchHistory(frozenset(self._used_ascents), self.walk_recovery.search_filter)
-        with closing(self.planner.live_steps(*args, history=history, staged_window=staged_window, **options)) as steps:
+        steps = self.planner.live_steps(*args, history=history, staged_window=staged_window, **options)
+        return await self.finish_search(steps, staged=staged_window is not None)
+
+    async def finish_search(self, steps, *, staged):
+        with closing(steps):
             while True:
                 try:
                     next(steps)
@@ -438,7 +444,7 @@ class NavigationRun:
                     return done.value
                 # A staged window has no authority to interrupt the live
                 # certified coast. Ordinary planning relinquishes input.
-                if staged_window is None and self.controls.release_input:
+                if not staged and self.controls.release_input:
                     await release_route_input(self,planning=True)
                     self.check_active()
                 await asyncio.sleep(0)
