@@ -349,16 +349,16 @@ class NavigationRun:
         await self.finish_supported_frame(slot, receipt)
         return receipt
 
-    def remember_window(self, candidate: RouteCandidate) -> None:
-        # A search at the end of a moving prefix has no authority over input.
-        # Only a clear dry corridor qualifies for a rolling exit. Other
-        # continuations return to normal selection and movement dispatch.
-        self.cursor.continuation = None
-        if (candidate.handoffs or candidate.descent_certificate or candidate.expected_eye is not None
-                or self.has_passage_permissions or self.leases.opened_passages or self.leases.pressure_passages
-                or candidate.activation_reads is None or not candidate.activation_reads.current):
-            return
-        self.cursor.continuation = candidate, window_capabilities(self.actor, self.world)
+    def window_ready(self, candidate: RouteCandidate | None) -> bool:
+        """A completed dry preview carries evidence, never authority over input."""
+        return (candidate is not None and candidate.plan.status in ("found", "partial")
+                and not (candidate.handoffs or candidate.descent_certificate or candidate.expected_eye is not None
+                         or self.has_passage_permissions or self.leases.opened_passages or self.leases.pressure_passages)
+                and candidate.activation_reads is not None and candidate.activation_reads.current)
+
+    def remember_window(self, candidate: RouteCandidate | None) -> None:
+        self.cursor.continuation = ((candidate, window_capabilities(self.actor, self.world))
+                                    if self.window_ready(candidate) else None)
 
     def detour_current(self, path, resources=None):
         if path is None or path.edit_proof is None:

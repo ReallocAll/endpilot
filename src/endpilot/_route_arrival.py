@@ -77,23 +77,64 @@ def _can_carry_transition(owner):
 ROLLING_LANDING = object()
 
 
+def _has_landing_preview(owner, landing, next_cell):
+    """Inspect an already finished forecast without claiming it or waiting in motion."""
+    cursor = owner.cursor
+    preview = cursor.preview
+    if (not cursor.partial or not owner.unassisted_route or cursor.plan.endpoint != landing
+            or preview is None or preview.stance != landing or not preview.job.done
+            or not preview.current(owner) or landing in owner.world.window_origins
+            or not owner.partial_advances(cursor.current_goal, landing)):
+        return False
+    candidate = preview.job.result
+    return (owner.window_ready(candidate) and candidate.plan.goal == cursor.goal
+            and not candidate.plan.edits and not candidate.plan.passages
+            and candidate.plan.nodes[:2] == (landing, next_cell))
+
+
 def rolling_departure(owner, landing):
-    """A dry, centered landing may feed the next straight walk at residual speed."""
+    """Carry grounded momentum into a straight suffix or an already planned window."""
     route = owner.cursor.route
-    if (not route or route.remaining_suffix(landing) is None
-            or route[1] != _runout(owner.cursor.anchor, landing)
+    if (not route or route[0] != landing
             or not _can_carry_transition(owner) or owner.cursor.terrain_prefix or owner.cursor.handoffs
             or owner.cursor.preferred_goal is not None or owner.edits.edit_submitted
             or not _matches_by_cell(owner.cursor.goal) or owner.cursor.goal != route.plan.goal
             or owner.travel.sprint_start is not None
             or owner.reports.observed_ground is not True or owner.motion.fall_velocity is not None
-            or not ordinary_transition_arrival_proven(owner, landing, settling=True)
-            or not owner.world.direct_corridor((landing, route[1]))):
+            or not ordinary_transition_arrival_proven(owner, landing, settling=True)):
         return False
+    next_cell = _runout(owner.cursor.anchor, landing)
     vx, _, vz = owner.motion.velocity
-    dx, dz = route[1][0] - landing[0], route[1][2] - landing[2]
-    return (vx * dx + vz * dz >= _REST_SPEED and abs(vx * dz - vz * dx) < _REST_SPEED
-            and owner.edges.walks(landing, route[1], live_departure=True) is True)
+    dx, dz = next_cell[0] - landing[0], next_cell[2] - landing[2]
+    if not (vx * dx + vz * dz >= _REST_SPEED and abs(vx * dz - vz * dx) < _REST_SPEED
+            and owner.world.direct_corridor((landing, next_cell))):
+        return False
+    if len(route) == 1:
+        return _has_landing_preview(owner, landing, next_cell)
+    return (route.remaining_suffix(landing) is not None and route[1] == next_cell
+            and owner.edges.walks(landing, next_cell, live_departure=True) is True)
+
+
+async def _continue_window(owner, landing):
+    """The forecast must still pass the normal live departure and adoption checks."""
+    owner.remember_window(owner.cursor.preview.job.result)
+    owner.world.advance_window(landing)
+    candidate = owner.take_window(landing, owner.cursor.current_goal)
+    if candidate is None:
+        owner.invalidate("edge_unavailable")
+        return RECHECK
+    owner.adopt(candidate)
+    _reset_walk_evidence(owner)
+    owner.flat_watch.update(candidate.plan.nodes)
+    owner.route_observation_sequence = owner.actor._positions.sequence
+    decision = await owner.before_first_input()
+    if isinstance(decision, NavigationResult):
+        return decision
+    if decision is not None:
+        owner.invalidate(decision)
+    elif not owner.cursor.consume(owner.cursor.route, landing):
+        return owner.abandon("unknown", "position_changed")
+    return RECHECK
 
 
 async def retain_transition_window_arrival(owner, landing):
@@ -416,6 +457,8 @@ async def cross(owner, mode, movement, *, prefix=None):
         changed = completion.changed_reason(transition_completion_stamp(owner))
         if changed or not rolling_departure(owner, landing):
             owner.invalidate(changed or "edge_unavailable")
+        elif len(active) == 1:
+            return await _continue_window(owner, landing)
         else:
             owner.flat_watch.update(active)
             if not owner.cursor.consume(active, landing):

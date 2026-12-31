@@ -230,13 +230,15 @@ cell is blocked. It uses spare time between inputs and resumes the same
 search at the boundary if necessary. This preview
 cannot send movement or edit blocks. It shares the action's expansion
 budget, including work discarded after a terrain change. Corrections
-and changed movement abilities can invalidate the preview. A complete
-level walk can survive changes on discarded branches. The bot still
-checks the crossing at the boundary and rechecks the selected route.
-Partial previews retain the full search dependencies.
+and changed movement abilities can invalidate the preview. A level
+walk can survive changes on discarded branches, including a partial
+route with a verified exit. The bot still checks the crossing at the
+boundary and rechecks the selected route.
 
-On verified dry, level routes, the bot can keep walking across a window boundary when the
-next route and stopping path are clear. A turn can reuse the same search
+On dry ground the bot can keep walking across a window boundary when the
+next route and stopping path are clear. After a one-block climb or drop,
+it can carry speed into a completed preview once grounded if the next
+step continues straight and level. A turn can reuse the same search
 when the bot reaches the boundary. The route guard sees the adopted
 continuation before further input. While crossing a window boundary,
 `view.pending_exit` names the proposed exit cell. The executing guard's

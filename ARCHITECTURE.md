@@ -180,9 +180,12 @@ modeled shore contact alone still requires a new plan.
 [Baritone plans from the end of the current segment before deciding whether to splice](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L176-L238).
 On dry ground the forecast depends on the endpoint. The approach may
 include turns, climbs and drops between adjacent cells. Use spare time
-between walking inputs to plan from that stance. Only a level approach
-can roll across the boundary. A settled landing can claim the forecast
-after the ordinary transition checks. [Mineflayer Pathfinder resumes its A* context across ticks](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L452-L458).
+between walking inputs to plan from that stance. A level approach can
+cross directly. A grounded one-block rise or drop can carry speed into
+a completed forecast if its first step continues straight on dry ground.
+Claim the forecast through the ordinary window departure checks. Publish
+the new plan and allow the guard to stop it before any further movement.
+Never wait for a search while coasting. [Mineflayer Pathfinder resumes its A* context across ticks](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L452-L458).
 At a settled boundary with input released, finish the current search
 before moving the graph origin. Recheck arrival and forecast validity
 after yielding. Only a usable path enters normal departure checks.

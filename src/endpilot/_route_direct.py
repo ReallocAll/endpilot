@@ -138,9 +138,7 @@ async def settle_preview(owner, current) -> bool:
         # old origin. Do not advance it or commit a handoff across an await.
         await owner.finish_search(preview.job)
         return True
-    candidate = preview.job.result
-    if candidate is not None and candidate.plan.status in ("found", "partial"):
-        owner.remember_window(candidate)
+    owner.remember_window(preview.job.result)
     return False
 
 
