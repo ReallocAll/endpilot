@@ -26,6 +26,7 @@ class Inventory:
         self.count = client.inventory_count
         self.wait_for_count = client.wait_for_inventory_item_count
         self.select_hotbar = client.select_hotbar
+        self.select_hotbar_item = client.select_hotbar_item
         self.move = client.move_inventory_item
         self.drop = client.drop_inventory_item
         self.open_container = client.open_container

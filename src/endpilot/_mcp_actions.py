@@ -300,9 +300,17 @@ class PlayerActions:
         with self._connection_action() as bot:
             return asdict(await bot.mine_block((x, y, z), face=face, timeout=timeout))
 
-    async def equip_item(self, slot: StrictInt) -> _Equipped:
-        """Submit hotbar selection (0 through 8). This does not confirm server acceptance."""
+    async def equip_item(self, slot: StrictInt | None = None, item_id: StrictInt | None = None) -> _Equipped:
+        """Choose a hotbar slot or an observed item ID. Submission does not confirm server acceptance."""
+        if (slot is None) == (item_id is None):
+            raise ValueError("supply exactly one of slot or item_id")
         with self._connection_action() as bot:
+            if item_id is not None:
+                previous = bot.held_item.slot
+                selected = await bot.select_hotbar_item(item_id)
+                if selected is None:
+                    raise ValueError("no available hotbar stack matches item_id")
+                return {"submitted": selected.slot != previous, "slot": selected.slot}
             await bot.select_hotbar(slot)
         return {"submitted": True, "slot": slot}
 

@@ -1614,12 +1614,12 @@ class Inventory:
                 event.clear()
                 await event.wait()
 
-    async def select_hotbar(self, slot: int) -> None:
+    async def select_hotbar(self, slot: int, *, _before_send: Callable[[], None] | None = None) -> None:
         """Request a selected hotbar slot; only BDS can confirm the held item."""
         if not 0 <= slot < 9:
             raise ValueError("hotbar slot must be between 0 and 8")
         if _supports_feature(self.packets.protocol.number, "ordinary_survival_actions"):
-            await self.announce_equipment(slot, self.item_or_empty(slot))
+            await self.announce_equipment(slot, self.item_or_empty(slot), _before_send=_before_send)
             return
         b = self.packets.protocol.binding
         # BDS 1.26.52 accepted PlayerHotbar when MobEquipment alone did not switch the slot.
@@ -1627,7 +1627,7 @@ class Inventory:
             selected_slot=slot,
             container_id=b.ContainerID.INVENTORY,
             should_select_slot=True,
-        ), slot)
+        ), slot, _before_send=_before_send)
 
     async def announce_equipment(self, slot: int, item, *, _before_send: Callable[[], None] | None = None) -> None:
         """Carry the server-observed item descriptor for a use transaction."""

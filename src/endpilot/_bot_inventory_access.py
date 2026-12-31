@@ -52,6 +52,51 @@ class InventoryAccess:
         self._require_inventory_enabled()
         await joined(self._live.inventory).select_hotbar(slot)
 
+    async def select_hotbar_item(self, item_id: int) -> HeldItemSnapshot | None:
+        """Prefer the selected stack, then the first available matching hotbar slot.
+
+        Return None without sending input if no settled stack matches. The
+        snapshot describes the next input, not a server equipment receipt.
+        This never moves items into the hotbar.
+        """
+        self._require_inventory_enabled()
+        inventory = joined(self._live.inventory)
+        if type(item_id) is not int or item_id == 0:
+            raise ValueError("item_id must be a nonzero integer")
+        if inventory._selection_writes:
+            raise RuntimeError("another hotbar selection is in progress")
+
+        def matches(slot):
+            item = inventory._confirmed_action_slot(slot)
+            return item is not None and item.id == item_id and slot not in inventory._drop_key_counts
+
+        current = inventory.held_item
+        if matches(current.slot):
+            return current
+        slot = next((index for index in range(9) if matches(index)), None)
+        if slot is None:
+            return None
+        expected = inventory._observed_stack(slot)
+        order = inventory._applied_selection_order
+
+        def require_stack():
+            if self._live.inventory is not inventory:
+                raise ConnectionError("session changed during hotbar selection")
+            if not matches(slot) or inventory._observed_stack(slot) != expected:
+                raise RuntimeError("stack changed during hotbar selection")
+
+        def before_send():
+            require_stack()
+            if inventory._selection_writes != 1 or inventory._applied_selection_order != order:
+                raise RuntimeError("concurrent hotbar selection")
+
+        await inventory.select_hotbar(slot, _before_send=before_send)
+        require_stack()
+        selected = inventory.held_item
+        if selected.slot != slot or inventory._selection_writes:
+            raise RuntimeError("hotbar changed during selection")
+        return selected
+
     @property
     def last_cursor_observation(self) -> CursorObservation | None:
         """Read the last server report for the active connection's inventory UI cursor.

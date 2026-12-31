@@ -76,6 +76,13 @@ the search sample. Reuse the failure only while the terrain proof and
 player position hold. An inconclusive comparison wakes the planner.
 Item pursuit still uses the exact supported drop anchor.
 
+## Hotbar selection
+
+[Mineflayer equip](https://github.com/PrismarineJS/mineflayer/blob/34bcfd254585f6cda0da17cb4b0f88537fdc7659/lib/plugins/simple_inventory.js#L87-L123)
+checks the current hand before switching slots. EndPilot also excludes
+unsettled inventory observations and rechecks after the send. Moving a
+stack from storage is a separate transaction with its own receipt.
+
 ## SDK and application boundaries
 
 `Bot` binds its domain handles to one `Client`. A handle may outlive a

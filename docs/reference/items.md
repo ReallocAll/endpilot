@@ -37,6 +37,19 @@ unregistered item ID or an item name outside the catalog yields `None` in
 this example. The mapping describes vanilla behavior. A server may use
 different limits, so check its transfer verdict when moving items.
 
+## Select a carried item
+
+Use `await client.select_hotbar_item(item_id)` or
+`await bot.inventory.select_hotbar_item(item_id)`. Get the numeric ID from
+the joined session's item registry. An already selected match needs no input.
+Otherwise the first available match in slots 0–8 is selected. The result
+is a held-item snapshot for the next input. A conflicting change during
+selection raises `RuntimeError`. Check the subsequent action's own receipt.
+
+A missing or unsettled stack yields `None` when no other match is available.
+The call never rearranges inventory. To choose a specific stack by slot or
+metadata, inspect the inventory first and use `select_hotbar(slot)`.
+
 ## Read item snapshots in MCP scripts
 
 For `run_script`, `bot.held_item.observed_item` and

@@ -28,7 +28,9 @@ You can initialize the MCP connection and list tools before starting BDS.
 
 1. Call `get_session_status`, then `connect` with the server address.
 2. Inspect `get_player_state`, `get_inventory` and `get_entities`. Missing
-   observations are unknown. `equip_item` submits a hotbar slot selection.
+   observations are unknown. Call `equip_item` with either `slot` (0–8) or
+   `item_id` from the session. An already selected matching item returns
+   `submitted=false`. A missing hotbar match raises a tool error.
 3. Call `find_blocks` with `{"name":"minecraft:grass_block","radius":4}`.
    Check `complete`. Read a cached cell with `get_block`. To capture a future
    update, arm `watch_block_update` before the change and consume it once

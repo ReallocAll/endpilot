@@ -13,7 +13,7 @@ terrain in the background. Joining does not guarantee a complete map.
 | Find or follow actors | `entities.observed`, `entities.nearest(...)`, `entities.follow(runtime_id)` |
 | Navigate | `goto(x, y, z)`, `navigation.plan(goal)`, `navigation.navigate(goal, rules=...)` |
 | Control movement | `movement.look_at(...)`, `movement.jump()`, `movement.stop()` |
-| Use items | `inventory.slots`, `inventory.select_hotbar(slot)`, `equipment.held` |
+| Use items | `inventory.slots`, `inventory.select_hotbar(slot)`, `inventory.select_hotbar_item(item_id)`, `equipment.held` |
 | Craft or fight | `crafting.recipes_for(...)`, `crafting.craft(...)`, `combat.attack(runtime_id)` |
 
 ## Check arrival
