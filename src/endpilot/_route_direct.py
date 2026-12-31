@@ -46,13 +46,10 @@ def direct_window_clear(owner, level, start, end, next_window):
         in_bounds=lambda cell: owner.world.graph.in_bounds(cell) or next_window.in_bounds(cell),
     )
 
-def window_approach(owner, *, preview=False):
-    """Identify the same dry boundary edge before and during its final approach."""
+def _window_stance(owner, *, preview):
+    """A dry prefix can predict its destination even before a bend."""
     cursor = owner.cursor
-    if not cursor.partial or not cursor.route:
-        return None
-    remaining = len(cursor.route)
-    if preview != (remaining > 1):
+    if not cursor.partial or not cursor.route or preview != (len(cursor.route) > 1):
         return None
     if (not owner.unassisted_route
             or owner.world.window_origins is None or cursor.passage_pause or owner.budget.remaining <= 0
@@ -61,24 +58,27 @@ def window_approach(owner, *, preview=False):
             or not _matches_by_cell(cursor.current_goal.goal)):
         return None
     stance = cursor.route[-1]
+    if (stance != cursor.plan.endpoint or not cursor.current_goal.permits_height(stance[1], stance[1])
+            or not owner.world.direct_corridor((cursor.anchor, *cursor.route))):
+        return None
+    return stance
+
+
+def window_approach(owner):
+    """Only a rolling crossing needs an exit aligned with the last edge."""
+    cursor = owner.cursor
+    if (stance := _window_stance(owner, preview=False)) is None:
+        return None
     # A turn may already have been selected during the last approach.
     # Unrelated block updates must not restart that same search each tick.
-    if (not preview and owner.local_window_attempt is not None
+    if (owner.local_window_attempt is not None
             and owner.local_window_attempt[0] is cursor.plan and owner.window_continuation is not None):
         saved, capabilities = owner.window_continuation
         if (saved.plan.start == stance and saved.plan.goal == cursor.current_goal.goal
                 and saved.activation_reads.current and capabilities == window_capabilities(owner.actor, owner.world)):
             return None
-    source = cursor.route[-2] if preview else cursor.anchor
-    # Start early on the final straight leg. Before a bend, leave the
-    # expansion budget available for changes to the current approach.
-    if remaining > 2 and any(end - start != remaining * (end - prev)
-                             for start, prev, end in zip(cursor.anchor, source, stance, strict=True)):
-        return None
-    exit_cell = tuple(b + (b - a) for a, b in zip(source, stance, strict=True))
-    if (stance != cursor.plan.endpoint or owner.world.graph.in_bounds(exit_cell)
-            or not cursor.current_goal.permits_height(stance[1], stance[1])
-            or not owner.world.direct_corridor((cursor.anchor, *cursor.route))):
+    exit_cell = tuple(b + (b - a) for a, b in zip(cursor.anchor, stance, strict=True))
+    if owner.world.graph.in_bounds(exit_cell):
         return None
     return stance, exit_cell
 
@@ -95,7 +95,7 @@ def preview_stamp(owner):
 class WindowPreview:
     """One cursor owns the only suspended search against the action budget."""
 
-    approach: tuple[Cell, Cell]
+    stance: Cell
     stamp: tuple
     job: SearchJob
 
@@ -115,28 +115,30 @@ def preview_window(owner):
             or owner.budget.expanded >= owner.world.rules.max_expansions
             or owner.walk_recovery.search_filter is not None):
         return
-    approach = window_approach(owner, preview=True)
-    if approach is None:
+    if (stance := _window_stance(owner, preview=True)) is None:
         return
-    stance, exit_cell = approach
-    source = cursor.route[-2]
-    graph = owner.world.graph
-    if stance in owner.world.window_origins:
+    if stance in owner.world.window_origins or not owner.partial_advances(cursor.current_goal, stance):
         return
-    metric = graph._window_metric(cursor.current_goal, start=source)
-    if metric is None or metric(stance) >= min(metric(graph.origin), metric(source)):
-        return
-    window = owner.actor._navigation_graph(owner.world.blocks, owner.world.start, graph.rules)
+    window = owner.actor._navigation_graph(owner.world.blocks, owner.world.start, owner.world.graph.rules)
     window.origin = stance
-    if not direct_exit_open(owner, graph, window, stance, exit_cell):
-        return
     stamp = preview_stamp(owner)
     job = owner.start_search(
         stance, cursor.current_goal, None, window.rules, _NO_EDIT_RESOURCES,
         staged_window=window, forecast=lambda: preview_stamp(owner),
     )
-    cursor.preview = WindowPreview((stance, exit_cell), stamp, job)
+    cursor.preview = WindowPreview(stance, stamp, job)
     cursor.preview.job.advance()
+
+
+def remember_preview(owner, current):
+    """Offer completed work to normal departure checks without delaying input."""
+    preview = owner.cursor.preview
+    if (preview is None or preview.stance != current or not preview.current(owner)
+            or owner.window_continuation is not None):
+        return
+    candidate = preview.job.result
+    if candidate is not None and candidate.plan.status in ("found", "partial"):
+        owner.remember_window(candidate)
 
 
 async def claim_window(owner, approach, goal, window, crossing_clear):
@@ -145,7 +147,7 @@ async def claim_window(owner, approach, goal, window, crossing_clear):
     preview = cursor.preview
     cursor.staging_window = True
     try:
-        if preview is not None and preview.approach == approach and preview.current(owner):
+        if preview is not None and approach is not None and preview.stance == window.origin and preview.current(owner):
             cursor.preview = None
             candidate = await owner.finish_search(preview.job)
             if not preview.current(owner):

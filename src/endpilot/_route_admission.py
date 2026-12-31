@@ -3,7 +3,7 @@ from __future__ import annotations
 from ._movement_intent import FrameIntent
 from ._route_approach import can_start as can_start_approach, prepare_gap, verified_prefix
 from ._route_arrival import cross, rejoin_corrected_walk
-from ._route_direct import walk_direct
+from ._route_direct import remember_preview, walk_direct
 from ._route_edits import EditAttempt
 from ._route_follow import park_outside, resume as resume_follow
 from ._route_input import advance_edge_entry, brake_sprint, can_release_input, release, release_sprint
@@ -445,6 +445,7 @@ async def resolve_goal(run: NavigationRun, step: RouteStep):
                     origin = (run.travel.flat_walk_origin if run.travel.water_window_approach is None
                               else run.travel.water_window_approach[0])
                     run.travel.water_window_approach = (origin, approach) if approach else None
+                remember_preview(run, step.current)
                 run.world.advance_window(step.current)
                 run.cursor.retire()
             else:

@@ -55,6 +55,16 @@ Window previews and handoffs include the same sprint-jump eligibility as
 search. If hunger or pose prevents a planned jump at departure, replan
 before sending sprint input. After launch the flight driver owns recovery.
 
+## Planning across bends
+
+[Baritone plans from the end of the current segment before deciding whether to splice](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L176-L238).
+On a dry, level route the future window depends on the endpoint, even if
+the remaining walk turns. Use spare time between inputs to search from
+that stance. The final edge determines whether a rolling crossing is
+possible. When stopping at the boundary, pass a completed forecast through
+normal departure checks. Retirement closes unfinished work and leaves
+its expansions charged to the action.
+
 ## Composite goal costs
 
 [Mineflayer Pathfinder combines estimates by goal type](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/goals.js#L227-L300)
