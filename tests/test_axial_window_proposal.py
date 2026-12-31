@@ -5,7 +5,7 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from endpilot import BoxGoal, Client, FootGoal, NavigationRegion, NearGoal, NearXZGoal, XZGoal
+from endpilot import AnyGoal, BoxGoal, Client, FootGoal, NavigationRegion, NearGoal, NearXZGoal, XZGoal
 from endpilot.block_data import _hashes_for_name
 from endpilot._route_search import RouteSearch
 from endpilot.simulation import _REST_SPEED
@@ -21,6 +21,22 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         for y in (66, 67):
             put_block(blocks, (6, y, 0, 0), stone)
         return actor, bot, blocks
+
+    def test_column_alternatives_share_a_verified_approach_up_a_step(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Columns", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for x in range(2, 9):
+            for z in range(-2, 3):
+                put_block(blocks, (x, 66, z, 0), stone)
+        rules = replace(RULES, prefer_feasible_ordinary=True, max_expansions=24, vertical_radius=2)
+        goal = AnyGoal((NearXZGoal((8, 0), 0), NearXZGoal((7, 0), 0)))
+        plan = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual(plan.status, "found")
+        self.assertEqual(plan.endpoint, (7, 67, 0))
+        self.assertIn((2, 67, 0), plan.nodes)
+        self.assertLessEqual(plan.expanded, rules.max_expansions)
 
     async def test_staged_window_search_advances_during_paced_walk(self):
         for goal in (FootGoal((8, 66, 0)), XZGoal((8, 0)), BoxGoal((8, 65, 0), (10, 67, 0)),

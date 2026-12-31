@@ -680,6 +680,11 @@ result = await bot.navigate(NearXZGoal((10, 10), 1), rules=rules,
                             ticks=80, timeout=10)
 ```
 
+To search several acceptable columns together, use
+`AnyGoal((NearXZGoal((8, 0), 0), NearXZGoal((7, 0), 0)))`. All alternatives
+share one search budget and the planner checks the actual landing height.
+Mixed goal types use the complete planner for local routes.
+
 This local proposal needs an observed ordinary stance and a search
 without edits, swimming or passage operations. The [window exit
 proposal](#follow-a-route) can also run when swimming is enabled.
@@ -774,7 +779,7 @@ jumping and placing a block directly under the player.
 | `search_radius` | `8` | Horizontal radius in blocks along each axis for one search window. |
 | `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
-| `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. For `FootGoal`, `XZGoal`, `BoxGoal`, `NearXZGoal` and dry fixed `NearGoal` searches, a target wholly beyond the window on one or both horizontal axes can follow a verified route to a dry window exit. Other searches use the complete planner. |
+| `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit searches for one or more `NearXZGoal` alternatives can try a short route first. For `FootGoal`, `XZGoal`, `BoxGoal`, `NearXZGoal` and dry fixed `NearGoal` searches, a target wholly beyond the window on one or both horizontal axes can follow a verified route to a dry window exit. Other searches use the complete planner. |
 | `edit_policy` | `"avoid"` | Prefer unedited paths, compare permitted shortcuts by `"cost"`, or try [adjacent alternatives](#adjacent-alternatives) with `"adjacent"`. |
 | `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0, dig_tick=0.25)` | Positive base costs plus an optional nonnegative rate per estimated mining tick. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |

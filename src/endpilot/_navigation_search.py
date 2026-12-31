@@ -277,8 +277,6 @@ class StandingSearch:
         self.destination = _singleton_goal(self.goal.goal)
         self.goal_bounds = _GoalBounds.resolve(self.graph, self.goal)
         goal_xz, face_cells = self.goal_bounds.goal_xz, self.goal_bounds.face_cells
-        self.near_bound = (self.destination if isinstance(self.destination, NearXZGoal)
-                           and self.graph.rules.max_digs == self.graph.rules.max_placements == 0 else None)
         self.required_foot = self.goal.required_foot() if self.window.window_origins is not None else None
         self.prove_across_windows = self.window.handoffs is not None
         self.follow_point = (self.goal.point if self.window.follow_partial is not None and isinstance(self.goal.goal, EntityNearGoal)
@@ -646,7 +644,11 @@ class StandingSearch:
     def feasible_ordinary(self):
         # Explicit feasible-first opt-in. A cheap column is only a proposal:
         # the existing complete edge and final goal checks must still accept it.
-        if (not self.graph.rules._ordinary_steps_only and self.graph.rules.prefer_feasible_ordinary and self.near_bound is not None
+        rules = self.graph.rules
+        goals = self.destination.goals if isinstance(self.destination, AnyGoal) else (self.destination,)
+        if (not rules._ordinary_steps_only and rules.prefer_feasible_ordinary
+                and rules.max_digs == rules.max_placements == 0
+                and all(isinstance(goal, NearXZGoal) for goal in goals)
                 and self.stance is True and not (self.can_edit or self.water or self.can_use_passages
                      or self.prove_across_windows or self.preferred_exits or self.follow_point)
                 and self.graph.blocks.terrain.flat_stance(self.start, allow_vegetation=True) is True):
@@ -658,11 +660,13 @@ class StandingSearch:
             frontier_candidates = {}
             observe_frontier = self.accept_terrain is not None and self.window.window_origins is not None
             cheap_expanded = 0
-            radius = math.floor(self.near_bound.radius)
+            # One frontier and allowance for the whole disjunction. The
+            # bounding squares guide search but cannot establish arrival.
+            columns = tuple((*goal.position, math.floor(goal.radius)) for goal in goals)
 
             def cheap_distance(cell):
-                gx, gz = self.near_bound.position
-                return max(0, abs(cell[0]-gx)-radius) + max(0, abs(cell[2]-gz)-radius)
+                return min(max(0, abs(cell[0]-gx)-radius) + max(0, abs(cell[2]-gz)-radius)
+                           for gx, gz, radius in columns)
 
             def requested_sections(missing):
                 bounds = self.graph.blocks._section_range(self.graph.blocks.dimension_id)
@@ -707,7 +711,7 @@ class StandingSearch:
                         continue
                     self.expanded += 1
                     cheap_expanded += 1
-                    if self.near_bound._contains_column(cell[::2]) and cell not in rejected_goals:
+                    if cell not in rejected_goals and any(goal._contains_column(cell[::2]) for goal in goals):
                         proposed = cell
                         break
                     x,y,z = cell
