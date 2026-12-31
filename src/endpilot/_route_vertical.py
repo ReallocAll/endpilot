@@ -160,13 +160,9 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
             return result
         if partial_drop is not None and not current_partial_drop():
             return owner.abandon("unknown", "edge_unavailable")
-        departure = owner.edges.supported_drop_departure(source, landing)
-        launch = _ordinary_launch_pose(owner.world.blocks, source, departure, allow_ice=allow_ice) if departure is not None else None
-        if not isinstance(launch, PlayerSimulationState):
-            return owner.abandon("unknown", "edge_unavailable")
-        edge = _ordinary_step_edge(owner.world.blocks, landing, "drop", launch, axial_source=source, allow_ice=allow_ice)
+        departure, edge, reads = owner.edges.supported_descent(source, landing, runout=buffer)
         if not isinstance(edge, _OrdinaryEdge):
-            return owner.abandon("unknown", "edge_unavailable")
+            return owner.walk_recovery.reject_launch(source, landing, reads)
         return await OrdinaryCrossing(owner).run(
             edge, landing, axial_source=source, departure=departure, launch="supported_drop"
         )

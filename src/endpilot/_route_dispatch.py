@@ -300,16 +300,13 @@ async def ordinary_departure(run, landing):
             if not await release_route_input(run,budgeted=True):
                 return run.outcome("budget")
             return RECHECK
-        drop_departure = run.edges.supported_drop_departure(run.cursor.anchor, landing)
-        if drop_departure is not None:
-            edge = run.world.graph.ordinary_edge(run.cursor.anchor, landing, start=drop_departure, supported_launch=True)
-            if isinstance(edge, _OrdinaryEdge) and edge.kind not in ("drop", "jump"):
-                edge = None
+        if (result := run.interrupted()) is not None:
+            return result
+        drop_departure, edge, reads = run.edges.supported_descent(run.cursor.anchor, landing)
     if not isinstance(edge, _OrdinaryEdge):
-        if drop_departure is None:
-            refusal = run.walk_recovery.reject_launch(run.cursor.anchor, landing, reads, recheck_unknown=True)
-            if isinstance(refusal, NavigationResult):
-                return refusal
+        refusal = run.walk_recovery.reject_launch(run.cursor.anchor, landing, reads, recheck_unknown=True)
+        if isinstance(refusal, NavigationResult):
+            return refusal
         run.invalidate("edge_unavailable")
         return RECHECK
     launch = "ordinary" if drop_departure is None else (

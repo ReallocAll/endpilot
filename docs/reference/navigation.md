@@ -141,6 +141,9 @@ geometry. The original owner remains responsible for releasing input.
 If the bot reaches a ledge but cannot establish a safe takeoff, it can
 replan from a supported stop before sending movement input. Search can avoid
 each refused departure while terrain, pose and capabilities stay current.
+For a supported descent, the executor checks the landing and launch again
+after releasing previous input. A missing landing can trigger a new search
+before any drop input is sent.
 A failed gap jump leaves adjacent walking steps available, whether the bot
 is approaching a pickup or navigating to a feet goal. If the same launch
 still lacks evidence after trying alternatives, navigation can return

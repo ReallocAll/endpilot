@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     import asyncio
     from .movement import Movement
 from ._route_footing import SurfaceChecks
+from .simulation import PlayerSimulationState, _ordinary_launch_pose, _ordinary_step_edge
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -39,7 +40,28 @@ class RouteEdges:
             self.cursor.plan is None or not self.cursor.plan.edits
         )
 
-    def supported_drop_departure(self, source, landing):
+    def supported_descent(self, source, landing, *, runout=None):
+        """Bind a released departure and its trajectory to one fresh terrain read set."""
+        blocks = self.world.blocks
+        reads = blocks.terrain_proof()
+        with blocks._track_navigation_terrain(reads):
+            departure = self._supported_drop_departure(source, landing)
+            if departure is None:
+                return None, None, reads
+            if runout is None:
+                edge = self.world.graph.ordinary_edge(source, landing, start=departure, supported_launch=True)
+            else:
+                # The neutral frame can change support or friction on either bank.
+                if self.world.graph.edge(source, landing, allow_ordinary=False) is not True:
+                    return departure, None, reads
+                ice = blocks.terrain.ice_descent(landing, runout)
+                launch = _ordinary_launch_pose(blocks, source, departure, allow_ice=ice)
+                if not isinstance(launch, PlayerSimulationState):
+                    return departure, None, reads
+                edge = _ordinary_step_edge(blocks, landing, "drop", launch, axial_source=source, allow_ice=ice)
+        return departure, edge, reads
+
+    def _supported_drop_departure(self, source, landing):
         """Bind the same released local stance for any ordinary one-step drop."""
         start = self.actor._navigation_supported_drop_start(
             self.world.blocks, source, landing

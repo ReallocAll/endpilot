@@ -3,7 +3,7 @@
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 
-from endpilot import BoxGoal, Client, FootGoal, XZGoal
+from endpilot import AnyGoal, BoxGoal, Client, FootGoal, XZGoal
 from endpilot.block_data import _hashes_for_name
 from native_ground import RegionNativeModel, RULES, put_block
 
@@ -95,3 +95,45 @@ class LaunchReplan(IsolatedAsyncioTestCase):
                     self.assertEqual(result.stand_position, end)
                     self.assertFalse(result.input_release_unconfirmed)
                     self.assertEqual(len(plans), 1, [p.nodes for p in plans])
+
+    async def test_released_descent_replans_when_the_landing_disappears(self):
+        from unittest.mock import patch
+        from endpilot._route_edges import RouteEdges
+
+        actor, blocks = RegionNativeModel().fixture(2259)
+        actor._reports.observed_ground = None
+        bot = Client("Drop", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        for x in range(1, 9):
+            for z in range(-4, 5):
+                put_block(blocks, (x, 65, z, 0), air)
+        plans, inputs = [], []
+        original = RouteEdges.supported_descent
+        changed = False
+
+        def change_landing(edges, source, landing, **options):
+            nonlocal changed
+            if not changed:
+                self.assertEqual(landing, (1, 65, 0))
+                self.assertFalse(edges.controls.release_input)
+                self.assertFalse(inputs)
+                put_block(blocks, (1, 64, 0, 0), air)
+                changed = True
+            return original(edges, source, landing, **options)
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            if packet.move.x or packet.move.y:
+                inputs.append(len(plans))
+
+        actor._send_typed_input = send
+        with patch.object(RouteEdges, "supported_descent", change_landing):
+            goal = AnyGoal((FootGoal((1, 65, 0)), FootGoal((3, 65, 0))))
+            result = await bot.navigate(goal, rules=replace(RULES, vertical_radius=2, search_radius=5),
+                                        ticks=160, timeout=15, on_plan=lambda plan: plans.append(plan.nodes))
+        self.assertTrue(changed)
+        self.assertTrue(result.arrived, (result, plans))
+        self.assertGreater(inputs[0], 1)
+        self.assertNotIn((1, 65, 0), plans[1])
