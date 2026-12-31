@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections import Counter
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -10,6 +11,8 @@ from typing import TYPE_CHECKING
 from bedrock_protocol import GameType
 
 from ._route_contracts import EditControl, _NavigationEditResources
+from .block_catalog import vanilla_blocks
+from ._mining_speed import _mining_duration, _tool_speed
 from .block_raycast import _UNIT_BOX, BlockRaycastResult
 from .blocks import (
     BlockUpdate,
@@ -116,6 +119,23 @@ class NavigationInteractions:
             return slots
         return {slot: item for slot, item in slots.items() if slot < 9}
 
+    def _dig_tool(self, rule, slots, registry):
+        """Rank real carried slots, including confirmed empty hands, for this break."""
+        selected = self.bot._live.inventory.selected_slot
+        winner, best = None, None
+        efficiency = int(self.bot.protocol.binding.Enchant.Type.EFFICIENCY)
+        for index, item in slots.items():
+            name = registry.name_for_id(item.id) if registry is not None and item.id else None
+            if rule.required is not None and name not in rule.required:
+                continue
+            speed = 1.0
+            if name is not None:
+                speed = _tool_speed(rule, name, item, efficiency)
+            rank = speed, index == selected, -index
+            if best is None or rank > best:
+                winner, best = index, rank
+        return winner, None if best is None else best[0]
+
     def resources(self, rules: NavigationRules, owned_request):
         if not self._edits_supported():
             return _NavigationEditResources()
@@ -131,20 +151,34 @@ class NavigationInteractions:
             rules._resolve_dimensions(self.bot._live.blocks.dimension_id).protected_digs if rules.protected_digs else ()
         )
 
-        def can_dig(position):
+        # Cache ranking by material within this inventory snapshot. Terrain
+        # identity and protection still have to be checked for every position.
+        options = {}
+
+        def dig_option(position):
             blocks = self.bot._live.blocks
             target = None if blocks is None else blocks._navigation_dig_rule(position, require_dry=False)
             if target is None:
-                return False
+                return None, None
             state, parts = target
             if any(part.position in protected for part in parts):
-                return False
-            required = state.mining_rule.required
-            return (
-                bool(slots)
-                if required is None
-                else any(registry is not None and registry.name_for_id(item.id) in required for item in slots.values())
-            )
+                return None, None
+            runtime_id = parts[0].runtime_id
+            if runtime_id not in options:
+                slot, speed = self._dig_tool(state.mining_rule, slots, registry)
+                ticks = None
+                if speed and registry is not None and rules.costs.dig_tick:
+                    known = vanilla_blocks(blocks._protocol).get(state.name)
+                    if known is not None and math.isfinite(known.hardness) and known.hardness >= 0:
+                        ticks = max(1, math.ceil(_mining_duration(known.hardness, speed, True)))
+                options[runtime_id] = slot, ticks
+            return options[runtime_id]
+
+        def can_dig(position):
+            return dig_option(position)[0] is not None
+
+        def dig_ticks(position):
+            return dig_option(position)[1]
 
         digs = can_dig if rules.max_digs != 0 and rules.dig_blocks != () and slots else None
         materials = ()
@@ -160,6 +194,7 @@ class NavigationInteractions:
             materials = tuple((name, counts[name]) for name in names if counts[name])
         return _NavigationEditResources(
             can_dig=digs,
+            dig_ticks=dig_ticks if digs else None,
             snapshot=resource_snapshot,
             mine_denied=mine_denied,
             build_denied=build_denied,
@@ -341,10 +376,11 @@ class _EditInteraction:
         self.dig_outline = self.blocks._navigation_door_outline_at if self.paired_break else None
 
         self.selected = self.inventory.selected_slot
-        self.slot = next(
-            (index for index in sorted(self.slots, key=lambda index: (index != self.selected, index)) if self.eligible(self.slots[index])),
-            None,
-        )
+        if self.dig:
+            self.slot, _ = self.service._dig_tool(self.dig_target[0].mining_rule, self.slots, self.registry)
+        else:
+            self.slot = min((index for index, item in self.slots.items() if self.eligible(item)),
+                            key=lambda index: (index != self.selected, index), default=None)
         if self.slot is None:
             return "unreachable"
         self.item = self.slots[self.slot]

@@ -604,7 +604,7 @@ jumping and placing a block directly under the player.
 | `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
 | `prefer_feasible_ordinary` | `False` | Opt in to verified ordinary route proposals. Eligible dry no-edit `NearXZGoal` searches can try a short route first. For `FootGoal`, `XZGoal`, `BoxGoal` and `NearXZGoal`, a target wholly beyond the window on one or both horizontal axes can follow a verified route to a dry window exit. Other searches use the complete planner. |
 | `prefer_adjacent_edit` | `False` | For a `FootGoal` or a flat `AnyGoal` of adjacent feet cells, try open steps before local digs. See [adjacent alternatives](#adjacent-alternatives). |
-| `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
+| `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0, dig_tick=0.25)` | Positive base costs plus an optional nonnegative rate per estimated mining tick. |
 | `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
 | `detour_heuristic_weight` | `3.0` | For cross-window detours with or without terrain edits, favor reaching the goal before the search budget runs out. Use `1.0` for unweighted search. Higher values can select longer paths. |
 | `edit_heuristic_weight` | `1.0` | During edit search, multiply the estimated remaining travel cost by this finite number (at least 1). Larger values favor progress under a tight search budget but may spend more materials or choose a costlier path. Reported cost, permissions and the ordinary route pass stay unchanged. |
@@ -672,6 +672,14 @@ shortcut through a wall costs less. The adjacent edit preference can
 override that priority. For alternatives that each require a specific
 standing cell, the planner can use the closest required column to guide
 both searches. It still checks every selected goal against the terrain.
+
+Each dig costs `dig + dig_tick * estimated_ticks`. The default rate
+values four mining ticks as one walk. Set `dig_tick=0` for fixed dig
+prices. The estimate uses vanilla hardness, the fastest eligible observed
+tool and recognized Efficiency bonuses. Unknown duration leaves the base
+cost unchanged. The estimate assumes dry, grounded mining without status
+effects. It excludes tool swaps and network delays. Execution checks
+inventory again and favors the selected slot on a speed tie.
 
 The default weight of 1 preserves ordinary cost ordering. Above 1, the
 edit pass settles each distinct terrain state on its first expansion.

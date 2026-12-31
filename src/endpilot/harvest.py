@@ -19,6 +19,7 @@ from .inventory import (
     _PLAYER_CONTAINERS, _receipt_slot, _stack_snapshot,
 )
 from .item_user_data import read_item_user_data
+from ._mining_speed import _efficiency_applies, _mining_duration, _ordinary_efficiency_bonus, _tool_speed
 from .player_state import PlayerEffect
 from .range_transfer import (
     RangeTransferResult, _check_range, _DOUBLE_CHEST_SIZE, _known_slots, _receipt_stack,
@@ -70,51 +71,6 @@ def _silk_touch(user_data: bytes, enchant_type) -> bool | None:
         return False
     # The pinned vanilla enchantment catalog makes Silk Touch and Fortune incompatible.
     return True if silk_level == 1 and int(enchant_type.FORTUNE) not in levels else None
-
-
-def _efficiency_bonus(user_data: bytes, efficiency_id: int) -> int:
-    try:
-        enchantments = read_item_user_data(user_data).get("ench")
-    except ValueError:
-        return 0
-    if isinstance(enchantments, list):
-        for entry in enchantments:
-            if isinstance(entry, dict) and type(entry.get("id")) is int and entry["id"] == efficiency_id:
-                level = entry.get("lvl")
-                if type(level) is int and 1 <= level <= 5:
-                    return level**2 + 1
-    return 0
-
-
-def _efficiency_applies(item_name: str, base_speed: float) -> bool:
-    return base_speed > 1 and (item_name == "minecraft:shears" or item_name.endswith(("_pickaxe", "_axe", "_shovel", "_hoe")))
-
-
-def _ordinary_efficiency_bonus(user_data: bytes, efficiency_id: int, *, unbreaking_id: int | None = None) -> int | None:
-    if len(user_data) < 10:
-        return None
-    try:
-        nbt_data = read_item_user_data(user_data, _strict_enchantments=True)
-    except ValueError:
-        return None
-    if nbt_data.keys() - {"ench", "Damage"}:
-        return None
-    enchants = nbt_data.get("ench", [])
-    if not enchants:
-        return 0
-    if len(enchants) == 1:
-        efficiency, = enchants
-    elif len(enchants) == 2 and unbreaking_id is not None:
-        efficiency, unbreaking = enchants
-        if efficiency["id"] == unbreaking_id:
-            efficiency, unbreaking = unbreaking, efficiency
-        if (unbreaking["id"] != unbreaking_id or not 1 <= unbreaking["lvl"] <= 3
-                or any(entry.keys() != {"id", "lvl"} for entry in enchants)):
-            return None
-    else:
-        return None
-    level = efficiency["lvl"]
-    return level**2 + 1 if efficiency["id"] == efficiency_id and 1 <= level <= 5 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,7 +325,7 @@ class HarvestTools:
             multiplier = _HASTE_I_SPEED_MULTIPLIER
         if multiplier is not None:
             speed *= multiplier
-        ticks = known.hardness * (30 if qualifies else 100) / speed
+        ticks = _mining_duration(known.hardness, speed, qualifies)
         if submerged and multiplier is not None and ticks > _CRACK_PROGRESS_SCALE:
             # This regime reports zero encoded progress, so completion has not been established.
             return None
@@ -640,9 +596,7 @@ class HarvestTools:
             if isinstance(rule, _SilkTouchRule) and not self._matches_drop_enchantment(rule, item.user_data_buffer):
                 continue
             base_speed = rule.speeds.get(name, 1.0)
-            speed = base_speed
-            if _efficiency_applies(name, base_speed) and item.user_data_buffer:
-                speed += _efficiency_bonus(bytes(item.user_data_buffer), efficiency_id)
+            speed = _tool_speed(rule, name, item, efficiency_id)
             # For the same block, harvestable and non-harvestable breaks use divisors 30 and 100.
             score = speed if require_harvest else speed * (10 if harvestable else 3)
             keep_held = (prefer_selected_on_tie and slot == selected and score == best_score

@@ -393,6 +393,7 @@ def _require_goal(goal) -> None:
 class NavigationCosts:
     """Positive costs for directed standing steps and authorized edits.
 
+    Digging adds dig_tick for each estimated mining tick. Set it to zero for fixed costs.
     A gap jump costs two walks. A stone ledge drop costs one downward step per block.
     A ladder traversal costs one upward or downward step per rung.
     A water crossing costs one walk per column of horizontal displacement.
@@ -403,8 +404,13 @@ class NavigationCosts:
     down: float = 1.0
     dig: float = 8.0
     place: float = 4.0
+    dig_tick: float = 0.25
 
     def __post_init__(self):
+        rate = float(self.dig_tick)
+        if not math.isfinite(rate) or rate < 0:
+            raise ValueError("dig_tick must be finite and nonnegative")
+        object.__setattr__(self, "dig_tick", rate)
         for name in ("walk", "up", "down", "dig", "place"):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0:

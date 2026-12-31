@@ -13,11 +13,15 @@ from .stair_motion import is_stair_ascent
 class MoveSet:
     """One launch's candidate steps. Terrain and collision checks stay on the graph."""
 
-    def __init__(self, graph, *, offset_tread):
+    def __init__(self, graph, *, offset_tread, dig_ticks):
         costs = graph.rules.costs
         self.walk = walk = Fraction(costs.walk)
         self.up = up = Fraction(costs.up)
         self.down = down = Fraction(costs.down)
+        self.place = Fraction(costs.place)
+        self.dig = Fraction(costs.dig)
+        self.dig_tick = Fraction(costs.dig_tick)
+        self.dig_ticks = dig_ticks
         self.adjacent = {0: walk, 1: up, -1: down}
         self.directions = _ENTRY_STEPS if graph.allow_short_descent else _HORIZONTAL_STEPS
         self.diagonal_drop = ((-1, 1, down + walk),)
@@ -45,6 +49,14 @@ class MoveSet:
                 steps.extend((0, span, span * walk) for span in _WATER_SPANS)
         self.steps = tuple(steps)
         self.level_spans = frozenset(span for dy, span, _ in steps if dy == 0)
+
+    def edit_price(self, action):
+        if action.kind == "place":
+            return self.place
+        if self.dig_ticks is None or not self.dig_tick:
+            return self.dig
+        ticks = self.dig_ticks(action.position)
+        return self.dig if ticks is None else self.dig + self.dig_tick * ticks
 
     def for_pass(self, graph):
         # Edited passes can suppress parkour independently of the launch.

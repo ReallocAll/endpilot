@@ -145,7 +145,7 @@ class StandingSearch:
                 if not confirmed or not actions or tuple(actions) != expected[offset:offset + len(actions)]:
                     return None
                 offset += len(actions)
-                cost += sum(self.edit_costs[action.kind] for action in actions)
+                cost += sum(self.moves.edit_price(action) for action in actions)
                 graph = self.graph._with_edits(edits, self.support)
                 edge = self.walk_edge(graph, a, b, first=first)
             if edge is not True or not graph.blocks.terrain.cruise_stance(b):
@@ -215,7 +215,7 @@ class StandingSearch:
             return NavigationPlan(*self.args, "unknown")
 
         self.uncertain = self.stance is None
-        self.moves = MoveSet(self.graph, offset_tread=self.launch.offset_tread)
+        self.moves = MoveSet(self.graph, offset_tread=self.launch.offset_tread, dig_ticks=self.resources.dig_ticks)
 
         # The no-edit pass and the empty overlay share the exact same
         # graph. Projected edits and recentered windows have their own
@@ -272,7 +272,6 @@ class StandingSearch:
         self.pressure_doors = ({door for _, door in self.graph.rules.pressure_passages if door not in self.graph.rules.excluded_passages}
                           if self.graph.allow_door else set())
         self.can_use_passages = self.graph.allow_door and bool(self.graph.rules.allow_open_doors or self.graph.rules.open_passages or self.pressure_doors)
-        self.edit_costs = {"dig": Fraction(self.graph.rules.costs.dig), "place": Fraction(self.graph.rules.costs.place)} if self.can_edit else {}
         self.water = self.graph.allow_water
         self.searches = [(False, False)]
         if self.can_edit:
@@ -483,7 +482,7 @@ class StandingSearch:
             return None
         if self.timed_out():
             return self.budget_result()
-        cost = self.moves.adjacent[dy] + len(actions) * self.edit_costs["dig"]
+        cost = self.moves.adjacent[dy] + sum(self.moves.edit_price(action) for action in actions)
         return NavigationPlan(*self.args, "found", (self.start, cell), faces, cost, self.expanded, actions)
 
 

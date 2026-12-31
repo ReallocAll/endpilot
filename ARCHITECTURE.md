@@ -55,6 +55,17 @@ Window previews and handoffs include the same sprint-jump eligibility as
 search. If hunger or pose prevents a planned jump at departure, replan
 before sending sprint input. After launch the flight driver owns recovery.
 
+## Dig pricing and execution
+
+[Baritone adds a break penalty to tool-dependent time](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/MovementHelper.java#L640-L664)
+and [Mineflayer Pathfinder prices time with the best tool](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/movements.js#L286-L306).
+`_mining_speed` shares the speed calculation with harvesting.
+Navigation ranks eligible confirmed slots from the resource snapshot.
+`MoveSet.edit_price` charges each logical break once, including paired
+doors, across lazy proposals, immediate moves and suffix rechecks.
+Re-evaluate the tool at execution. A price confers no mining permission
+and establishes neither a completion time nor a drop.
+
 ## Dry edge prediction
 
 [Prismarine Physics](https://github.com/PrismarineJS/prismarine-physics/blob/1667e81126f6bc372510b8a60d429948c7cdfe4e/index.js#L177-L206)

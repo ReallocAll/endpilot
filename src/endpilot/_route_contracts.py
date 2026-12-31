@@ -17,6 +17,7 @@ class _NavigationEditResources:
     mine_denied: bool = False
     build_denied: bool = False
     placement_materials: tuple[tuple[str, int], ...] = ()
+    dig_ticks: Callable[[Cell], int | None] | None = None
 
     @property
     def editable(self) -> bool:

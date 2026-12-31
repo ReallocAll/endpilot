@@ -113,7 +113,7 @@ class SearchPass:
                     # comparing the new arrival with other terrain states.
                     alternative = pending.proposal.with_foundation()
                     if alternative is not None:
-                        price = _RouteRank(rank.cost + self.search.edit_costs["place"], rank.openings)
+                        price = _RouteRank(rank.cost + self.search.moves.place, rank.openings)
                         heappush(self.queue, self.queue_entry(alternative.destination, price,
                                                              PendingEdit(pending.parent, alternative)))
                 if edited is None:
@@ -312,7 +312,7 @@ class SearchPass:
                     self.search.uncertain |= not edit_confirmed
                     if not edit_confirmed and not self.optimistic:
                         continue
-                    candidate += sum(self.search.edit_costs[action.kind] for action in actions)
+                    candidate += sum(self.search.moves.edit_price(action) for action in actions)
                     next_state = neighbor, updated, origin
                     next_rank = _RouteRank(candidate, rank.openings)
                     old_rank = self.ranks.get(next_state)
@@ -325,9 +325,9 @@ class SearchPass:
 
     def enqueue_edit(self, state, proposal, cost, rank):
         if proposal.digs:
-            cost += len(proposal.digs) * self.search.edit_costs["dig"]
+            cost += sum(self.search.moves.edit_price(action) for action, _ in proposal.digs)
         if proposal.placements:
-            cost += len(proposal.placements) * self.search.edit_costs["place"]
+            cost += len(proposal.placements) * self.search.moves.place
         priority = _RouteRank(cost, rank.openings)
         heappush(self.queue, self.queue_entry(proposal.destination, priority, PendingEdit(state, proposal)))
 
@@ -339,7 +339,7 @@ class SearchPass:
         if tower is not None:
             neighbor, updated, action = tower
             next_state = neighbor, updated, origin
-            candidate = rank.cost + self.search.moves.up + self.search.edit_costs["place"]
+            candidate = rank.cost + self.search.moves.up + self.search.moves.place
             next_rank = _RouteRank(candidate, rank.openings)
             if next_state not in self.ranks or next_rank < self.ranks[next_state]:
                 self.relax(state, neighbor, next_state, next_rank, (action,))
