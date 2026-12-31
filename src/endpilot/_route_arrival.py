@@ -10,8 +10,8 @@ from ._route_motion import _OrdinaryAscentLanding
 from ._route_input import can_release_input, release as release_route_input
 
 from .navigation import (
-    BlockFaceGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, NearXZGoal, YGoal,
-    _constrained_click,
+    BlockFaceGoal, EntityNearGoal, FootGoal, NearGoal, NavigationEvent, NavigationResult, YGoal,
+    _CellGoal, _constrained_click,
 )
 from .simulation import _REST_SPEED
 
@@ -120,15 +120,13 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     _, interaction = _constrained_click(owner.cursor.goal)
     active = owner.cursor.route
     suffix = active.remaining_suffix(landing) if active is not None else None
-    terminal = (isinstance(owner.cursor.goal, FootGoal)
-                and owner.cursor.goal.position == landing
-                and active is not None and len(active) == 1 and active[0] == landing
+    fixed = isinstance(owner.cursor.goal, _CellGoal)
+    terminal = (fixed and active is not None and len(active) == 1 and active[0] == landing
                 and active.plan.status == "found" and active.plan.goal == owner.cursor.goal
                 and not (active.plan.edits or active.plan.passages))
     if (
         abs(source[1] - landing[1]) != 1
-        or not (block_face or interaction or isinstance(owner.cursor.goal, (FootGoal, NearXZGoal, NearGoal, EntityNearGoal))
-                or owner.cursor.action is not None and isinstance(owner.cursor.goal, YGoal))
+        or not (fixed or block_face or interaction or isinstance(owner.cursor.goal, (NearGoal, EntityNearGoal)))
         or owner.cursor.preferred_goal is not None
         or owner.cursor.terrain_prefix
         or owner.edits.edit_submitted
@@ -215,19 +213,21 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
                 return False
         if not unchanged() or not goal_still_matches():
             return False
-    if isinstance(owner.cursor.goal, (NearGoal, EntityNearGoal)):
+    if (fixed and owner.cursor.action is None) or isinstance(owner.cursor.goal, (NearGoal, EntityNearGoal)):
         goal = owner.cursor.goal
         if isinstance(goal, EntityNearGoal) and owner.bound_target is None:
             return False
-        # Resolve through this action's original actor bindings, including
-        # death and replacement checks. Never inherit an old target point.
+        # The adopted endpoint must still satisfy the goal under the
+        # original actor bindings. Partial routes must still make progress.
         latest = owner.planner.resolve_search_goal(goal)
-        if latest.point is None or suffix.plan.goal != goal:
+        plan = active.plan if terminal else suffix.plan
+        endpoint = landing if terminal else suffix.endpoint
+        if plan.goal != goal or (not fixed and latest.point is None):
             return False
-        if suffix.plan.status == "partial":
-            if not owner.partial_advances(latest, suffix.endpoint):
+        if plan.status == "partial":
+            if not owner.partial_advances(latest, endpoint):
                 return False
-        elif suffix.plan.status != "found" or owner.world.graph.check_goal(latest, suffix.endpoint)[0] is not True:
+        elif plan.status != "found" or owner.world.graph.check_goal(latest, endpoint)[0] is not True:
             return False
     if not ordinary_transition_arrival_proven(owner,landing):
         return False

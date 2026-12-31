@@ -3,7 +3,7 @@
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 
-from endpilot import Client, FootGoal
+from endpilot import BoxGoal, Client, FootGoal, XZGoal
 from endpilot.block_data import _hashes_for_name
 from native_ground import RegionNativeModel, RULES, put_block
 
@@ -68,3 +68,30 @@ class LaunchReplan(IsolatedAsyncioTestCase):
         for mode in ("detour", "sealed", "deny", "changed"):
             with self.subTest(mode=mode):
                 await self.trial(mode)
+
+    async def test_same_route_survives_a_step_for_equivalent_spatial_goals(self):
+        for height in (1, -1):
+            end = (4, 66 + height, 0)
+            for goal in (FootGoal(end), BoxGoal(end, end), XZGoal((4, 0))):
+                with self.subTest(goal=goal, height=height):
+                    actor, blocks = RegionNativeModel().fixture(2259)
+                    bot = Client("Walker", protocol=2259)
+                    bot._live.movement, bot._live.blocks = actor, blocks
+                    block = "stone" if height == 1 else "air"
+                    runtime, = _hashes_for_name("minecraft:" + block, protocol=2259)
+                    for x in range(2, 8):
+                        for z in range(-5, 6):
+                            put_block(blocks, (x, min(66, end[1]), z, 0), runtime)
+
+                    async def send(packet, before_send=None):
+                        if before_send:
+                            before_send()
+
+                    actor._send_typed_input = send
+                    plans = []
+                    result = await bot.navigate(goal, rules=replace(RULES, vertical_radius=2, search_radius=6),
+                                                ticks=160, timeout=10, on_plan=plans.append)
+                    self.assertTrue(result.arrived, result)
+                    self.assertEqual(result.stand_position, end)
+                    self.assertFalse(result.input_release_unconfirmed)
+                    self.assertEqual(len(plans), 1, [p.nodes for p in plans])

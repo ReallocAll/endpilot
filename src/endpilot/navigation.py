@@ -330,8 +330,11 @@ class AllGoal:
         object.__setattr__(self, "goals", _goal_group(self.goals))
 
 
+# Membership depends on the feet cell alone, without a moving target or interaction.
+_CellGoal = FootGoal | BoxGoal | XZGoal | NearXZGoal | YGoal
+
 type NavigationGoal = (
-    FootGoal | BoxGoal | XZGoal | NearXZGoal | YGoal | NearGoal | BlockFaceGoal | BlockInteractionGoal |
+    _CellGoal | NearGoal | BlockFaceGoal | BlockInteractionGoal |
     BlockPlacementGoal | EntityNearGoal | EntityVisibilityGoal | AnyGoal | AllGoal
 )
 

@@ -24,7 +24,7 @@ from ._route_motion import (
     _walking_footprint,
 )
 
-from .navigation import FootGoal, NearXZGoal
+from .navigation import FootGoal, _CellGoal
 from .simulation import (
     _is_stone_ledge_drop, _runout,
     _GROUND_ACCELERATION,
@@ -89,32 +89,22 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
     ):
         return owner.abandon("unknown", "edge_unavailable")
 
+    active = owner.cursor.route
+    suffix = active.remaining_suffix(landing) if active is not None else None
+
     def descent_departure():
         initial = owner.world.ordinary_departure()
-        complete_terminal = (
-            terminal
-            and isinstance(owner.cursor.goal, FootGoal)
-            and owner.cursor.plan is not None
-            and owner.cursor.plan.endpoint == landing
-        )
-        # Only continue down into the unchanged, already planned suffix.
-        complete_suffix = (
-            not terminal
-            and isinstance(owner.cursor.goal, NearXZGoal)
-            and owner.cursor.plan is not None
-            and owner.cursor.route
-            and owner.cursor.route[0] == landing
-            and owner.cursor.route[-1] == owner.cursor.plan.endpoint
-        )
-        if (
-            initial is not None
-            or not (complete_terminal or complete_suffix)
-            or not owner.unassisted_route or owner.cursor.plan.status != "found"
-            or owner.actor._unreported_ground_pose(owner.world.blocks) is None
-            or not owner.surfaces.reached_cell(source, *owner.actor.input_position[::2])
-            or max(map(abs, owner.motion.velocity)) >= _REST_SPEED
-        ):
+        if (initial is not None or not isinstance(owner.cursor.goal, _CellGoal) or not owner.unassisted_route
+                or owner.goal_spec.pickup is not None or owner.goal_spec.follow_wake is not None
+                or owner.cursor.route is not active or not active or active[0] != landing
+                or active.plan.status != "found" or active.plan.goal != owner.cursor.goal
+                or not owner.surfaces.reached_cell(source, *owner.actor.input_position[::2])
+                or max(map(abs, owner.motion.velocity)) >= _REST_SPEED):
             return initial
+        pose = owner.actor._unreported_ground_pose(owner.world.blocks)
+        complete_suffix = suffix is not None and suffix.matches(active) and suffix.follows(source)
+        if pose is None or not (complete_suffix or terminal and active.plan.endpoint == landing):
+            return None
         if not verified_prefix(owner,source, owner.actor.position) and not (
             complete_suffix
             and (
@@ -124,7 +114,7 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
                     source,
                     owner.travel.dry_paced_step,
                     owner.cursor.plan,
-                    owner.actor._unreported_ground_pose(owner.world.blocks),
+                    pose,
                     owner.actor.input_position,
                 )
             )
@@ -144,8 +134,7 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
     with owner.world.blocks._track_navigation_terrain(launch_reads):
         allow_ice = owner.world.blocks.terrain.ice_descent(landing, buffer)
         launch = _ordinary_launch_pose(owner.world.blocks, source, descent_departure, allow_ice=allow_ice)
-    active = owner.cursor.route
-    partial_drop = active.remaining_suffix(landing) if launch is None and owner.cursor.partial and active is not None else None
+    partial_drop = suffix if owner.cursor.partial else None
 
     def current_partial_drop():
         return (

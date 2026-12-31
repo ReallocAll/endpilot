@@ -27,10 +27,7 @@ from ._route_motion import (
     _StraightWalkUnsafe,
     _walking_footprint,
 )
-from .navigation import (
-    NavigationResult,
-    NearXZGoal,
-)
+from .navigation import NavigationResult, _CellGoal
 
 
 from ._movement_types import (
@@ -272,7 +269,7 @@ async def submit_walk(run: NavigationRun, step: RouteStep, command: WalkCommand)
     track_walk = step.paced_walk and step.walk_input.ground.walk_height is None and not (step.descent_walk or step.water_walk)
     walk_pos = run.actor.input_position
     walk_contact = (run.actor._unreported_ground_pose(run.world.blocks)
-                    if track_walk and isinstance(run.cursor.goal, NearXZGoal)
+                    if track_walk and isinstance(run.cursor.goal, _CellGoal) and run.unassisted_route
                     and not run.launch.parkour_ground_cells and command.contact_cruise is None else None)
     release_sweep = (command.passage_validate or command.contact_cruise or
         (GroundSweep("cruise", partial(run.surfaces.check_cruise_coast, corridor=command.corridor))

@@ -96,8 +96,10 @@ matched stance and face on predicted arrival. Its status is `reached`,
 ## Choose the execution path
 
 Use `Client.navigate()` on a normally joined bot for application routes.
-The ordinary, continuously replanned executor is also called the legacy
-executor; it is the default, not a separate opt-in mode. The
+The default executor rechecks movement and replans as conditions change.
+After an ordinary ascent or descent, it can keep the remaining route to a
+feet cell, box, column, horizontal radius or height. It checks the endpoint,
+the landing and the next departure before continuing. The
 [furnace tutorial](../tutorials/navigation.md),
 [follow example](../../examples/follow_navigation.py), and the MCP
 block-interaction movement tools use this path. The feasible-first
@@ -214,10 +216,9 @@ asyncio.run(main())
 The default is off. Regular `Client.join()`, CLI and MCP navigation are
 unchanged.
 
-This is a single-use original-opening experiment, not the legacy
-continuously replanned route executor. Only `XZGoal`, `FootGoal` and
+This experiment uses the initial opening once per session. Only `XZGoal`, `FootGoal` and
 `NearXZGoal` with default rules are supported. Following, route callbacks,
-terrain edits and automatic legacy retries are not supported. It requires
+terrain edits and automatic retries by the default executor are not supported. It requires
 the original centered dry opening and current registered terrain, and may
 refuse routes outside its calibrated motion envelope. `ticks` sets the total
 frame budget, not a required number of frames. Each individual movement program
@@ -820,7 +821,7 @@ route exists elsewhere.
 
 ## Stop a route
 
-With the default ordinary (legacy) executor, call `await bot.stop_moving()`
+With the default executor, call `await bot.stop_moving()`
 while a navigation is active to request a stop
 and wait for release of its input. Await the navigation task to read its
 `stopped` result. A route that already completed retains its result. A new
