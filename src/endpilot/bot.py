@@ -16,6 +16,7 @@ class World:
         self.raycast = client.raycast_block
         self.request_sub_chunk = client.request_sub_chunk
         self.wait_for_update = client.wait_for_block_update
+        self.placement_ray = client.placement_ray
         self.place = client.place_block
         self.collect = client.collect_block
         self.collect_by_count = client.collect_by_count
@@ -158,6 +159,10 @@ class Bot:
     @property
     def position(self):
         return self.client.position
+
+    @property
+    def input_position(self):
+        return self.client.input_position
 
     @property
     def feet_position(self):

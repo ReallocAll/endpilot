@@ -23,7 +23,7 @@ from .movement import (
     Movement,
 )
 from ._navigation_edits import _EditedBlockView
-from ._navigation_goals import _water_crossing_span
+from ._navigation_goals import BlockPlacementGoal, _standing_placement_ray, _water_crossing_span
 from .signs import SignEditor, SignObservation, SignSide
 from .terrain_storage import TerrainColumnSnapshot, _validate_column
 
@@ -111,6 +111,16 @@ class TerrainAccess:
                     raise
                 return snapshot()
         return values
+
+    def placement_ray(self, goal: BlockPlacementGoal) -> BlockRaycastResult:
+        """Preview a full cube from the current input origin, without moving.
+
+        A hit identifies the support face. Unknown means incomplete observations.
+        This assumes standing dimensions and does not check inventory or other actors.
+        """
+        if not isinstance(goal, BlockPlacementGoal):
+            raise TypeError("expected a BlockPlacementGoal")
+        return _standing_placement_ray(goal, joined(self._live.blocks))
 
     def observed_placement_support(self, position: tuple[int, int, int]) -> bool | None:
         """Check an ordinary standing click against cached support geometry.

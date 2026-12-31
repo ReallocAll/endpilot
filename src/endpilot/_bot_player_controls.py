@@ -69,6 +69,11 @@ class PlayerControls:
         return joined(self._live.movement).position
 
     @property
+    def input_position(self) -> tuple[float, float, float] | None:
+        """Current protocol origin for input rays, including local movement."""
+        return joined(self._live.movement).input_position
+
+    @property
     def feet_position(self) -> tuple[float, float, float] | None:
         """Current predicted feet in blocks, or None without an input position."""
         return self.movement_state.feet_position

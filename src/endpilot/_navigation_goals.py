@@ -11,7 +11,7 @@ import math
 from typing import Literal
 
 from .simulation import (
-    PlayerSimulationControls, PlayerSimulationState, simulate_player_step,
+    _PLAYER_HALF_WIDTH, _PLAYER_HEIGHT, PlayerSimulationControls, PlayerSimulationState, simulate_player_step,
 )
 from .block_raycast import (
     BlockRaycastResult, _UNIT_BOX, _block_interaction_probe, _trace_blocks,
@@ -613,6 +613,20 @@ def _placement_anchors(goal, blocks, *, track_terrain=False):
         if supported is False:
             continue
         yield face, support, supported, support_missing
+
+
+def _standing_placement_ray(goal: BlockPlacementGoal, blocks) -> BlockRaycastResult:
+    feet = blocks.movement.nearby_origin
+    if feet is None or blocks._closed:
+        return BlockRaycastResult("unknown", blocks.dimension_id)
+    x, y, z = feet
+    w = _PLAYER_HALF_WIDTH
+    body = ((x - w, y, z - w), (x + w, y + _PLAYER_HEIGHT, z + w))
+    if not _placement_blocked(goal.destination, (body,)):
+        probe = _block_placement_probe(goal, blocks)
+        if probe is not None:
+            return probe(blocks.movement.input_position)
+    return BlockRaycastResult("miss", blocks.dimension_id)
 
 
 def _block_placement_probe(goal: BlockPlacementGoal, blocks, *, track_terrain=False) -> Callable[[Point], BlockRaycastResult] | None:

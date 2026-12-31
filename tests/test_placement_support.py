@@ -10,6 +10,21 @@ from native_ground import RULES, RegionNativeModel, put_block
 
 
 class PlacementSupport(IsolatedAsyncioTestCase):
+    def test_live_placement_ray_uses_input_and_checks_neighbor_overlap(self):
+        actor, blocks = RegionNativeModel().fixture()
+        bot = Client("Builder", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        goal = BlockPlacementGoal((1, 66, 0), center_faces=(1,))
+        hit = bot.placement_ray(goal)
+        self.assertEqual((hit.status, hit.position, hit.face), ("hit", (1, 65, 0), 1))
+        actor._positions.set_origin((.8, 67.62, .5))
+        self.assertNotEqual(bot.input_position, bot.last_server_position)
+        self.assertEqual(bot.placement_ray(goal).status, "miss")
+        actor._positions.set_origin((.6, 67.62, .5))
+        self.assertEqual(bot.placement_ray(goal).status, "hit")
+        actor._ray_pose_current = False
+        self.assertEqual(bot.placement_ray(goal).status, "unknown")
+
     def test_region_mismatch_skips_rays_and_keeps_match_order_at_a_valid_stand(self):
         from endpilot._navigation_goals import _resolve_goal
 

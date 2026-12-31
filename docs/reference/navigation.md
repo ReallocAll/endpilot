@@ -13,6 +13,7 @@ distances. Both properties below return an `(x, y, z)` tuple in blocks or
 | Property | Coordinate origin | When it changes |
 | --- | --- | --- |
 | `client.feet_position` | Predicted feet, identical to `client.movement_state.feet_position` | Local input prediction and reconciliation with the server |
+| `client.input_position` | Protocol origin for input rays, 1.62 blocks above standing feet | Local prediction and accepted server reports |
 | `client.last_server_position` (also `client.position`) | Protocol position, 1.62 blocks above the feet for a standing player | Only on an accepted server position report |
 
 The server can leave the last report unchanged across many steps. Subtracting
@@ -544,6 +545,15 @@ Use `BlockPlacementGoal(destination, center_faces=(1,))` when the action
 must click the center of the supporting block's top face. A stance with
 only a side ray will not satisfy this goal. Omit the filter to allow any
 supported face. Combine alternatives with `AnyGoal` to search once.
+
+Before walking, call `client.placement_ray(goal)` (or `bot.world.placement_ray(goal)`
+on the Bot facade) for a full cube. It uses the current input origin and
+standing footprint, even when the last server report is several steps behind.
+A `hit` identifies the support position, face and local click point.
+A `miss` rules out that ray or space at this pose. An `unknown` means
+incomplete evidence. A preview sends no input and checks neither inventory
+nor other actors. After moving, preview again and use the placement receipt
+to check what actually changed.
 
 Compare `bot.observed_dry_exits(stand)` with
 `bot.observed_dry_exits(stand, placement=(destination, "minecraft:stone"))`
