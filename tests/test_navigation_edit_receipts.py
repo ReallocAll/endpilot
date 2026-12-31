@@ -648,6 +648,36 @@ class EditReceipts(IsolatedAsyncioTestCase):
     async def test_prepared_stair_narrows_to_the_chosen_landing(self):
         await self.check_confirmed_final_dig(block_next=False, rise=True, prepared=True)
 
+    async def test_prepared_gap_before_dig_remains_preview_only(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("GapBeforeDig", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        put_block(blocks, (0, 65, 0, 0), dirt)
+        put_block(blocks, (1, 65, 0, 0), air)
+        for x in range(-8, 10):
+            for z in (-1, 1):
+                for y in range(66, 70):
+                    put_block(blocks, (x, y, z, 0), stone)
+        target = (3, 66, 0)
+        put_block(blocks, (*target, 0), dirt)
+        rules = replace(RULES, max_digs=1, dig_blocks=("minecraft:dirt",))
+        with patch.object(NavigationInteractions, "resources",
+                          return_value=_NavigationEditResources(can_dig=lambda _: True)):
+            attempt = bot.navigation_attempt(rules=rules)
+            proposal = await attempt.prepare(FootGoal(target))
+        self.assertEqual(proposal.plan.status, "found")
+        self.assertEqual(proposal.plan.nodes, ((0, 66, 0), (2, 66, 0), target))
+        self.assertEqual([edit.position for edit in proposal.plan.edits], [target])
+        self.assertFalse(proposal.executable)
+        self.assertFalse(proposal.can_execute_with_edits)
+        self.assertEqual(proposal.reason, "unsupported_edit_replay")
+        with self.assertRaises(ValueError):
+            await attempt.execute(proposal, allow_edits=True)
+        attempt.close()
+
     async def check_confirmed_final_dig(self, *, block_next, rise=False, veto=False, prepared=False):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
             bot, wire = await self.play(protocol=2259)

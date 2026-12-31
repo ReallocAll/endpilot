@@ -728,6 +728,16 @@ class NavigationEdit:
         return None
 
 
+def _fixed_route_step(source: Cell, destination: Cell, tower_edges: set[tuple[Cell, Cell]]) -> bool:
+    return ((source, destination) in tower_edges
+            or (abs(source[0] - destination[0]) + abs(source[2] - destination[2]) == 1
+                and abs(source[1] - destination[1]) <= 1))
+
+
+def _fixed_route_towers(edits: tuple[NavigationEdit, ...]) -> set[tuple[Cell, Cell]]:
+    return {(edit.stance, landing) for edit in edits if (landing := edit._tower_landing) is not None}
+
+
 @dataclass(frozen=True, slots=True)
 class NavigationEditReceipt:
     """Observed effect of an edit offered for submission by this navigation.

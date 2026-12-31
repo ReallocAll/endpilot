@@ -14,7 +14,10 @@ from typing import Callable, Literal
 from weakref import WeakSet
 
 from ._movement_wire import InputSubmission
-from .navigation import AnyGoal, Cell, NavigationEditReceipt, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules, Point
+from .navigation import (
+    AnyGoal, Cell, NavigationEditReceipt, NavigationGoal, NavigationPlan, NavigationResult,
+    NavigationRules, Point, _fixed_route_step, _fixed_route_towers,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +60,10 @@ class _RouteEvidence:
     stop_state: tuple
 
     def publish(self, actor, rules, plan) -> NavigationProposal:
+        if plan.edits:
+            towers = _fixed_route_towers(plan.edits)
+            if any(not _fixed_route_step(a, b, towers) for a, b in pairwise(plan.nodes)):
+                return NavigationProposal(plan, None, "unsupported_edit_replay")
         failure = self.invalidated_by(actor, self.blocks, rules, phase="prepared", plan=plan)
         if failure is None:
             return NavigationProposal(plan, self)

@@ -141,8 +141,12 @@ adopted plan and the edits already confirmed in `view.edit_receipts`.
 The SDK rechecks the chosen edges and ordered edits against live terrain,
 resources and placement occupancy before using them. It charges the
 initial search once and shares the remaining budget with replans.
-A stale or unsupported route can fail before any input. Inspect the
-result and its receipts before deciding whether another action is safe.
+A prepared edit route supports cardinal steps with at most one block of
+height change and same-column jump placements listed in the plan. An edited
+route that includes a multi-cell gap or a parkour flight remains preview-only.
+Live replay still checks support, departure and edit resources before any
+input. Inspect the result and its receipts before deciding whether another
+action is safe.
 Passage actions and moving targets remain preview-only in this API.
 
 ### Adjacent alternatives

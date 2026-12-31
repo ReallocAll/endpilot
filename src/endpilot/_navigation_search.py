@@ -21,7 +21,8 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
     AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearXZGoal, Point, _matches_by_cell, _HORIZONTAL_STEPS, _singleton_goal,
+    NavigationPassage, NavigationPlan, NearXZGoal, Point, _fixed_route_step, _fixed_route_towers,
+    _matches_by_cell, _HORIZONTAL_STEPS, _singleton_goal,
 )
 from ._navigation_expansion import (
     SearchPass,
@@ -135,13 +136,15 @@ class StandingSearch:
         if self.select_passes() is not None:
             return None
         prices = self.moves.adjacent
+        towers = _fixed_route_towers(expected)
         graph, edits = self.graph, _NO_EDITS
         offset, cost = 0, Fraction()
         for index, (a, b) in enumerate(pairwise(nodes)):
-            if self.timed_out() or graph.check_goal(self.goal, a)[0] is not False:
+            if (self.timed_out() or not _fixed_route_step(a, b, towers)
+                    or graph.check_goal(self.goal, a)[0] is not False):
                 return None
             first = index == 0
-            if b == (a[0], a[1] + 1, a[2]) and offset < len(expected):
+            if (a, b) in towers:
                 tower = self.tower_step(self.graph, graph, a, edits, first=first)
                 if tower is None:
                     return None
@@ -153,8 +156,7 @@ class StandingSearch:
                 cost += self.moves.tower_price(actions)
                 continue
             dy = b[1] - a[1]
-            if (abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1 or dy not in prices
-                    or (dy and (graph.allow_parkour or (a, b) in self.launch.used_ascents))):
+            if dy and (graph.allow_parkour or (a, b) in self.launch.used_ascents):
                 return None
             edge = self.walk_edge(graph, a, b, first=first)
             if offset < len(expected) and expected[offset].stance == a:
