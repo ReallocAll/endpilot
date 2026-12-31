@@ -3,6 +3,7 @@ from types import SimpleNamespace as NS
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock
 
+from endpilot._route_execution import _FollowSearchEvidence
 from endpilot._route_follow import park_outside
 
 
@@ -14,8 +15,10 @@ class PickupPark(IsolatedAsyncioTestCase):
             with self.subTest(mode=mode):
                 on_parked = Mock()
                 plan = NS(start=cell, status="range_limited" if mode=="range_limited" else "unknown")
-                search = NS(plan=plan, target=target, source_position=position,
-                            terrain_reads=NS(current=mode!="changed_terrain"))
+                search = _FollowSearchEvidence(
+                    plan, NS(point=target), NS(current=mode != "changed_terrain"),
+                    approach=None, source_position=position, equivalent_window=None,
+                )
                 pickup = NS(on_parked=None if mode=="default" else on_parked,
                             live=lambda: object(), supported=lambda _: (target, mode!="airborne"),
                             anchor=lambda: None if mode=="changed_actor" else target)
