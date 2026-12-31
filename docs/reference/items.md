@@ -625,7 +625,9 @@ changes to that input, or omit `slot` for all inputs in the current window.
 The callback receives `ContainerSlotChange` with the window, native slot, and
 immutable `before` and `after` snapshots. Closing or replacing the window
 ends its subscriptions. The snapshots retain observations through pending
-writes. A write still needs a current confirmed slot.
+writes. Use `client.confirmed_crafting_slots` for the currently usable inputs.
+Unknown and unconfirmed cells are absent, including cells with ambiguous
+transfer results. An empty dictionary does not establish an empty grid.
 
 Use `await bot.click_window_slot(0, area="armor")` in your own open protocol
 2225 survival inventory. Slots `0`, `1`, `2` and `3` select head, chest, legs
@@ -999,6 +1001,33 @@ as described above.
 The response carries `reply.result.name` and
 `reply.client_request_id.raw_id`. Inspect the verdict and read
 `bot.inventory_slots` for the observed result.
+
+### Verify a workbench craft
+
+Use `WorkbenchGrid` with a Client and its open workbench when each input
+cell takes one unit and the recipe produces a single stack. Choose the
+recipe, materials and destination before submitting the craft. This example
+assumes a three-by-three recipe with an empty center, eight units in slot 9
+and an observed empty output slot 0.
+
+```python
+from endpilot import WorkbenchGrid
+
+grid = WorkbenchGrid(client, window)
+await grid.wait_empty()
+for cell in (32, 33, 34, 35, 37, 38, 39, 40):
+    await grid.stage(9, cell, material_id)
+output = recipe.results[0]
+reply = await grid.craft(recipe.net_id, 0, output.item_id, count=output.count)
+```
+
+Each write returns its server reply after the slot corrections agree with
+the observed stacks. `WorkbenchError.reason` describes the failure and
+`reply` holds the response when available. A successful server verdict alone
+does not confirm the expected inventory change. After cancellation during
+a write or an unconfirmed write, reconcile the inventory and window before
+making another request. The helper never retries, returns ingredients, or
+closes the window. The caller still owns [window cleanup](#close-an-owned-window).
 
 ## Observe enchanting choices
 

@@ -255,6 +255,16 @@ class Recipes:
         self._sync_grid_window()
         return dict(self._grid_observations) if self._grid_observations else None
 
+    @property
+    def confirmed_crafting_slots(self) -> dict[int, HeldItemStack]:
+        """Return only current, usable input cells, excluding uncertain corrections."""
+        window = self._sync_grid_window()
+        layout = self._grid_layout(window)
+        if layout is None:
+            return {}
+        return {slot: _stack_snapshot(item) for slot in layout
+                if _valid_transfer_stack(item := self._known_grid_slot(window, slot))}
+
     def subscribe_crafting_slot_changes(
         self, callback: Callable[["ContainerSlotChange"], None], *, slot: int | None = None,
     ) -> Callable[[], None]:

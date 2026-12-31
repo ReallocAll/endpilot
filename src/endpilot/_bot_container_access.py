@@ -49,6 +49,11 @@ class ContainerAccess:
         """Return the last observed input stacks for the open crafting window."""
         return None if self._live.recipes is None else self._live.recipes.crafting_slots
 
+    @property
+    def confirmed_crafting_slots(self) -> dict[int, HeldItemStack]:
+        """Current crafting inputs, omitting unknown or unconfirmed slots."""
+        return {} if self._live.recipes is None else self._live.recipes.confirmed_crafting_slots
+
     @_scope_subscription
     def subscribe_crafting_slot_changes(
         self, callback: Callable[[ContainerSlotChange], None], *, slot: int | None = None,

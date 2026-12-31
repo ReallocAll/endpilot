@@ -73,6 +73,7 @@ from .range_transfer import (
     transfer_range,
 )
 from .recipes import RecipeDeltaPlan, RecipeItemAmount
+from .workbench import WorkbenchError, WorkbenchGrid
 from .recoverable_error import RecoverableError
 from .resource_packs import (
     BuiltinResourcePack, LoadedResourcePack, ResourcePackAcceptance, ResourcePackCancelled, ResourcePackDecision,
@@ -259,6 +260,8 @@ __all__ = [
     "PlayerVitals",
     "RangeTransferResult",
     "RangeTransferStep",
+    "WorkbenchError",
+    "WorkbenchGrid",
     "RecipeDeltaPlan",
     "RecipeItemAmount",
     "RecoverableError",
