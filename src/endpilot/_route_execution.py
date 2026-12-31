@@ -34,6 +34,7 @@ class RouteCandidate:
     wait_for_announcement: bool = False
     activation_reads: "TerrainProof | None" = None
     verified_points: tuple[Point | None, ...] = ()
+    detour: "DetourPath | None" = None
 
     @property
     def needs_observation(self) -> bool:
@@ -42,6 +43,29 @@ class RouteCandidate:
     @property
     def approach(self):
         return self.follow if self.follow is not None and self.follow.approach is self.plan else None
+
+
+@dataclass(frozen=True, slots=True)
+class DetourPath:
+    """One complete search, exposed one window at a time in original cost coordinates."""
+
+    plan: NavigationPlan
+    reads: "TerrainProof"
+    capabilities: tuple
+
+    def after(self, handoffs) -> RouteCandidate:
+        passed, *remaining = handoffs
+        start = len(self.plan.nodes) - passed.remaining_nodes - 1
+        end = -remaining[0].remaining_nodes if remaining else None
+        cost = remaining[0].prefix_cost if remaining else self.plan.cost
+        segment = replace(
+            self.plan, start=passed.stance, nodes=self.plan.nodes[start:end],
+            cost=cost - passed.prefix_cost, expanded=0, reused=True,
+            status="partial" if remaining else "found",
+            matches=() if remaining else self.plan.matches,
+        )
+        return RouteCandidate(segment, handoffs=tuple(remaining), activation_reads=self.reads,
+                              detour=self if remaining else None)
 
 
 @dataclass(frozen=True, slots=True)

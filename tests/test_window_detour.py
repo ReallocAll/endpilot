@@ -41,3 +41,10 @@ class WindowDetour(IsolatedAsyncioTestCase):
         self.assertEqual(plans[0].status, "partial")
         self.assertLess(plans[0].endpoint[0], 0)
         self.assertFalse(result.edit_receipts)
+        self.assertGreater(len(plans), 1)
+        self.assertEqual(plans[0].expanded, result.expanded)
+        for previous, segment in zip(plans, plans[1:]):
+            self.assertTrue(segment.reused)
+            self.assertEqual(segment.expanded, 0)
+            self.assertEqual(segment.start, previous.endpoint)
+            self.assertEqual(segment.cost, (len(segment.nodes) - 1) * rules.costs.walk)

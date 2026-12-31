@@ -47,7 +47,10 @@ budget. A crossing without a current continuation covers only the exit edge.
 When a local search runs out of range, a feet goal can require walking
 away from the target first. The fallback searches for a complete dry route
 before taking its first segment. Swimming can stay enabled. Search charges
-all segments to the same expansion budget. The Python `goto` shortcut
+all segments to the same expansion budget. A later segment that can
+reuse the complete route reports `reused=True`, zero new expansions
+and the cost of that segment. Each segment still goes through the route
+guard. The Python `goto` shortcut
 and MCP `navigate_to` both accept `detour_heuristic_weight`.
 
 On protocol 2259, a block update above a limited published column can

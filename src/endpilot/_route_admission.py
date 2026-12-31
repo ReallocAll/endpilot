@@ -429,6 +429,7 @@ async def resolve_goal(run: NavigationRun, step: RouteStep):
                         run.invalidate("edge_unavailable")
                         return RECHECK
                     run.edits.resume_handoffs = run.cursor.handoffs[1:]
+                    run.advance_detour()
                 if run.world.graph.allow_water:
                     approach = verified_prefix(run,step.current, run.actor.position,
                                                       carried=run.travel.water_window_approach)

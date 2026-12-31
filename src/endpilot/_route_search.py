@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from ._navigation_attempt import NavigationBudget
 
 from ._route_contracts import _NO_EDIT_RESOURCES, _EditResources, _FollowNearState, _StandingNearState
-from ._route_execution import RouteCandidate, _FollowSearchEvidence
+from ._route_execution import DetourPath, RouteCandidate, _FollowSearchEvidence
 from ._route_recovery import route_capabilities
 from ._route_motion import _WATER_MIN_TICKS
 from ._route_state import (
@@ -325,6 +325,8 @@ class RouteSearch:
             proof = yield from plan_from_current(handoffs=handoffs)
             if proof.status in ("found", "budget", "unknown"):
                 plan = proof
+        full_detour = (plan if handoffs and handoffs[0].detour and plan.status == "found"
+                       and not plan.edits and not plan.passages and isinstance(plan.goal, FootGoal) else None)
         plan, expected_eye = self.window_prefix(plan, handoffs, current, start_eye)
         # Publish the call's permissions, including other dimensions. Searches
         # account for spent edits separately, for the lifetime of this action.
@@ -346,7 +348,7 @@ class RouteSearch:
             if follow_partial and plan.status in ("unknown", "unreachable", "range_limited")
             else None
         )
-        return plan, expected_eye, tuple(handoffs), approach, descent_certificate
+        return plan, expected_eye, tuple(handoffs), approach, descent_certificate, full_detour
 
     def live_steps(
         self, current, current_goal, start_eye, bounds, resources, *, history, staged_window=None,
@@ -378,7 +380,7 @@ class RouteSearch:
                 visibility=self.visibility_standing())
 
         def finish(answer, latest_goal):
-            plan, expected_eye, handoffs, approach, descent_certificate = answer
+            plan, expected_eye, handoffs, approach, descent_certificate, full_detour = answer
             if (
                 latest_goal.moving_points() != points
                 and self.target.follow_wake is not None
@@ -396,7 +398,11 @@ class RouteSearch:
                 else None
             )
             proof = (terrain_reads, observations, launch.placements) if self.edit_resources is not None else None
-            return RouteCandidate(plan, proof, expected_eye, handoffs, graph=graph, follow=follow,
+            detour = None
+            if full_detour is not None:
+                detour = DetourPath(replace(full_detour, rules=self.plan_rules), terrain_reads,
+                                    route_capabilities(self.actor, self.world))
+            return RouteCandidate(plan, proof, expected_eye, handoffs, graph=graph, follow=follow, detour=detour,
                                descent_certificate=descent_certificate, verified_points=latest_goal.moving_points(),
                                activation_reads=terrain_reads if staged_window is not None or (
                                    plan.status == "found" and plan.rules._ordinary_steps_only

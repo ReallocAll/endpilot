@@ -353,13 +353,20 @@ class NavigationRun:
             return
         self.window_continuation = candidate, route_capabilities(self.actor, self.world)
 
+    def advance_detour(self):
+        candidate = self.cursor.active.candidate
+        path = candidate.detour
+        if path is not None and path.reads.current:
+            self.window_continuation = path.after(candidate.handoffs), path.capabilities
+
     def take_window(self, current, goal) -> RouteCandidate | None:
         saved, self.window_continuation = self.window_continuation, None
         if saved is None:
             return None
         candidate, capabilities = saved
         plan = candidate.plan
-        if (plan.start != current or plan.nodes[0] != current or plan.goal != goal.goal
+        if (candidate.handoffs != self.edits.resume_handoffs
+                or plan.start != current or plan.nodes[0] != current or plan.goal != goal.goal
                 or self.world.graph.origin != current or plan.dimension_id != self.world.dimension
                 or not candidate.activation_reads.current
                 or capabilities != route_capabilities(self.actor, self.world)
@@ -456,8 +463,7 @@ class NavigationRun:
             with blocks._track_navigation_terrain(prepared._proof.terrain):
                 proof = self.planner.prepared_route(prepared, current, goal, start_eye, bounds,
                                                     entry_edge=entry_edge, offset_tread=offset_tread)
-        if (proof is None and start_confirmed and entry_edge is None and not offset_tread
-                and not self.edits.resume_handoffs):
+        if proof is None and start_confirmed and entry_edge is None and not offset_tread:
             proof = self.take_window(current, goal)
         else:
             self.window_continuation = None
