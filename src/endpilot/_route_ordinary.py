@@ -10,7 +10,8 @@ from typing import Literal
 from contextlib import nullcontext
 from dataclasses import dataclass
 
-from ._route_state import RECHECK
+from ._route_state import RECHECK, GroundSweep, ReleaseGeometry
+from ._route_arrival import ROLLING_LANDING, rolling_departure
 from ._movement_wire import InputReceipt
 from ._route_contracts import _input_release_outcome
 
@@ -601,6 +602,21 @@ class OrdinaryCrossing:
             return "edge_unavailable"
         if self.predicted is not None and not self.matches(self.predicted,current):
             return "position_changed"
+        # End only the neutral braking tail. The same navigation owner
+        # remains responsible for stopping if the next walk is interrupted.
+        ordinary_drop = (self.launch == "ordinary" and self.axial_source is not None
+                         and self.edge.kind == "drop" and self.ground_hit is not None
+                         and self.axial_source[1] == self.landing[1] + 1 and not self.edge.allow_ice)
+        if ((self.launch == "contact_rise" or ordinary_drop) and self.contact is None and self.neutral_sent
+                and self.owner.actor._positions.sequence == self.launch_sequence
+                and current.on_ground and self.owner.actor.input_position is self.submitted_position
+                and not self.observed_since_prediction() and rolling_departure(self.owner, self.landing)
+                and isinstance(self.coast_from(current), tuple)):
+            self.owner.retain_release(ReleaseGeometry(
+                sweep=GroundSweep("planning", self.owner.surfaces.check_dry_planning_coast), direct=True))
+            self.owner.travel.land(self.landing[1])
+            self.completed = True
+            return ROLLING_LANDING
         step = _simulate_dry_step(current,controls)
         if (not self.approach_current(controls) or not self.matches(expected,step)
                 or not isinstance(self.coast_from(step),tuple)):
@@ -664,6 +680,8 @@ class OrdinaryCrossing:
                     if self.contact_drop and self.owner.actor._idle_motion.contact is self.contact:
                         self.owner.actor._idle_motion.discard_contact()
         if self.completed:
+            if self.result is ROLLING_LANDING:
+                return self.result
             if self.axial_source is not None and self.owner.interrupted() is None:
                 self.record_axial_contact(self.current_pose())
             return None

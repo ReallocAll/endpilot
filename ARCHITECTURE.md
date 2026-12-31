@@ -96,6 +96,18 @@ Candidate coverage, confirmed gains, pending effects and release evidence
 remain independent. A partially observed area can contain a known target
 that stopped on missing equipment. The caller chooses whether to continue.
 
+## Carrying speed through a landing
+
+[Baritone checks directions across movement types](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/path/PathExecutor.java#L368-L445).
+[Mineflayer Pathfinder uses physics to choose the next control](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L617-L638).
+For a one-block dry rise or drop followed by a straight walk,
+the ordinary driver can end its neutral braking sequence after landing
+near the center. The simulation must still admit a safe stop. Transfer
+the remaining coast to the navigation action before notifying listeners.
+Recheck the pose, route and next edge after callbacks. Advance only the
+landing cell and check the guard against the new suffix. A turn, contact-only
+launch or changed correction keeps the ordinary stop path.
+
 ## Planning across bends
 
 [Baritone plans from the end of the current segment before deciding whether to splice](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L176-L238).

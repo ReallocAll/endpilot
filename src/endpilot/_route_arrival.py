@@ -16,7 +16,7 @@ from .navigation import (
     BlockFaceGoal, EntityNearGoal, NearGoal, NavigationEvent, NavigationResult,
     _matches_by_cell, _constrained_click,
 )
-from .simulation import _REST_SPEED
+from .simulation import _REST_SPEED, _runout
 
 
 def ordinary_transition_arrival_proven(owner, landing, *, settling=False):
@@ -58,6 +58,43 @@ def ordinary_transition_arrival_proven(owner, landing, *, settling=False):
     x, eye_y, z = owner.actor.input_position
     feet = x, eye_y - 1.62, z
     return owner.world.blocks.terrain.level_walk_clearance(feet, feet) is True
+
+def _can_carry_transition(owner):
+    return not (
+        owner.cursor.passage_pause
+        or owner.leases.passage_hold
+        or owner.leases.opened_passages
+        or owner.leases.pressure_passages
+        or owner.leases.unrestored_passage
+        or owner.goal_spec.pickup is not None
+        or owner.goal_spec.follow_wake is not None
+        or owner.launch.parkour_ground_cells
+        or owner.travel.ladder_deck is not None
+        or owner.travel.water_footing is not None
+    )
+
+
+ROLLING_LANDING = object()
+
+
+def rolling_departure(owner, landing):
+    """A dry, centered landing may feed the next straight walk at residual speed."""
+    route = owner.cursor.route
+    if (not route or route.remaining_suffix(landing) is None
+            or route[1] != _runout(owner.cursor.anchor, landing)
+            or not _can_carry_transition(owner) or owner.cursor.terrain_prefix or owner.cursor.handoffs
+            or owner.cursor.preferred_goal is not None or owner.edits.edit_submitted
+            or not _matches_by_cell(owner.cursor.goal) or owner.cursor.goal != route.plan.goal
+            or owner.travel.sprint_start is not None
+            or owner.reports.observed_ground is not True or owner.motion.fall_velocity is not None
+            or not ordinary_transition_arrival_proven(owner, landing, settling=True)
+            or not owner.world.direct_corridor((landing, route[1]))):
+        return False
+    vx, _, vz = owner.motion.velocity
+    dx, dz = route[1][0] - landing[0], route[1][2] - landing[2]
+    return (vx * dx + vz * dz >= _REST_SPEED and abs(vx * dz - vz * dx) < _REST_SPEED
+            and owner.edges.walks(landing, route[1], live_departure=True) is True)
+
 
 async def retain_transition_window_arrival(owner, landing):
     """Let the ordinary partial-endpoint arrival own a proved window handoff."""
@@ -193,16 +230,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
         # Keep the verified walk suffix. Later windows must still pass
         # their own admission checks before crossing.
         or (owner.cursor.handoffs and not active.candidate.current_detour_segment)
-        or owner.cursor.passage_pause
-        or owner.leases.passage_hold
-        or owner.leases.opened_passages
-        or owner.leases.pressure_passages
-        or owner.leases.unrestored_passage
-        or owner.goal_spec.pickup is not None
-        or owner.goal_spec.follow_wake is not None
-        or owner.launch.parkour_ground_cells
-        or owner.travel.ladder_deck is not None
-        or owner.travel.water_footing is not None
+        or not _can_carry_transition(owner)
         or completion_stamp.changed_reason(transition_completion_stamp(owner)) is not None
     ):
         return False
@@ -330,7 +358,7 @@ async def cross(owner, mode, movement, *, prefix=None):
     if isinstance(result, _OrdinaryAscentLanding):
         owner.travel.land(result.cell[1])
         owner.ascent_grounding = result.replan_grounding
-    elif result is not None:
+    elif result is not None and result is not ROLLING_LANDING:
         if mode == "supported_rise":
             # A contradicted takeoff witness must not authorize a second jump.
             return owner.interrupted() or owner.abandon("unknown", result)
@@ -359,6 +387,18 @@ async def cross(owner, mode, movement, *, prefix=None):
         await asyncio.sleep(0)
     if owner.cursor.route is not active:
         return owner.abandon("unknown", "position_changed")
+    if result is ROLLING_LANDING:
+        changed = completion.changed_reason(transition_completion_stamp(owner))
+        if changed or not rolling_departure(owner, landing):
+            owner.invalidate(changed or "edge_unavailable")
+        else:
+            owner.flat_watch.update(active)
+            if not owner.cursor.consume(active, landing):
+                return owner.abandon("unknown", "position_changed")
+            _reset_walk_evidence(owner)
+            if owner.callbacks.guard is not None:
+                owner.callbacks.guard.check()
+        return RECHECK
     if gap_stamp is not None:
         if (owner.actor.input_position is not pose or owner.reports.teleport_pending is not None
                 or owner.surfaces.gap_prediction_stamp() != gap_stamp):
