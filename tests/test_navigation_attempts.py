@@ -6,7 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot._movement_intent import FrameIntent
-from endpilot import AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, Client, FootGoal, EntityNearGoal, NearGoal, NavigationCosts, NavigationRegion
+from endpilot import AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, Client, FootGoal, EntityNearGoal, NearGoal, NavigationCosts, NavigationRegion, YGoal
 from endpilot.entities import Entities
 from endpilot.block_data import _hashes_for_name
 import native_ground as region
@@ -107,6 +107,24 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                     self.assertEqual(len(plans), 1)
                     self.assertEqual(result.expanded, plans[0].expanded)
                     self.assertEqual(result.matches, plans[0].matches)
+
+    async def test_height_and_foot_goals_fit_a_direct_stair_budget(self):
+        _, blocks, bot, rules, _ = self.fixture(max_expansions=4)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        for x in range(1, 4):
+            for y in range(66, 66 + x):
+                region.put_block(blocks, (x, y, 0, 0), stone)
+            for layer in (0, 1):
+                for y in (71, 72):
+                    region.put_block(blocks, (x, y, 0, layer), air)
+        for rate in (.5, 4.):
+            for goal in (YGoal(69), FootGoal((3, 69, 0))):
+                priced = replace(rules, vertical_radius=4, costs=NavigationCosts(up=rate))
+                plan = bot.plan_navigation(goal, rules=priced)
+                self.assertEqual(plan.status, "found")
+                self.assertEqual(plan.cost, 3 * rate)
+                self.assertEqual(plan.nodes, tuple((x, 66 + x, 0) for x in range(4)))
 
     async def test_preserved_route_avoids_equal_cost_rise_and_drop(self):
         _, blocks, bot, rules, _ = self.fixture()

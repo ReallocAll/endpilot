@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearGoal, NearXZGoal, Point, XZGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _LADDER_STRIDE,
+    NavigationPassage, NavigationPlan, NearGoal, NearXZGoal, Point, XZGoal, YGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _LADDER_STRIDE,
     _LOWER_SLAB_STRIDES, _PARKOUR_VERTICAL_COST, _WATER_SPANS, _constrained_click, _singleton_goal,
 )
 from ._navigation_expansion import (
@@ -124,6 +124,7 @@ class _GoalBounds:
     near_bound: NearXZGoal | None
     composite_feet: tuple[tuple[int, int], ...]
     required_face_cells: tuple[Cell, ...] = ()
+    height: int | None = None
 
     @classmethod
     def resolve(cls, graph, destination, point):
@@ -175,7 +176,10 @@ class _GoalBounds:
         constraint, _ = _constrained_click(destination)
         required_face_cells = (tuple(_block_face_cells(constraint.position))
                                if isinstance(constraint, BlockFaceGoal) else ())
-        return cls(goal_xz, heuristic_xz, face_cells, near_bound, composite_feet, required_face_cells)
+        height = destination.y if isinstance(destination, YGoal) else None
+        if isinstance(destination, FootGoal):
+            height = destination.position[1]
+        return cls(goal_xz, heuristic_xz, face_cells, near_bound, composite_feet, required_face_cells, height)
 
     def estimate_for(self, graph, search_graph, moves, up, down, walk, *, has_entry):
         heuristic_xz, composite_feet = self.heuristic_xz, self.composite_feet
@@ -219,7 +223,20 @@ class _GoalBounds:
                 return 0
             return cost_per_block * (abs(cell[0] - heuristic_xz[0]) + abs(cell[2] - heuristic_xz[1]))
 
-        return lower_bound
+        height = self.height
+        if height is None:
+            return lower_bound
+
+        def directed_bound(cell):
+            # Steps, ladders and multi-block drops pay at least the directed
+            # rate per level. The same edge can also advance horizontally.
+            delta = height - cell[1]
+            horizontal = lower_bound(cell)
+            if not delta:
+                return horizontal
+            return max(horizontal, delta * up if delta > 0 else -delta * down)
+
+        return directed_bound
 
 
 class StandingSearch:
