@@ -113,6 +113,13 @@ class StandingSearch:
     def budget_result(self):
         return NavigationPlan(*self.args, "budget", expanded=self.expanded)
 
+    def tower_step(self, window, graph, source, edits, *, first):
+        """Use the same placement and launch constraints for expansion and replay."""
+        if not self.can_edit or not graph.rules.allow_tower:
+            return None
+        return window._tower_step(graph, source, edits, self.support, self.place_count,
+                                  self.launch.placements, self.launch.start_eye if first else None)
+
     def recheck_route(self, nodes, expected):
         """Reprice a fixed sequence without expanding alternatives or trusting old edits."""
         if (self.admit() is not None or self.stance is not True or self.tread_start
@@ -124,12 +131,22 @@ class StandingSearch:
         graph, edits = self.graph, _NO_EDITS
         offset, cost = 0, Fraction()
         for index, (a, b) in enumerate(pairwise(nodes)):
-            dy = b[1] - a[1]
-            if (self.timed_out() or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1
-                    or dy not in prices or (dy and (graph.allow_parkour or (a, b) in self.launch.used_ascents))
-                    or graph.check_goal(self.goal, a)[0] is not False):
+            if self.timed_out() or graph.check_goal(self.goal, a)[0] is not False:
                 return None
             first = index == 0
+            if offset < len(expected) and expected[offset]._tower_landing == b:
+                tower = self.tower_step(self.graph, graph, a, edits, first=first)
+                if tower is None or tower[0] != b or tower[2] != expected[offset]:
+                    return None
+                edits = tower[1]
+                graph = self.graph._with_edits(edits, self.support)
+                offset += 1
+                cost += self.moves.tower
+                continue
+            dy = b[1] - a[1]
+            if (abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1 or dy not in prices
+                    or (dy and (graph.allow_parkour or (a, b) in self.launch.used_ascents))):
+                return None
             edge = self.walk_edge(graph, a, b, first=first)
             if offset < len(expected) and expected[offset].stance == a:
                 if edge is not False or not self.can_edit or (dy == -1 and not self.dig_enabled):

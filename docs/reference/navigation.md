@@ -728,6 +728,11 @@ can prove the remaining route through observed exits across multiple
 windows. It rechecks the stance, goal, resources and placement clearance
 before each edit and equips from observed inventory when necessary.
 
+For consecutive jump placements the bot rechecks the remaining column
+and available blocks after each confirmed placement. Each vertical
+takeoff counts as a movement frame. A placement receipt alone cannot
+confirm that the player landed on the block.
+
 After a confirmed edit, the bot can reuse a dry route to a fixed cell or
 region, including alternatives in an `AnyGoal`. For example, clearing the
 upper block of a doorway can leave one dig and a walk. The bot checks the

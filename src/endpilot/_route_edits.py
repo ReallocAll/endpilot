@@ -318,6 +318,8 @@ class EditAttempt:
                 self.owner.controls.release_sneak = True
                 self.owner.actor.steer_sneak(sneak)
             submit = self.owner.release_frame if releasing else self.owner.send_input
+            # A vertical takeoff spends the launch proof even with zero
+            # horizontal input. The new support then belongs to landing.
             tick = await submit(FrameIntent(
                 steering=Steering(move_vector=(0.0, 0.0), sneak_changed=changed),
                 jump=JumpIntent(
@@ -325,7 +327,7 @@ class EditAttempt:
                     landing_target=(self.edit.stance[1], frozenset({self.edit.stance[::2]})) if launch else None,
                 ),
                 hooks=SubmissionChecks(on_transport_send=check),
-            ))
+            ), count_motion=launch)
             if changed and not sneak:
                 self.owner.controls.release_sneak = False
         except (Exception, asyncio.CancelledError):

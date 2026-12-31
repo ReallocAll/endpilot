@@ -135,6 +135,18 @@ Recheck the pose, route and next edge after callbacks. Advance only the
 landing cell and check the guard against the new suffix. A turn, contact-only
 launch or changed correction keeps the ordinary stop path.
 
+## Jump placement
+
+[Mineflayer Pathfinder's upward move](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/movements.js#L532-L563)
+combines a jump with a block from remaining stock.
+[Baritone's pillar move](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementPillar.java#L82-L109)
+prices placement and overhead clearance. Search and fixed-route replay
+share `StandingSearch.tower_step`. Each confirmed placement changes both
+the remaining inventory and the launch surface. Rebuild later steps with
+the new observations. Vertical takeoff counts as movement, even with
+zero horizontal input. Once airborne, the landing controller verifies
+the new support and actual contact.
+
 ## Planning across bends and steps
 
 [Baritone plans from the end of the current segment before deciding whether to splice](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L176-L238).

@@ -19,6 +19,7 @@ class MoveSet:
         self.up = up = Fraction(costs.up)
         self.down = down = Fraction(costs.down)
         self.place = Fraction(costs.place)
+        self.tower = up + self.place
         self.dig = Fraction(costs.dig)
         self.dig_tick = Fraction(costs.dig_tick)
         self.dig_ticks = dig_ticks

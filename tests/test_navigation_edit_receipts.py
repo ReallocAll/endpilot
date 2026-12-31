@@ -807,23 +807,28 @@ class EditReceipts(IsolatedAsyncioTestCase):
     async def test_tower_losing_support_releases_sneak_without_clicking(self):
         await self.tower_click(remove_support=True)
 
-    async def tower_click(self, *, remove_support):
+    async def test_repeated_jump_placement_rechecks_the_remaining_column(self):
+        await self.tower_click(remove_support=False, height=3)
+
+    async def tower_click(self, *, remove_support, height=1):
         bot, wire = await core.CoreContracts.pickup_world(self)
         b = self.b
         dirt = _hashes_for_name("minecraft:dirt", protocol=2259)[0]
-        target = (-3, 100, 3)
 
         def stack(count):
             return b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=0,
                 item=b.SerializedNetworkItemStackDescriptor(id=core.DIRT, stack_size=count, net_id_variant=7))
 
         # Resolve the underside of the support for the placement ray.
-        await self.applied(bot, wire, stack(2), *(self.block((x, 98, z), HASHED_AIR_RUNTIME_ID, layer=l)
+        await self.applied(bot, wire, stack(height+1),
+            *(self.block((x, y, z), HASHED_AIR_RUNTIME_ID, layer=l)
+              for x in range(-4, -1) for z in range(2, 5) for y in range(104, 103+height) for l in (0, 1)),
+            *(self.block((x, 98, z), HASHED_AIR_RUNTIME_ID, layer=l)
             for x in range(-4, -1) for z in range(2, 5) for l in (0, 1)))
-        rules = NavigationRules(search_radius=1, vertical_radius=1, max_digs=0, max_placements=1,
+        rules = NavigationRules(search_radius=1, vertical_radius=height, max_digs=0, max_placements=height,
                                 support_block="minecraft:dirt", allow_swimming=False, allow_parkour=False,
                                 allow_sprinting=False)
-        events = []
+        events, plans = [], []
 
         async def placement(packet):
             if isinstance(packet, b.PlayerAuthInputPacket):
@@ -834,18 +839,22 @@ class EditReceipts(IsolatedAsyncioTestCase):
                             await self.applied(bot, wire, self.block((-3, 99, 3), HASHED_AIR_RUNTIME_ID))
             elif isinstance(packet, b.InventoryTransactionPacket):
                 events.append("click")
-                await self.applied(bot, wire, self.block(target, dirt), stack(1))
+                placed = events.count("click")
+                await self.applied(bot, wire, self.block((-3, 99+placed, 3), dirt), stack(height+1-placed))
 
         wire.on_send = placement
-        result = await bot.navigate(FootGoal((-3, 101, 3)), rules=rules, ticks=28, timeout=5)
+        result = await bot.navigate(FootGoal((-3, 100+height, 3)), rules=rules,
+                                    ticks=28*height, timeout=5*height, on_plan=plans.append)
         if remove_support:
             self.assertEqual(events, ["START_SNEAKING", "STOP_SNEAKING"], result)
             self.assertNotEqual(result.status, "reached")
         else:
-            self.assertEqual(events, ["START_SNEAKING", "click", "STOP_SNEAKING"], result)
+            self.assertEqual(events, ["START_SNEAKING", "click", "STOP_SNEAKING"] * height, result)
             self.assertEqual(result.status, "reached")
-            receipt, = result.edit_receipts
-            self.assertEqual((receipt.edit.position, receipt.effect), (target, "confirmed"))
+            self.assertEqual(result.frames, height)
+            self.assertEqual([(r.edit.position, r.effect) for r in result.edit_receipts],
+                             [((-3, y, 3), "confirmed") for y in range(100, 100+height)])
+            self.assertEqual([(p.reused, p.expanded) for p in plans[1:] if p.edits], [(True, 0)] * (height-1))
         if remove_support:
             self.assertEqual(result.edit_receipts, ())
         self.assertFalse(bot.movement_state.sneaking)

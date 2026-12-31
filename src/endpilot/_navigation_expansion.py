@@ -221,7 +221,7 @@ class SearchPass:
             node = Expansion(state, rank, cell, edits, origin, window, graph, is_start, entering)
             self.expand(node)
             if not entering:
-                if self.allow_edits and len(edits.placed) < self.search.place_count and graph.rules.allow_tower:
+                if self.allow_edits:
                     self.tower(node)
                 if graph._parkour_chains is not None:
                     # A chain pays Manhattan distance plus at least one
@@ -382,12 +382,11 @@ class SearchPass:
     def tower(self, node: Expansion):
         state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
         graph, window, is_start = node.graph, node.window, node.is_start
-        tower = window._tower_step(graph, cell, edits, self.search.support, self.search.place_count, self.search.launch.placements,
-                                   self.search.launch.start_eye if is_start else None)
+        tower = self.search.tower_step(window, graph, cell, edits, first=is_start)
         if tower is not None:
             neighbor, updated, action = tower
             next_state = neighbor, updated, origin
-            candidate = rank.cost + self.search.moves.up + self.search.moves.place
+            candidate = rank.cost + self.search.moves.tower
             next_rank = _RouteRank(candidate, rank.openings)
             if next_state not in self.ranks or next_rank < self.ranks[next_state]:
                 self.relax(state, neighbor, next_state, next_rank, (action,))
