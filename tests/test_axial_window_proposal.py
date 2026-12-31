@@ -131,6 +131,11 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertEqual(result.expanded, rejected.expanded + sum(p.expanded for p in plans))
 
     async def test_preview_survives_discarded_search_branch_change(self):
+        for distance, status in ((8, "found"), (11, "partial")):
+            with self.subTest(distance=distance):
+                await self.check_unused_branch(distance, status)
+
+    async def check_unused_branch(self, distance, status):
         actor, bot, blocks = self.bent_window_fixture()
         original = RouteSearch.live_steps
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
@@ -158,7 +163,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 finally:
                     steps.close()
                 self.assertIsNotNone(candidate)
-                self.assertEqual(candidate.plan.status, "found")
+                self.assertEqual(candidate.plan.status, status)
                 preview.append(candidate.plan)
                 # Pick a searched air cell away from the current approach and
                 # every selected node, including its one-cell collision halo.
@@ -173,7 +178,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 put_block(blocks, (*choices[0], 0), stone)
             else:
                 candidate = yield from steps
-                if kwargs.get("staged_window") is not None and preview:
+                if kwargs.get("staged_window") is not None and preview and args[0] == preview[0].start:
                     retries.append(candidate)
             return candidate
 
@@ -184,13 +189,13 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         actor._send_typed_input = send
         rules = replace(RULES, search_radius=4, max_expansions=128, prefer_feasible_ordinary=True)
         with patch.object(RouteSearch, "live_steps", change_unused_branch):
-            result = await bot.navigate(FootGoal((8, 66, 0)), rules=rules, ticks=180,
+            result = await bot.navigate(FootGoal((distance, 66, 0)), rules=rules, ticks=180,
                                         timeout=15, on_plan=plans.append)
         self.assertTrue(changed)
         self.assertTrue(result.arrived, result)
         self.assertFalse(result.input_release_unconfirmed)
         self.assertEqual(retries, [])
-        self.assertEqual(len(plans), 2)
+        self.assertEqual(len(plans), 2 if status == "found" else 3)
         self.assertEqual(plans[1], preview[0])
         self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
 

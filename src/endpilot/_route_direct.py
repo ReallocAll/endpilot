@@ -63,6 +63,14 @@ def window_approach(owner, *, preview=False):
             or not isinstance(cursor.current_goal.goal, _CellGoal)):
         return None
     stance = cursor.route[-1]
+    # A turn may already have been selected during the last approach.
+    # Unrelated block updates must not restart that same search each tick.
+    if (not preview and owner.local_window_attempt is not None
+            and owner.local_window_attempt[0] is cursor.plan and owner.window_continuation is not None):
+        saved, capabilities = owner.window_continuation
+        if (saved.plan.start == stance and saved.plan.goal == cursor.current_goal.goal
+                and saved.activation_reads.current and capabilities == route_capabilities(owner.actor, owner.world)):
+            return None
     source = cursor.route[-2] if preview else cursor.anchor
     # Start early on the final straight leg. Before a bend, leave the
     # expansion budget available for changes to the current approach.

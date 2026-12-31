@@ -775,6 +775,12 @@ optional `reason`. The frame budget also includes landing waits and
 braking before a replan. Terminal input release can take additional
 frames within `timeout`.
 
+On a long dry walk, the bot can plan the next segment while moving. An
+update to an unused branch can leave the selected turn usable when the
+walk and a way out of its search window are still verified. A changed
+route may require a new search. Both searches count toward
+`max_expansions`, even when the first segment proposal is discarded.
+
 An edit-capable result includes `edit_receipts` in submission order. Each
 `NavigationEditReceipt` identifies the edit and reports its historical effect as
 `confirmed` or `unconfirmed`. A later failed step can leave earlier effects

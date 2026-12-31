@@ -36,6 +36,19 @@ def selected_walk_reads(graph, goal, plan, initial, searched, expired):
             if (expired() or a[1] != b[1] or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1
                     or not blocks.terrain.cruise_stance(b) or graph.edge(a, b) is not True):
                 return None
+        if plan.status == "partial":
+            # The next search starts here. Preserve evidence for progress and
+            # one usable exit, without depending on every explored branch.
+            metric = graph._window_metric(goal, start=plan.start)
+            if metric is None or metric(plan.endpoint) >= metric(plan.start):
+                return None
+            x, y, z = plan.endpoint
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                exit_cell = (x + dx, y, z + dz)
+                if (not graph.in_bounds(exit_cell) and blocks.terrain.cruise_stance(exit_cell)
+                        and graph._window_handoff_open(plan.endpoint, exit_cell, dx, dz)):
+                    return initial
+            return None
         matched, faces = graph.check_goal(goal, plan.endpoint)
         return initial if matched is True and faces == plan.matches else None
 

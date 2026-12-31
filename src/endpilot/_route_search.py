@@ -418,7 +418,8 @@ class RouteSearch:
                 detour = DetourPath(replace(full_detour, rules=self.plan_rules), terrain_reads,
                                     route_capabilities(self.actor, self.world))
             activation = terrain_reads if staged_window is not None else None
-            if plan.status == "found" and not self.target.instances:
+            if not self.target.instances and (plan.status == "found" or (
+                    forecast is not None and plan.status == "partial")):
                 if initial is not None and not (plan.edits or plan.passages or handoffs or full_detour
                                                 or descent_certificate or expected_eye is not None):
                     activation = selected_walk_reads(
