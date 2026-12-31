@@ -148,7 +148,7 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
         launch is None
         and owner.unassisted_route
         and (owner.cursor.plan.status == "found" or current_partial_drop())
-        and owner.actor._navigation_supported_drop_start(owner.world.blocks, source, landing) is not None
+        and owner.actor._navigation_supported_step_start(owner.world.blocks, source, landing) is not None
     ):
         # Ordinary axis runout uses the same current supported
         # input witness as the other ordinary single-step drops.
@@ -160,7 +160,7 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
             return result
         if partial_drop is not None and not current_partial_drop():
             return owner.abandon("unknown", "edge_unavailable")
-        departure, edge, reads = owner.edges.supported_descent(source, landing, axial=True)
+        departure, edge, reads = owner.edges.supported_step(source, landing, axial=True)
         if not isinstance(edge, _OrdinaryEdge):
             return owner.walk_recovery.reject_launch(source, landing, reads)
         return await OrdinaryCrossing(owner).run(

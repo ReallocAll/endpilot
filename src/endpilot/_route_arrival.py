@@ -439,7 +439,7 @@ async def cross(owner, mode, movement, *, prefix=None):
                      or owner.leases.passage_hold or owner.leases.opened_passages or owner.leases.pressure_passages
                      or owner.leases.unrestored_passage)
             and owner.actor._foot_cell(pose) == landing and owner.surfaces.horizontal_speed() < _REST_SPEED):
-        gap_stamp = owner.surfaces.gap_prediction_stamp()
+        gap_stamp = owner.surfaces.gap_arrival_stamp()
         if gap_stamp is not None:
             owner.flat_watch.update(active)
     completion = transition_completion_stamp(owner)
@@ -469,7 +469,7 @@ async def cross(owner, mode, movement, *, prefix=None):
         return RECHECK
     if gap_stamp is not None:
         if (owner.actor.input_position is not pose or owner.reports.teleport_pending is not None
-                or owner.surfaces.gap_prediction_stamp() != gap_stamp):
+                or owner.surfaces.gap_arrival_stamp() != gap_stamp):
             owner.invalidate("position_changed")
             return RECHECK
         first = active[1]

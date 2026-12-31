@@ -13,6 +13,7 @@ from ._route_motion import (
 )
 from .block_raycast import _float32
 from .navigation import Cell, Point
+from ._navigation_goals import _is_gap_jump
 from ._navigation_graph import _StandingGraph
 from .simulation import (
     _POSE_TOLERANCE,
@@ -317,12 +318,13 @@ class NavigationFooting:
             return self._reports.observed_ground
         return (x, y - 1.62, z), (self._motion.velocity[0], self._motion.velocity[2])
 
-    def _navigation_supported_drop_start(self, blocks, source, destination, *, read_only=False):
+    def _navigation_supported_step_start(self, blocks, source, destination, *, read_only=False):
         """Read a local dry launch. Execution always requires the live owner."""
         if ((not read_only and (self._active_done is None or not self._action_lock.locked()))
                 or self._stop_requested or self._reports.observed_ground is not None
-                or (source[1] - destination[1] != 1 and not _is_dry_ledge_drop(source, destination))
-                or max(abs(source[0] - destination[0]), abs(source[2] - destination[2])) != 1
+                or not (_is_gap_jump(source, destination)
+                        or (source[1] - destination[1] == 1 or _is_dry_ledge_drop(source, destination))
+                        and max(abs(source[0] - destination[0]), abs(source[2] - destination[2])) == 1)
                 or self._positions.input_origin is None or self._foot_cell(self._positions.input_origin) != source
                 or max(map(abs, self._motion.velocity)) >= _REST_SPEED
                 or self._motion.velocity[1] != 0.):

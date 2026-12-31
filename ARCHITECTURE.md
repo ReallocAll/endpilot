@@ -184,6 +184,16 @@ the new support and actual contact.
 
 ## Planning across bends and steps
 
+A missing ground report can leave the last server pose behind a flat
+approach. Search and execution use the same stationary dry support
+check for ordinary drops and level gaps. Release prior input and rebuild
+the trajectory from the current feet. Only a level gap can carry a
+grounded run-up into a supported hop. Recheck the remaining trajectory
+at takeoff, including the coast. A correction during the run-up
+invalidates that prediction. After settling, a current local stop can
+preserve the remaining route to a fixed cell. It does not establish a
+server ground report or authorize the next jump.
+
 [Baritone checks walkable landing support and clear space during descent](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementDescend.java#L147-L194).
 Use the Bedrock dry full-block and ordinary-friction predicate for the
 whole ledge corridor. Search, simulation and departure share the same

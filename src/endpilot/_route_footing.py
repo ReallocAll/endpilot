@@ -676,6 +676,15 @@ class SurfaceChecks:
             last = cell
         return last if last != first else None
 
+    def gap_arrival_stamp(self):
+        if self.reports.observed_ground is None:
+            # A completed simulated jump may settle without a ground report.
+            # Bind only this handoff, never a future takeoff, to the stop.
+            if self.actor._supported_stop_feet(self.world.blocks, owner="navigation") is not None:
+                return self.actor._stop_pose_stamp()
+            return None
+        return self.gap_prediction_stamp()
+
     def gap_prediction_stamp(self):
         observation = self.actor.position_observation
         if (

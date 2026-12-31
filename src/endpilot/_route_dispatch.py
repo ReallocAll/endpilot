@@ -223,7 +223,9 @@ async def choose(run: NavigationRun, step: RouteStep):
     elif step.idle_contact is not None and dy == 1:
         return await rise(run, step)
     elif ((_is_gap_jump(source, landing) or dy == -1 or _is_dry_ledge_drop(source, landing)) and not graph.uses_tread(source, landing)
-          and graph.edge(source, landing, allow_ordinary=False) is not True):
+          and (graph.edge(source, landing, allow_ordinary=False) is not True
+               or _is_gap_jump(source, landing)
+               and run.actor._navigation_supported_step_start(run.world.blocks, source, landing) is not None)):
         return await ordinary_departure(run, landing)
     elif is_stair_ascent(source, landing):
         if not graph.is_door(landing):
@@ -292,10 +294,10 @@ async def ordinary_departure(run, landing):
     reads = run.world.blocks.terrain_proof()
     with run.world.blocks._track_navigation_terrain(reads):
         edge = run.world.graph.ordinary_edge(run.cursor.anchor, landing, start=run.world.ordinary_departure)
-    drop_departure = None
+    step_departure = None
     if (edge is None
-            and (start := run.actor._navigation_supported_drop_start(run.world.blocks, run.cursor.anchor, landing)) is not None
-            and run.world.graph.supported_drop_candidate(run.cursor.anchor, landing, start)):
+            and (start := run.actor._navigation_supported_step_start(run.world.blocks, run.cursor.anchor, landing)) is not None
+            and run.world.graph.supported_step_candidate(run.cursor.anchor, landing, start)):
         if await run.travel.pacing.finish():
             return RECHECK
         if run.controls.release_input:
@@ -304,19 +306,19 @@ async def ordinary_departure(run, landing):
             return RECHECK
         if (result := run.interrupted()) is not None:
             return result
-        drop_departure, edge, reads = run.edges.supported_descent(run.cursor.anchor, landing)
+        step_departure, edge, reads = run.edges.supported_step(run.cursor.anchor, landing)
     if not isinstance(edge, _OrdinaryEdge):
         refusal = run.walk_recovery.reject_launch(run.cursor.anchor, landing, reads, recheck_unknown=True)
         if isinstance(refusal, NavigationResult):
             return refusal
         run.invalidate("edge_unavailable")
         return RECHECK
-    launch = "ordinary" if drop_departure is None else (
+    launch = "ordinary" if step_departure is None else (
         "supported_hop" if edge.kind == "jump" else "supported_drop")
     mode = "ordinary_gap" if _is_gap_jump(run.cursor.anchor, landing) else "ordinary"
     axial = run.cursor.anchor if edge.compact_drop else None
     return await cross(run, mode, OrdinaryCrossing(run).run(
-        edge, landing, departure=drop_departure, launch=launch, axial_source=axial))
+        edge, landing, departure=step_departure, launch=launch, axial_source=axial))
 
 
 async def rise(run: NavigationRun, step: RouteStep):

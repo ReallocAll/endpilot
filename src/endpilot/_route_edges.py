@@ -47,12 +47,12 @@ class RouteEdges:
                 and (self.cursor.action == plan.edits[0]
                      or bool(plan.passages) and self.cursor.action == plan.passages[0]))
 
-    def supported_descent(self, source, landing, *, axial=False):
+    def supported_step(self, source, landing, *, axial=False):
         """Bind a released departure and its trajectory to one fresh terrain read set."""
         blocks = self.world.blocks
         reads = blocks.terrain_proof()
         with blocks._track_navigation_terrain(reads):
-            departure = self._supported_drop_departure(source, landing)
+            departure = self._supported_step_departure(source, landing)
             if departure is None:
                 return None, None, reads
             if not axial:
@@ -68,9 +68,9 @@ class RouteEdges:
                 edge = _ordinary_step_edge(blocks, landing, "drop", launch, axial_source=source, allow_ice=ice)
         return departure, edge, reads
 
-    def _supported_drop_departure(self, source, landing):
-        """Bind the same released local stance for any ordinary one-step drop."""
-        start = self.actor._navigation_supported_drop_start(
+    def _supported_step_departure(self, source, landing):
+        """Bind the released local stance to this ordinary drop or gap."""
+        start = self.actor._navigation_supported_step_start(
             self.world.blocks, source, landing
         )
         if self.controls.release_input or start is None:
@@ -90,7 +90,7 @@ class RouteEdges:
                 self.world.blocks._navigation_revision,
             ):
                 return None
-            actual = self.actor._navigation_supported_drop_start(
+            actual = self.actor._navigation_supported_step_start(
                 self.world.blocks, source, landing
             )
             return start if actual == start else None
@@ -153,10 +153,10 @@ class RouteEdges:
         if ordinary is None and live_departure:
             # Revalidate the live dry launch instead of using the old spawn
             # report or the fictional centered start used for future edges.
-            launch = self.actor._navigation_supported_drop_start(
+            launch = self.actor._navigation_supported_step_start(
                 self.world.blocks, source, destination
             )
-            if self.world.graph.supported_drop_candidate(source, destination, launch):
+            if self.world.graph.supported_step_candidate(source, destination, launch):
                 return True
         if ordinary is not True and self.parkour_chain(source, destination) is not None:
             return True

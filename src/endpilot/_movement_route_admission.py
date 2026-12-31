@@ -296,8 +296,8 @@ class RouteAdmission:
             entry_edge=entry_edge,
             offset_tread=offset_tread,
             ordinary_start=ordinary_start,
-            supported_drop_start=(partial(self._navigation_supported_drop_start, blocks, read_only=read_only)
-                                  if graph.allow_short_descent else None),
+            supported_step_start=(partial(self._navigation_supported_step_start, blocks, read_only=read_only)
+                                  if graph.allow_gap or graph.allow_short_descent else None),
             ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost),
             start_visibility_standing=visibility,
         )

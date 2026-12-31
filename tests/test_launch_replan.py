@@ -120,7 +120,7 @@ class LaunchReplan(IsolatedAsyncioTestCase):
             for z in range(-4, 5):
                 put_block(blocks, (x, 65, z, 0), air)
         plans, inputs = [], []
-        original = RouteEdges.supported_descent
+        original = RouteEdges.supported_step
         changed = False
 
         def change_landing(edges, source, landing, **options):
@@ -140,7 +140,7 @@ class LaunchReplan(IsolatedAsyncioTestCase):
                 inputs.append(len(plans))
 
         actor._send_typed_input = send
-        with patch.object(RouteEdges, "supported_descent", change_landing):
+        with patch.object(RouteEdges, "supported_step", change_landing):
             goal = AnyGoal((FootGoal((1, 65, 0)), FootGoal((3, 65, 0))))
             result = await bot.navigate(goal, rules=replace(RULES, vertical_radius=2, search_radius=5),
                                         ticks=160, timeout=15, on_plan=lambda plan: plans.append(plan.nodes))

@@ -1000,6 +1000,12 @@ have fractional standing heights. On 2193 and 2259, ordinary walking
 can cross red, orange, pink and white tulips on verified dry ground.
 The same flower with a liquid in the second layer does not qualify.
 
+A one-block gap between dry banks at the same height can be crossed
+without sprinting or parkour. After walking to the edge in Survival,
+the client can use a stationary, supported stance even when the latest
+server position still describes the start of the walk. It checks the
+jump and braking space before takeoff.
+
 On 2225 and 2259, a straight sprint jump can cross three missing floor
 blocks. The route needs two blocks of approach after the start, overhead
 clearance, a supported landing and a supported block beyond it for braking.

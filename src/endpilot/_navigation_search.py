@@ -42,7 +42,7 @@ class SearchLaunch:
     entry_edge: Callable[[Cell], bool | None] | None = None
     offset_tread: bool = False
     ordinary_start: Callable | None = None
-    supported_drop_start: Callable | None = None
+    supported_step_start: Callable | None = None
     ascent_start: tuple[Point, tuple[float, float]] | None = None
     start_visibility_standing: Callable[[], bool] | None = None
     defer_walk_edge: Callable[['_StandingGraph', Cell, Cell], bool] | None = None
@@ -376,11 +376,10 @@ class StandingSearch:
         else:
             result = graph.edge(source, destination, bounded=bounded, ascent_start=self.launch.ascent_start if first else None,
                                 tread_origin=tread_origin, ordinary_start=self.launch.ordinary_start if first else None)
-        if result is None and first and self.launch.supported_drop_start is not None:
-            # Search the same actual dry launch used by the live drop executor;
-            # a centered hypothetical pose cannot permit the first descent.
-            start = self.launch.supported_drop_start(source, destination)
-            if graph.supported_drop_candidate(source, destination, start, bounded=bounded):
+        if result is None and first and self.launch.supported_step_start is not None:
+            # Use the same dry stance as execution on the first gap or drop.
+            start = self.launch.supported_step_start(source, destination)
+            if graph.supported_step_candidate(source, destination, start, bounded=bounded):
                 result = True
         if result is True and self.launch.defer_walk_edge is not None and self.launch.defer_walk_edge(graph, source, destination):
             return None

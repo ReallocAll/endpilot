@@ -17,6 +17,7 @@ from ._route_contracts import _input_release_outcome
 
 from ._route_motion import _PredictedDescent, _StraightWalkUnsafe, _walking_footprint
 from .navigation import NavigationResult
+from ._navigation_goals import _is_gap_jump
 from .simulation import (
     _is_dry_ledge_drop, _runout,
     _POSE_TOLERANCE,
@@ -83,16 +84,20 @@ class OrdinaryCrossing:
         self.landing = landing
         self.axial_source = axial_source
         self.departure = departure
-        # Ascent and a qualified ordinary downward hop share the same
-        # immediate-launch, pose and complete collision/coast proof.
+        # All supported hops check the flight and coast from the actual
+        # takeoff. Only a level gap can include a grounded run-up.
         self.launch = launch
         self.contact_hop = (launch in ("contact_rise", "supported_rise", "supported_hop")
                             or (self.owner.goal_spec.pickup_descent and edge.kind == "jump"
                                 and self.owner.reports.observed_ground is True))
+        self.gap_runup = False
         if launch == "supported_hop":
             source = self.owner.actor._foot_cell(self.owner.actor.input_position)
-            if (not self.owner.world.graph.allow_short_descent or edge.kind != "jump" or departure is None
-                    or source[1] - landing[1] != 1 or not self.owner.actor._adjacent_contact_jump(source, landing)):
+            graph = self.owner.world.graph
+            self.gap_runup = graph.allow_gap and _is_gap_jump(source, landing)
+            drop = (graph.allow_short_descent and source[1] - landing[1] == 1
+                    and self.owner.actor._adjacent_contact_jump(source, landing))
+            if edge.kind != "jump" or departure is None or not (self.gap_runup or drop):
                 return "landing_unconfirmed"
         self.contact = self.owner.actor._idle_motion.contact_at(self.owner.world.blocks)
         self.contact_drop = contact_drop is not None
@@ -307,6 +312,16 @@ class OrdinaryCrossing:
         )
         self.owner.actor.accept_local_descent(receipt)
 
+    def supported_takeoff_current(self):
+        if self.predicted is None:
+            return self.departure is not None and self.departure() is not None
+        # Only a level gap may carry a run-up into takeoff. The approach
+        # belongs to this crossing and its grounded position is unchanged.
+        return (self.gap_runup and self.predicted.on_ground
+                and self.owner.actor.input_position is self.submitted_position
+                and self.owner.actor._positions.sequence == self.launch_sequence
+                and not self.observed_since_prediction() and self.prediction_pose_current())
+
     def proves_contact_hop(self, start, frames):
         if not isinstance(start, PlayerSimulationState) or not start.on_ground:
             return False
@@ -316,9 +331,7 @@ class OrdinaryCrossing:
             ):
                 return False
         elif self.supported_hop:
-            # Launch immediately from a fresh witness; never authorize a
-            # later jump from an unreported moving pose.
-            if self.predicted is not None or self.departure is None or self.departure() is None:
+            if not self.supported_takeoff_current():
                 return False
         elif (
             not self.contact_hop
@@ -406,7 +419,7 @@ class OrdinaryCrossing:
                     and not self.supported_hop
                     and self.owner.reports.observed_ground is not True
                     or self.supported_hop
-                    and (not control.jump or self.departure() is None)
+                    and (not (control.jump or self.gap_runup) or not self.supported_takeoff_current())
                 )
             ):
                 raise _StraightWalkUnsafe

@@ -93,6 +93,44 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
                     self.assertEqual(corrections, ["CorrectPlayerMovePrediction"])
                 self.assertFalse(result.input_release_unconfirmed)
 
+    async def test_gap_after_a_walk_without_a_ground_report(self):
+        for material, lose_bank in (("grass_block", False), ("stone", False), ("grass_block", True)):
+            with self.subTest(material=material, lose_bank=lose_bank):
+                actor, blocks = RegionNativeModel().fixture(2259)
+                bot = Client("DryGap", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                actor._reports.observed_ground = None
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                support, = _hashes_for_name("minecraft:" + material, protocol=2259)
+                for x in (2, 4):
+                    put_block(blocks, (x, 65, 0, 0), support)
+                put_block(blocks, (3, 65, 0, 0), air)
+                jumping = bot.protocol.binding.PlayerAuthInputPacket.InputData.START_JUMPING
+                attempts, launches, plans = [], [], []
+
+                async def send(packet, before_send=None):
+                    jump = jumping in packet.input_data
+                    if jump:
+                        attempts.append(packet.client_tick)
+                        if lose_bank:
+                            put_block(blocks, (4, 65, 0, 0), air)
+                    before_send()
+                    if jump:
+                        launches.append(packet.client_tick)
+
+                actor._send_typed_input = send
+                goal = FootGoal((6, 66, 0))
+                result = await bot.navigate(goal, rules=RULES, ticks=120, timeout=10, on_plan=plans.append)
+                self.assertTrue(attempts)
+                self.assertFalse(result.input_release_unconfirmed, result)
+                if lose_bank:
+                    self.assertEqual(launches, [])
+                else:
+                    self.assertTrue(result.arrived, result)
+                    self.assertEqual(len(launches), 1)
+                    self.assertEqual(len(plans), 1)
+                    self.assertIn((4, 66, 0), plans[0].nodes)
+
     @staticmethod
     def fixture():
         actor, blocks = RegionNativeModel().fixture()
