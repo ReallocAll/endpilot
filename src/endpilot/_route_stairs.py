@@ -41,6 +41,20 @@ def tread_run(owner, source, route, *, traversal=False, whole=False):
     descends = False
     landing = source
     graph = owner.world.graph
+    if whole and not traversal and graph.tread_kind(source) is None:
+        # An ordinary runway alone cannot form a tread cluster. Look for
+        # a transition before probing collision along every approach edge.
+        x, y, z = source
+        for cell in route:
+            if cell[1] != y:
+                break
+            x, z = x + direction[0], z + direction[1]
+            if cell != (x, y, z):
+                return fallback
+            if graph.tread_kind(cell) is not None:
+                break
+        else:
+            return fallback
     for following in route:
         dx, dz = following[0]-landing[0], following[2]-landing[2]
         span = abs(dx)+abs(dz)
