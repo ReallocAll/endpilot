@@ -494,6 +494,7 @@ class _OrdinaryEdge:
     path: tuple[tuple[float, float, float], ...] = ()
     stop_frames: int = 0
     allow_ice: bool = False
+    compact_drop: bool = False
 
 
 def _ordinary_pose_cell(state: PlayerSimulationState) -> tuple[int, int, int]:
@@ -534,14 +535,14 @@ def _ordinary_coast(state, floor, *, advance=None):
     return False
 
 
-def _axial_drop_coast(state, source, landing, *, upper_only=False, advance=None):
+def _axial_drop_coast(state, source, landing, *, upper_only=False, compact=False, advance=None):
     coast = _ordinary_coast(state, source[1] if upper_only else landing[1], advance=advance)
     if not isinstance(coast, tuple):
         return coast
     # The compact ledge trajectory reserves only the landing. Every
     # prefix must also be safe if the next input is neutral.
     runout = source if upper_only else landing
-    if not upper_only and not _is_dry_ledge_drop(source, landing):
+    if not upper_only and not compact:
         runout = _runout(source, landing)
     for frame in (state, *(frame for _, frame in coast)):
         if upper_only and (not frame.on_ground or abs(frame.feet_position[1] - source[1]) > _POSE_TOLERANCE):
@@ -608,7 +609,7 @@ def _ordinary_step_memo(launch):
 
 def _ordinary_step_edge(
     blocks, destination, kind, state: PlayerSimulationState, *, axial_source=None, contact_ascent=False,
-    stationary_launch=False, allow_ice=False,
+    stationary_launch=False, allow_ice=False, compact_drop=False,
 ) -> _OrdinaryEdge | Literal[False] | None:
     feet = state.feet_position
     x, y, z = destination
@@ -630,12 +631,13 @@ def _ordinary_step_edge(
     if kind == "drop" and not .5 < state.feet_position[1] - height <= 1.0625:
         if axial_source is None or not _is_dry_ledge_drop(axial_source,destination):
             return False
+        compact_drop = True
         if not math.isclose(feet[1], axial_source[1], abs_tol=_POSE_TOLERANCE):
             return False
     advance = _ordinary_step_memo(state)
 
     if axial_source is not None:
-        coast = _axial_drop_coast(state, axial_source, destination, advance=advance)
+        coast = _axial_drop_coast(state, axial_source, destination, compact=compact_drop, advance=advance)
         if not isinstance(coast, tuple):
             return coast
     unknown = False
@@ -673,7 +675,7 @@ def _ordinary_step_edge(
                 if jump and proposed.feet_position[1] <= current.feet_position[1]:
                     break
                 coast = (_ordinary_coast(proposed, floor, advance=advance) if axial_source is None
-                         else _axial_drop_coast(proposed, axial_source, destination, advance=advance))
+                         else _axial_drop_coast(proposed, axial_source, destination, compact=compact_drop, advance=advance))
                 if coast is None:
                     unknown = True
                     break
@@ -685,7 +687,8 @@ def _ordinary_step_edge(
                 if landing(landed) and (kind == "drop" or launched or jump):
                     # Send a release even if a clipping contact removed all carried speed.
                     sequence = tuple(frames) + (coast or ((PlayerSimulationControls(), landed),))
-                    return _OrdinaryEdge(kind, sequence, stop_frames=stop_frames, allow_ice=allow_ice)
+                    return _OrdinaryEdge(kind, sequence, stop_frames=stop_frames, allow_ice=allow_ice,
+                                         compact_drop=compact_drop)
                 current = proposed
                 launched |= jump
     return None if unknown else False

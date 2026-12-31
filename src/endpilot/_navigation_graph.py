@@ -444,20 +444,26 @@ class _StandingGraph(GraphEdits):
         limit = self.rules.max_ledge_drop
         return self.allow_dry_ledge_drop and (limit is None or depth <= limit)
 
+    def compact_drop(self, source, destination, start):
+        """Require a complete stop without entering the next column."""
+        clear = self.blocks.terrain.dry_ledge_drop(source, (destination,))
+        if clear is not True:
+            return clear
+        launch = _ordinary_launch_pose(self.blocks, source, start, drop_floor=destination[1])
+        if not isinstance(launch, PlayerSimulationState):
+            return launch
+        return _ordinary_step_edge(self.blocks, destination, "drop", launch, axial_source=source, compact_drop=True)
+
     def ordinary_edge(self, source: Cell, destination: Cell, *, start=None, supported_launch=False):
         dx = abs(destination[0] - source[0])
         dz = abs(destination[2] - source[2])
         dy = destination[1] - source[1]
-        if self.allow_vertical and _is_dry_ledge_drop(source, destination) and self.permits_ledge(-dy):
-            # The long driver needs three lower cells. Only simulate a
-            # shorter stop when the lip and landing column are usable.
-            clear = self.blocks.terrain.dry_ledge_drop(source, (destination,))
-            if clear is not True:
-                return clear
-            launch = _ordinary_launch_pose(self.blocks, source, start, drop_floor=destination[1])
-            if not isinstance(launch, PlayerSimulationState):
-                return launch
-            return _ordinary_step_edge(self.blocks, destination, "drop", launch, axial_source=source)
+        if self.allow_vertical and (
+            _is_dry_ledge_drop(source, destination) and self.permits_ledge(-dy)
+            or self.allow_short_descent and dy == -1 and dx + dz == 1
+            and not self.in_bounds(_runout(source, destination))
+        ):
+            return self.compact_drop(source, destination, start)
         if self.allow_gap and dy == 0 and (
             _is_gap_jump(source, destination) or start is not None and max(dx, dz) == 1
         ):
@@ -624,8 +630,7 @@ class _StandingGraph(GraphEdits):
                 and self.blocks.terrain.stance_clearance((destination[0], source[1] - 1, destination[2])) is False):
             return False
         descent = self._descent_edge(source, destination, bounded, check_descent_source)
-        if (descent is True or not allow_ordinary
-                or not ledge and self.in_bounds(destination) and not self.in_bounds(_runout(source, destination))):
+        if descent is True or not allow_ordinary:
             return descent
         ordinary = self.ordinary_edge(source, destination, start=ordinary_start)
         return True if isinstance(ordinary, _OrdinaryEdge) else None if descent is None else ordinary

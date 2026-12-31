@@ -998,7 +998,10 @@ reports the reason and this flag. Mining release evidence is separate.
 When a one-block descent would normally require space to run past the
 landing, the bot can also check a shorter motion from its actual stopped
 position. This requires a verified trajectory that stops on the landing
-itself. Unknown support or clearance along that trajectory still blocks it.
+itself. For a dry full block at the edge of the search window, the
+player's body must remain over the source and landing columns even if
+input stops early. A wall beyond the landing need not force a detour.
+Unknown support or clearance along that trajectory still blocks it.
 
 After a descent with no server ground flag, a turn onto a partial-height
 surface can start from a newly verified, stopped stance on a dry full

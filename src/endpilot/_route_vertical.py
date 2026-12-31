@@ -565,6 +565,13 @@ class Descent:
         self.dx, self.dz = self.landing[0] - self.source[0], self.landing[2] - self.source[2]
         if not self.short and self.source[1] - self.landing[1] == 1 and abs(self.dx) + abs(self.dz) == 1:
             return await ordinary_drop(self.owner,self.source, self.landing, self.buffer, terminal=self.terminal)
+        # The measured low-speed driver remains available for a launch
+        # that cannot provide a full collision prediction.
+        if (self.short and not self.path_landing and not self.direct_stop
+                and self.owner.world.graph.allow_short_descent and abs(self.dx) + abs(self.dz) == 1):
+            edge = self.owner.world.graph.compact_drop(source, landing, self.owner.world.ordinary_departure)
+            if isinstance(edge, _OrdinaryEdge):
+                return await OrdinaryCrossing(self.owner).run(edge, landing, axial_source=source)
         self.yaw = math.atan2(-self.dx, self.dz)
         self.lip = 0.5 + _PLAYER_HALF_WIDTH
         self.clearance = 0.5 - _PLAYER_HALF_WIDTH

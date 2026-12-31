@@ -314,7 +314,7 @@ async def ordinary_departure(run, landing):
     launch = "ordinary" if drop_departure is None else (
         "supported_hop" if edge.kind == "jump" else "supported_drop")
     mode = "ordinary_gap" if _is_gap_jump(run.cursor.anchor, landing) else "ordinary"
-    axial = run.cursor.anchor if _is_dry_ledge_drop(run.cursor.anchor, landing) else None
+    axial = run.cursor.anchor if edge.compact_drop else None
     return await cross(run, mode, OrdinaryCrossing(run).run(
         edge, landing, departure=drop_departure, launch=launch, axial_source=axial))
 

@@ -92,7 +92,7 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
             self.assertAlmostEqual(bot.stationary_supported_feet()[1], 63., delta=.001)
 
     async def test_compact_drop_stops_inside_the_only_lower_cell(self):
-        for protocol, depth, ground in ((2225, 2, True), (2259, 3, None)):
+        for protocol, depth, ground in ((2225, 1, True), (2259, 1, None), (2225, 2, True), (2259, 3, None)):
             with self.subTest(protocol=protocol, depth=depth):
                 actor, blocks = RegionNativeModel().fixture(protocol)
                 client = Client("EndPilot", protocol=protocol)
@@ -100,12 +100,16 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
                 actor._reports.observed_ground = ground
                 air, = _hashes_for_name("minecraft:air", protocol=protocol)
                 stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+                if depth == 1 and protocol == 2259:
+                    stone, = _hashes_for_name("minecraft:oak_planks", protocol=protocol)
+                    put_block(blocks, (0, 65, 0, 0), stone)
                 floor = 66 - depth
                 for y in range(floor - 1, 66):
                     put_block(blocks, (1, y, 0, 0), stone if y < floor else air)
                     put_block(blocks, (1, y, 0, 1), air)
                 rules = replace(RULES, search_radius=1, vertical_radius=depth, max_ledge_drop=depth)
                 goal = FootGoal((1, floor, 0))
+                self.assertEqual(client.plan_navigation(goal, rules=rules).nodes, ((0, 66, 0), (1, floor, 0)))
                 packets = []
 
                 async def send(packet, before_send=None):

@@ -260,11 +260,12 @@ class OrdinaryCrossing:
         return (
             _ordinary_coast(state, self.floor)
             if self.axial_source is None
-            else _axial_drop_coast(state, self.axial_source, self.landing, upper_only=self.aligning)
+            else _axial_drop_coast(state, self.axial_source, self.landing, upper_only=self.aligning,
+                                   compact=self.edge.compact_drop)
         )
 
     def approach_current(self, control):
-        if self.axial_source is not None and _is_dry_ledge_drop(self.axial_source, self.landing):
+        if self.edge.compact_drop:
             return self.owner.world.blocks.terrain.dry_ledge_drop(self.axial_source, (self.landing,)) is True
         return (
             self.axial_source is None
@@ -292,7 +293,7 @@ class OrdinaryCrossing:
         if report is None or report[1] or self.owner.reports.server_grounding is not report:
             return
         columns = {self.landing[::2]}
-        if not _is_dry_ledge_drop(self.axial_source, self.landing):
+        if not self.edge.compact_drop:
             columns.add(_runout(self.axial_source, self.landing)[::2])
         target = (tick, self.landing[1], frozenset(columns))
         receipt = _PredictedDescent(
