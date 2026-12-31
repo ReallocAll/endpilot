@@ -240,7 +240,9 @@ The bot checks its actual feet at the boundary before continuing.
 
 For block interaction and placement goals, the bot can also plan ahead
 when every possible click is beyond the current window. This includes
-`AnyGoal` alternatives made up of these two goal types. Changes to blocks
+`AnyGoal` alternatives made up of these two goal types. On a straight,
+level walk the bot can keep moving into the next window if all possible
+click positions also lie beyond the exit and braking area. Changes to blocks
 read during the search invalidate the preview. At arrival the bot checks
 the ray again from the actual eye position. Reaching the stance does
 not perform the interaction or place a block.

@@ -68,13 +68,16 @@ class _GoalState:
             return all(child.fixed_click_goal() for child in self.children)
         return isinstance(self.goal, (BlockInteractionGoal, BlockPlacementGoal))
 
-    def can_forecast(self, graph) -> bool:
+    def can_forecast(self, graph, *, rolling=False) -> bool:
         if self.fixed_walk_goal():
             return True
         # A forecast must not race an off-center arrival in the current
         # window. The full outline envelope must lie beyond one of its sides.
+        # A rolling walk enters the first outside cell before adoption.
+        # Include that cell and the next for the footprint and braking.
+        radius = graph.rules.search_radius + (2 if rolling else 0)
         return self.fixed_click_goal() and bool(
-            _GoalBounds.resolve(graph, self).axial_exits(graph.origin, graph.rules.search_radius)
+            _GoalBounds.resolve(graph, self).axial_exits(graph.origin, radius)
         )
 
     def moving_points(self) -> tuple[Point | None, ...]:

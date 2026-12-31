@@ -39,6 +39,44 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertIn((2, 67, 0), plan.nodes)
         self.assertLessEqual(plan.expanded, rules.max_expansions)
 
+    async def test_roll_toward_a_distant_click_but_stop_near_reach(self):
+        await self.rolling_click(removed=False)
+
+    async def test_roll_does_not_claim_a_removed_target(self):
+        await self.rolling_click(removed=True)
+
+    async def rolling_click(self, *, removed):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Click", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        goal = BlockInteractionGoal((10, 66, 0), 2.)
+        put_block(blocks, (*goal.position, 0), stone)
+        adoptions = []
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        def adopted(plan):
+            adoptions.append((plan.start, actor._motion.velocity[0]))
+            if removed and len(adoptions) == 2:
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                put_block(blocks, (*goal.position, 0), air)
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=3, prefer_feasible_ordinary=True)
+        result = await bot.navigate(goal, rules=rules, ticks=120, timeout=10, on_plan=adopted)
+        self.assertGreater(adoptions[1][1], _REST_SPEED)
+        if removed:
+            self.assertFalse(result.arrived)
+            self.assertFalse(result.matches)
+            return
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(result.matches[0].position, goal.position)
+        self.assertEqual([cell[0] for cell, _ in adoptions], [0, 3, 6])
+        self.assertLess(abs(adoptions[2][1]), _REST_SPEED)
+
     async def test_distant_click_preview_rechecks_the_target(self):
         first = BlockInteractionGoal((10, 66, 0), 2.)
         other = BlockInteractionGoal((10, 66, 2), 2.)
