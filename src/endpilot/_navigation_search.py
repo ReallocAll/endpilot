@@ -21,7 +21,6 @@ from ._parkour_motion import (
 )
 from ._navigation_goals import _ParkourChain
 from .simulation import (
-    _STONE_DROP_HEIGHTS,
     _AIR_FRICTION,
     _GROUND_FRICTION,
     _manual_acceleration,
@@ -31,7 +30,8 @@ from heapq import heappop, heappush
 from itertools import pairwise
 import math
 
-from .stair_motion import Surface, is_stair_ascent
+from .stair_motion import Surface
+from ._navigation_moves import MoveSet
 from .blocks import (
     Blocks,
 )
@@ -41,8 +41,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
     AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearXZGoal, Point, _CellGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS,
-    _LOWER_SLAB_STRIDES, _PARKOUR_VERTICAL_COST, _WATER_SPANS, _singleton_goal,
+    NavigationPassage, NavigationPlan, NearXZGoal, Point, _CellGoal, _HORIZONTAL_STEPS, _singleton_goal,
 )
 from ._navigation_expansion import (
     SearchPass,
@@ -139,10 +138,9 @@ class StandingSearch:
         if (self.admit() is not None or self.stance is not True or self.tread_start
                 or self.traversal_start or not self.graph.blocks.terrain.cruise_stance(self.start)):
             return None
-        self.price_moves()
         if self.select_passes() is not None:
             return None
-        prices = {0: self.walk, 1: self.up, -1: self.down}
+        prices = self.moves.adjacent
         graph, edits = self.graph, _NO_EDITS
         offset, cost = 0, Fraction()
         for index, (a, b) in enumerate(pairwise(nodes)):
@@ -180,7 +178,6 @@ class StandingSearch:
         rejected = self.admit()
         if rejected is not None:
             return rejected
-        self.price_moves()
         rejected = self.select_passes()
         if rejected is not None:
             return rejected
@@ -236,6 +233,9 @@ class StandingSearch:
             self.capture_start_frontier()
             return NavigationPlan(*self.args, "unknown")
 
+        self.uncertain = self.stance is None
+        self.moves = MoveSet(self.graph, offset_tread=self.launch.offset_tread)
+
         # The no-edit pass and the empty overlay share the exact same
         # graph. Projected edits and recentered windows have their own
         # graphs and bypass the memo in walk_edge.
@@ -264,35 +264,6 @@ class StandingSearch:
             self.start_stance()
         return bool(missing and self.accept_terrain(
             _TerrainFrontier((self.start,), Fraction(0), frozenset(missing))))
-
-    def price_moves(self):
-        self.down = Fraction(self.graph.rules.costs.down)
-        self.up = Fraction(self.graph.rules.costs.up)
-        self.walk = Fraction(self.graph.rules.costs.walk)
-        self.steps = [(0, 1, self.walk), (1, 1, self.up), (-1, 1, self.down)]
-        self.entry_steps = tuple(self.steps)
-        if self.graph.allow_gap:
-            self.steps.append((0, 2, 2 * self.walk))
-            self.entry_steps += ((0, 2, 2 * self.walk),)
-        self.diagonal_drop = ((-1, 1, self.down + self.walk),)
-        self.diagonal_entry_steps = ((0, 1, 2 * self.walk),) + self.diagonal_drop
-        if self.launch.offset_tread:
-            self.diagonal_entry_steps += ((1, 1, self.up + self.walk),)
-        self.directions = _ENTRY_STEPS if self.graph.allow_short_descent else _HORIZONTAL_STEPS
-
-        if self.graph.allow_lower_slab_lane:
-            self.steps.extend((0, span, span * self.walk) for span in _LOWER_SLAB_STRIDES)
-        if self.graph.allow_stone_ledge_drop:
-            self.steps.extend((-height, 1, height * self.down) for height in _STONE_DROP_HEIGHTS)
-        if self.graph.allow_gap and self.graph.allow_vertical:
-            self.steps.append((1, 2, max(2 * self.walk, self.walk + self.up)))
-            self.steps.append((2, 3, max(3 * self.walk, self.walk + 2 * self.up)))
-            self.steps.append((-2, 3, max(3 * self.walk, self.walk + 2 * self.down)))
-            self.steps.append((-1, 2, max(2 * self.walk, self.walk + self.down)))
-        self.uncertain = self.stance is None
-        self.water_steps = self.steps + [(0, span, span * self.walk) for span in _WATER_SPANS]
-
-
 
     def select_passes(self):
         self.destination = _singleton_goal(self.goal.goal)
@@ -531,7 +502,7 @@ class StandingSearch:
             return None
         if self.timed_out():
             return self.budget_result()
-        cost = {0: self.walk, 1: self.up, -1: self.down}[dy] + len(actions) * self.edit_costs["dig"]
+        cost = self.moves.adjacent[dy] + len(actions) * self.edit_costs["dig"]
         return NavigationPlan(*self.args, "found", (self.start, cell), faces, cost, self.expanded, actions)
 
 
@@ -596,7 +567,7 @@ class StandingSearch:
                 sections = frozenset(key for key in missing if not blocks._section_observed(key)
                                      and blocks._requestable_column(tuple(axis << 4 for axis in key)) is not None)
                 if sections:
-                    return _TerrainFrontier(tuple(nodes), self.walk * (len(nodes) - 1), sections, destination)
+                    return _TerrainFrontier(tuple(nodes), self.moves.walk * (len(nodes) - 1), sections, destination)
             if edge is not True or not blocks.terrain.cruise_stance(destination):
                 return
             if not in_window:
@@ -605,7 +576,7 @@ class StandingSearch:
                 if self.timed_out():
                     return self.budget_result()
                 return NavigationPlan(*self.args, "partial", tuple(nodes),
-                                      cost=self.walk * (len(nodes) - 1), expanded=self.expanded)
+                                      cost=self.moves.walk * (len(nodes) - 1), expanded=self.expanded)
             nodes.append(destination)
 
     def advancing_exit(self, source, destination, dx, dz):
@@ -671,13 +642,8 @@ class StandingSearch:
 
             def verified_cost(source, destination):
                 dy = destination[1]-source[1]
-                edge_cost = self.up if dy > 0 else self.down if dy < 0 else self.walk
-                if (self.graph.allow_parkour and dy in _PARKOUR_VERTICAL_COST
-                        and not self.graph.uses_tread(source,destination)
-                        and not is_stair_ascent(source,destination)
-                        and not is_stair_ascent(destination,source)):
-                    edge_cost *= _PARKOUR_VERTICAL_COST[dy]
-                return edge_cost
+                cost = self.moves.up if dy > 0 else self.moves.down if dy < 0 else self.moves.walk
+                return self.moves.price_landing(self.graph, source, destination, cost)
 
             for _ in range(6):
                 queue = [(cheap_distance(self.start), 0, self.start)]

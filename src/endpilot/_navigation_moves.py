@@ -1,0 +1,68 @@
+"""Candidate geometry and movement prices shared by search and path reuse."""
+
+from fractions import Fraction
+
+from .navigation import (
+    _ENTRY_STEPS, _HORIZONTAL_STEPS, _LOWER_SLAB_STRIDES,
+    _PARKOUR_STRIDE, _PARKOUR_VERTICAL_COST, _WATER_SPANS,
+)
+from .simulation import _STONE_DROP_HEIGHTS
+from .stair_motion import is_stair_ascent
+
+
+class MoveSet:
+    """One launch's candidate steps. Terrain and collision checks stay on the graph."""
+
+    def __init__(self, graph, *, offset_tread):
+        costs = graph.rules.costs
+        self.walk = walk = Fraction(costs.walk)
+        self.up = up = Fraction(costs.up)
+        self.down = down = Fraction(costs.down)
+        self.adjacent = {0: walk, 1: up, -1: down}
+        self.directions = _ENTRY_STEPS if graph.allow_short_descent else _HORIZONTAL_STEPS
+        self.diagonal_drop = ((-1, 1, down + walk),)
+        self.diagonal_entry = ((0, 1, 2 * walk),) + self.diagonal_drop
+        if offset_tread:
+            self.diagonal_entry += ((1, 1, up + walk),)
+
+        # Preserve proposal order. A dry region constraint cannot authorize
+        # a long stride, vertical shaft, ladder approach or compound drop.
+        self.ordinary = graph.rules._ordinary_steps_only
+        steps = [(dy, 1, cost) for dy, cost in self.adjacent.items()]
+        if graph.allow_gap and not self.ordinary:
+            steps.append((0, 2, 2 * walk))
+        self.entry = tuple(steps)
+        if not self.ordinary:
+            if graph.allow_lower_slab_lane:
+                steps.extend((0, span, span * walk) for span in _LOWER_SLAB_STRIDES)
+            if graph.allow_stone_ledge_drop:
+                steps.extend((-height, 1, height * down) for height in _STONE_DROP_HEIGHTS)
+            if graph.allow_gap and graph.allow_vertical:
+                for dy, span in ((1, 2), (2, 3), (-2, 3), (-1, 2)):
+                    vertical = dy * up if dy > 0 else -dy * down
+                    steps.append((dy, span, max(span * walk, walk + vertical)))
+            if graph.allow_water:
+                steps.extend((0, span, span * walk) for span in _WATER_SPANS)
+        self.steps = tuple(steps)
+        self.level_spans = frozenset(span for dy, span, _ in steps if dy == 0)
+
+    def for_pass(self, graph):
+        # Edited passes can suppress parkour independently of the launch.
+        if graph.allow_parkour and _PARKOUR_STRIDE not in self.level_spans:
+            return (*self.steps, (0, _PARKOUR_STRIDE, _PARKOUR_STRIDE * self.walk))
+        return self.steps
+
+    def local_steps(self, diagonal, entering):
+        if diagonal:
+            return self.diagonal_entry if entering else self.diagonal_drop
+        return self.entry
+
+    @staticmethod
+    def price_landing(graph, source, destination, cost):
+        """Price the rise or drop and settling time against a level parkour chain."""
+        dy = destination[1] - source[1]
+        if (graph.allow_parkour and dy in _PARKOUR_VERTICAL_COST
+                and not graph.uses_tread(source, destination)
+                and not is_stair_ascent(source, destination) and not is_stair_ascent(destination, source)):
+            return cost * _PARKOUR_VERTICAL_COST[dy]
+        return cost

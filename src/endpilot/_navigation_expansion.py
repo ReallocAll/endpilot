@@ -9,15 +9,11 @@ from fractions import Fraction
 from heapq import heappop, heappush
 from itertools import count, pairwise
 
-from .stair_motion import (
-    is_stair_ascent,
-)
-
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
-    Cell, FootGoal, NavigationPlan, _ENTRY_STEPS, _PARKOUR_STRIDE, _PARKOUR_VERTICAL_COST, _WATER_SPANS,
+    Cell, FootGoal, NavigationPlan, _ENTRY_STEPS,
 )
 from ._navigation_edits import (
     _EditProposal, _EditState, _NO_EDITS, _RouteRank, _TerrainFrontier,
@@ -59,12 +55,11 @@ class SearchPass:
             self.search_graph = copy(self.search.graph)
             self.search_graph.allow_parkour = False
             self.search_graph._parkour_chains = None
-        self.moves = self.search.water_steps if self.search.water else self.search.steps
-        if self.search_graph.allow_parkour and (not self.search.water or _PARKOUR_STRIDE not in _WATER_SPANS):
-            self.moves = [*self.moves, (0, _PARKOUR_STRIDE, _PARKOUR_STRIDE * self.search.walk)]
+        self.strides = search.moves.for_pass(self.search_graph)
         self.search_goal = self.search.terrain_goal if self.optimistic and self.search.terrain_goal is not None else self.search.goal
-        self.lower_bound = self.search.goal_bounds.estimate_for(self.search.graph, self.search_graph, self.moves, self.search.up, self.search.down, self.search.walk,
-                                          has_entry=self.search.launch.entry_edge is not None)
+        self.lower_bound = search.goal_bounds.estimate_for(
+            search.graph, self.search_graph, self.strides, search.moves, has_entry=search.launch.entry_edge is not None,
+        )
         # Weight only the queue priority. Cost receipts and admissible pruning
         # still use the original movement prices and lower bound.
         weight = Fraction(self.search_graph.rules.edit_heuristic_weight) if allow_edits else 1
@@ -225,17 +220,14 @@ class SearchPass:
         can_dig = self.search.dig_enabled and (dig_limit is None or edits.dig_count < dig_limit)
         can_place = len(edits.placed) < self.search.place_count
         can_edit = self.allow_edits and self.search.can_edit and not entering and (can_dig or can_place)
-        for dx, dz in _ENTRY_STEPS if entering else self.search.directions:
+        for dx, dz in _ENTRY_STEPS if entering else self.search.moves.directions:
             for neighbor, stride, cost in self.neighbor_moves(graph, cell, dx, dz, entering):
                 dy = neighbor[1] - y
                 if dy == 1 and (cell, neighbor) in self.search.launch.used_ascents:
                     continue
                 next_state = (neighbor, edits, origin) if self.using_states else neighbor
-                if (graph.allow_parkour and stride == 1 and dy in _PARKOUR_VERTICAL_COST
-                        and not graph.uses_tread(cell, neighbor)
-                        and not is_stair_ascent(cell, neighbor) and not is_stair_ascent(neighbor, cell)):
-                    # Compare the ordinary lip / rise and settling time with a proved level chain.
-                    cost *= _PARKOUR_VERTICAL_COST[dy]
+                if stride == 1 and graph.allow_parkour and dy:
+                    cost = self.search.moves.price_landing(graph, cell, neighbor, cost)
                 if self.search.graph.rules._ordinary_steps_only:
                     extra = graph._region_step_cost(cell, neighbor)
                     if extra is None:
@@ -339,7 +331,7 @@ class SearchPass:
         if tower is not None:
             neighbor, updated, action = tower
             next_state = neighbor, updated, origin
-            candidate = rank.cost + self.search.up + self.search.edit_costs["place"]
+            candidate = rank.cost + self.search.moves.up + self.search.edit_costs["place"]
             next_rank = _RouteRank(candidate, rank.openings)
             if next_state not in self.ranks or next_rank < self.ranks[next_state]:
                 self.relax(state, neighbor, next_state, next_rank, (action,))
@@ -350,8 +342,8 @@ class SearchPass:
         x, _, z = cell
         target_chain = {}
         best_cost = None
-        short_floor = rank.cost + self.lower_bound(cell) + self.search.walk
-        adaptive_floor = short_floor + self.search.walk
+        short_floor = rank.cost + self.lower_bound(cell) + self.search.moves.walk
+        adaptive_floor = short_floor + self.search.moves.walk
         if isinstance(self.search.destination, FootGoal):
             target_state = (self.search.destination.position, edits, origin) if self.using_states else self.search.destination.position
             incumbent = self.ranks.get(target_state)
@@ -364,7 +356,7 @@ class SearchPass:
             if target_chain:
                 nx, _, nz = self.search.destination.position
                 drive = target_chain[self.search.destination.position].second_drive_limit
-                direct_cost = rank.cost + (abs(nx - x) + abs(nz - z) + (1 if drive == 1 else 2)) * self.search.walk
+                direct_cost = rank.cost + (abs(nx - x) + abs(nz - z) + (1 if drive == 1 else 2)) * self.search.moves.walk
                 best_cost = direct_cost if best_cost is None else min(best_cost, direct_cost)
         if best_cost is None or best_cost > adaptive_floor:
             chains = graph.parkour_chains(cell, self.search.expired)
@@ -378,37 +370,34 @@ class SearchPass:
             chains = chains | target_chain
         for neighbor, chain in chains.items():
             steps_to_landing = abs(neighbor[0] - x) + abs(neighbor[2] - z)
-            candidate = rank.cost + (steps_to_landing + (1 if chain.second_drive_limit == 1 else 2)) * self.search.walk
+            candidate = rank.cost + (steps_to_landing + (1 if chain.second_drive_limit == 1 else 2)) * self.search.moves.walk
             next_state = (neighbor, edits, origin) if self.using_states else neighbor
             next_rank = _RouteRank(candidate, rank.openings)
             if next_state not in self.ranks or next_rank < self.ranks[next_state]:
                 self.relax(state, neighbor, next_state, next_rank, ())
 
     def neighbor_moves(self, graph, cell, dx, dz, entering):
-        if dx and dz:
-            candidates = self.search.diagonal_entry_steps if entering else self.search.diagonal_drop
-        elif entering:
-            candidates = self.search.entry_steps
-        else:
-            yield from graph._moves_toward(cell, dx, dz, self.direction_moves(graph, cell, dx, dz), self.search.up, self.search.down, self.search.walk)
+        prices = self.search.moves
+        if not (dx and dz or entering or prices.ordinary):
+            moves = self.direction_moves(graph, cell, dx, dz)
+            yield from graph._moves_toward(cell, dx, dz, moves, prices.up, prices.down, prices.walk)
             return
+        candidates = prices.local_steps(dx and dz, entering)
         x, y, z = cell
         for dy, stride, cost in candidates:
             yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
 
-
     def direction_moves(self, graph, cell, dx, dz):
-
         if not self.search.water:
-            return self.moves
+            return self.strides
         axis, sign = (0, dx) if dx else (2, dz)
         limit = graph.rules.search_radius + sign * (graph.origin[axis] - cell[axis])
         span = graph.blocks.terrain.water_surface_extent(cell, dx, dz, limit + 1)
         if span == -1:
             self.search.unresolved_exit = True
-        if span is not None and span >= 4 and span not in _WATER_SPANS:
-            return [*self.moves, (0, span, span * self.search.walk)]
-        return self.moves
+        if span is not None and span >= 4 and span not in self.search.moves.level_spans:
+            return [*self.strides, (0, span, span * self.search.moves.walk)]
+        return self.strides
 
     def capture_frontier(self, state, previous, ranks, *, using_states, exit_to=None, goal_missing=(),
                          observation_only=False, clipped_observation=False):
@@ -512,7 +501,7 @@ class SearchPass:
             graph = self.search_graph._with_edits(edits, self.search.support) if self.using_states else self.search_graph
             first = state == self.initial
             entering = self.search.launch.entry_edge is not None and first
-            for dx, dz in _ENTRY_STEPS if entering else self.search.directions:
+            for dx, dz in _ENTRY_STEPS if entering else self.search.moves.directions:
                 for neighbor, _, _ in self.neighbor_moves(graph, cell, dx, dz, entering):
                     dy = neighbor[1] - y
                     if (dy == 1 and (cell, neighbor) in self.search.launch.used_ascents

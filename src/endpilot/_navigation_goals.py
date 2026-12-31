@@ -418,7 +418,8 @@ class _GoalBounds:
         return tuple(axis for distance, axis in sorted(distances, key=lambda item: -item[0])
                      if distance > radius)
 
-    def estimate_for(self, graph, search_graph, moves, up, down, walk, *, has_entry):
+    def estimate_for(self, graph, search_graph, moves, prices, *, has_entry):
+        up, down, walk = prices.up, prices.down, prices.walk
         goal_xz, composite_feet = self.goal_xz, self.composite_feet
         columns, face_cells = self.columns, self.face_cells or self.required_face_cells
         # Bound horizontal travel with the cheapest cost per block in this search.
@@ -426,7 +427,7 @@ class _GoalBounds:
         # ascent/descent costs. Include only moves that fit the height range.
         span = graph._max_y - graph._min_y
         column_unit = cost_per_block = min(cost / stride for dy, stride, cost in moves if abs(dy) <= span)
-        ladders = graph.allow_ladder and graph.allow_vertical and span > 0
+        ladders = not prices.ordinary and graph.allow_ladder and graph.allow_vertical and span > 0
         if search_graph.allow_parkour:
             if graph.allow_short_descent or has_entry:
                 cost_per_block = min(cost_per_block, (down + walk) / 2)
