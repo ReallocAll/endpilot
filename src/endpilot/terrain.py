@@ -58,12 +58,12 @@ class Terrain:
 
     def cruise_stance(self, cell):
         x, y, z = cell
-        if self.world._dry_full_support((x, y - 1, z), ordinary_friction=True) is not True:
-            return False
+        return (self.world._dry_full_support((x, y - 1, z), ordinary_friction=True) is True
+                and self._ordinary_stance(cell) is True)
+
+    def _ordinary_stance(self, cell):
         cover = self.world._observed_vanilla(self.world.observed_block(cell))
-        vegetation = (_ordinary_dry_vegetation(cover) if self.world._protocol in _HASHED_REGISTRIES else
-                      cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))
-        return self.flat_stance(cell, allow_vegetation=vegetation) is True
+        return self.flat_stance(cell, allow_vegetation=_ordinary_dry_vegetation(cover, self.world._protocol))
 
     def ice_stance(self, cell):
         x, y, z = cell
@@ -686,7 +686,7 @@ class Terrain:
         # A 1.25-block rise and 1.8-block player can enter the fourth block
         # above the lower floor while still overlapping the launch column.
         clearance = (
-            self.flat_stance(source), self.flat_stance(landing),
+            self._ordinary_stance(source), self._ordinary_stance(landing),
             self.stance_clearance((sx, sy + 2, sz)),
             self.stance_clearance((sx, sy + 3, sz)),
             overhead,

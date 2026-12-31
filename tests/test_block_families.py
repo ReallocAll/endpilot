@@ -12,6 +12,35 @@ from endpilot._navigation_search import _parkour_candidate_search
 
 
 class BlockFamilies(unittest.TestCase):
+    def test_ordinary_ascent_accepts_dry_ground_cover_only_at_foot_level(self):
+        from endpilot.block_data import _hashes_for_name
+        from native_ground import forget_block
+
+        source, landing = (0, 66, 0), (1, 67, 0)
+        for protocol in (2169, 2193, 2225, 2259):
+            _, blocks = RegionNativeModel().fixture(protocol)
+            def put(cell, name, layer=0):
+                value = _hashes_for_name("minecraft:" + name, protocol=protocol)[0]
+                put_block(blocks, (*cell, layer), value)
+
+            put((1, 66, 0), "grass_block")
+            for start, end in (("short_grass", "air"), ("air", "fern"), ("short_grass", "fern")):
+                with self.subTest(protocol=protocol, start=start, end=end):
+                    put(source, start)
+                    put(landing, end)
+                    self.assertIs(blocks.terrain.ascent_step(source, landing), True)
+            for cell in (source, landing):
+                put(cell, "water", 1)
+                self.assertIs(blocks.terrain.ascent_step(source, landing), False)
+                forget_block(blocks, (*cell, 1))
+                self.assertIsNone(blocks.terrain.ascent_step(source, landing))
+                put(cell, "air", 1)
+                put(cell, "vine")
+                self.assertIsNot(blocks.terrain.ascent_step(source, landing), True)
+                put(cell, "short_grass")
+            put((0, 69, 0), "stone")
+            self.assertIs(blocks.terrain.ascent_step(source, landing), False)
+
     def test_version_specific_hashes_do_not_guess_from_the_latest_catalog(self):
         for number in (776, 786, 800, 818, 819, 827, 844, 859, 860, 898, 924, 944, 975, 1001, 2168, 2169, 2193, 2259):
             with self.subTest(number=number):

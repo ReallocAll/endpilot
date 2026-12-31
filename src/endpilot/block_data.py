@@ -370,8 +370,10 @@ _ORDINARY_STATE_FREE_DRY_VEGETATION = _DRY_GROUND_COVER | {
 }
 
 
-def _ordinary_dry_vegetation(state: VanillaBlockState | None) -> bool:
+def _ordinary_dry_vegetation(state: VanillaBlockState | None, protocol: int) -> bool:
     """Reuse only the validated dry-empty ordinary plant classes."""
+    if protocol not in _HASHED_REGISTRIES:
+        return state is not None and state.name in ("minecraft:fern", "minecraft:short_grass")
     return (state is not None
             and (state.name in _ORDINARY_STATE_FREE_DRY_VEGETATION or state.name == "minecraft:leaf_litter")
             and state.collision_boxes == state.dry_collision_boxes == ()

@@ -40,6 +40,11 @@ vertical bounds stay relative to the original start. On verified dry,
 level routes, the bot can keep walking across a window boundary when the
 next route and stopping path are clear.
 
+Ordinary one-block jumps can start or end in dry ground cover such as
+short grass or ferns when the protocol's terrain data confirms clearance.
+The bot still checks support, the extra block layer and overhead clearance
+at both ends. Vines do not qualify as ground cover.
+
 For a dry, zero-edit approach to the side of a chest, use
 `await bot.approach_block(position, ticks=160, search_radius=8, vertical_radius=4)`.
 It keeps the initial search bounds and returns a `BlockApproach` with the
