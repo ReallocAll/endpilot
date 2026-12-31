@@ -20,6 +20,26 @@ if TYPE_CHECKING:
     from ._navigation_edits import _TerrainFrontier
 
 
+def selected_walk_reads(graph, goal, plan, initial, searched, expired):
+    """Narrow a current search to the launch and a proved dry walk.
+
+    Never rebuild a stale proof from the latest blocks. Even a change
+    followed by a reversal during planning must remain visible.
+    """
+    if initial is None or not searched.current or len(plan.nodes) < 2:
+        return None
+    blocks = graph.blocks
+    with blocks._track_navigation_terrain(initial), blocks._cache_navigation_blocks():
+        if not blocks.terrain.cruise_stance(plan.start):
+            return None
+        for a, b in pairwise(plan.nodes):
+            if (expired() or a[1] != b[1] or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1
+                    or not blocks.terrain.cruise_stance(b) or graph.edge(a, b) is not True):
+                return None
+        matched, faces = graph.check_goal(goal, plan.endpoint)
+        return initial if matched is True and faces == plan.matches else None
+
+
 @dataclass(frozen=True, slots=True)
 class RouteCandidate:
     """Evidence belongs to one search. Only the selected candidate may change the live route."""

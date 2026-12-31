@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from ._navigation_attempt import NavigationBudget
 
 from ._route_contracts import _NO_EDIT_RESOURCES, _EditResources, _FollowNearState, _StandingNearState
-from ._route_execution import DetourPath, RouteCandidate, _FollowSearchEvidence
+from ._route_execution import DetourPath, RouteCandidate, _FollowSearchEvidence, selected_walk_reads
 from ._route_recovery import route_capabilities
 from ._route_motion import _WATER_MIN_TICKS
 from ._route_state import (
@@ -380,6 +380,12 @@ class RouteSearch:
             )
             observations = self.edit_observations(current_goal, resources) if track_edits else None
 
+        # Keep the original search reads for edit, follow and window proofs.
+        # Only the immediate departure may use the selected walk instead.
+        initial = (terrain_reads.fork_reads() if staged_window is None and entry_edge is None
+                   and not offset_tread and isinstance(current_goal.goal, _CellGoal)
+                   and self.target.pickup is None and self.target.follow_wake is None else None)
+
         def pose_stamp():
             if forecast is not None:
                 return forecast()
@@ -410,11 +416,16 @@ class RouteSearch:
             if full_detour is not None:
                 detour = DetourPath(replace(full_detour, rules=self.plan_rules), terrain_reads,
                                     route_capabilities(self.actor, self.world))
+            activation = terrain_reads if staged_window is not None else None
+            if staged_window is None and plan.status == "found" and not self.target.instances:
+                if not (plan.edits or plan.passages or handoffs or full_detour):
+                    activation = selected_walk_reads(
+                        planning_graph, latest_goal, plan, initial, terrain_reads, self.budget.expired)
+                if activation is None and plan.rules._ordinary_steps_only:
+                    activation = terrain_reads
             return RouteCandidate(plan, proof, expected_eye, handoffs, graph=graph, follow=follow, detour=detour,
-                               descent_certificate=descent_certificate, verified_points=latest_goal.moving_points(),
-                               activation_reads=terrain_reads if staged_window is not None or (
-                                   plan.status == "found" and plan.rules._ordinary_steps_only
-                                   and not self.target.instances) else None)
+                                  descent_certificate=descent_certificate, verified_points=latest_goal.moving_points(),
+                                  activation_reads=activation)
 
         pose = pose_stamp()
         if pose is None:

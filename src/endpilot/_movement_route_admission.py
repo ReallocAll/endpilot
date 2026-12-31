@@ -51,7 +51,7 @@ from ._movement_types import (
     _NAVIGATION_SEARCH_SLICE_NS, _WATER_MIN_AIR,
 )
 from ._route_action import NavigationRun, RouteInteractions
-from ._route_execution import RouteGuardMonitor
+from ._route_execution import RouteGuardMonitor, selected_walk_reads
 
 
 class RouteAdmission:
@@ -495,7 +495,7 @@ class RouteAdmission:
                     if (not plan.nodes or plan.edits or plan.passages or instances or points
                             or not graph.rules.max_digs == graph.rules.max_placements == 0):
                         return NavigationProposal(plan, None, "not_static_readonly_route")
-                    reads = _RouteEvidence.selected_reads(graph, current_goal, plan, initial, reads, expired)
+                    reads = selected_walk_reads(graph, current_goal, plan, initial, reads, expired) or reads
                     if expired():
                         return incomplete("budget")
                     proof = _RouteEvidence(blocks, reads, pose, launch.entry_edge is not None,

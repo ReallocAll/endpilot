@@ -65,7 +65,12 @@ the full search dependencies. A standalone preview has no execution rights.
 Ordinary execution starts from the actual stance, checks movement against current
 terrain and rechecks the goal at arrival. It can request missing announced
 sections and replan on newly observed terrain or a change to the remaining
-route. If a verified prefix leads out of the local window, execution can
+route. When a fixed cell goal has a complete, level dry route, a change
+on a discarded search branch during `on_plan` can leave the selected route
+usable. The bot still checks the start, each step and the destination.
+Edits, dynamic goals and window transitions retain their own checks.
+
+If a verified prefix leads out of the local window, execution can
 recenter the horizontal search and continue toward the same goal. The
 vertical bounds stay relative to the original start.
 
