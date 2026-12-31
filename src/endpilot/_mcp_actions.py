@@ -17,6 +17,8 @@ from .item_user_data import read_item_user_data
 from .navigation import EditPolicy
 
 Limit = Annotated[int, Field(strict=True, ge=1, le=128)]
+# Homogeneous items keep the coordinate type visible to clients that ignore prefixItems.
+_BlockPosition = Annotated[tuple[StrictInt, ...], Field(min_length=3, max_length=3)]
 _SearchWeight = Annotated[float, Field(strict=True, ge=1, allow_inf_nan=False)]
 
 
@@ -260,14 +262,15 @@ class PlayerActions:
 
     async def blocks(
         self,
-        positions: list[tuple[StrictInt, StrictInt, StrictInt]] | None = None,
+        positions: list[_BlockPosition] | None = None,
         name: str | None = None,
         radius: StrictInt = 16,
         limit: Limit = 16,
         layer: StrictInt = 0,
         timeout: float = 0,
     ) -> dict[str, Any]:
-        """Provide positions (cache only unless timeout > 0) or name for nearby search.
+        """Provide positions as [x, y, z] integer triples or name for nearby search.
+        Positions read the cache unless timeout > 0.
         Check observed or complete before inferring absence."""
         if (positions is None) == (name is None):
             raise ValueError("provide positions or name")

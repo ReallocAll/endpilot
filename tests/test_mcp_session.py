@@ -22,6 +22,23 @@ class Session(IsolatedAsyncioTestCase):
     async def call(self, tool="python_repl", **kwargs):
         return (await self.server.call_tool(tool, kwargs)).structured_content
 
+    async def test_blocks_advertises_and_accepts_integer_triples(self):
+        tool = next(t for t in await self.server.list_tools() if t.name == "blocks")
+        variants = tool.input_schema["properties"]["positions"]["anyOf"]
+        cell = next(v for v in variants if v["type"] == "array")["items"]
+        self.assertEqual(cell["items"]["type"], "integer")
+        self.assertEqual((cell["minItems"], cell["maxItems"]), (3, 3))
+        with (
+            patch.object(Client, "observe_blocks", return_value=(None,)) as observe,
+            patch.object(Client, "observed_block_name", return_value=None),
+        ):
+            result = await self.call("blocks", positions=[[-11, 88, 0]])
+            observe.assert_awaited_once_with([(-11, 88, 0)], layer=0, timeout=0)
+            self.assertEqual(list(result["blocks"][0]["position"]), [-11, 88, 0])
+            for bad in ([1, 2], [1, 2, 3, 4], ["1", 2, 3], [True, 2, 3], [1.5, 2, 3]):
+                with self.subTest(position=bad), self.assertRaises(ToolError):
+                    await self.call("blocks", positions=[bad])
+
     async def test_cells_share_objects_but_not_results_or_output(self):
         cell = await self.call(code="values=[1]\nawait asyncio.sleep(0)\nvalues")
         self.assertEqual(cell["result"], [1])
