@@ -279,7 +279,12 @@ class GraphEdits:
         dig_materials = self.rules.dig_blocks
         protected = self.rules._resolve_dimensions(blocks.dimension_id).protected_digs if self.rules.protected_digs else ()
         for position, vegetation in clearance:
-            clear = blocks.terrain.stance_clearance(position, allow_vegetation=vegetation, headroom=position == headroom)
+            # Collision-free plants may still pop when their support is
+            # removed. Keep their own break in the authorization check.
+            passable_head = (position == headroom and position not in protected
+                             and blocks.observed_block_name(position) not in _ORDINARY_STATE_FREE_DRY_VEGETATION
+                             and blocks.terrain._ordinary_stance(position) is True)
+            clear = blocks.terrain.stance_clearance(position, allow_vegetation=vegetation, headroom=passable_head)
             if clear is not False:
                 continue
             target = blocks._navigation_dig_target(position)
@@ -446,7 +451,8 @@ class GraphEdits:
                 clearance.append((ceiling, False))
         # Match the landing's standing clearance. A known empty shape at
         # head height needs no break. The projected edge still checks the jump.
-        selected = self._clearance_digs(blocks, source, edits, clearance, can_dig, headroom=(x, y + 1, z))
+        selected = self._clearance_digs(blocks, source, edits, clearance, can_dig,
+                                        headroom=(x, y + 1, z) if rising else None)
         if selected is None:
             return None
         digs, known = selected

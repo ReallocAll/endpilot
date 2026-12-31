@@ -128,6 +128,13 @@ to its priority. This moves the score toward weighted total cost and caps
 the adjustment using the Manhattan diameter of one window. Preserve the
 predecessor, rank and actual cost. Unweighted searches keep their order.
 
+A dry ascent can start and land on known collision-free ground cover.
+The 2225 catalog stores some empty shapes only for dry traversal. A
+missing general shape alone proves nothing. Check the secondary layer
+and the entire projected jump. A plant that depends on the proposed
+break still requires its own authorized action before breaking the soil.
+[Mineflayer Pathfinder checks clearance before pricing a jump](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/movements.js#L350-L360).
+
 ## Dry edge prediction
 
 [Prismarine Physics](https://github.com/PrismarineJS/prismarine-physics/blob/1667e81126f6bc372510b8a60d429948c7cdfe4e/index.js#L177-L206)

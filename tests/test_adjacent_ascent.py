@@ -37,7 +37,7 @@ class AdjacentAscent(TestCase):
         put_block(blocks, (0, 66, 0, 0), grass)
         stock = _NavigationEditResources(can_dig=lambda _: True)
         with patch.object(NavigationInteractions, "resources", return_value=stock):
-            for cover in (litter, stone):
+            for cover in (litter, stone, grass):
                 put_block(blocks, (1, 68, 0, 0), cover)
                 plan = bot.plan_navigation(FootGoal(target), rules=replace(rules, max_digs=1))
                 if cover == litter:
@@ -45,6 +45,26 @@ class AdjacentAscent(TestCase):
                     self.assertEqual([(e.kind, e.position) for e in plan.edits], [("dig", target)])
                 else:
                     self.assertNotEqual(plan.status, "found")
+
+    def test_covered_step_can_feed_another_rise_only_with_dry_layers(self):
+        for protocol in (2225, 2259):
+            actor, blocks = RegionNativeModel().fixture(protocol)
+            bot = Client("Walker", protocol=protocol)
+            bot._live.movement, bot._live.blocks = actor, blocks
+            stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+            cover = _hashes_for_name("minecraft:leaf_litter", protocol=protocol)[0]
+            water = _hashes_for_name("minecraft:water", protocol=protocol)[0]
+            for x, y in ((1, 66), (2, 66), (2, 67)):
+                put_block(blocks, (x, y, 0, 0), stone)
+            for x in (1, 2):
+                put_block(blocks, (x, 68, 0, 0), cover)
+            rules = replace(RULES, search_radius=2, vertical_radius=2, preserve_ordinary_route=True)
+            goal = FootGoal((2, 68, 0))
+            plan = bot.plan_navigation(goal, rules=rules)
+            self.assertEqual(plan.status, "found")
+            self.assertEqual(plan.nodes, ((0, 66, 0), (1, 67, 0), (2, 68, 0)))
+            put_block(blocks, (2, 68, 0, 1), water)
+            self.assertNotEqual(bot.plan_navigation(goal, rules=rules).status, "found")
 
     def test_adjacent_any_goal_skips_protected_and_keeps_shared_budget(self):
         first, second = (1, 67, 0), (-1, 67, 0)
