@@ -780,10 +780,15 @@ class NavigationResult:
         return None
 
     @property
+    def edit_effect_unconfirmed(self) -> bool:
+        """At least one submitted terrain change still needs reconciliation."""
+        return any(receipt.effect != "confirmed" for receipt in self.edit_receipts)
+
+    @property
     def arrived(self) -> bool:
         """Route completion with released controls. Interaction still needs a current stance."""
         return (self.status == "reached" and self.reason is None
-                and self.release_failure is None)
+                and self.release_failure is None and not self.edit_effect_unconfirmed)
 
     @property
     def stop_reason(self) -> str | None:
@@ -802,6 +807,8 @@ class NavigationResult:
         """A follow-up needs more evidence. A zero frame count cannot exclude a send."""
         if self.release_failure:
             return self.release_failure
+        if self.edit_effect_unconfirmed:
+            return self.reason or "edit_effect_unconfirmed"
         if not self.arrived and (
             self.status == "reached" or self.frames != 0
             or self.input_attempted is True and self.movement_attempted is not False
@@ -815,7 +822,7 @@ class NavigationResult:
         "hold", "arrival", "not_started", "released_budget", "released_stance_refusal"
     ]:
         """Evidence for ordinary movement. Released partial travel permits observation only."""
-        if self.release_failure or self.break_receipt is not None:
+        if self.release_failure or self.break_receipt is not None or self.edit_effect_unconfirmed:
             return "hold"
         if self.arrived:
             return "arrival"

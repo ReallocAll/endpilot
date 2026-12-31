@@ -3,7 +3,7 @@ import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
-from endpilot import Client,FootGoal
+from endpilot import Client, FootGoal, NavigationEdit, NavigationEditReceipt, NavigationResult
 from endpilot.block_data import _hashes_for_name
 from endpilot._movement_intent import FrameIntent
 from native_ground import RegionNativeModel,RULES,put_block
@@ -15,6 +15,17 @@ def directional(packet):
 
 
 class NavigationInputReceipts(IsolatedAsyncioTestCase):
+    def test_unknown_edit_blocks_followup_even_without_movement(self):
+        edit = NavigationEdit("place", (0, 66, 0), (1, 65, 0), "minecraft:dirt")
+        pending = NavigationEditReceipt(edit, 0, "unconfirmed")
+        nav = NavigationResult("unknown", 0, input_attempted=True, movement_attempted=False,
+                               edit_receipts=(pending,))
+        self.assertEqual(nav.hold_reason, "edit_effect_unconfirmed")
+        self.assertFalse(replace(nav, status="reached").arrived)
+        self.assertEqual(replace(nav, status="budget", frames=1, movement_attempted=True).motion_outcome, "hold")
+        self.assertEqual(replace(nav, input_release_unconfirmed=True).hold_reason, "input_release_unconfirmed")
+        self.assertIsNone(replace(nav, edit_receipts=(replace(pending, effect="confirmed"),)).hold_reason)
+
     def fixture(self):
         actor,blocks=RegionNativeModel().fixture()
         bot=Client("NativeHandoff",protocol=2259)

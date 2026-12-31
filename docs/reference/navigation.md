@@ -765,8 +765,9 @@ frames within `timeout`.
 An edit-capable result includes `edit_receipts` in submission order. Each
 `NavigationEditReceipt` identifies the edit and reports its historical effect as
 `confirmed` or `unconfirmed`. A later failed step can leave earlier effects
-confirmed. An unconfirmed edit may have changed terrain and should be reconciled
-before retrying. A confirmed effect is independent of arrival and release, and
+confirmed. If `edit_effect_unconfirmed` is true, reconcile the world and
+inventory before retrying. Even a result with zero movement frames reports
+a `hold_reason` in this case. A confirmed effect is independent of arrival and release, and
 terrain may have changed since confirmation. Planned edits that never reached
 submission have no receipt. When task cancellation raises `CancelledError`,
 inspect its `navigation_edit_receipts` attribute when present.
