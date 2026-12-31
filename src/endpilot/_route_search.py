@@ -393,11 +393,11 @@ class RouteSearch:
         entry_edge=None, offset_tread=False, forecast=None, **options
     ):
         """Yield cooperative checkpoints without performing movement or installing a graph."""
-        if forecast is not None and (staged_window is None or not _matches_by_cell(current_goal.goal)
+        if forecast is not None and (staged_window is None or not current_goal.fixed_walk_goal()
                                      or start_eye is not None or entry_edge is not None or offset_tread
                                      or resources is not _NO_EDIT_RESOURCES or self.target.pickup is not None
                                      or self.target.follow_wake is not None):
-            raise ValueError("a window forecast requires a fixed cell goal without edits")
+            raise ValueError("a window forecast requires a fixed walk goal without edits")
         if staged_window is None:
             # All replans use current abilities and keep the original vertical bounds.
             planning_graph = self.actor._navigation_graph(
@@ -422,7 +422,8 @@ class RouteSearch:
         # The actual crossing and departure still need live admission.
         initial = (terrain_reads.fork_reads() if (staged_window is None or forecast is not None)
                    and entry_edge is None
-                   and not offset_tread and _matches_by_cell(current_goal.goal)
+                   and not offset_tread and current_goal.fixed_walk_goal()
+                   and (not track_edits or _matches_by_cell(current_goal.goal))
                    and self.target.pickup is None and self.target.follow_wake is None else None)
 
         def pose_stamp():
@@ -466,12 +467,14 @@ class RouteSearch:
                                     (resources.stamp, launch.placements) if full_detour.edits else None)
             activation = terrain_reads if staged_window is not None or (detour and detour.edit_proof) else None
             if not self.target.instances and (plan.status == "found" or (
-                    forecast is not None and plan.status == "partial")):
+                    plan.status == "partial" and (forecast is not None or not track_edits))):
                 if initial is not None and not (plan.passages or candidate.handoffs or full_detour
                                                 or candidate.descent_certificate or candidate.expected_eye is not None):
                     if not plan.edits:
+                        # For a non-level leg retain the full search dependencies.
+                        # A packet outside them cannot invalidate the launch.
                         activation = selected_walk_reads(
-                            planning_graph, latest_goal, plan, initial, terrain_reads, self.budget.expired) or activation
+                            planning_graph, latest_goal, plan, initial, terrain_reads, self.budget.expired) or terrain_reads
                     elif (plan.rules.edit_policy == "cost" and proof and not ignore_permissions
                           and terrain_reads.current and not planning_graph.shared_passages
                           and self.target.preferred_goal is None):

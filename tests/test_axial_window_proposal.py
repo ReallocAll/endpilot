@@ -24,7 +24,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
 
     async def test_staged_window_search_advances_during_paced_walk(self):
         for goal in (FootGoal((8, 66, 0)), XZGoal((8, 0)), BoxGoal((8, 65, 0), (10, 67, 0)),
-                     NearXZGoal((9, 0), radius=1)):
+                     NearXZGoal((9, 0), radius=1), NearGoal((8.5, 66.1, .5), radius=.3)):
             with self.subTest(goal=goal):
                 await self.staged_walk(goal)
 
@@ -111,6 +111,11 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertNotIn((6, 66, 0), plan.nodes)
 
     async def test_changed_preview_is_discarded_without_refunding_its_search(self):
+        for goal in (FootGoal((8, 66, 0)), NearGoal((8.5, 66.1, .5), radius=.3)):
+            with self.subTest(goal=goal):
+                await self.check_changed_preview(goal)
+
+    async def check_changed_preview(self, goal):
         actor, bot, blocks = self.bent_window_fixture()
         original = RouteSearch.live_steps
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
@@ -124,7 +129,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 for level in (y, y + 1):
                     put_block(blocks, (x, level, z, 0), stone)
                 self.assertFalse(candidate.activation_reads.current)
-            elif kwargs.get("staged_window") is not None and invalidated:
+            elif invalidated and args[0] == invalidated[0].start:
                 retried.append(candidate.plan)
             return candidate
 
@@ -135,7 +140,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         actor._send_typed_input = send
         rules = replace(RULES, search_radius=4, max_expansions=128, prefer_feasible_ordinary=True)
         with patch.object(RouteSearch, "live_steps", obstruct):
-            result = await bot.navigate(FootGoal((8, 66, 0)), rules=rules, ticks=180,
+            result = await bot.navigate(goal, rules=rules, ticks=180,
                                         timeout=15, on_plan=plans.append)
         self.assertTrue(result.arrived, result)
         rejected, = invalidated
@@ -329,8 +334,8 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
 
     async def test_fixed_sphere_guides_only_windows_outside_its_radius(self):
         rules = replace(RULES, search_radius=4, max_expansions=12, prefer_feasible_ordinary=True)
-        for radius, statuses in ((.45, ["partial", "found"]), (3.7, ["found"])):
-            with self.subTest(radius=radius):
+        for radius, obstacle in ((.45, False), (.45, True), (3.7, False)):
+            with self.subTest(radius=radius, obstacle=obstacle):
                 actor, blocks = RegionNativeModel().fixture(2259)
                 bot = Client("Sphere", protocol=2259)
                 bot._live.movement, bot._live.blocks = actor, blocks
@@ -342,8 +347,20 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                         before_send()
 
                 actor._send_typed_input = send
-                result = await bot.navigate(goal, rules=rules, ticks=100, timeout=9, on_plan=plans.append)
+
+                def observe(plan):
+                    plans.append(plan)
+                    if len(plans) == 1:
+                        cell = (2, 66, 0, 0) if obstacle else (9, 66, 8, 0)
+                        put_block(blocks, cell, _hashes_for_name("minecraft:stone", protocol=2259)[0])
+
+                result = await bot.navigate(goal, rules=rules, ticks=100, timeout=9, on_plan=observe)
+                if obstacle:
+                    self.assertFalse(result.arrived)
+                    self.assertFalse(result.movement_attempted)
+                    continue
                 self.assertTrue(result.arrived, result)
+                statuses = ["found"] if radius == 3.7 else ["partial", "found"]
                 self.assertEqual([p.status for p in plans], statuses)
                 self.assertTrue(all(p.goal == goal for p in plans))
                 self.assertLessEqual(math.dist(bot.feet_position, goal.position), radius)

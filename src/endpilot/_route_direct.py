@@ -13,7 +13,7 @@ from ._route_passages import passage_motion_released, wait_passage_frame
 from ._route_recovery import window_capabilities
 from ._route_search import SearchJob
 from ._route_state import GroundSweep, ReleaseGeometry, RECHECK
-from .navigation import Cell, FootGoal, NavigationResult, _matches_by_cell
+from .navigation import Cell, FootGoal, NavigationResult, NearGoal
 from .simulation import _REST_SPEED
 
 
@@ -55,8 +55,14 @@ def _window_stance(owner, *, preview):
             or owner.world.window_origins is None or cursor.passage_pause or owner.budget.remaining <= 0
             or owner.travel.sprint_start is not None or not owner.travel.use_ground_velocity
             or owner.goal_spec.pickup is not None or owner.goal_spec.follow_wake is not None
-            or not _matches_by_cell(cursor.current_goal.goal)):
+            or not cursor.current_goal.fixed_walk_goal()):
         return None
+    goal = cursor.current_goal.goal
+    if isinstance(goal, NearGoal):
+        # Only forecast beyond a window that cannot contain an actual
+        # arrival. Never roll across a boundary based on cell centers.
+        if not preview or owner.world.graph._sphere_intersects_window(goal.position, goal.radius):
+            return None
     stance = cursor.route[-1]
     if stance != cursor.plan.endpoint:
         return None

@@ -57,6 +57,10 @@ class _GoalState:
     interaction_probe: Callable[[Point], BlockRaycastResult] | None = None
     visibility_probe: Callable[[Point, _OutlineAt | None], bool | None] | None = None
 
+    def fixed_walk_goal(self) -> bool:
+        """Static geometry for a walk. A radius still needs actual feet at arrival."""
+        return isinstance(self.goal, NearGoal) or _matches_by_cell(self.goal)
+
     def moving_points(self) -> tuple[Point | None, ...]:
         if isinstance(self.goal, (EntityNearGoal, EntityVisibilityGoal)):
             return (self.point,)

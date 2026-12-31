@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
     AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearGoal, NearXZGoal, Point, _matches_by_cell, _HORIZONTAL_STEPS, _singleton_goal,
+    NavigationPassage, NavigationPlan, NearXZGoal, Point, _HORIZONTAL_STEPS, _singleton_goal,
 )
 from ._navigation_expansion import (
     SearchPass,
@@ -290,7 +290,7 @@ class StandingSearch:
             and (not face_cells or any(map(self.graph.in_bounds, face_cells)))
         )
         if self.window.window_origins is not None and self.follow_point is not None:
-            self.goal_in_window = self.graph._follow_window_intersects(self.follow_point, self.goal.goal.radius)
+            self.goal_in_window = self.graph._sphere_intersects_window(self.follow_point, self.goal.goal.radius)
         self.support = self.graph._supports_to_place(self.resources.placement_materials) if self.goal_in_window else ()
         self.place_count = sum(count for _, count in self.support)
         if self.graph.rules.max_placements is not None:
@@ -543,7 +543,7 @@ class StandingSearch:
         # Priced regions need the full cost comparison in the ordinary pass.
         if (not rules.prefer_feasible_ordinary or any(region.extra_cost for region in rules.step_regions)
                 or origins is None
-                or not (_matches_by_cell(goal) or isinstance(goal, NearGoal))
+                or not self.goal.fixed_walk_goal()
                 or self.stance is not True or self.launch.entry_edge is not None
                 or rules.max_digs != 0 or rules.max_placements != 0
                 or self.can_edit or self.can_use_passages

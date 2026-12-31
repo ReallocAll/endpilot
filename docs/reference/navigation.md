@@ -210,9 +210,10 @@ The returned `plan.goal` retains the original alternatives. A found plan's
 Ordinary execution starts from the actual stance, checks movement against current
 terrain and rechecks the goal at arrival. It can request missing announced
 sections and replan on newly observed terrain or a change to the remaining
-route. When a fixed cell goal has a complete, level dry route, a change
-on a discarded search branch during `on_plan` can leave the selected route
-usable. The bot still checks the start, each step and the destination.
+route. For fixed goals, a block update outside the selected level dry route
+during `on_plan` need not trigger another search. This also applies to a
+partial route with digging and placement disabled. The bot still checks
+the start, each step and the destination or window exit.
 Edits, dynamic goals and window transitions retain their own checks.
 
 If a verified prefix leads out of the local window, execution can
@@ -222,7 +223,9 @@ vertical bounds stay relative to the original start.
 For a fixed feet cell, box, horizontal column or horizontal radius, the bot
 can start planning the next window while walking toward a bend or a
 one-block step on dry ground. The next window can start at a different
-height from the goal.
+height from the goal. For a three-dimensional `NearGoal`, planning ahead
+requires the entire current window to lie outside the target sphere.
+The bot checks its actual feet at the boundary before continuing.
 The `Bot.goto` and MCP `navigate_to` shortcuts enable
 `prefer_feasible_ordinary` when neither digging nor placement is allowed.
 The lower-level `NavigationRules` default remains off. Swimming permission
