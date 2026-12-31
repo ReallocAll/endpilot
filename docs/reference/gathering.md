@@ -439,9 +439,22 @@ before any movement, storage trip or mining input also skips that candidate.
 If another player takes all the requested drops from a source, the batch
 can try the next candidate once input is released and the requested item
 count is known to be unchanged. The original result remains
-`taken_by_other` and earns no credit. An unexplained gain or an unresolved
-pickup stops the batch. Explicit target lists retain their original order
-and stop at the failed source.
+`taken_by_other` and earns no credit. Explicit target lists retain their
+original order and stop at the failed source.
+
+Both counted methods can also continue after a pickup timeout when the
+break is confirmed, the original single-unit drop remains visible,
+controls are released and the requested stock is unchanged. This needs a
+complete main inventory and a batch without chest operations. The bot
+rechecks its stance, tracks the original item actor and pairs pickup
+events with unit gains across attempts. An ambiguous interval stops
+further mining. Keep unrelated writes to the same item out of this
+interval. Bedrock does not attach a shared transaction ID to these events.
+
+A delayed gain updates the original row to `collected` while retaining
+`timed_out=True`. It can meet the request before the next mining start.
+If the next block was already broken, both gains can count. Only the
+observations up to the return of the batch are included.
 
 The result retains the reason for each skip. A partial move, unknown route,
 or exhausted search budget stops the batch for caller review. `ticks`, `search_radius`, and `timeout`
@@ -857,7 +870,9 @@ async def pick_up_one(client, drop):
 
 Each `PickupGain` contains the original `take` and the inventory counts
 `before` and `after`. A pickup and its unit increase can arrive in either
-order. A combined increase of two cannot prove two individual pickups.
+order. Use `read(..., allow_stacks=True)` to match one pickup of a
+larger stack to a single increase of that exact size. A combined
+increase of two cannot prove two individual pickups.
 An unconfirmed gain can still accompany a completed pickup. Check the
 inventory and the original receipt before attempting further actions.
 

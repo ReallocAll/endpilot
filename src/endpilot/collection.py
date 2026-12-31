@@ -19,6 +19,7 @@ from .entities import Entities
 from .entity_state import EntityState
 from .harvest import HarvestToolChest, HarvestTools
 from .movement import Movement
+from .pickup_inventory import PickupInventory
 
 if TYPE_CHECKING:
     from .client import Client
@@ -137,21 +138,91 @@ class _CountedProgress(_BatchProgress):
     def remaining_count(self):
         return self.requested_count - self.collected_count
 
-    def __init__(self, dimension_id: int, item_id: int, requested_count: int, refresh: bool):
+    def __init__(self, dimension_id: int, item_id: int, requested_count: int, refresh: bool, *, bot=None):
         super().__init__(dimension_id, ())
         self.refresh = refresh
         self.item_id = item_id
         self.requested_count = requested_count
         self.collected_count = 0
         self.search_complete: bool | None = None
+        self.bot = bot
+        self.pickups: PickupInventory | None = None
+        self.pending = {}
+
+    def defer_drop(self, result):
+        """Keep the original unit drop bound across subsequent mining starts."""
+        token = result.pending_pickup
+        if (self.bot is None or not result.timed_out or result.release_unconfirmed or result.effect_unconfirmed
+                or result.mining_start_submitted is not True or result.inventory_delta != 0
+                or result.collector_id is not None or result.confirmed_takes or token is None
+                or token.item.item_network_id != self.item_id or token.item.item_count != 1
+                or token.take is not None or token.live_item is None
+                or self.bot.inventory_observation_epoch is None):
+            return False
+        if self.pickups is None:
+            self.pickups = PickupInventory(self.bot, self.item_id)
+        self.pending[len(self.results) - 1] = token
+        self.pickups.max_pending = len(self.pending) + 1
+        self.settle = True
+        return True
+
+    def reconcile(self, current=()):
+        """Balance old and current Takes across the gaps between source observations."""
+        if self.pickups is None:
+            return True, current
+        late = {id(take): (i, take) for i, token in self.pending.items()
+                if token.current and (take := token.own_take) is not None}
+        gains = self.pickups.read([*current, *(take for _, take in late.values())], allow_stacks=True)
+        if gains is None:
+            return False, ()
+        matched = []
+        for gain in gains:
+            key = id(gain.take)
+            if key not in late:
+                matched.append(gain.take)
+                continue
+            index, take = late[key]
+            self.pending.pop(index)
+            self.results[index] = replace(
+                self.results[index], status="collected", confirmed_takes=(take,), pending_pickup=None,
+                collector_id=take.collector_runtime_id, inventory_delta=gain.after - gain.before,
+            )
+            self.collected_count += gain.after - gain.before
+        if not self.pickups.empty or len(matched) != len(current):
+            return False, tuple(matched)
+        for index, token in tuple(self.pending.items()):
+            if not token.current or token.own_take is not None:
+                return False, tuple(matched)
+            if token.take is not None:
+                self.results[index] = replace(
+                    self.results[index], status="taken_by_other", pending_pickup=None,
+                    collector_id=token.take.collector_runtime_id,
+                )
+                del self.pending[index]
+            elif token.live_item is None:
+                return False, tuple(matched)
+        if not self.pending:
+            self.pickups.close()
+            self.pickups = None
+        return True, current
+
+    def check_result(self, result):
+        balanced, confirmed = self.reconcile(result.confirmed_takes)
+        if balanced:
+            return result
+        # A trailing unmatched event does not erase settled earlier pickups.
+        return replace(result, status="inventory_unconfirmed", confirmed_takes=confirmed, inventory_delta=None)
 
     def commit(self, result):
+        result = self.check_result(result)
         previous_settle = self.settle
         success = super().commit(result)
         received = result.confirmed_item_count(self.item_id)
         self.collected_count += received
         if self.remaining_count <= 0:
             return False
+        if result.status == "pickup_unconfirmed":
+            return self.defer_drop(result)
         if result.status == "taken_by_other":
             # A lost drop ends this source, not a request for an item count.
             # Never treat an unrelated inventory gain as a settled miss.
@@ -176,6 +247,14 @@ class _CountedProgress(_BatchProgress):
         return success and not result.timed_out and received > 0
 
     def snapshot(self, stop: _CollectionStop, source_blocks) -> CountedBlockCollection:
+        if self.active is not None:
+            self.active = self.check_result(self.active)
+        else:
+            # The connection reader can deliver a late pickup while the
+            # action's cancellation and disconnect watchers are closing.
+            self.reconcile()
+            if stop != "interrupted" and self.remaining_count <= 0:
+                stop = "count_reached"
         active_count = 0 if self.active is None else self.active.confirmed_item_count(self.item_id)
         return CountedBlockCollection(
             self.dimension_id, self.positions, tuple(self.results), self.active,
@@ -420,7 +499,10 @@ class _BlockCollector:
             raise TypeError("wait_for_candidates must be a bool")
         cutoffs = _CollectionCutoffs.from_timeouts(work_timeout, None, None, None, None)
         supply = _CollectionSupply.authorize(bot, tool_chest, tool_chests, storage, timeout)
-        progress = _CountedProgress(self.blocks.dimension_id, item_id, count, refresh_candidates)
+        # A transfer can change the same inventory without a Take. Keep
+        # batches with authorized chest writes on their per-source receipts.
+        progress = _CountedProgress(self.blocks.dimension_id, item_id, count, refresh_candidates,
+                                    bot=None if supply.chests or supply.storage else bot)
         seen: set[tuple[int, int, int]] = set()
 
         def admit(search: BlockSearchResult) -> list[BlockObservation]:
@@ -481,10 +563,13 @@ class _BlockCollector:
                     bot, progress, targets(), epoch, ticks=ticks, search_radius=search_radius,
                     timeout=timeout, supply=supply, requested_drop_id=item_id, cutoffs=cutoffs, rules=rules,
                 ))
+            return progress.snapshot(stop, source_blocks)
         except (Exception, asyncio.CancelledError) as error:
             error.collection_progress = progress.snapshot("interrupted", source_blocks)
             raise
-        return progress.snapshot(stop, source_blocks)
+        finally:
+            if progress.pickups is not None:
+                progress.pickups.close()
 
     async def collect_mixed_targets(
         self, targets: Iterable[_Target], *, count: int | None = None, ticks: int = 160,

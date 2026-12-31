@@ -449,7 +449,8 @@ class _CollectionObservation:
                     storage_attempts = (*storage_attempts[:-1], (storage_attempts[-1][0], attempt))
         pending = None
         if (status=="pickup_unconfirmed" and timed_out and not dimension_changed
-                and len(drops)==1 and collector_id is None and self.live_drop(drops[0]) is not None):
+                and len(drops)==1 and collector_id is None and self.live_drop(drops[0]) is not None
+                and (self.remaining_count is None or self._unsettled(self.requested_drop_id) == {})):
             pending = self.items.candidates[drops[0]._drop_key]
         return replace(
             self.base,

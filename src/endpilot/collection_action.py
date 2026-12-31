@@ -322,6 +322,13 @@ class _BlockAttempt:
 
     def _admit_start(self):
         self.require_target()
+        progress = self.progress
+        if progress is not None and progress.remaining_count is not None:
+            balanced, _ = progress.reconcile()
+            if not balanced:
+                raise _BeforeStartRejected("inventory_unconfirmed")
+            if progress.remaining_count <= 0:
+                raise _BeforeStartRejected("stopped")
         tool = self.evidence.tool
         if self.stance:
             stand, stamp = self.stance
@@ -737,6 +744,8 @@ class _BlockAttempt:
             self._admit_start()
             if self.stance:
                 self._validate_aim(self.prepared, position, self.match.face)
+            if progress is not None:
+                observation.remaining_count = progress.remaining_count
             observation.start()
 
         def submitted():

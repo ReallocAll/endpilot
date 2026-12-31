@@ -1,4 +1,4 @@
-"""Correlate observed single-item Takes with main inventory changes."""
+"""Correlate observed Takes with main inventory changes."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class PickupGain:
-    """One adjacent pickup and unit gain, in inventory order."""
+    """One adjacent pickup and matching gain, in inventory order."""
 
     take: ItemPickup
     before: int
@@ -146,13 +146,16 @@ class PickupInventory(AbstractContextManager):
             self._append(take)
 
     def read(self, expected: Iterable[ItemPickup], *, required: ItemPickup | None = None,
-             interval: tuple[int, int] | None = None) -> tuple[PickupGain, ...] | None:
+             interval: tuple[int, int] | None = None, allow_stacks: bool = False) -> tuple[PickupGain, ...] | None:
         """Consume a matching prefix or require one complete inventory interval.
 
+        With allow_stacks, a single Take may explain its exact stack size.
         Both arguments together require the exact Take and all changes from
         before through after. None consumes nothing. An empty tuple means
         there is no eligible prefix yet.
         """
+        if type(allow_stacks) is not bool:
+            raise TypeError("allow_stacks must be a bool")
         if (required is None) != (interval is None):
             raise ValueError("supply required and interval together")
         if interval is not None and (len(interval) != 2 or any(type(n) is not int or n < 0 for n in interval)):
@@ -168,12 +171,13 @@ class PickupInventory(AbstractContextManager):
             if isinstance(delta, ItemPickup):
                 take, delta = delta, take
             if (not isinstance(take, ItemPickup) or not isinstance(delta, tuple)
-                    or take.item.item_count != 1
+                    or not take.item.item_count or take.item.item_count < 1
+                    or not allow_stacks and take.item.item_count != 1
                     or allowed.get(id(take)) is not take
                     or take.item._appearance in used):
                 break
             start, end = delta
-            if end != start + 1 or (before is not None and start != before):
+            if end != start + take.item.item_count or (before is not None and start != before):
                 break
             gains.append(PickupGain(take, start, end))
             used.add(take.item._appearance)

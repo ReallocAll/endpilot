@@ -778,7 +778,9 @@ class BlockActions:
         there are no new candidates. Skip a changed block only before START
         in the same world generation. If a face search is unreachable or
         range-limited before movement, try the next candidate without
-        changing permissions. Stop on unresolved movement or writes.
+        changing permissions. Without chest operations a known single
+        drop can remain pending while the next candidate is attempted.
+        Stop on unresolved movement or writes.
         The result counts confirmed main-inventory gains for item_id and can
         exceed count. Exceptions carry known collection_progress.
 
@@ -806,7 +808,8 @@ class BlockActions:
         disable route edits and passage actions.
 
         Snapshot the candidates in find_block_vein order and attempt known
-        matches even when search_complete is false. Count confirmed
+        matches even when search_complete is false. Use the same pending
+        pickup rules as collect_by_count. Count confirmed
         main-inventory gains for item_id, including a pickup that exceeds
         count. Each attempt requires a finite positive timeout. Exceptions
         carry known collection_progress.
