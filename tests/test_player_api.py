@@ -95,6 +95,14 @@ class PlayerApi(IsolatedAsyncioTestCase):
             self.assertEqual(status["position_sequence"], 7)
             self.assertEqual(status["status"], "stopped")
             self.assertTrue(status["input_release_unconfirmed"])
+            self.assertEqual(status["motion_outcome"], "hold")
+            self.assertFalse(status["mining_release_unconfirmed"])
+
+            navigate.return_value = NavigationResult("reached", 2, mining_release_unconfirmed=True)
+            await server.call_tool("navigate_to", dict(point, allow_dig=True))
+            status = (await server.call_tool("get_walk_status", {"wait_seconds": 1})).structured_content
+            self.assertEqual(status["motion_outcome"], "hold")
+            self.assertTrue(status["mining_release_unconfirmed"])
 
             edit = NavigationEdit("dig", (0, 2, 3), (1, 2, 3), "minecraft:dirt")
             error = asyncio.CancelledError()

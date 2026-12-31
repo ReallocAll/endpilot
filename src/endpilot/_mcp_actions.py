@@ -253,6 +253,8 @@ class _Walk(TypedDict, total=False):
     target: tuple[int, int, int]
     status: str | None
     reason: str | None
+    motion_outcome: str | None
+    mining_release_unconfirmed: bool | None
     input_release_unconfirmed: bool | None
     submitted_frames: int | None
     expanded: int | None
@@ -576,6 +578,8 @@ class PlayerActions:
         return {"state": state, "action": action.kind, "target": action.goal.position,
                 "status": None if result is None else result.status,
                 "reason": None if result is None else result.reason,
+                "motion_outcome": None if result is None else result.motion_outcome,
+                "mining_release_unconfirmed": None if result is None else result.mining_release_unconfirmed,
                 "input_release_unconfirmed": None if result is None else result.input_release_unconfirmed,
                 "submitted_frames": None if result is None else result.frames,
                 "expanded": None if result is None else result.expanded,
@@ -589,7 +593,7 @@ class PlayerActions:
     ) -> _Walk:
         """Wait up to 30 seconds or poll immediately. A terminal read frees the movement slot.
 
-        Check navigation status for reached. Finished alone is not arrival.
+        Check motion_outcome for arrival. A hold requires reconciliation before continuing.
         feet_position is predicted. server_position is the last protocol report.
         """
         action = self._current_movement()

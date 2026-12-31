@@ -57,8 +57,12 @@ You can initialize the MCP connection and list tools before starting BDS.
    with `{"wait_seconds":5}` to wait up to five seconds (0–30, default 0).
    An expired wait leaves movement running. Poll again or use `stop_walk`.
    Save the terminal result because reading it frees the movement slot.
-   A finished navigation may be unreachable. Only `status="reached"`
-   indicates arrival. Check `input_release_unconfirmed` before another action.
+   For navigation, check `motion_outcome`. An `arrival` means the SDK
+   reached the goal and released controls. A `hold` needs reconciliation.
+   Check `input_release_unconfirmed`, `mining_release_unconfirmed` and
+   `edit_receipts` before deciding what to do next. A released partial
+   move lets you observe the new stance. A cancelled task may have no
+   outcome even when an edit was submitted.
    The result shows predicted `feet_position` and the last `server_position`
    at read time. Neither is a new acknowledgement of the action.
    Use `edit_policy="cost"` to compare shortcuts or `"adjacent"` to try a local
@@ -92,7 +96,7 @@ async def main(bot, entity_id, actor_type):
     rules = NavigationRules(max_digs=0, max_placements=0)
     result = await bot.navigate(goal, rules=rules)
     return {"status": result.status, "reason": result.reason,
-            "input_release_unconfirmed": result.input_release_unconfirmed,
+            "motion_outcome": result.motion_outcome,
             "feet_position": bot.feet_position}
 ```
 
