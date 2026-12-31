@@ -87,6 +87,19 @@ class NavigationProposal:
     def executable(self) -> bool:
         return self._proof is not None
 
+    @property
+    def can_preserve_ordinary_route(self) -> bool:
+        """Whether this proposal supports strict dry graph steps at execution."""
+        if not self.executable:
+            return False
+        rules = self.plan.rules
+        if rules._ordinary_steps_only:
+            return True
+        if (rules.allow_swimming or rules.allow_parkour or rules.allow_open_doors
+                or rules.open_passages or rules.pressure_passages):
+            return False
+        return all(rules._ordinary_step(a, b) for a, b in pairwise(self.plan.nodes))
+
 
 @dataclass(slots=True, kw_only=True)
 class NavigationBudget:
@@ -305,6 +318,8 @@ class NavigationAttempt:
                 isinstance(proposal.plan.goal, AnyGoal) and selected in proposal.plan.goal.goals
             ):
                 raise ValueError("goal was not a candidate of the prepared search")
+            if preserve_ordinary_route and proposal.executable and not proposal.can_preserve_ordinary_route:
+                raise ValueError("the prepared route does not support ordinary dry steps")
             self._closed = True
             self._proposals.clear()
             if self.remaining_seconds <= 0:
@@ -323,9 +338,6 @@ class NavigationAttempt:
             # edit-free route, including when a live obstruction forces a replan.
             walk_rules = replace(self._rules, max_digs=0, max_placements=0,
                                  preserve_ordinary_route=self._rules.preserve_ordinary_route or preserve_ordinary_route)
-            if preserve_ordinary_route and not self._rules._ordinary_steps_only:
-                if any(not walk_rules._ordinary_step(a, b) for a, b in pairwise(proposal.plan.nodes)):
-                    raise ValueError("the prepared route contains a compound step")
             if walk_rules != self._rules:
                 plan = replace(proposal.plan, rules=walk_rules._bind_dimensions(self._world[0]))
                 proposal = replace(proposal, plan=plan)

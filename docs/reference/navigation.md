@@ -58,7 +58,8 @@ neither can still be executable. Execution disables terrain edits for the
 entire walk, including replans. A route containing edits or passage actions
 remains a preview. For dry adjacent steps, pass
 `preserve_ordinary_route=True` to `execute()` to keep the planned steps.
-This requires compatible dry movement rules and rejects compound steps.
+Check `proposal.can_preserve_ordinary_route` first. It requires compatible
+dry movement rules and adjacent steps.
 
 Execution consumes the attempt. Check the returned result's `arrived` field.
 The SDK checks pose and terrain again before sending input. For verified
