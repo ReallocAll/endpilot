@@ -134,6 +134,15 @@ class EditReceipts(IsolatedAsyncioTestCase):
                     owner.world.blocks,unresolved_near=(1,64,0))
 
     async def test_actual_mining_input_handoff_is_billed_once(self):
+        await self.check_mining_handoff()
+
+    async def test_grounded_correction_during_break_retains_the_original_submission(self):
+        await self.check_mining_handoff(correct=True)
+
+    async def test_break_aborts_on_coast_beyond_the_support_without_replaying_start(self):
+        await self.check_mining_handoff(correct=True, unsafe=True)
+
+    async def check_mining_handoff(self, *, correct=False, unsafe=False):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
             bot,wire=await self.play(protocol=2259)
         b=self.b
@@ -160,19 +169,33 @@ class EditReceipts(IsolatedAsyncioTestCase):
         self.assertEqual(result.frames,0)
         self.assertEqual(result.budget_ticks_charged,0)
         self.assertFalse(any(core.block_changes(q) for q in wire.sent[start:]))
+        corrected = False
         async def observe_break(q):
+            nonlocal corrected
+            if not isinstance(q, b.PlayerAuthInputPacket):
+                return
             if ("START_DESTROY_BLOCK",target) in core.block_changes(q):
+                if correct:
+                    corrected = True
+                    await self.applied(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        pos=b.Vec3(x=-2.68, y=101.62, z=3.5),
+                        pos_delta=b.Vec3(x=-.02 if unsafe else .0066, y=-.0784, z=0),
+                        tick=q.client_tick, on_ground=True))
+                    return
+                await self.applied(bot,wire,self.block(target,HASHED_AIR_RUNTIME_ID))
+            elif corrected and not core.block_changes(q):
                 await self.applied(bot,wire,self.block(target,HASHED_AIR_RUNTIME_ID))
         wire.on_send=observe_break
-        result=await bot.navigate(FootGoal(target),rules=rules,ticks=2,timeout=3)
+        ticks = 4 if correct else 2
+        result=await bot.navigate(FootGoal(target),rules=rules,ticks=ticks,timeout=3)
         frames=[q for q in wire.sent[start:] if isinstance(q,b.PlayerAuthInputPacket)]
         self.assertEqual(sum(("START_DESTROY_BLOCK",target) in core.block_changes(q) for q in frames),1)
         self.assertTrue(any(("STOP_DESTROY_BLOCK",(0,0,0)) in core.block_changes(q) for q in frames))
         self.assertEqual(result.input_frames_handed_off,len(frames))
         self.assertEqual(result.charged_ticks,len(frames))
-        self.assertLessEqual(result.budget_ticks_charged,2)
+        self.assertLessEqual(result.budget_ticks_charged,ticks)
         self.assertFalse(result.mining_release_unconfirmed)
-        self.assertEqual(bot.observed_block_state(target).name,"minecraft:air")
+        self.assertEqual(bot.observed_block_state(target).name, "minecraft:dirt" if unsafe else "minecraft:air")
         self.assertNotEqual(result.status,"reached")
 
     async def test_tower_sneaks_through_one_placement_and_releases_before_arrival(self):

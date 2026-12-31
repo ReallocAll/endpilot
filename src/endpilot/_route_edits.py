@@ -12,7 +12,7 @@ import math
 from ._route_motion import _StraightWalkUnsafe
 
 from ._navigation_goals import _placement_blocked, _tower_column
-from .simulation import _POSE_TOLERANCE, _REST_SPEED
+from .simulation import _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED
 
 
 class EditAttempt:
@@ -116,6 +116,27 @@ class EditAttempt:
             and self.owner.actor._at_standing_height(self.tower[1], tolerance=0.001)
         )
 
+    def _within_stance(self, position):
+        if (self.owner.surfaces.at_center(self.edit.stance, position[0], position[2])
+                and self.owner.surfaces.horizontal_speed() < _REST_SPEED):
+            return True
+        # A grounded correction can shift the player during an active break.
+        # Neutral frames may continue while even the full dry coast stays on
+        # this support. Never authorize START or placement on that prediction.
+        if (self.edit.kind != "dig" or not self.owner.edits.edit_submitted
+                or self.owner.reports.observed_ground is not True
+                or self.owner.motion.fall_velocity is not None):
+            return False
+        x, y, z = self.edit.stance
+        if self.owner.world.blocks._dry_full_support((x, y - 1, z), ordinary_friction=True) is not True:
+            return False
+        for axis in (0, 2):
+            offset = position[axis] - self.edit.stance[axis] - .5
+            coast = self.owner.motion.velocity[axis] / (1 - _GROUND_FRICTION)
+            if not max(abs(offset), abs(offset + coast)) <= .5 - _PLAYER_HALF_WIDTH:
+                return False
+        return True
+
     def valid_stance(self):
         position = self.owner.actor.input_position
         if not (
@@ -139,8 +160,7 @@ class EditAttempt:
             and position is not None
             and self.owner.actor._foot_cell(position) == self.edit.stance
             and self.owner.actor._at_standing_height(self.edit.stance[1])
-            and self.owner.surfaces.at_center(self.edit.stance, position[0], position[2])
-            and self.owner.surfaces.horizontal_speed() < _REST_SPEED
+            and self._within_stance(position)
             and self.owner.world.blocks.terrain.flat_stance(self.edit.stance, allow_vegetation=True) is True
             and (
                 self.tower is None
