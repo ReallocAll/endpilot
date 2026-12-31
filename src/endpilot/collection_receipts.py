@@ -76,6 +76,32 @@ class BlockCollection:
         return bool(self.confirmed_takes)
 
     @property
+    def release_unconfirmed(self) -> bool:
+        """Either release is still outstanding or its outcome is unknown."""
+        return self.input_release_unconfirmed is not False or self.mining_release_unconfirmed is not False
+
+    @property
+    def effect_unconfirmed(self) -> bool:
+        """A possible break or inventory change still needs reconciliation.
+
+        Release obligations are separate. A known drop awaiting pickup does
+        not by itself imply that an inventory change took place.
+        """
+        if self.mining_start_submitted is not False and self.block_after is None:
+            return True
+        if self.status == "inventory_unconfirmed":
+            return True
+        attempts = (
+            self.tool_acquisition, self.storage_attempt,
+            *(attempt for _, attempt in self.tool_refill_attempts),
+            *(attempt for _, attempt in self.storage_attempts),
+        )
+        return any(
+            attempt.transfer.effect_unconfirmed
+            for attempt in attempts if attempt is not None and attempt.transfer is not None
+        )
+
+    @property
     def pickup_drop(self) -> EntityState | None:
         return self.confirmed_takes[0].item if len(self.confirmed_takes) == 1 else None
 

@@ -117,8 +117,7 @@ class _BatchProgress:
         if result.approach is not None or result.status != "target_changed":
             stored = result.storage_attempt is not None and result.storage_attempt.stop_reason == "complete"
             self.settle = result.status == "collected" and (self.pickup_moved or stored)
-        return (result.status == "collected" and not result.mining_release_unconfirmed
-                and result.input_release_unconfirmed is False)
+        return result.status == "collected" and not result.release_unconfirmed and not result.effect_unconfirmed
 
     def snapshot(self) -> BlockCollectionBatch:
         return BlockCollectionBatch(self.dimension_id, self.positions, tuple(self.results), self.active)
@@ -153,8 +152,7 @@ class _CountedProgress(_BatchProgress):
             self.settle = previous_settle
             return (route is not None and route.status == result.status and route.reason is None
                     and route.motion_outcome == "not_started" and not route.edit_receipts
-                    and result.mining_start_submitted is False and not result.mining_release_unconfirmed
-                    and result.input_release_unconfirmed is False
+                    and result.mining_start_submitted is False and not result.release_unconfirmed
                     and result.tool_acquisition is None and result.storage_attempt is None)
         if result.status == "target_changed":
             acquisition = result.tool_acquisition

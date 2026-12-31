@@ -410,6 +410,16 @@ a group of scattered drops stays local and dry. An actor can fall below
 its initial landing, so the vertical search can grow to include its new
 support. The original time and input budgets still apply.
 
+## Check a collection before continuing
+
+Each `BlockCollection` reports `release_unconfirmed` for movement and mining
+controls and `effect_unconfirmed` for a possible break, pickup inventory
+change or outstanding transfer. Check both before starting another action.
+A pending drop alone does not imply an inventory change. For a chest
+transfer, `RangeTransferResult.effect_unconfirmed` identifies a missing
+verdict or a successful request with no confirmed quantity. Keep confirmed
+gains when inspecting an interruption.
+
 ## Collect by item count
 
 `await bot.collect_by_count("oak_log", item_id=oak_log_id, count=4, radius=8)`
