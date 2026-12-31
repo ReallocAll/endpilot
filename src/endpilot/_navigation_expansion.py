@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from copy import copy
 from dataclasses import dataclass
 from fractions import Fraction
 from heapq import heappop, heappush
@@ -50,11 +49,7 @@ class SearchPass:
         self.optimistic = optimistic
         self.allow_edits = allow_edits
         self.using_states = self.allow_edits or self.search.can_use_passages
-        self.search_graph = self.search.graph
-        if self.allow_edits and self.search.graph.allow_parkour:
-            self.search_graph = copy(self.search.graph)
-            self.search_graph.allow_parkour = False
-            self.search_graph._parkour_chains = None
+        self.search_graph = search.graph._for_edit_pass() if allow_edits else search.graph
         self.strides = search.moves.for_pass(self.search_graph)
         self.search_goal = self.search.terrain_goal if self.optimistic and self.search.terrain_goal is not None else self.search.goal
         self.lower_bound = search.goal_bounds.estimate_for(

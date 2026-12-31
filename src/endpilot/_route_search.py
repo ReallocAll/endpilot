@@ -573,7 +573,9 @@ class RouteSearch:
             return None
         reads = world.blocks.terrain_proof()
         with world.blocks._track_navigation_terrain(reads):
-            graph = self.actor._navigation_graph(world.blocks, world.start, bounds)
+            # Reprice the fixed suffix under the same moves as the original
+            # edit pass. A new search still gets all current capabilities.
+            graph = self.actor._navigation_graph(world.blocks, world.start, bounds)._for_edit_pass()
             graph.origin = world.graph.origin
             if not graph.in_bounds(current):
                 return None

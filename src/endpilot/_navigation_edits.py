@@ -232,6 +232,15 @@ class GraphEdits:
         graph.origin = origin
         return graph
 
+    def _for_edit_pass(self) -> "_StandingGraph":
+        """Keep jump chains on the unmodified graph, including during suffix rechecks."""
+        if not self.allow_parkour:
+            return self
+        graph = copy(self)
+        graph.allow_parkour = False
+        graph._parkour_chains = None
+        return graph
+
     def _with_edits(self, edits: _EditState, support: tuple[tuple[BlockState, int], ...] | None) -> "_StandingGraph":
         if edits == _NO_EDITS:
             return self
