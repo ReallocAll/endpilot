@@ -43,6 +43,12 @@ stable for equal candidates. The bounds reject impossible distances.
 `_parkour_motion` still checks runway, contact, clearance and braking
 using Bedrock inputs. A geometric match alone cannot authorize a jump.
 
+`ParkourSearch` scopes both the contact cache and completed jump chains to
+the dimension, terrain revision and active reader. A different terrain proof
+must register its own dependencies. Recentered windows can reuse pad facts,
+but their reachable chains depend on the window origin. Missing-section
+probes and hypothetical edits read their own views.
+
 ## SDK and application boundaries
 
 `Bot` binds its domain handles to one `Client`. A handle may outlive a

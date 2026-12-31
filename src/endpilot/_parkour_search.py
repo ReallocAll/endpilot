@@ -49,19 +49,43 @@ class _ParkourPlanningTerrain:
         self.has_gap = has_gap
 
 
-def _parkour_candidate_search(blocks):
-    revision = terrain = None
+class ParkourSearch:
+    """Share contact probes and candidate chains within one observation scope."""
 
-    def generate(view, source, in_bounds, expired, adaptive, destination):
-        nonlocal revision, terrain
-        if view is not blocks:
+    def __init__(self, blocks):
+        self.blocks = blocks
+        self._scope = None
+        self._terrain = None
+        self._chains = {}
+
+    def find(self, view, source, in_bounds, expired, adaptive, destination, *, origin):
+        blocks = self.blocks
+        # An overlay has its own geometry. Missing-section probes must
+        # collect actual misses even when a regular search just ran.
+        if view is not blocks or blocks._missing_sections is not None:
             return _parkour_chain_candidates(view, source, in_bounds, expired, adaptive, destination)
-        current = blocks.dimension_id, blocks._navigation_revision
-        if revision != current:
-            revision, terrain = current, _ParkourPlanningTerrain(blocks)
-        return _parkour_chain_candidates(terrain, source, in_bounds, expired, adaptive, destination)
 
-    return generate
+        # A cache hit cannot register dependencies with a different reader.
+        # Reset both layers together, including when entering/leaving a proof.
+        scope = blocks.dimension_id, blocks._navigation_revision, blocks._collect_navigation_reads
+        if self._scope != scope:
+            self._scope = scope
+            self._terrain = _ParkourPlanningTerrain(blocks)
+            self._chains.clear()
+
+        # The same graph can be recentered. Physical pad facts survive a
+        # window change but the allowed runway and landing cells may change.
+        full = origin, source, adaptive, None
+        if destination is not None and (complete := self._chains.get(full)) is not None:
+            chain = complete.get(destination)
+            return {} if chain is None else {destination: chain}
+        key = origin, source, adaptive, destination
+        if key not in self._chains:
+            result = _parkour_chain_candidates(self._terrain, source, in_bounds, expired, adaptive, destination)
+            if expired is not None and expired():
+                return {}
+            self._chains[key] = result
+        return self._chains[key]
 
 
 def _parkour_chain_candidates(blocks, source, in_bounds, expired=None, adaptive=True, destination=None):

@@ -26,7 +26,7 @@ from .navigation import (
     _LADDER_APPROACH, _LADDER_STRIDE, _PARKOUR_STRIDE, _WATER_SPANS, _finish_navigation_search,
 )
 from ._navigation_edits import (
-    GraphEdits, _EditedBlockView, _NO_EDITS,
+    GraphEdits, _EditedBlockView,
 )
 from ._route_contracts import _NavigationEditResources
 from ._navigation_search import (
@@ -38,6 +38,7 @@ from ._navigation_goals import (
     _water_crossing_span,
 )
 from ._parkour_motion import _ParkourChain, _parkour_lane
+from ._parkour_search import ParkourSearch
 
 
 class _StandingGraph(GraphEdits):
@@ -48,10 +49,7 @@ class _StandingGraph(GraphEdits):
                  pickup_descent: bool = False,
                   grass_path_walking: Callable[[], bool] | None = None, carpet_walking: bool = False,
                   ascent_jump_boost: int | None = 0,
-                  allow_parkour: bool = False,
-                  parkour_chains: Callable[[BlockView, Cell, Callable[[Cell], bool], Callable[[], bool] | None,
-                                            bool, Cell | None],
-                                           dict[Cell, _ParkourChain]] | None = None):
+                  allow_parkour: bool = False):
         self.blocks = blocks
         self.origin = start
         self._min_y = start[1] - rules.vertical_radius
@@ -60,9 +58,7 @@ class _StandingGraph(GraphEdits):
         self.allow_vertical = allow_vertical
         self.allow_gap = allow_gap
         self.allow_parkour = allow_parkour and not rules._ordinary_steps_only
-        self._parkour_chains = parkour_chains if self.allow_parkour else None
-        self._parkour_sources = {}
-        self._parkour_terrain = None
+        self._parkour_chains = ParkourSearch(blocks) if self.allow_parkour else None
         self.allow_stone_ledge_drop = allow_stone_ledge_drop and not rules._ordinary_steps_only
         self.allow_ladder = allow_ladder and not rules._ordinary_steps_only
         dimension = blocks.dimension_bounds if self.allow_ladder else None
@@ -430,22 +426,8 @@ class _StandingGraph(GraphEdits):
                        adaptive: bool = True, destination: Cell | None = None) -> dict[Cell, _ParkourChain]:
         if self._parkour_chains is None:
             return {}
-        terrain = self.blocks._navigation_revision, self.origin
-        if terrain != self._parkour_terrain:
-            self._parkour_terrain = terrain
-            self._parkour_sources = {}
-        edits = self.blocks._edits if isinstance(self.blocks, _EditedBlockView) else _NO_EDITS
-        complete_key = source, adaptive, edits
-        key = complete_key if destination is None else (*complete_key, destination)
-        if destination is not None and (complete := self._parkour_sources.get(complete_key)) is not None:
-            edge = complete.get(destination)
-            return {} if edge is None else {destination: edge}
-        if key not in self._parkour_sources:
-            generated = self._parkour_chains(self.blocks, source, self.in_bounds, expired, adaptive, destination)
-            if expired is not None and expired():
-                return {}
-            self._parkour_sources[key] = generated
-        return self._parkour_sources[key]
+        return self._parkour_chains.find(self.blocks, source, self.in_bounds, expired, adaptive, destination,
+                                         origin=self.origin)
 
     def ordinary_edge(self, source: Cell, destination: Cell, *, start=None, supported_launch=False):
         dx = abs(destination[0] - source[0])

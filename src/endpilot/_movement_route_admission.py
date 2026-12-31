@@ -40,7 +40,6 @@ from .navigation import (
 )
 from ._navigation_goals import PlacementProbe, _GoalState, _resolve_goal, _VisibilityScanBudget
 from ._navigation_search import SearchLaunch, SearchWindow
-from ._parkour_search import _parkour_candidate_search
 from ._navigation_graph import _StandingGraph
 
 if TYPE_CHECKING:
@@ -289,9 +288,7 @@ class RouteAdmission:
             grass_path_walking=partial(self._standard_ground_motion, blocks),
             carpet_walking=calibrated,
             ascent_jump_boost=self._navigation_ascent_boost(blocks),
-            allow_parkour=(rules.allow_parkour and rules.allow_sprinting
-                           and self._parkour_motion(blocks)),
-            parkour_chains=_parkour_candidate_search(blocks),
+            allow_parkour=rules.allow_parkour and rules.allow_sprinting and self._parkour_motion(blocks),
         )
 
     def _search_launch(self, graph, *, start_eye, entry_edge, offset_tread, ordinary_start,

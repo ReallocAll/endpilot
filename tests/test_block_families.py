@@ -8,7 +8,7 @@ from endpilot.entity_state import _actor_motion_data
 from endpilot.protocol import Protocol
 from endpilot.subchunks import _request_limit, _section_entries
 from native_ground import RegionNativeModel, put_block
-from endpilot._parkour_search import _parkour_candidate_search
+from endpilot._parkour_search import ParkourSearch
 
 
 class BlockFamilies(unittest.TestCase):
@@ -212,6 +212,6 @@ class BlockFamilies(unittest.TestCase):
 
     def test_parkour_search_checks_the_current_observed_pad(self):
         _, blocks = RegionNativeModel().fixture(protocol=2225)
-        search = _parkour_candidate_search(blocks)
-        self.assertEqual(search(blocks, (0, 66, 0), lambda cell: cell == (1, 66, 0),
-                                lambda: False, False, (1, 66, 0)), {})
+        search = ParkourSearch(blocks)
+        self.assertEqual(search.find(blocks, (0, 66, 0), lambda cell: cell == (1, 66, 0),
+                                lambda: False, False, (1, 66, 0), origin=(0, 66, 0)), {})
