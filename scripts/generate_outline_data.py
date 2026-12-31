@@ -234,10 +234,16 @@ _CANOPY_LEAVES = frozenset("minecraft:" + name for name in (
     ).split())
 
 
+_SMALL_FLOWERS = {"minecraft:" + name for name in (
+    "allium azure_bluet blue_orchid cornflower dandelion lily_of_the_valley "
+    "orange_tulip oxeye_daisy pink_tulip poppy red_tulip white_tulip"
+).split()}
+
+
 def _dry_builtin_collisions(rows):
     empty = {
         "minecraft:short_grass": {},
-        "minecraft:cornflower": {},
+        **{name: {} for name in _SMALL_FLOWERS},
         "minecraft:rail": {"rail_direction": ("int", 0)},
     }
     iron_chain = "minecraft:iron_chain"
@@ -342,13 +348,7 @@ def _sampled_dry_owner_contained(rows, block_types):
     # These builtins have only sampled collision evidence, not declarations.
     # Containment alone proves neither contact nor support. The separate
     # dry collision table checks contact shapes for each admitted state.
-    # PMMP Flower inherits Flowable's empty collision. Only the complete
-    # pinned stock classic small-flower family gets this noncontact bound.
-    small_flowers = {"minecraft:" + name for name in (
-        "allium azure_bluet blue_orchid cornflower dandelion lily_of_the_valley "
-        "orange_tulip oxeye_daisy pink_tulip poppy red_tulip white_tulip"
-    ).split()}
-    if small_flowers != {row["name"] for row in block_types
+    if _SMALL_FLOWERS != {row["name"] for row in block_types
                           if row["material_type"] == 8 and "fertilize_area" in row["tags"]}:
         raise ValueError("unexpected stock small-flower family")
     # Exact stock singletons physically witnessed outside the protected sweep
@@ -362,7 +362,7 @@ def _sampled_dry_owner_contained(rows, block_types):
     }
     expected = {
         **{name: {()} for name in dry_plants},
-        **{name: {()} for name in small_flowers},
+        **{name: {()} for name in _SMALL_FLOWERS},
         "minecraft:bush": {()},
         "minecraft:fern": {()},
         **{name: {
@@ -392,7 +392,7 @@ def _sampled_dry_owner_contained(rows, block_types):
                                   or row["water_detection_rule"]["can_contain_liquid"] is not plant[2]
                                   or row["friction"] != .6):
             raise ValueError(f"unexpected dry exterior singleton for {name}")
-        offset_selection = (name == "minecraft:fern" or name in small_flowers
+        offset_selection = (name == "minecraft:fern" or name in _SMALL_FLOWERS
                             or plant is not None and plant[1])
         if (state not in expected[name] or row["is_solid"] is not False or row["full_support_faces"] != 0
                 or _exported_collision_shape(row) != shape

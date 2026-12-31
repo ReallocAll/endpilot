@@ -54,6 +54,30 @@ class BlockFamilies(unittest.TestCase):
                 self.assertFalse(unknown)
                 self.assertAlmostEqual(bounds[0], expected, places=5)
 
+    def test_2225_small_flower_clearance_requires_dry_observed_layers(self):
+        from endpilot.block_data import _hashes_for_name
+        from native_ground import forget_block
+
+        actor, blocks = RegionNativeModel().fixture(2225)
+        pos = (0, 66, 0)
+        def put(layer, name):
+            put_block(blocks, (*pos, layer), _hashes_for_name("minecraft:" + name)[0])
+
+        for name in ("allium", "azure_bluet", "blue_orchid", "cornflower", "dandelion",
+                     "lily_of_the_valley", "orange_tulip", "oxeye_daisy", "pink_tulip",
+                     "poppy", "red_tulip", "white_tulip"):
+            with self.subTest(name=name):
+                put(0, name)
+                put(1, "air")
+                self.assertEqual(blocks.observed_block_collision_boxes(pos), ())
+                self.assertEqual(actor.stationary_supported_feet(blocks), (.5, 66., .5))
+                put(1, "water")
+                self.assertIsNone(blocks.observed_block_collision_boxes(pos))
+                self.assertIsNone(actor.stationary_supported_feet(blocks))
+                forget_block(blocks, (*pos, 1))
+                self.assertIsNone(blocks.observed_block_collision_boxes(pos))
+                self.assertIsNone(actor.stationary_supported_feet(blocks))
+
     def test_tulips_keep_dry_footing_only_without_a_liquid_layer(self):
         from endpilot.block_data import _hashes_for_name
 
