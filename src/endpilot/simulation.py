@@ -101,6 +101,18 @@ def _horizontal_velocity(dx: float, dz: float, grounded: bool, *, ice: bool = Fa
     return _horizontal_retention(dx, dz, drag, rest)
 
 
+def _water_exit_step(y: float, velocity: float, bank: float) -> tuple[float, float]:
+    """Predict one held jump frame against a clear, one-block bank in still water."""
+    rise = velocity + 0.04
+    y += rise
+    velocity = rise * 0.8 - 0.005
+    # The liquid exit tests clearance above the next vertical step.
+    # Once the player clears the water, resume ordinary airborne drag.
+    if rise < 0.3 and y + velocity + 0.6 >= bank:
+        velocity = 0.3
+    return y, velocity
+
+
 def _jump_step(
     y: float, floor_y: float, rise: float, *,
     gravity: float = _JUMP_GRAVITY, vertical_drag: float = _JUMP_VERTICAL_DRAG,

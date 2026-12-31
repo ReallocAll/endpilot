@@ -1,4 +1,4 @@
-"""Stock 2259's corrected shelf contact permits one grounded exit retry."""
+"""Shallow crossings and corrected shelf contact after a swim on stock 2259."""
 
 import asyncio
 from dataclasses import replace
@@ -14,6 +14,7 @@ from native_ground import RULES, RegionNativeModel, put_block
 
 SOURCE = (0, 66, 0)
 LANDING = (13, 66, 0)
+SHALLOW_LANDING = (6, 66, 0)
 
 
 class CorrectedWadingShelf(IsolatedAsyncioTestCase):
@@ -34,6 +35,64 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
         detour = bot.plan_navigation(goal, rules=replace(rules, costs=NavigationCosts(water_penalty=2.)))
         self.assertEqual((detour.status, detour.endpoint, detour.cost), ("found", LANDING, 15))
         self.assertTrue(any(cell[2] != 0 for cell in detour.nodes))
+
+    def test_one_deep_channel_requires_a_continuous_bottom_and_pays_water_price(self):
+        bot, _, blocks = self.shallow_channel()
+        landing = SHALLOW_LANDING
+        rules = replace(RULES, allow_swimming=True, costs=NavigationCosts(water_penalty=.25))
+        goal = FootGoal(landing)
+
+        shallow = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((shallow.status, shallow.nodes, shallow.cost), ("found", (SOURCE, landing), 7.5))
+
+        put_block(blocks, (3, 64, 0, 0), _SOURCE_WATER_HASH)
+        uneven = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((uneven.status, uneven.endpoint, uneven.cost), ("found", landing, 8))
+        self.assertTrue(any(cell[2] != 0 for cell in uneven.nodes))
+
+    async def test_shallow_channel_jumps_onto_the_bank_after_one_grounded_report(self):
+        bot, actor, _ = self.shallow_channel()
+        protocol = actor.packets.protocol
+        b = protocol.binding
+        flags = b.PlayerAuthInputPacket.InputData
+        packets = []
+        corrected = False
+
+        async def send(packet, before_send=None):
+            nonlocal corrected
+            if before_send:
+                before_send()
+            packet = protocol.decode(protocol.encode(packet))
+            packets.append(packet)
+            if not corrected and packet.pos.x >= 1.35:
+                corrected = True
+                grounded = b.CorrectPlayerMovePredictionPacket(
+                    tick=packet.client_tick, on_ground=True,
+                    pos=b.Vec3(x=packet.pos.x, y=66.62, z=packet.pos.z),
+                    pos_delta=b.Vec3(x=.117, y=-.005, z=0.),
+                )
+                asyncio.get_running_loop().call_soon(actor._on_packet, protocol.encode(grounded))
+
+        actor._send_typed_input = send
+        result = await bot.navigate(FootGoal(SHALLOW_LANDING), rules=replace(RULES, allow_swimming=True),
+                                    ticks=90, timeout=10)
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(result.stand_position, SHALLOW_LANDING)
+        self.assertEqual(actor._reports.correction_count, 1)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertFalse(any(flags.START_SWIMMING in packet.input_data for packet in packets))
+        edge, = [packet for packet in packets if flags.JUMP_PRESSED_RAW in packet.input_data]
+        held = [packet.client_tick for packet in packets if flags.JUMP_CURRENT_RAW in packet.input_data]
+        self.assertGreater(len(held), 1)
+        self.assertEqual(held, list(range(edge.client_tick, edge.client_tick + len(held))))
+        self.assertAlmostEqual(edge.pos.y - 66.62, .04, places=4)
+
+    def shallow_channel(self):
+        bot, actor, blocks, _, stone = self.channel(continuation=False)
+        for x in range(SHALLOW_LANDING[0] + 2):
+            put_block(blocks, (x, 64, 0, 0), stone)
+            put_block(blocks, (x, 65, 0, 0), _SOURCE_WATER_HASH if 0 < x < SHALLOW_LANDING[0] else stone)
+        return bot, actor, blocks
 
     async def test_approach_jump_retries_only_from_current_safe_shelf(self):
         for response in ("grounded_shelf", "stale_initial", "stale_air", "outside_lane", "changed_support"):

@@ -664,30 +664,39 @@ class WadingCrossing:
         cells = frozenset(footprint_cells(x, self.sy, z, vx / (1 - _GROUND_FRICTION), vz / (1 - _GROUND_FRICTION)))
         return cells if cells <= self.deck else None
 
+    def bank_jump(self):
+        # Walking along a submerged bed leaves the feet in water. Hold
+        # jump through the rise, with only one press edge for the ascent.
+        wet = self.shore.deep is None and self.phase in ("jump", "air")
+        hold = wet and self.phase == "air" and self.owner.actor.input_position[1] < self.eye_y
+        return JumpIntent(jump_pressed=self.phase == "jump" or hold, jump_edge=not hold,
+                          water_exit_height=self.eye_y if wet else None, jump_surface=self.dry_surface)
+
     def advance_exit(self, ground):
         """Follow the observed shelf, then transfer support to the dry bank."""
-        if (
-            self.phase in ("rise", "await_shelf")
-            and self.owner.actor._swimming is False
-            and self.owner.actor._swim_metadata_tick > self.swim_confirmed
-        ):
-            recent = ground is not None and ground[0] >= self.swim_tick
+        shallow = self.shore.deep is None
+        entering = self.phase in ("wade" if shallow else "rise", "await_shelf")
+        if (entering and self.owner.actor._swimming is False
+                and (shallow or self.owner.actor._swim_metadata_tick > self.swim_confirmed)):
+            recent = ground is not None and ground[0] >= (self.first_tick if shallow else self.swim_tick)
             if (
                 recent
                 and ground[1]
                 and self.owner.reports.observed_ground is True
-                and (self.on_wet_shelf(ground[2]) or self.entering_shelf(ground))
+                and (self.on_wet_shelf(ground[2]) or (not shallow and self.entering_shelf(ground)))
             ):
                 self.approach_jump = not self.on_wet_shelf(ground[2])
                 self.owner.actor.accept_shelf_report(ground)
                 self.jump_sequence = self.owner.actor._positions.sequence
-                self.owner.actor.steer_sprint(False)
+                if self.held_sprint:
+                    self.owner.actor.steer_sprint(False)
                 self.phase = "jump" if self.approach_jump else "shelf_approach"
             elif (
                 abs(self.owner.actor.input_position[1] - (self.eye_y - 1)) <= 0.05
                 and self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.001
             ):
-                self.owner.actor.steer_sprint(False)
+                if self.held_sprint:
+                    self.owner.actor.steer_sprint(False)
                 if recent and self.supported_at_lip(ground):
                     self.jump_sequence = self.owner.actor._positions.sequence
                     self.phase = "shelf"
@@ -717,6 +726,12 @@ class WadingCrossing:
                     return self.owner.abandon("unknown", "edge_unavailable")
                 self.phase = "jump"
         if self.phase == "air" and self.owner.actor._positions.sequence != self.jump_sequence:
+            if (shallow and ground is not None and not ground[1] and ground[0] >= self.jump_tick
+                    and self.at_lip() and self.eye_y - 1 <= ground[2][1]
+                    and (ground[2][1] >= self.eye_y or ground[3][1] > 0)):
+                self.owner.actor.accept_bank_flight(ground)
+                self.jump_sequence = self.owner.actor._positions.sequence
+                return
             if ground is None or not ground[1] or ground[0] < self.jump_tick:
                 return self.owner.abandon("unknown", "position_changed")
             if self.upper_footing(self.owner.actor.input_position):
@@ -763,6 +778,7 @@ class WadingCrossing:
                 confirmed = ground is not None and ground[0] >= self.first_tick and ground[2] is self.owner.actor.position
                 if (
                     self.phase == "wade"
+                    and self.shore.deep is not None
                     and confirmed
                     and not ground[1]
                     and self.along(ground[2]) >= self.shore.deep - 0.5
@@ -823,11 +839,13 @@ class WadingCrossing:
                     self.owner.actor.route_signals.water_swim_tick = self.owner.actor._tick
                     self.swim_tick = await self.owner.start_swimming((0.0, forward), constrain_horizontal=self.constrain)
                 else:
-                    tick = await self.owner.send_input(FrameIntent(
-                                     jump=JumpIntent(jump_pressed=self.phase == 'jump', jump_surface=self.dry_surface),
-                                     steering=Steering(move_vector=(0.0, forward), sneak_changed=sneak_changed),
-                                     ground=GroundConstraints(constrain_horizontal=self.constrain),
-                                 ), count_motion=forward > 0, ground_release=CONTROL_RELEASE)
+                    tick = await self.owner.send_input(
+                        FrameIntent(
+                            jump=self.bank_jump(),
+                            steering=Steering(move_vector=(0.0, forward), sneak_changed=sneak_changed),
+                            ground=GroundConstraints(constrain_horizontal=self.constrain),
+                        ), count_motion=forward > 0, ground_release=CONTROL_RELEASE,
+                    )
                     if self.phase == "jump":
                         self.jump_tick, self.phase = tick, "air"
                 if self.phase == "stand":

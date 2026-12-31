@@ -1069,6 +1069,12 @@ an unsupported palette, and `None` when the terrain or shelf evidence is
 insufficient. It sends no packets. Navigation separately checks the current
 pose, air supply, search bounds and action budget.
 
+With `allow_swimming=True`, the bot can walk across a straight channel
+of still water one block deep and hold jump to climb the far bank.
+This route requires a continuous solid bed and room to stop on dry land.
+It does not start swimming. A deeper hole breaks the level bed, so the
+planner checks whether it can swim the crossing or take another route.
+
 A straight crossing can end in several adjacent columns of water
 one block deep. On protocol 2259, a grounded correction at the edge of the
 shallows can start an approach jump. If the server reports a landing

@@ -20,6 +20,7 @@ from .simulation import (
     _horizontal_retention,
     _horizontal_velocity,
     _jump_step,
+    _water_exit_step,
     _manual_acceleration,
 )
 
@@ -142,7 +143,9 @@ def predict_ground(
         jump_tick = pose.tick
         active_surface = launch.jump_surface
         jump_velocity = _JUMP_TAKEOFF_SPEED
-        if launch.ascent_takeoff_speed is not None:
+        if launch.water_exit_height is not None:
+            jump_velocity = 0.
+        elif launch.ascent_takeoff_speed is not None:
             jump_velocity = launch.ascent_takeoff_speed
         elif boost is not None:
             jump_velocity += boost()
@@ -179,6 +182,8 @@ def predict_ground(
     if drive.glide_press:
         assert pose.fall_velocity is not None
         next_y += pose.fall_velocity
+    elif jump_floor is not None and launch.water_exit_height is not None and y < launch.water_exit_height:
+        next_y, jump_velocity = _water_exit_step(y, jump_velocity, launch.water_exit_height)
     elif jump_floor is not None:
         next_y, next_jump_velocity = _jump_step(y, jump_floor, jump_velocity)
         surface_y = (

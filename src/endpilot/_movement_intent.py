@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 class JumpIntent:
     jump_pressed: bool = False
     jump_edge: bool = True
+    water_exit_height: float | None = None
     jump_surface: Callable[[float, float], float | None] | None = None
     landing_target: tuple[float, frozenset[tuple[int, int]]] | None = None
     ascent_takeoff_speed: float | None = None

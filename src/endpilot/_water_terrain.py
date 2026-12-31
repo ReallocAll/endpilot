@@ -12,7 +12,7 @@ _UNSTABLE_WATER_FOOTING = ("minecraft:ice", "minecraft:packed_ice", "minecraft:b
 @dataclass(frozen=True, slots=True)
 class _WadingShore:
     depths: tuple[int, ...]
-    deep: int
+    deep: int | None
     shoal: int
     length: int = 2
 
@@ -105,6 +105,8 @@ class WaterTerrain:
         checks.extend(self.stance_clearance(at(n, y + 2)) for n in (stride, stride + 1))
         if (verdict := _terrain_verdict(checks)) is not True:
             return verdict
+        if all(d == 1 for d in depths[entry:]):
+            return _WadingShore(tuple(depths), None, entry)
         if depths[-1] != 1 or 3 not in depths:
             return False
         deep, last_deep = depths.index(3), len(depths) - 1 - depths[::-1].index(3)

@@ -217,7 +217,11 @@ before submission, even when the shorter maneuver would still be possible.
 `_water_terrain` describes open, roofed and wading crossings. Recheck
 the same type and geometry during execution. A different valid crossing
 can require different inputs. Wading keeps the continuous one-block-deep
-shelf in the depth profile. After a grounded landing on that shelf, the
+shelf in the depth profile. A continuous one-block-deep bed has no deep
+entry. It uses the same shelf controls without starting a swim. A held
+jump at the bank uses the liquid exit predictor until the feet clear the
+water. Keep the observed floor and jump input edge separate from the
+predicted rise. After a grounded landing following a swim, the
 driver can predict the walk to the bank while the support and pose hold.
 A new correction supersedes that prediction. A descending correction
 at the exact bed height against the lip can also supply a predicted

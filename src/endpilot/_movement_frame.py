@@ -68,6 +68,14 @@ class FrameWriter:
             raise _StraightWalkUnsafe
         self._motion.rebase(self._positions, ground[2], ground[3])
 
+    def accept_bank_flight(self, ground):
+        """Continue the current jump from a fresh airborne bank correction."""
+        jump = self._motion.jump
+        if (ground is not self._reports.server_grounding or ground[1] or ground[2] is not self.input_position
+                or jump.tick is None or ground[0] < jump.tick):
+            raise _StraightWalkUnsafe
+        self._motion.jump = replace(jump, velocity=ground[3][1])
+
     def replay_parkour(self, pose, level):
         x, y, z = pose.feet
         self._motion.rebase(self._positions, (x, y + 1.62, z), pose.velocity)

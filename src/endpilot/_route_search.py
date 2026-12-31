@@ -111,6 +111,10 @@ class RouteSearch:
     def water_entry_fits(self, shore):
         reserve = _WATER_MIN_TICKS
         if isinstance(shore, _WadingShore):
+            if shore.deep is None:
+                # Approach, then settle at the lip, rise and brake on land.
+                # A level bed needs no submerge or swimming transition.
+                return self.budget.fits(9 * (len(shore.depths) - 1) + 32)
             shallow = shore.depths.count(1) + shore.depths.count(2)
             reserve = 80 + 9 * shallow + 5 * shore.depths.count(3)
         return self.budget.fits(reserve)
