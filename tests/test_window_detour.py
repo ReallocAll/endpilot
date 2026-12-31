@@ -16,7 +16,9 @@ from native_ground import RegionNativeModel, RULES, put_block
 
 class WindowDetour(IsolatedAsyncioTestCase):
     async def test_leave_an_enclosure_away_from_goal_with_swimming_enabled(self):
-        await self.enclosure(FootGoal((15, 67, 0)))
+        # A search that repeatedly floods the same enclosure from each
+        # overlapping window exhausts this allowance before the first input.
+        await self.enclosure(FootGoal((15, 67, 0)), max_expansions=1200)
 
     async def test_detour_can_leave_an_enclosure_for_a_region(self):
         await self.enclosure(BoxGoal((15, 66, 0), (17, 68, 0)))
@@ -28,7 +30,7 @@ class WindowDetour(IsolatedAsyncioTestCase):
                                  dig_blocks=("minecraft:dirt",), allow_open_doors=True)
         stock.assert_called()
 
-    async def enclosure(self, goal, **permissions):
+    async def enclosure(self, goal, *, max_expansions=6000, **permissions):
         actor, blocks = RegionNativeModel().fixture(2259)
         bot = Client("Walker", protocol=2259)
         bot._live.movement, bot._live.blocks = actor, blocks
@@ -57,7 +59,7 @@ class WindowDetour(IsolatedAsyncioTestCase):
                 before_send()
 
         actor._send_typed_input = send
-        rules = replace(RULES, search_radius=3, vertical_radius=1, max_expansions=6000,
+        rules = replace(RULES, search_radius=3, vertical_radius=1, max_expansions=max_expansions,
                         allow_swimming=True, costs=replace(RULES.costs, up=2), **permissions)
         plans = []
         result = await bot.navigate(goal, rules=rules, ticks=400, timeout=50, on_plan=plans.append)
@@ -80,6 +82,32 @@ class WindowDetour(IsolatedAsyncioTestCase):
             rise = segment.endpoint[1] - segment.start[1]
             self.assertEqual(segment.cost, (len(segment.nodes) - 1 - rise) * rules.costs.walk
                              + rise * rules.costs.up)
+
+    async def test_detour_can_revisit_the_launch_under_a_different_origin(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Walker", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        # The gap from x=0 to x=2 only fits a radius-one window after
+        # leaving through (1, 1) and returning to the same launch cell.
+        corridor = {(0, 0), (0, 1), (1, 1), (1, 2), (2, 0), (2, -1), (2, -2)}
+        for x in range(-3, 5):
+            for z in range(-3, 5):
+                if (x, z) == (1, 0):
+                    for y in (64, 65):
+                        put_block(blocks, (x, y, z, 0), air)
+                elif (x, z) not in corridor:
+                    for y in (66, 67, 68):
+                        put_block(blocks, (x, y, z, 0), stone)
+
+        plans = []
+        result = await bot.navigate(
+            FootGoal((2, 66, -2)), rules=replace(RULES, search_radius=1, max_expansions=20),
+            ticks=160, timeout=5, on_plan=plans.append, route_guard=lambda view: view.phase != "adopted",
+        )
+        self.assertEqual((result.status, result.frames), ("stopped", 0))
+        self.assertEqual([p.nodes for p in plans], [((0, 66, 0), (0, 66, 1), (1, 66, 1))])
 
     def test_changed_prefix_requires_fresh_clearance_only_for_next_window(self):
         actor, blocks = RegionNativeModel().fixture(2259)

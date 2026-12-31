@@ -80,6 +80,11 @@ class SearchPass:
         # Freeze its full edit state so later paths cannot rewrite the cost
         # or actions of its already expanded descendants.
         self.closed = set() if weight != 1 else None
+        self.detour_costs = None
+        if self.search.window.detour and not search.can_edit and weight > 1:
+            self.detour_costs = {}
+            self.extra_weight = weight - 1
+            self.window_diameter_cost = 4 * search.graph.rules.search_radius * search.moves.walk
         self.sequence = count()
         start_rank = _RouteRank(Fraction(0))
         self.initial = (self.search.start, _NO_EDITS, self.search.graph.origin) if self.using_states else self.search.start
@@ -118,7 +123,7 @@ class SearchPass:
         while self.queue:
             # All per-node terrain collectors have exited at this boundary.
             yield from self.search.pause()
-            _, rank, state = heappop(self.queue)
+            priority, rank, state = heappop(self.queue)
             if isinstance(state, Expansion):
                 # A cheaper arrival supersedes all deferred work at this node.
                 if self.ranks.get(state.state) is not rank:
@@ -161,6 +166,21 @@ class SearchPass:
                 self.record(pending.parent, state, rank, actions)
             elif rank is not self.ranks[state]:
                 continue
+            if self.detour_costs is not None:
+                # Overlapping windows often revisit a whole enclosure. Prefer
+                # new stances, but keep each origin for bounds and runout.
+                cell = state[0]
+                best = self.detour_costs.get(cell)
+                if best is None or rank.cost < best:
+                    self.detour_costs[cell] = rank.cost
+                elif priority[0] == rank.cost + self.estimate(cell):
+                    score, tie, serial = priority
+                    # Move g + w*h toward w*(g + h) once. Cap the
+                    # adjustment at one corner-to-corner walk so that a
+                    # long approach cannot indefinitely defer a repeat.
+                    extra = self.extra_weight * min(rank.cost, self.window_diameter_cost)
+                    heappush(self.queue, ((score + extra, tie, serial), rank, state))
+                    continue
             if self.search.exhausted():
                 return self.search.budget_result()
             if self.closed is not None:

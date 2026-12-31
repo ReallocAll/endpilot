@@ -307,6 +307,12 @@ digs and placements. Both searches use `detour_heuristic_weight` and share
 the action's expansion budget. Neither uses swimming or door clicks.
 Configured pressure-plate passages exclude this fallback.
 
+With a weight above 1, the walk-only detour favors exploring new positions
+over revisiting the same position at equal or higher cost in an overlapping
+window. A different window can still provide room for a landing. This
+changes which alternatives fit within the search budget. Reported route
+costs still use the configured movement prices.
+
 On a route that requires edits, the bot can reuse walking segments up to
 the window containing the first edit. It checks terrain, resources and
 placement clearance at handoffs, then replans the edit from the current

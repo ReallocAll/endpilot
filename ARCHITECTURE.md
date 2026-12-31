@@ -106,6 +106,15 @@ The same pass can provide an unedited prefix for a terrain request,
 window exit or follow stop. Exclude projected digs and placements from
 those prefixes. Other policies can still prefer a full walk or a local dig.
 
+For a weighted dry detour without edits, overlapping windows can expose
+the same stance many times. Keep each origin in the search state because
+a landing or its runout may fit only one window. When a stance has already
+been expanded at equal or lower cost, requeue the other arrival once before
+charging an expansion. Add `(weight - 1) * min(cost, 4 * radius * walk)`
+to its priority. This moves the score toward weighted total cost and caps
+the adjustment using the Manhattan diameter of one window. Preserve the
+predecessor, rank and actual cost. Unweighted searches keep their order.
+
 ## Dry edge prediction
 
 [Prismarine Physics](https://github.com/PrismarineJS/prismarine-physics/blob/1667e81126f6bc372510b8a60d429948c7cdfe4e/index.js#L177-L206)
