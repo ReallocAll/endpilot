@@ -118,6 +118,14 @@ interaction results. Window hints enclose alternative columns and intersect
 required column ranges. Groups of cell-only predicates also support window
 previews, ordinary walk corrections and rechecking an edited path.
 
+[Baritone distinguishes exact cells and alternative mining stances](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/process/MineProcess.java#L266-L296).
+[Mineflayer Pathfinder prices a blocked destination on entry](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/movements.js#L390-L404).
+For the unedited distance estimate, ignore an exact foot cell occupied
+by a known solid dig target. If every alternative needs a break, try
+authorized edits first and include the minimum dig penalty until a break
+is priced. Preserve the ordinary pass for partial routes. Unknown cells
+stay eligible and every arrival uses the original goal.
+
 ## Planning supports for a rise
 
 [Mineflayer Pathfinder queues a foundation before an elevated step](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/movements.js#L319-L346).

@@ -49,14 +49,16 @@ class SearchPass:
         self.search = search
         self.optimistic = optimistic
         self.allow_edits = allow_edits
+        self.needs_dig = allow_edits and search.dig_enabled and search.needs_dig
         self.using_states = self.allow_edits or self.search.can_use_passages
         self.search_graph = search.graph._for_edit_pass() if allow_edits else search.graph
         self.strides = search.moves.for_pass(self.search_graph)
         self.search_goal = self.search.terrain_goal if self.optimistic and self.search.terrain_goal is not None else self.search.goal
-        self.lower_bound = search.goal_bounds.estimate_for(
+        bounds = search.goal_bounds if allow_edits else search.unedited_bounds
+        self.lower_bound = bounds.estimate_for(
             search.graph, self.search_graph, self.strides, search.moves, has_entry=search.launch.entry_edge is not None,
         )
-        if self.using_states and search.goal_bounds.children:
+        if self.using_states and bounds.children:
             # Edits and passage histories share one distance per cell in this pass.
             self.lower_bound = cache(self.lower_bound)
         # Weight only the queue priority. Cost receipts and admissible pruning
@@ -83,6 +85,13 @@ class SearchPass:
         # Equal f scores span whole rectangles on open ground. Keep door and
         # elevation preferences, then advance toward the goal before widening.
         score = rank.cost + self.estimate(cell)
+        if self.needs_dig:
+            # A queued dig already pays its full price. After the first
+            # break use the weaker movement bound, even on a different cell.
+            paid = (state.proposal.digs or state.proposal.before.dug
+                    if isinstance(state, PendingEdit) else state[1].dug)
+            if not paid:
+                score += self.search.moves.dig
         # Weighted searches already prefer progress. Keep their cheaper
         # arrival first on a tie. Never compare distinct terrain states.
         tie = (rank,) if self.closed is not None else (rank.openings, rank.height_changes, -rank.cost)

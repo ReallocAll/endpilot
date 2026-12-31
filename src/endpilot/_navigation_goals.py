@@ -162,18 +162,33 @@ class _GoalState:
                 return False
         return not expired()
 
-    def terrain_goal(self) -> "_GoalState | None":
-        """Keep alternatives that can be matched by observing terrain."""
+    def _filtered(self, keep) -> "_GoalState | None":
         if not self.children:
-            if isinstance(self.goal, (EntityNearGoal, EntityVisibilityGoal)) and self.point is None:
-                return None
-            return self
-        children = tuple(available for child in self.children if (available := child.terrain_goal()) is not None)
+            return self if keep(self) else None
+        children = tuple(child for item in self.children if (child := item._filtered(keep)) is not None)
         if children == self.children:
             return self
         if not children or (isinstance(self.goal, AllGoal) and len(children) != len(self.children)):
             return None
         return replace(self, children=children)
+
+    def terrain_goal(self) -> "_GoalState | None":
+        """Keep alternatives that can be matched by observing terrain."""
+        return self._filtered(lambda state: state.point is not None
+                              or not isinstance(state.goal, (EntityNearGoal, EntityVisibilityGoal)))
+
+    def unedited_goal(self, graph, start: Cell) -> "_GoalState | None":
+        """Exclude known solid foot cells from the unedited distance estimate only."""
+        def possible(state):
+            if not isinstance(state.goal, FootGoal):
+                return True
+            cell = state.goal.position
+            if cell == start or not graph.in_bounds(cell):
+                return True
+            target = graph.blocks._navigation_dig_target(cell)
+            return target is None or not target[0].unit_cube
+
+        return self._filtered(possible)
 
     def required_foot(self) -> Cell | None:
         if isinstance(self.goal, FootGoal):

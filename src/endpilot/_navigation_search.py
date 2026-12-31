@@ -166,8 +166,7 @@ class StandingSearch:
             result = yield from attempt()
             if result is not None:
                 return result
-        # Search verified dry and water edges together before considering edits
-        # or routes that need more terrain observations.
+        # Search verified movement before routes requiring more observations.
         for optimistic, allow_edits in self.searches:
             if not optimistic and self.stance is None:
                 continue
@@ -177,7 +176,7 @@ class StandingSearch:
             result = yield from SearchPass(self, optimistic, allow_edits).run()
             if result is not None:
                 if (not allow_edits and not optimistic and self.can_edit and result.status == "found"
-                        and self.graph.rules.edit_policy == "cost" and not self.exhausted()):
+                        and not self.needs_dig and self.graph.rules.edit_policy == "cost" and not self.exhausted()):
                     return (yield from self.compare_edits(result))
                 return result
         if self.partial is not None:
@@ -288,9 +287,20 @@ class StandingSearch:
                           if self.graph.allow_door else set())
         self.can_use_passages = self.graph.allow_door and bool(self.graph.rules.allow_open_doors or self.graph.rules.open_passages or self.pressure_doors)
         self.water = self.graph.allow_water
+        unedited = self.goal
+        if self.goal_in_window and (self.dig_enabled or self.goal.children):
+            unedited = self.goal.unedited_goal(self.graph, self.start)
+        self.needs_dig = unedited is None
+        self.unedited_bounds = (self.goal_bounds if unedited is None or unedited is self.goal
+                                else _GoalBounds.resolve(self.graph, unedited))
         self.searches = [(False, False)]
         if self.can_edit:
-            self.searches.append((False, True))
+            # A solid destination cannot have a complete unedited path.
+            # Keep the ordinary pass for partial progress if editing fails.
+            if self.needs_dig and self.dig_enabled:
+                self.searches.insert(0, (False, True))
+            else:
+                self.searches.append((False, True))
         self.searches.append((True, self.can_edit))
         self.proof_metric = self.proof_start_distance = None
         self.preferred_exits = None
