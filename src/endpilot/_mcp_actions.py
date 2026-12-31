@@ -1,8 +1,9 @@
 """MCP tools for the currently owned player, separate from login and account lifecycle."""
 
 import asyncio
+import math
 from dataclasses import asdict, dataclass
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, NotRequired, TypedDict
 
 from pydantic import Field, StrictBool, StrictInt
 
@@ -175,15 +176,6 @@ class _Search(TypedDict):
     complete: bool
 
 
-class _Player(TypedDict):
-    player_id: int
-    feet_position: tuple[float, float, float] | None
-    position_sequence: int | None
-    position: tuple[float, float, float] | None
-    health: float | None
-    hunger: float | None
-
-
 class _Item(TypedDict):
     slot: int
     item_id: int
@@ -196,6 +188,8 @@ class _Inventory(TypedDict):
 
 
 class _Actor(TypedDict):
+    entity_id: int
+    navigation_feet: tuple[float, float, float] | None
     runtime_id: int
     actor_type: str
     name: str | None
@@ -205,6 +199,28 @@ class _Actor(TypedDict):
 class _Actors(TypedDict):
     entities: list[_Actor]
     total: int
+
+
+class _Overview(TypedDict):
+    items: list[_Item]
+    observed_slots: int
+    nearest_entity: _Actor | None
+    feet_cell: tuple[int, int, int] | None
+    dry_exits: tuple[tuple[int, int, int], ...] | None
+
+
+class _Player(TypedDict):
+    player_id: int
+    feet_position: tuple[float, float, float] | None
+    position_sequence: int | None
+    position: tuple[float, float, float] | None
+    position_source: str | None
+    moving: bool
+    server_on_ground: bool | None
+    predicted_support_contact: bool | None
+    overview: NotRequired[_Overview]
+    health: float | None
+    hunger: float | None
 
 
 class _Equipped(TypedDict):
@@ -244,6 +260,9 @@ class _Walk(TypedDict, total=False):
     matches: list[dict[str, Any]]
     edit_receipts: list[dict[str, Any]] | None
     server_position: tuple[float, float, float] | None
+    feet_position: tuple[float, float, float] | None
+    position_sequence: int | None
+    position_source: str | None
 
 
 class _Armor(TypedDict):
@@ -253,35 +272,74 @@ class _Armor(TypedDict):
     observed_armor_hidden: bool | None
 
 
+def _actor(bot: Client, actor) -> _Actor:
+    target = bot.observed_navigation_target(actor.runtime_id)
+    return {"entity_id": actor.entity_id,
+            "navigation_feet": target.feet_position if target and target.entity.entity_id == actor.entity_id else None,
+            "runtime_id": actor.runtime_id, "actor_type": actor.actor_type,
+            "name": actor.name, "position": actor.position}
+
+
+def _items(bot: Client, *, occupied_only=False) -> list[_Item]:
+    registry = bot.item_registry
+    return [
+        {"slot": slot, "item_id": int(item.id), "count": int(item.stack_size),
+         "name": registry.name_for_id(int(item.id)) if registry else None}
+        for slot, item in sorted(bot.inventory_slots.items())
+        if not occupied_only or item.id != 0
+    ]
+
+
+def _walk_pose(bot: Client) -> _Walk:
+    motion = bot.movement_state
+    report = motion.position_observation
+    return {"feet_position": motion.feet_position, "server_position": report.position if report else None,
+            "position_sequence": report.sequence if report else None, "position_source": report.source if report else None}
+
+
 class PlayerActions:
-    async def get_player_state(self) -> _Player:
-        """Use predicted feet_position for nearby searches. position is the last server protocol report."""
+    async def get_player_state(self, overview: StrictBool = False) -> _Player:
+        """Read predicted feet_position and the last server protocol position.
+
+        Set overview=true for occupied inventory slots, nearest actor and cached
+        level/uphill exits. Missing observations are unknown. Sends no packets.
+        """
         bot = self.connected_bot()
         motion = bot.movement_state
         report = motion.position_observation
-        return {"player_id": bot.player_id, "feet_position": motion.feet_position,
-                "position": report.position if report else None,
-                "position_sequence": report.sequence if report else None,
-                "health": bot.health, "hunger": bot.hunger}
+        feet = motion.feet_position
+        result: _Player = {
+            "player_id": bot.player_id, "feet_position": feet, "moving": motion.moving,
+            "position": report.position if report else None,
+            "position_sequence": report.sequence if report else None,
+            "position_source": report.source if report else None,
+            "server_on_ground": motion.on_ground, "predicted_support_contact": motion.predicted_support_contact,
+            "health": bot.health, "hunger": bot.hunger,
+        }
+        if overview:
+            actor = bot.nearest_entity()
+            cell = tuple(map(math.floor, feet)) if feet and all(map(math.isfinite, feet)) else None
+            result["overview"] = {
+                "items": _items(bot, occupied_only=True), "observed_slots": len(bot.inventory_slots),
+                "nearest_entity": _actor(bot, actor) if actor else None,
+                "feet_cell": cell, "dry_exits": bot.observed_dry_exits(cell) if cell else None,
+            }
+        return result
 
     async def get_inventory(self) -> _Inventory:
         """Read observed slots including empty slots. Missing slots are unknown."""
-        bot = self.connected_bot()
-        registry = bot.item_registry
-        return {"slots": [
-            {"slot": slot, "item_id": int(item.id), "count": int(item.stack_size),
-             "name": registry.name_for_id(int(item.id)) if registry else None}
-            for slot, item in sorted(bot.inventory_slots.items())
-        ]}
+        return {"slots": _items(self.connected_bot())}
 
     async def get_entities(self, limit: int = 32) -> _Actors:
-        """List observed actors in snapshot order, with the total before truncation."""
+        """List actors in snapshot order. Use entity_id for entity goals and runtime_id for interactions.
+
+        Null navigation_feet means the SDK lacks a verified navigation target.
+        """
         if limit < 1:
             raise ValueError("limit must be positive")
-        actors = self.connected_bot().observed_entities
-        return {"entities": [{"runtime_id": a.runtime_id, "actor_type": a.actor_type,
-                              "name": a.name, "position": a.position} for a in actors[:limit]],
-                "total": len(actors)}
+        bot = self.connected_bot()
+        actors = bot.observed_entities
+        return {"entities": [_actor(bot, a) for a in actors[:limit]], "total": len(actors)}
 
     async def find_blocks(self, name: str, radius: int = 16, limit: int = 16) -> _Search:
         """Search cached terrain around predicted feet by block name. Check complete before inferring absence."""
@@ -498,12 +556,12 @@ class PlayerActions:
 
     @staticmethod
     def _movement_outcome(action: _MovementAction, stopped: bool | None = None) -> dict:
-        position = action.owner.position
+        pose = _walk_pose(action.owner)
         if action.goal is None:
             if action.task.cancelled() and stopped is not None:
-                return {"state": "cancelled", "submitted_frames": None, "server_position": position}
+                return {"state": "cancelled", "submitted_frames": None, **pose}
             return {"state": "stopped" if stopped else "finished", "submitted_frames": action.task.result(),
-                    "server_position": position}
+                    **pose}
         try:
             result = action.task.result()
         except asyncio.CancelledError as error:
@@ -521,14 +579,24 @@ class PlayerActions:
                 "stand_position": None if result is None else result.stand_position,
                 "matches": [] if result is None else [asdict(match) for match in result.matches],
                 "edit_receipts": None if receipts is None else [asdict(receipt) for receipt in receipts],
-                "server_position": position}
+                **pose}
 
-    async def get_walk_status(self) -> _Walk:
-        """Report progress and the last server-reported position."""
+    async def get_walk_status(
+        self, wait_seconds: Annotated[float, Field(strict=True, ge=0, le=30)] = 0,
+    ) -> _Walk:
+        """Wait up to 30 seconds or poll immediately. A terminal read frees the movement slot.
+
+        Check navigation status for reached. Finished alone is not arrival.
+        feet_position is predicted. server_position is the last protocol report.
+        """
         action = self._current_movement()
+        if wait_seconds and not action.task.done():
+            await asyncio.wait((action.task,), timeout=wait_seconds)
+            if self._current_movement() is not action:
+                raise RuntimeError("movement changed while waiting")
         stopping = self._lifecycle.locked()
         if not action.task.done() or stopping:
-            result = {"state": "running", "server_position": action.owner.position}
+            result = {"state": "running", **_walk_pose(action.owner)}
             if action.goal is not None:
                 result.update(state="stopping" if stopping else "running", action=action.kind,
                               target=action.goal.position)

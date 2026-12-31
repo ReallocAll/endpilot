@@ -818,7 +818,15 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         players = []
         server = create_server(lambda server, player: players.append(player))
         with patch.object(players[0], "connected_bot", return_value=bot):
-            state = (await server.call_tool("get_player_state", {})).structured_content
+            state = (await server.call_tool("get_player_state", {"overview": True})).structured_content
+        overview = state["overview"]
+        self.assertEqual(overview["nearest_entity"]["runtime_id"], 192)
+        self.assertEqual(overview["nearest_entity"]["entity_id"], bot.nearest_entity().entity_id)
+        self.assertIsNone(overview["nearest_entity"]["navigation_feet"])
+        self.assertEqual(tuple(overview["feet_cell"]), (2, 100, 3))
+        self.assertEqual(overview["observed_slots"], len(bot.inventory_slots))
+        self.assertEqual({item["slot"] for item in overview["items"]},
+                         {index for index, item in bot.inventory_slots.items() if item.id})
         self.assertEqual(tuple(state["feet_position"]), bot.feet_position)
         self.assertEqual(tuple(state["position"]), original)
         self.assertEqual(state["position_sequence"], bot.position_observation.sequence)

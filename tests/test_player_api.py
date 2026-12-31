@@ -1,6 +1,7 @@
 """Public player shortcuts and MCP share the same client and movement evidence."""
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
@@ -61,8 +62,10 @@ class PlayerApi(IsolatedAsyncioTestCase):
         player = players[0]
         bot = Client()
         result = NavigationResult("stopped", 1, input_release_unconfirmed=True)
+        report = SimpleNamespace(position=(1., 2., 3.), sequence=7, source="Respawn")
+        motion = SimpleNamespace(feet_position=(6., .38, 3.), position_observation=report)
         with patch.object(player, "connected_bot", return_value=bot), \
-             patch.object(Client, "position", (1., 2., 3.)), \
+             patch.object(Client, "movement_state", motion), \
              patch.object(bot, "navigate", return_value=result) as navigate:
             point = {"x": 1, "y": 2, "z": 3}
             with self.assertRaises(ToolError):
@@ -73,11 +76,13 @@ class PlayerApi(IsolatedAsyncioTestCase):
             with self.assertRaises(ToolError):
                 await server.call_tool("navigate_to", dict(point, detour_heuristic_weight=.5))
             await server.call_tool("navigate_to", dict(point, edit_heuristic_weight=4, detour_heuristic_weight=2))
-            await asyncio.sleep(0)
+            status = (await server.call_tool("get_walk_status", {"wait_seconds": 1})).structured_content
             rules = navigate.await_args.kwargs["rules"]
             self.assertEqual(rules.detour_heuristic_weight, 2)
             self.assertEqual((rules.edit_heuristic_weight, rules.max_digs, rules.max_placements), (4, 0, 0))
-            status = (await server.call_tool("get_walk_status", {})).structured_content
+            self.assertEqual(tuple(status["feet_position"]), motion.feet_position)
+            self.assertEqual(tuple(status["server_position"]), report.position)
+            self.assertEqual(status["position_sequence"], 7)
             self.assertEqual(status["status"], "stopped")
             self.assertTrue(status["input_release_unconfirmed"])
 

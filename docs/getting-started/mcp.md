@@ -27,21 +27,37 @@ You can initialize the MCP connection and list tools before starting BDS.
 ## Inspect a connected player
 
 1. Call `get_session_status`, then `connect` with the server address.
-2. Inspect `get_player_state`, `get_inventory` and `get_entities`. Missing
-   observations are unknown. Use `feet_position` for local navigation and
-   nearby searches. The server's last protocol `position` is 1.62 blocks
-   above standing feet and can lag behind. Only a new server observation
-   advances `position_sequence` within a session. Call `equip_item` with either `slot` (0–8) or
-   `item_id` from the session. An already selected matching item returns
-   `submitted=false`. A missing hotbar match raises a tool error.
+2. Call `get_player_state` with `{"overview":true}` for a single cached
+   snapshot. Use predicted `feet_position` for navigation. The last server
+   protocol `position` is 1.62 blocks above standing feet and may lag behind.
+   Only an accepted server report advances `position_sequence` during a
+   session. Check `position_source` to distinguish spawn from correction.
+   Local `predicted_support_contact` and `server_on_ground` can differ.
+   - `overview.items` omits empty slots. Check `observed_slots` before
+     interpreting an empty list. `get_inventory` includes known empty slots.
+     Use `equip_item` with a hotbar `slot` (0–8) or a session `item_id`.
+     An already selected item returns `submitted=false`.
+   - `nearest_entity` uses the SDK's nearest actor query. `get_entities`
+     returns more actors in snapshot order. Use `entity_id` for
+     `EntityNearGoal` and `runtime_id` for interactions. A null
+     `navigation_feet` means no verified navigation target for this actor.
+   - `dry_exits` lists cached level and uphill steps from the center of
+     the floored `feet_cell`. Unknown neighbors are omitted. A null result
+     means the stance could not be evaluated. This preview neither requests
+     terrain nor proves there is a route.
 3. Call `find_blocks` with `{"name":"minecraft:grass_block","radius":4}`.
    Check `complete`. Read a cached cell with `get_block`. To capture a future
    update, arm `watch_block_update` before the change and consume it once
    with `wait_for_block_update` using the same coordinates and layer.
 4. Call `navigate_to` with a nearby feet cell such as `{"x":8,"y":65,"z":12}`.
-   Poll `get_walk_status` until terminal or call `stop_walk`. Save the terminal
-   result because reading it frees the movement slot. Only `status="reached"`
+   The start receipt only acknowledges the request. Call `get_walk_status`
+   with `{"wait_seconds":5}` to wait up to five seconds (0–30, default 0).
+   An expired wait leaves movement running. Poll again or use `stop_walk`.
+   Save the terminal result because reading it frees the movement slot.
+   A finished navigation may be unreachable. Only `status="reached"`
    indicates arrival. Check `input_release_unconfirmed` before another action.
+   The result shows predicted `feet_position` and the last `server_position`
+   at read time. Neither is a new acknowledgement of the action.
    Use `edit_policy="cost"` to compare shortcuts or `"adjacent"` to try a local
    dig first. The default is `"avoid"`. Grant editing permission separately.
 5. `mine_block` returns a block update. Check pickup separately.
@@ -58,6 +74,28 @@ positional arguments and a mapping passes keyword arguments. The default
 with the actual `Client`, so public members, private attributes, native handles and
 synchronous callbacks are directly available. Treat native code as trusted
 local code that can modify the server process.
+
+For example, pass an observed `entity_id` and `actor_type` as named
+`args` to this native script. It approaches the actor without editing
+terrain. Read the script result with `get_script_status` using the returned
+`run_id` and an optional `wait_seconds`. A successful Python return can
+still contain a navigation failure.
+
+```python
+async def main(bot, entity_id, actor_type):
+    from endpilot import EntityNearGoal, NavigationRules
+
+    goal = EntityNearGoal(entity_id, radius=2.5, expected_actor_type=actor_type)
+    rules = NavigationRules(max_digs=0, max_placements=0)
+    result = await bot.navigate(goal, rules=rules)
+    return {"status": result.status, "reason": result.reason,
+            "input_release_unconfirmed": result.input_release_unconfirmed,
+            "feet_position": bot.feet_position}
+```
+
+Before interacting, recheck `bot.observed_navigation_target(runtime_id)`
+and its `entity.entity_id`. A runtime ID can be reused. Submitting
+`interact_entity` alone does not prove an effect.
 
 Explicit `mode="worker"` uses the spawn/Pipe worker, a `_BotProxy` and a JSON
 boundary for arguments and results. Private members, native connection handles,
