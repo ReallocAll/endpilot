@@ -173,8 +173,9 @@ class PickupTarget:
                 return None
             actor = self.live()
             anchor, _ = self.supported(actor)
-            feet = movement._drop_pickup_stance(anchor, blocks=self.blocks)
-            if feet is not None and self.clearance(feet, anchor, approach=True) is True:
+            # The route accepts a stance, but final steering starts at the live offset.
+            x, _, z = movement.input_position
+            if anchor is not None and self.clearance((x, cell[1], z), anchor, approach=True) is True:
                 return actor
 
         if resolve(self.target.runtime_id) is not None:
@@ -253,17 +254,6 @@ class EntityApproach:
         finally:
             self._follow_target_id = None
         return budget.submitted
-
-    def _drop_pickup_stance(self, anchor: Point | None, *, blocks=None) -> Point | None:
-        origin = self.input_position
-        if anchor is None or origin is None:
-            return None
-        cell_x, feet_y, cell_z = self._foot_cell(origin)
-        if (not (self._at_standing_height(feet_y)
-                 or blocks is not None and self._idle_motion.contact_at(blocks, feet_y) is not None)
-                or math.dist((cell_x + 0.5, feet_y, cell_z + 0.5), anchor) > _DROP_PICKUP_RADIUS):
-            return None
-        return origin[0], feet_y, origin[2]
 
     def _pickup_cell(self, blocks):
         origin = self.input_position

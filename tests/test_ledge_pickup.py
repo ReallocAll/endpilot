@@ -89,6 +89,44 @@ class LedgePickup(IsolatedAsyncioTestCase):
         self.assertIsNotNone(entities.get(RUNTIME))
         self.assertFalse(any(max(abs(p.move.x), abs(p.move.y)) > .001 for p in packets))
 
+    async def test_off_center_near_item_moves_without_claiming_pickup(self):
+        movement, blocks, entities = self.fixture()
+        protocol = movement.packets.protocol
+        b = protocol.binding
+        anchor = (1.72, 66.125, .5)
+        entities._on_packet(protocol.encode(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+            runtime_id=RUNTIME, new_position_x=anchor[0], new_position_y=anchor[1],
+            new_position_z=anchor[2], is_on_ground=True))))
+        eye = (.61, 67.62, .5)
+        movement._positions.observe(eye, "Respawn")
+        movement._positions.set_origin(eye)
+        packets = []
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            packets.append(protocol.decode(protocol.encode(packet)))
+
+        with patch.object(movement, "_send_typed_input", side_effect=send):
+            with self.assertRaises(TimeoutError) as caught:
+                await collect_observed_drop(entities, movement, RUNTIME, 1, ticks=20, timeout=1, blocks=blocks)
+        progress = caught.exception.pickup_progress
+        self.assertEqual(progress.pickup_routes[0].result.status, "reached")
+        self.assertEqual(progress.pickup_routes[0].result.stand_position, (0, 66, 0))
+        self.assertTrue(any(max(abs(p.move.x), abs(p.move.y)) > .001 for p in packets))
+        self.assertIsNone(progress.take)
+        self.assertIsNotNone(entities.get(RUNTIME))
+
+    def test_off_center_approach_requires_observed_head_clearance(self):
+        movement, blocks, entities = self.fixture()
+        anchor = (1.72, 66.125, .5)
+        pickup = PickupTarget(blocks, entities.actors, entities.get(RUNTIME), entities.get,
+                              (0, 66, 0), False, None)
+        feet = (.61, 66., .5)
+        self.assertIs(pickup.clearance(feet, anchor, approach=True), True)
+        forget_block(blocks, (1, 67, 0, 0))
+        self.assertIsNot(pickup.clearance(feet, anchor, approach=True), True)
+
     def test_item_height_gap_and_grounded_support_must_be_observed(self):
         for fault in (None, "blocked", "unknown_gap", "unknown_support", "airborne"):
             with self.subTest(fault=fault):
