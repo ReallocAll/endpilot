@@ -112,6 +112,11 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     _, interaction = _constrained_click(owner.cursor.goal)
     active = owner.cursor.route
     suffix = active.remaining_suffix(landing) if active is not None else None
+    terminal = (isinstance(owner.cursor.goal, FootGoal)
+                and owner.cursor.goal.position == landing
+                and active is not None and len(active) == 1 and active[0] == landing
+                and active.plan.status == "found" and active.plan.goal == owner.cursor.goal
+                and not (active.plan.edits or active.plan.passages))
     if (
         abs(source[1] - landing[1]) != 1
         or not (block_face or interaction or isinstance(owner.cursor.goal, (FootGoal, NearXZGoal, NearGoal, EntityNearGoal)))
@@ -135,7 +140,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     if owner.cursor.action is not None:
         if not _current_edit_approach(owner, active, source, landing):
             return False
-    elif suffix is None or (not block_face and (owner.world.rules.max_digs or owner.world.rules.max_placements)):
+    elif (suffix is None and not terminal) or (not block_face and (owner.world.rules.max_digs or owner.world.rules.max_placements)):
         return False
     if block_face or interaction:
         # Permission to edit does not make this observed route an
@@ -215,6 +220,9 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
             return False
     if not ordinary_transition_arrival_proven(owner,landing):
         return False
+    if terminal:
+        anchor_transition_suffix(owner, landing)
+        return True
     # An idle contact can enter an axial descent through the existing
     # fresh-plan entry-motion proof. Do not exchange that for the
     # ordinary in-route descent executor, which needs other footing.

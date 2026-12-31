@@ -96,6 +96,26 @@ class NearTransitionSuffix(IsolatedAsyncioTestCase):
         self.assertFalse(await self.retain(self.owner(goal), landed=False))
         self.assertFalse(await self.retain(self.owner(goal), changed="position_changed"))
 
+    async def test_terminal_foot_retains_only_current_settled_unedited_arrival(self):
+        source, landing = (0, 64, 0), (0, 65, 0)
+        goal = FootGoal(landing)
+        for mode in ("current", "lost_pose", "terrain", "edits", "permission", "different_goal"):
+            with self.subTest(mode=mode):
+                owner = self.owner(goal, edge=False)
+                rules = NavigationRules(max_digs=int(mode == "permission" or mode == "edits"), max_placements=0)
+                edits = (NavigationEdit("dig", source, landing, "minecraft:dirt"),) if mode == "edits" else ()
+                plan_goal = FootGoal((1, 65, 0)) if mode == "different_goal" else goal
+                plan = NavigationPlan(plan_goal, rules, 0, source, "found", (source, landing), edits=edits)
+                active = ActiveRoute(RouteCandidate(plan), 1, ())
+                active.consume_through(source)
+                owner.cursor.route = active
+                owner.world.rules = rules
+                self.assertEqual(
+                    await self.retain(owner, landed=mode != "lost_pose", source=source,
+                                      changed="terrain_changed" if mode == "terrain" else None),
+                    mode == "current",
+                )
+
     async def test_entity_requires_same_bound_actor_and_current_match(self):
         goal = EntityNearGoal(41, 1., expected_actor_type="minecraft:pig")
         actor = object()
