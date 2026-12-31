@@ -441,6 +441,19 @@ partial cache then waits for terrain updates until a match appears or the
 original sphere is known to be empty. No extra chunk requests are sent.
 A timeout raises `TimeoutError` with `collection_progress`.
 
+Read `receipt.stop_reason` separately from `receipt.search_complete`.
+The latter describes coverage at the last scan. `source_blocks` retains
+the requested names or runtime IDs in order, including when no target ran.
+A vein search uses a seed and reports `source_blocks=None`.
+
+| Stop reason | Evidence |
+| --- | --- |
+| `count_reached` | Confirmed gains met the count. Inspect effect and release flags before starting another action. |
+| `work_timeout` | The shared deadline prevented dispatch of an admitted target. |
+| `target_stopped` | An attempt ended the batch. Inspect the last result's status and timeout flag. |
+| `candidates_exhausted` | No further candidates were available in the observed search. Coverage may be incomplete. |
+| `interrupted` | An exception or cancellation carries a partial receipt in `collection_progress`. |
+
 Pass `work_timeout` to share an allowance across the initial wait, new
 targets, mining starts, pickup waits and drop pursuit. The initial wait also
 respects `timeout`. Drop pursuit keeps its actor-bound navigation, including

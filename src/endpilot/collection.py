@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 import math
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from .block_location import _cell
 from ._drop_attempt import _DropAttempt
@@ -64,17 +64,24 @@ class CollectionTargetQueue:
         self._admit = None
 
 
+type _CollectionStop = Literal["count_reached", "target_stopped", "work_timeout", "candidates_exhausted", "interrupted"]
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CountedBlockCollection(BlockCollectionBatch):
     """Admitted candidates and confirmed main-inventory gains for one item ID.
 
-    search_complete records completeness at the last candidate search.
+    stop_reason describes the batch loop, independent of search coverage
+    and any outstanding effect or release. source_blocks holds the radius
+    selectors as supplied. Vein searches use a seed instead.
     Radius candidates are ordered by admission round, then by search order.
     """
 
     item_id: int
     requested_count: int
     collected_count: int
+    stop_reason: _CollectionStop
+    source_blocks: tuple[str | int, ...] | None
     search_complete: bool | None = None
 
 
@@ -161,13 +168,13 @@ class _CountedProgress(_BatchProgress):
                     or acquisition is not None and acquisition.status == "equipped")
         return success and not result.timed_out and received > 0
 
-    def snapshot(self) -> CountedBlockCollection:
+    def snapshot(self, stop: _CollectionStop, source_blocks) -> CountedBlockCollection:
         active_count = 0 if self.active is None else self.active.confirmed_item_count(self.item_id)
         return CountedBlockCollection(
             self.dimension_id, self.positions, tuple(self.results), self.active,
             item_id=self.item_id, requested_count=self.requested_count,
             collected_count=self.collected_count + active_count,
-            search_complete=self.search_complete,
+            stop_reason=stop, source_blocks=source_blocks, search_complete=self.search_complete,
         )
 
 
@@ -363,17 +370,16 @@ class _BlockCollector:
         storage: CollectionStorage | None = None,
     ) -> CountedBlockCollection:
         center = None
+        selectors = (names,) if isinstance(names, (str, int)) else tuple(names)
 
         def find_candidates() -> BlockSearchResult:
-            nonlocal center, names
-            if (refresh_candidates or wait_for_candidates) and names is not None and not isinstance(names, (str, int, tuple)):
-                names = tuple(names)
-            search = self.blocks.find_blocks(names, radius=radius, limit=None, center=center)
+            nonlocal center
+            search = self.blocks.find_blocks(selectors, radius=radius, limit=None, center=center)
             center = search.center
             return search
 
         return await self._collect_counted(
-            bot, find_candidates, refresh_candidates=refresh_candidates,
+            bot, find_candidates, source_blocks=selectors, refresh_candidates=refresh_candidates,
             wait_for_candidates=wait_for_candidates, work_timeout=work_timeout, rules=rules,
             item_id=item_id, count=count, ticks=ticks, search_radius=search_radius, timeout=timeout,
             tool_chest=tool_chest, tool_chests=tool_chests, storage=storage,
@@ -396,6 +402,7 @@ class _BlockCollector:
         self, bot: "Client", find_candidates: Callable[[], BlockSearchResult], *, item_id: int, count: int,
         ticks: int, search_radius: int, timeout: float, tool_chest: HarvestToolChest | None,
         tool_chests: Sequence[HarvestToolChest] | None, storage: CollectionStorage | None,
+        source_blocks: tuple[str | int, ...] | None = None,
         refresh_candidates: bool = False, wait_for_candidates: bool = False, work_timeout: float | None = None, rules=None,
     ) -> CountedBlockCollection:
         if not isinstance(item_id, int) or isinstance(item_id, bool) or item_id == 0:
@@ -449,6 +456,7 @@ class _BlockCollector:
                                 raise ConnectionError("session ended while waiting for terrain")
                             search = find_candidates()
             observations = admit(search)
+            stop: _CollectionStop = "candidates_exhausted"
             if observations:
                 def targets() -> Iterator[tuple[tuple[int, int, int], BlockObservation]]:
                     batch = observations
@@ -462,14 +470,14 @@ class _BlockCollector:
                         self.blocks.require_life(epoch)
                         batch = admit(find_candidates())
 
-                await self._run(self._collect_batch(
+                stop = await self._run(self._collect_batch(
                     bot, progress, targets(), epoch, ticks=ticks, search_radius=search_radius,
                     timeout=timeout, supply=supply, requested_drop_id=item_id, cutoffs=cutoffs, rules=rules,
                 ))
         except (Exception, asyncio.CancelledError) as error:
-            error.collection_progress = progress.snapshot()
+            error.collection_progress = progress.snapshot("interrupted", source_blocks)
             raise
-        return progress.snapshot()
+        return progress.snapshot(stop, source_blocks)
 
     async def collect_mixed_targets(
         self, targets: Iterable[_Target], *, count: int | None = None, ticks: int = 160,
@@ -539,7 +547,7 @@ class _BlockCollector:
         targets: Iterable[tuple[_Target, BlockObservation | None]], epoch: int, *,
         ticks: int, search_radius: int, timeout: float, supply: _CollectionSupply = _CollectionSupply(),
         requested_drop_id: int | None = None, cutoffs: _CollectionCutoffs = _CollectionCutoffs(), selected=None, rules=None,
-    ) -> None:
+    ) -> _CollectionStop:
         async with self._lock:
             drops = None
             if selected is not None:
@@ -552,7 +560,7 @@ class _BlockCollector:
                     self._check_connection()
                     self.blocks.require_life(epoch)
                     if cutoffs.target_expired():
-                        break
+                        return "work_timeout"
                     progress.pickup_moved = False
                     if isinstance(target, EntityState):
                         result = await self._collect_selected_drop(
@@ -565,9 +573,12 @@ class _BlockCollector:
                             requested_drop_id=requested_drop_id, bot=bot, cutoffs=cutoffs, rules=rules,
                         ).run()
                     if not progress.commit(result):
-                        break
+                        if progress.remaining_count is not None and progress.remaining_count <= 0:
+                            return "count_reached"
+                        return "target_stopped"
                     if result.status == "target_changed":
                         self.blocks.require_life(epoch)
+                return "candidates_exhausted"
             finally:
                 if unsubscribe is not None:
                     unsubscribe()

@@ -55,6 +55,14 @@ Window previews and handoffs include the same sprint-jump eligibility as
 search. If hunger or pose prevents a planned jump at departure, replan
 before sending sprint input. After launch the flight driver owns recovery.
 
+## Collection boundaries
+
+[Mineflayer CollectBlock dispatches block and entity targets separately](https://github.com/PrismarineJS/mineflayer-collectblock/blob/2e3a79cc1ba6d233272287cb8eb54cd74b599099/src/CollectBlock.ts#L16-L48).
+EndPilot records the reason for leaving the batch at the dispatch loop.
+Candidate coverage, confirmed gains, pending effects and release evidence
+remain independent. A partially observed area can contain a known target
+that stopped on missing equipment. The caller chooses whether to continue.
+
 ## Planning across bends
 
 [Baritone plans from the end of the current segment before deciding whether to splice](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L176-L238).
