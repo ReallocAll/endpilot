@@ -119,6 +119,7 @@ class StandingSearch:
         self.launch, self.resources, self.window = launch, resources, window
         self.limit, self.expired, self.should_pause = limit, expired, should_pause
         self.accept_terrain = window.accept_terrain
+        self.exit_axes = ()
 
     def pause(self):
         if self.should_pause is not None and self.should_pause():
@@ -556,11 +557,17 @@ class StandingSearch:
         if metric is None or not graph.blocks.terrain.cruise_stance(self.start):
             return
 
+        # Keep the same eligibility for a bent approach in the confirmed
+        # search if neither straight line works.
+        self.exit_axes = exits
+        self.exit_metric = metric
+        self.exit_limit = min(metric(self.start), metric(graph.origin))
+
         # A missing column on one axis must not force an observation when
         # another verified exit can already advance the same goal.
         pending = []
         for dx, dz in exits:
-            result = yield from self.probe_axial_exit(dx, dz, metric)
+            result = yield from self.probe_axial_exit(dx, dz)
             if isinstance(result, _TerrainFrontier):
                 pending.append(result)
             elif result is not None:
@@ -569,7 +576,7 @@ class StandingSearch:
             if self.accept_terrain(frontier):
                 return NavigationPlan(*self.args, "unknown", expanded=self.expanded)
 
-    def probe_axial_exit(self, dx, dz, metric):
+    def probe_axial_exit(self, dx, dz):
         graph = self.graph
         y = self.start[1]
         nodes = [self.start]
@@ -593,14 +600,29 @@ class StandingSearch:
             if edge is not True or not blocks.terrain.cruise_stance(destination):
                 return
             if not in_window:
-                if (len(nodes) < 2 or source in self.window.window_origins or metric(source) >= min(metric(self.start), metric(graph.origin))
-                        or not graph._window_handoff_open(source, destination, dx, dz)):
+                if not self.advancing_exit(source, destination, dx, dz):
                     return
                 if self.timed_out():
                     return self.budget_result()
                 return NavigationPlan(*self.args, "partial", tuple(nodes),
                                       cost=self.walk * (len(nodes) - 1), expanded=self.expanded)
             nodes.append(destination)
+
+    def advancing_exit(self, source, destination, dx, dz):
+        return (source not in self.window.window_origins and self.exit_metric(source) < self.exit_limit
+                and self.graph._window_handoff_open(source, destination, dx, dz))
+
+    def settled_exit(self, cell):
+        """Check an outward step from a confirmed A* arrival on a target-facing side."""
+        x, y, z = cell
+        graph = self.graph
+        for dx, dz in self.exit_axes:
+            destination = x + dx, y, z + dz
+            if (not graph.in_bounds(destination) and graph.blocks.terrain.cruise_stance(cell)
+                    and graph.blocks.terrain.cruise_stance(destination)
+                    and self.advancing_exit(cell, destination, dx, dz)):
+                return True
+        return False
 
     def feasible_ordinary(self):
         # Explicit feasible-first opt-in. A cheap column is only a proposal:

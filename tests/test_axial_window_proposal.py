@@ -187,7 +187,9 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 before_send()
 
         actor._send_typed_input = send
-        rules = replace(RULES, search_radius=4, max_expansions=128, prefer_feasible_ordinary=True)
+        # Enough for verified turns, too little to drain the middle window.
+        rules = replace(RULES, search_radius=4, max_expansions=32 if status == "partial" else 128,
+                        prefer_feasible_ordinary=True)
         with patch.object(RouteSearch, "live_steps", change_unused_branch):
             result = await bot.navigate(FootGoal((distance, 66, 0)), rules=rules, ticks=180,
                                         timeout=15, on_plan=plans.append)
@@ -347,6 +349,32 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(plans, [])
                     self.assertEqual(result.status, "budget")
+
+    async def test_bent_region_exit_skips_missing_and_blocked_landings(self):
+        actor, blocks = RegionNativeModel().fixture(2225)
+        bot = Client("Walker", protocol=2225)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=2225)
+        put_block(blocks, (2, 66, 0, 0), stone)
+        put_block(blocks, (5, 66, 0, 0), stone)
+        forget_block(blocks, (5, 65, 1, 0))
+        goal = BoxGoal((8, 66, -1), (10, 66, 1))
+        for enabled in (False, True):
+            rules = replace(RULES, search_radius=4, max_expansions=32, prefer_feasible_ordinary=enabled)
+            plans = []
+            with patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send:
+                result = await bot.navigate(goal, rules=rules, ticks=80, timeout=5,
+                                            on_plan=plans.append, route_guard=lambda view: view.phase != "adopted")
+            send.assert_not_awaited()
+            self.assertLessEqual(result.expanded, rules.max_expansions)
+            if not enabled:
+                self.assertEqual(result.status, "budget")
+                self.assertEqual(plans, [])
+                continue
+            plan, = plans
+            self.assertEqual((plan.goal, plan.status), (goal, "partial"))
+            self.assertNotIn((2, 66, 0), plan.nodes)
+            self.assertEqual(plan.endpoint, (4, 66, -1))
 
     async def test_walk_across_two_axes_keeps_one_search_allowance(self):
         actor, blocks = RegionNativeModel().fixture(2225)

@@ -163,6 +163,13 @@ class SearchPass:
                                                                 edits_by_arrival=self.edits_by_arrival, ranks=self.ranks)
                 return NavigationPlan(*self.search.args, "found", nodes, faces, rank.cost, self.search.expanded, actions, passages)
 
+            if (self.search.exit_axes and not self.optimistic and not self.using_states
+                    and self.search.settled_exit(cell)):
+                nodes, _, _ = yield from self.search.route_to(state, self.previous)
+                if self.search.timed_out():
+                    return self.search.budget_result()
+                return NavigationPlan(*self.search.args, "partial", nodes, cost=rank.cost, expanded=self.search.expanded)
+
             node = Expansion(state, rank, cell, edits, origin, window, graph, is_start, entering)
             self.expand(node)
             if not entering:
