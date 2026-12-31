@@ -30,7 +30,7 @@ from ._navigation_edits import (
     _NO_EDITS, _TerrainFrontier, _WindowHandoff,
 )
 from ._navigation_goals import (
-    PlacementProbe, _GoalBounds, _block_face_cells,
+    PlacementProbe, _GoalBounds, _block_face_cells, _water_crossing_span,
 )
 
 
@@ -221,8 +221,8 @@ class StandingSearch:
             if result is not None:
                 return result
         if self.partial is not None:
-            nodes, cost, passages = self.partial
-            return NavigationPlan(*self.args, "partial", nodes, cost=cost, expanded=self.expanded, passages=passages)
+            nodes, cost, passages, turns = self.partial
+            return NavigationPlan(*self.args, "partial", nodes, cost=cost, expanded=self.expanded, passages=passages, water_turns=turns)
         status = "unknown" if self.optimistic_match or self.unresolved_exit else "range_limited" if self.clipped else "unreachable"
         return (yield from self.finish_without_route(status))
 
@@ -403,12 +403,23 @@ class StandingSearch:
     def route_to(self, state, previous, *, using_states=False, edits_by_arrival=None, ranks=None):
         path = []
         actions = []
+        turns = []
         while state is not None:
             yield from self.pause()
             path.append(state[0] if using_states else state)
             if edits_by_arrival and state in edits_by_arrival:
                 actions.extend(reversed(edits_by_arrival[state]))
             predecessor = previous[state]
+            if self.water and predecessor is not None:
+                a = predecessor[0] if using_states else predecessor
+                b = path[-1]
+                if a[0] != b[0] and a[2] != b[2] and _water_crossing_span(a, b) is not None:
+                    graph = self.graph._with_edits(predecessor[1], self.support) if using_states else self.graph
+                    if using_states and state[2] != graph.origin:
+                        graph = graph._with_origin(state[2])
+                    shore = graph.blocks.terrain.bent_water_crossing(a, b, in_bounds=graph.in_bounds)
+                    if shore is not None and shore is not False:
+                        turns.append((a, shore.bend.corner, b))
             if self.window.handoffs is not None and predecessor is not None and state[2] != predecessor[2]:
                 self.window.handoffs.append(_WindowHandoff(predecessor[0], state[0], len(path), ranks[predecessor].cost,
                                               not (predecessor[1].dug or predecessor[1].placed), self.window.detour))
@@ -422,7 +433,7 @@ class StandingSearch:
                                                                  self.should_pause, self.expanded)
         ordered = tuple(reversed(actions))
         return (nodes, tuple(action for action in ordered if isinstance(action, NavigationEdit)),
-                tuple(action for action in ordered if isinstance(action, NavigationPassage)))
+                tuple(action for action in ordered if isinstance(action, NavigationPassage)), tuple(reversed(turns)))
 
 
     def read_face_targets(self, state, cell):
@@ -460,13 +471,13 @@ class StandingSearch:
             if distance < start_distance and (best is None or key < best):
                 best, best_state = key, state
         if best_state is not None:
-            nodes, _, passages = yield from self.route_to(best_state, previous, using_states=using_states,
+            nodes, _, passages, turns = yield from self.route_to(best_state, previous, using_states=using_states,
                                                      edits_by_arrival=edits_by_arrival)
             if self.timed_out():
                 return self.budget_result()
             _, cost = best
             self.window.follow_partial.append(NavigationPlan(*self.args, "partial", nodes, cost=cost, expanded=self.expanded,
-                                                 passages=passages))
+                                                 passages=passages, water_turns=turns))
         return result
 
 

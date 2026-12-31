@@ -3,6 +3,7 @@
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
+from itertools import pairwise
 import math
 import re
 from typing import Literal
@@ -486,8 +487,8 @@ class NavigationRules:
     The vertical bounds remain relative to the initial feet height.
     max_expansions also sets a separate limit on entity visibility ray cells.
     By default walking and crossing water have the same cost per column.
-    Swimming supports calibrated orthogonal crossings with supported banks,
-    including gradual submerged approaches to a dry rise.
+    Swimming supports straight crossings and one right-angle turn in
+    deep still water with supported banks and a shallow exit.
     By default an observed route without edits takes priority. The cost
     policy ranks walks and permitted local edits in one queue. The adjacent
     policy tries an explicitly requested local dig before general search.
@@ -762,7 +763,11 @@ class NavigationPassage:
 
 @dataclass(frozen=True, slots=True)
 class NavigationPlan:
-    """Read-only route snapshot with conditional edits and reusable dimension-bound rules."""
+    """Read-only route snapshot with conditional edits and reusable dimension-bound rules.
+
+    Each water_turns entry is (start bank, turn column, landing bank).
+    The turn guides steering within one edge and has no standing position.
+    """
 
     goal: NavigationGoal
     rules: NavigationRules
@@ -776,6 +781,14 @@ class NavigationPlan:
     edits: tuple[NavigationEdit, ...] = ()
     passages: tuple[NavigationPassage, ...] = ()
     reused: bool = field(default=False, kw_only=True, compare=False)
+    water_turns: tuple[tuple[Cell, Cell, Cell], ...] = field(default=(), kw_only=True)
+
+    def __post_init__(self):
+        # A sliced route must not expose corners outside its remaining edges.
+        if self.water_turns:
+            edges = set(pairwise(self.nodes))
+            object.__setattr__(self, "water_turns", tuple(
+                turn for turn in self.water_turns if (turn[0], turn[2]) in edges))
 
     @property
     def endpoint(self) -> Cell | None:

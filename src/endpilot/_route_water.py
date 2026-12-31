@@ -12,7 +12,7 @@ from ._route_state import CONTROL_RELEASE
 from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering
 
 from ._route_motion import _WATER_PHASE_TICKS, _StraightWalkUnsafe, _walking_footprint
-from ._water_terrain import _OpenWaterShore, _RoofedWaterShore, _WadingShore
+from ._water_terrain import _TURN_RADIUS, _OpenWaterShore, _RoofedWaterShore, _WadingShore
 from .navigation import _WATER_SHORT_SPAN
 from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _REST_SPEED, _manual_acceleration
 
@@ -62,6 +62,10 @@ class SwimCrossing:
         self.lip_distance = self.span - 0.5
         self.shore = self.owner.world.graph._water_shore(self.source, self.landing, self.span)
         if isinstance(self.shore, _WadingShore):
+            if self.shore.bend is not None:
+                plan = self.owner.cursor.plan
+                if plan is None or (source, self.shore.bend.corner, landing) not in plan.water_turns:
+                    return self.owner.abandon("unknown", "edge_unavailable")
             return await WadingCrossing(self.owner).run(self.source, self.landing, self.shore)
         self.roofed = isinstance(self.shore, _RoofedWaterShore)
         if self.roofed:
@@ -533,12 +537,18 @@ class WadingCrossing:
         self.sx, self.sy, self.sz = self.source
         lx, _, lz = self.landing
         self.span = len(self.shore.depths)
-        self.dx, self.dz = (lx - self.sx) // self.span, (lz - self.sz) // self.span
-        self.yaw = math.degrees(math.atan2(-self.dx, self.dz))
+        self.bend = shore.bend
+        self.offset = 0
+        if self.bend is None:
+            self.dx, self.dz = (lx - self.sx) // self.span, (lz - self.sz) // self.span
+            exit_dx, exit_dz = self.dx, self.dz
+        else:
+            self.dx, self.dz = self.bend.incoming
+            exit_dx, exit_dz = self.bend.outgoing
         lip = self.span - 0.5
         self.eye_y = self.sy + 1.62
         self.shelf_start = self.shore.depths.index(1, self.shore.shoal)
-        self.deck = frozenset((lx + self.dx * n, self.sy, lz + self.dz * n) for n in range(self.shore.length))
+        self.deck = frozenset((lx + exit_dx * n, self.sy, lz + exit_dz * n) for n in range(self.shore.length))
         self.finish = lip + self.shore.length - _PLAYER_HALF_WIDTH
         deep = self.shore.depths.count(3)
         air = self.owner.actor._navigation_air_supply()
@@ -568,16 +578,45 @@ class WadingCrossing:
 
         return await self.drive()
 
+    def in_turn(self, x, z):
+        cx, _, cz = self.bend.corner
+        return max(abs(x - cx - .5), abs(z - cz - .5)) <= _TURN_RADIUS + .5 - _PLAYER_HALF_WIDTH
+
+    def heading(self):
+        """Change the active axis only inside the verified deep turn volume."""
+        if self.bend is None or self.phase != "swim":
+            return math.degrees(math.atan2(-self.dx, self.dz))
+        x, _, z = self.owner.actor.input_position
+        vx, _, vz = self.owner.motion.velocity
+        cx, _, cz = self.bend.corner
+        ax, az = self.bend.incoming
+        remaining = (cx + .5 - x) * ax + (cz + .5 - z) * az
+        speed = vx * ax + vz * az
+        if not self.offset:
+            if not self.in_turn(x, z) or remaining > speed / (1 - _AIR_FRICTION):
+                return math.degrees(math.atan2(-ax, az))
+            self.offset = self.bend.offset
+            self.sx, _, self.sz = self.bend.corner
+            self.dx, self.dz = self.bend.outgoing
+        # Aim at the outgoing centerline and damp lateral speed. Limit
+        # the lateral input so the player continues advancing in the turn.
+        acceleration = _manual_acceleration(self.owner.actor._movement_speed, False, True)
+        side = max(-.85, min(.85, (.075 * remaining - .45 * speed) / acceleration))
+        forward = math.sqrt(1 - side * side)
+        return math.degrees(math.atan2(-(self.dx * forward + ax * side), self.dz * forward + az * side))
+
     def along(self, pos):
-        return (pos[0] - self.sx - 0.5) * self.dx + (pos[2] - self.sz - 0.5) * self.dz
+        return self.offset + (pos[0] - self.sx - .5) * self.dx + (pos[2] - self.sz - .5) * self.dz
 
     def clear_lane(self, pos):
         x, y, z = pos
-        return (
-            abs((x - self.sx - 0.5) * self.dz - (z - self.sz - 0.5) * self.dx) <= 0.20
-            and -0.20 <= self.along(pos) <= self.finish + 0.001
-            and self.eye_y - 3.001 <= y <= self.eye_y + 0.70
-        )
+        if not self.eye_y - 3.001 <= y <= self.eye_y + .70:
+            return False
+        if self.bend is not None and self.in_turn(x, z):
+            return True
+        end = self.bend.offset if self.bend is not None and not self.offset else self.finish
+        return (abs((x - self.sx - .5) * self.dz - (z - self.sz - .5) * self.dx) <= .20
+                and self.offset - .20 <= self.along(pos) <= end + .001)
 
     def below_bed(self, column, y):
         depth = self.shore.depths[column] if column < self.span else 0
@@ -619,18 +658,23 @@ class WadingCrossing:
     def at_lip(self):
         return self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.10
 
-    def supported_at_lip(self, ground):
-        # A falling correction can end exactly on the shallow bed without
-        # the grounded bit. Predict support only once the whole footprint
-        # has stopped at the bank. Never overwrite the reported pose.
+    def reaches_bed(self, ground):
+        # A descending report can end just above the shallow floor. Only
+        # project the next vertical step if it actually meets that floor
+        # and the player is already stopped against the observed bank.
         _, _, position, velocity = ground
-        return (velocity[1] <= 0 and self.in_bank_contact(position)
-                and self.in_bank_contact(self.owner.actor.input_position)
+        gap = position[1] - (self.eye_y - 1)
+        return (velocity[1] <= 0 and -.001 <= gap <= -velocity[1] + .001
+                and abs(self.along(position) - self.bed_face(self.span)) <= .001
                 and self.owner.surfaces.horizontal_speed() < _REST_SPEED)
 
-    def in_bank_contact(self, position):
-        return (self.on_wet_shelf(position)
-                and abs(self.along(position) - self.bed_face(self.span)) <= 0.001)
+    def supported_at_lip(self, ground):
+        position = self.owner.actor.input_position
+        return (self.reaches_bed(ground) and self.on_wet_shelf(position)
+                and abs(self.along(position) - self.bed_face(self.span)) <= .001)
+
+    def shelf_height(self, x, z):
+        return self.eye_y - 1
 
     def entering_shelf(self, ground):
         # The center can already be over the last shallow block while the
@@ -667,7 +711,7 @@ class WadingCrossing:
     def bank_jump(self):
         # Walking along a submerged bed leaves the feet in water. Hold
         # jump through the rise, with only one press edge for the ascent.
-        wet = self.shore.deep is None and self.phase in ("jump", "air")
+        wet = not self.approach_jump and self.phase in ("jump", "air")
         hold = wet and self.phase == "air" and self.owner.actor.input_position[1] < self.eye_y
         return JumpIntent(jump_pressed=self.phase == "jump" or hold, jump_edge=not hold,
                           water_exit_height=self.eye_y if wet else None, jump_surface=self.dry_surface)
@@ -722,11 +766,11 @@ class WadingCrossing:
             ):
                 # The server may accept the whole shelf walk without
                 # correcting the predicted stop against the dry lip.
-                if ground is None or not self.on_wet_shelf(ground[2]):
+                if ground is None or not (self.on_wet_shelf(ground[2]) or self.supported_at_lip(ground)):
                     return self.owner.abandon("unknown", "edge_unavailable")
                 self.phase = "jump"
         if self.phase == "air" and self.owner.actor._positions.sequence != self.jump_sequence:
-            if (shallow and ground is not None and not ground[1] and ground[0] >= self.jump_tick
+            if (not self.approach_jump and ground is not None and not ground[1] and ground[0] >= self.jump_tick
                     and self.at_lip() and self.eye_y - 1 <= ground[2][1]
                     and (ground[2][1] >= self.eye_y or ground[3][1] > 0)):
                 self.owner.actor.accept_bank_flight(ground)
@@ -735,6 +779,15 @@ class WadingCrossing:
             if ground is None or not ground[1] or ground[0] < self.jump_tick:
                 return self.owner.abandon("unknown", "position_changed")
             if self.upper_footing(self.owner.actor.input_position):
+                # A correction can arrest the stride just inside the bank.
+                # Complete the approach if coasting would stop short.
+                vx, _, vz = self.owner.motion.velocity
+                coast = (vx * self.dx + vz * self.dz) / (1 - _GROUND_FRICTION)
+                x, _, z = ground[2]
+                if (self.along(ground[2]) + coast < self.span
+                        and not self.owner.surfaces.at_center(self.landing, x + coast * self.dx, z + coast * self.dz)):
+                    self.jump_sequence = self.owner.actor._positions.sequence
+                    return
                 self.phase = "stop"
             elif (self.approach_jump and self.owner.reports.observed_ground is True
                   and ground[2] is self.owner.actor.input_position
@@ -806,6 +859,8 @@ class WadingCrossing:
                     )
                 ):
                     self.phase = "rise"
+                if self.bend is not None and self.phase == "swim" and self.owner.actor._swimming is not True:
+                    return self.owner.abandon("unknown", "edge_unavailable")
                 failure = self.advance_exit(ground if confirmed else None)
                 if failure is not None:
                     return failure
@@ -814,7 +869,8 @@ class WadingCrossing:
                     if self.owner.actor._positions.sequence != self.jump_sequence or not contact:
                         return self.owner.abandon("unknown", "position_changed")
                     if self.settled >= 2 and self.owner.surfaces.horizontal_speed() < _REST_SPEED:
-                        if not (confirmed and ground[1] and ground[0] >= self.jump_tick and self.upper_footing(ground[2])):
+                        if not (confirmed and ground[1] and ground[0] >= self.jump_tick
+                                and ground[2] == self.owner.actor.input_position and self.upper_footing(ground[2])):
                             # Keep support under the remaining coast. The next step
                             # checks its own clearance even if the runout changes.
                             self.owner.travel.water_footing = self.generation, self.jump_sequence, contact
@@ -827,7 +883,7 @@ class WadingCrossing:
                     forward = 0.0
                 elif self.phase in ("shelf_approach", "jump", "air"):
                     forward = 0.65
-                self.owner.actor._set_facing(-60.0 if self.phase == "rise" else 0.0, self.yaw)
+                self.owner.actor._set_facing(-60.0 if self.phase == "rise" else 0.0, self.heading())
                 sneak_changed = (self.phase == "submerge" and not self.held_sneak) or self.phase == "stand"
                 if sneak_changed:
                     self.owner.actor.steer_sneak(self.phase == "submerge")
@@ -839,11 +895,15 @@ class WadingCrossing:
                     self.owner.actor.route_signals.water_swim_tick = self.owner.actor._tick
                     self.swim_tick = await self.owner.start_swimming((0.0, forward), constrain_horizontal=self.constrain)
                 else:
+                    settle = (self.phase == "await_shelf" and confirmed and ground[2] is self.owner.actor.input_position
+                              and ground[0] == self.owner.actor._tick - 1 and self.reaches_bed(ground))
                     tick = await self.owner.send_input(
                         FrameIntent(
                             jump=self.bank_jump(),
                             steering=Steering(move_vector=(0.0, forward), sneak_changed=sneak_changed),
-                            ground=GroundConstraints(constrain_horizontal=self.constrain),
+                            ground=GroundConstraints(constrain_horizontal=self.constrain,
+                                                     predict_grounded=self.phase == "stop",
+                                                     walk_height=self.shelf_height if settle else None),
                         ), count_motion=forward > 0, ground_release=CONTROL_RELEASE,
                     )
                     if self.phase == "jump":

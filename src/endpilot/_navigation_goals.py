@@ -10,6 +10,7 @@ from functools import cache
 import math
 from typing import Literal
 
+from ._water_terrain import _TURN_LEG
 from .simulation import (
     _PLAYER_HALF_WIDTH, _PLAYER_HEIGHT, PlayerSimulationControls, PlayerSimulationState, simulate_player_step,
 )
@@ -820,7 +821,7 @@ def _is_lower_slab_lane(source: Cell, destination: Cell) -> bool:
 def _water_crossing_span(source: Cell, landing: Cell) -> int | None:
     dx, dz = abs(landing[0] - source[0]), abs(landing[2] - source[2])
     span = dx + dz
-    if landing[1] == source[1] and (dx == 0 or dz == 0) and span >= 4:
+    if landing[1] == source[1] and (dx == 0 or dz == 0 or min(dx, dz) >= _TURN_LEG) and span >= 4:
         return span
     return None
 

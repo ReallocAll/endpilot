@@ -9,12 +9,13 @@ from endpilot import Client, FootGoal, NavigationCosts
 from endpilot._route_water import WadingCrossing
 from endpilot._route_search import RouteSearch
 from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
-from native_ground import RULES, RegionNativeModel, put_block
+from native_ground import RULES, RegionNativeModel, forget_block, put_block
 
 
 SOURCE = (0, 66, 0)
 LANDING = (13, 66, 0)
 SHALLOW_LANDING = (6, 66, 0)
+BENT_LANDING = (9, 66, -9)
 
 
 class CorrectedWadingShelf(IsolatedAsyncioTestCase):
@@ -49,6 +50,96 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
         uneven = bot.plan_navigation(goal, rules=rules)
         self.assertEqual((uneven.status, uneven.endpoint, uneven.cost), ("found", landing, 8))
         self.assertTrue(any(cell[2] != 0 for cell in uneven.nodes))
+
+    def test_bent_water_crossing_pays_for_both_legs_and_needs_observed_turn_clearance(self):
+        bot, _, blocks, air, stone = self.channel(continuation=False)
+        self.bent_channel(blocks, air, stone)
+        goal = FootGoal(BENT_LANDING)
+        rules = replace(RULES, search_radius=11, allow_swimming=True,
+                        costs=NavigationCosts(water_penalty=.125))
+
+        verified = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((verified.status, verified.nodes, verified.cost),
+                         ("found", (SOURCE, BENT_LANDING), 18 * (1 + .125)))
+
+        self.assertEqual(verified.water_turns, ((SOURCE, (9, 66, 0), BENT_LANDING),))
+        self.assertFalse(replace(verified, nodes=(BENT_LANDING,)).water_turns)
+        forget_block(blocks, (8, 65, -1, 0))
+        self.assertIsNone(bot.observed_block((8, 65, -1)))
+        unobserved = bot.plan_navigation(goal, rules=rules)
+        self.assertNotEqual(unobserved.nodes, (SOURCE, BENT_LANDING))
+
+    def test_bent_crossing_tries_the_other_turn_when_the_first_does_not_fit(self):
+        _, actor, blocks, air, stone = self.channel(continuation=False)
+        self.bent_channel(blocks, air, stone, both=True)
+        rules = replace(RULES, search_radius=11, allow_swimming=True)
+        graph = actor._navigation_graph(blocks, SOURCE, rules)._with_origin((-1, 66, -1))
+        unrestricted = graph._water_shore(SOURCE, BENT_LANDING, 18, bounded=False)
+        self.assertEqual(unrestricted.bend.corner, (9, 66, 0))
+        self.assertFalse(graph.in_bounds((11, 66, 0)))
+        self.assertTrue(graph.in_bounds((10, 66, -9)))
+
+        bounded = graph._water_shore(SOURCE, BENT_LANDING, 18)
+        self.assertTrue(bounded)
+        self.assertEqual(bounded.bend.corner, (0, 66, -9))
+
+    async def test_bent_crossing_does_not_enter_water_after_the_approved_turn_changes(self):
+        for alternate in (False, True):
+            with self.subTest(alternate=alternate):
+                bot, actor, blocks, air, stone = self.channel(continuation=False)
+                self.bent_channel(blocks, air, stone)
+                goal = FootGoal(BENT_LANDING)
+                rules = replace(RULES, search_radius=11, allow_swimming=True)
+                plans, packets = [], []
+
+                def observe(plan):
+                    plans.append(plan)
+                    if len(plans) != 1:
+                        return
+                    if alternate:
+                        self.bent_channel(blocks, air, stone, alternate=True)
+                    else:
+                        put_block(blocks, (8, 65, -1, 0), stone)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packets.append(packet)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(goal, rules=rules, timeout=15, ticks=240, on_plan=observe,
+                                            route_guard=lambda view: view.phase != "adopted" or len(plans) == 1)
+                self.assertTrue(plans, result)
+                self.assertEqual(plans[0].water_turns, ((SOURCE, (9, 66, 0), BENT_LANDING),))
+                self.assertFalse(result.arrived)
+                self.assertFalse(result.movement_attempted)
+                self.assertFalse(any(packet.move.x or packet.move.y for packet in packets))
+                if alternate:
+                    replacement = bot.plan_navigation(goal, rules=rules)
+                    self.assertEqual(replacement.nodes, (SOURCE, BENT_LANDING))
+                    self.assertEqual(replacement.water_turns, ((SOURCE, (0, 66, -9), BENT_LANDING),))
+
+    @staticmethod
+    def bent_channel(blocks, air, stone, *, alternate=False, both=False):
+        path = [(x, 0) for x in range(1, 10)] + [(9, z) for z in range(-1, -9, -1)]
+        depths = dict(zip(path, map(int, "12333333333333321"), strict=True))
+        depths.update({(x, z): 3 for x in range(7, 12) for z in range(-2, 3)})
+        banks = {(0, 0), (9, -9), (9, -10)}
+        if both:
+            depths.update({(-z, -x): depth for (x, z), depth in depths.items()})
+            banks.update({(-z, -x) for x, z in banks})
+        for x in range(-11, 12):
+            for z in range(-11, 12):
+                column = (-z, -x) if alternate else (x, z)
+                depth = depths.get(column, 0)
+                for y in range(62, 69):
+                    runtime = air
+                    if column in banks and y < 66 or depth and y < 66 - depth:
+                        runtime = stone
+                    elif depth and y < 66:
+                        runtime = _SOURCE_WATER_HASH
+                    put_block(blocks, (x, y, z, 0), runtime)
+                    put_block(blocks, (x, y, z, 1), air)
 
     async def test_shallow_channel_jumps_onto_the_bank_after_one_grounded_report(self):
         bot, actor, _ = self.shallow_channel()
@@ -108,8 +199,8 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                 await self.cross("grounded_shelf", wide_shelf=True, lost_shelf=changed)
 
     async def test_ungrounded_shelf_contact_and_partial_bank_landing(self):
-        for airborne in (False, True):
-            with self.subTest(airborne=airborne):
+        for gap, vy, airborne in ((0., -.005, False), (.023, -.304, False), (.03, -.005, True)):
+            with self.subTest(gap=gap, velocity=vy):
                 bot, actor, _, _, _ = self.channel(continuation=False, wide_shelf=True)
                 protocol, binding = actor.packets.protocol, actor.packets.protocol.binding
                 drive = WadingCrossing.drive
@@ -129,8 +220,8 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                     actor._swim_metadata_tick = 170
                     actor._swimming = False
                     actor._tick += 2
-                    correct(actor._tick - 1, (12.699997, 66.620010 + .03 * airborne, .507004),
-                            (0., -.005, 0.), False)
+                    correct(actor._tick - 1, (12.699997, 66.620010 + gap, .507004),
+                            (0., vy, 0.), False)
                     return await drive(crossing)
 
                 async def send(packet, before_send=None):

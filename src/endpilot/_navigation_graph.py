@@ -325,6 +325,9 @@ class _StandingGraph(GraphEdits):
         if not self.allow_water:
             return False
         x, y, z = landing
+        if x != source[0] and z != source[2]:
+            return self.blocks.terrain.bent_water_crossing(
+                source, landing, in_bounds=self.in_bounds if bounded else None)
         dx, dz = (x - source[0]) // span, (z - source[2]) // span
         shore = self.blocks.terrain.still_water_crossing(source, dx, dz, span) if span in _WATER_SPANS else False
         if shore is False:

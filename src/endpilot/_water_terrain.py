@@ -9,12 +9,38 @@ _UNSTABLE_WATER_FOOTING = ("minecraft:ice", "minecraft:packed_ice", "minecraft:b
                           "minecraft:frosted_ice", "minecraft:slime")
 
 
+# The entry needs space to start swimming before steering, and the
+# outgoing leg needs room to align before the submerged rise.
+_TURN_LEG = 8
+_TURN_RADIUS = 2
+
+
+@dataclass(frozen=True, slots=True)
+class _WaterBend:
+    corner: tuple[int, int, int]
+    incoming: tuple[int, int]
+    outgoing: tuple[int, int]
+    offset: int
+
+    def fits(self, in_bounds, span):
+        x, y, z = self.corner
+        return (in_bounds(self.at(span + 1, y))
+                and all(in_bounds((x + i, y, z + j)) for i in (-_TURN_RADIUS, _TURN_RADIUS)
+                        for j in (-_TURN_RADIUS, _TURN_RADIUS)))
+
+    def at(self, n, height):
+        dx, dz = self.incoming if n < self.offset else self.outgoing
+        return (self.corner[0] + (n - self.offset) * dx, height,
+                self.corner[2] + (n - self.offset) * dz)
+
+
 @dataclass(frozen=True, slots=True)
 class _WadingShore:
     depths: tuple[int, ...]
     deep: int | None
     shoal: int
     length: int = 2
+    bend: _WaterBend | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +57,61 @@ class _OpenWaterShore:
 
 
 _WaterShore = _OpenWaterShore | _RoofedWaterShore | _WadingShore
+
+
+class BendBanks:
+    """One search pass can approach the same water strip from many banks."""
+
+    def __init__(self, blocks):
+        self.blocks = blocks
+        self.scope = None
+        self.strips = {}
+
+    def landings(self, graph, source, dx, dz, limit, extent, expired):
+        """Propose only the first bank on each side. The graph proves the actual turn."""
+        blocks = graph.blocks
+        cache = None
+        if blocks is self.blocks and blocks._missing_sections is None:
+            scope = (blocks.dimension_id, blocks._navigation_revision, blocks._collect_navigation_reads, graph.origin)
+            if scope != self.scope:
+                self.scope = scope
+                self.strips.clear()
+            cache = self.strips
+        x, y, z = source
+        water = blocks.terrain.still_water
+        for n in range(_TURN_LEG, limit + 1):
+            if expired and expired():
+                return
+            cx, cz = x + n * dx, z + n * dz
+            if water((cx, y - 1, cz)) is not True:
+                return
+            if water((cx, y - 3, cz)) is not True:
+                continue
+            # The strip runs perpendicular to the entry. Cache just its
+            # observed interval and ends, never the clearance or the turn.
+            axis = 2 if dx else 0
+            key = axis, y, cx if dx else cz
+            pos = cz if dx else cx
+            strip = cache.get(key) if cache is not None else None
+            if strip is None or not strip[0] <= pos <= strip[1]:
+                def scan(sign):
+                    tx, tz = (0, sign) if dx else (sign, 0)
+                    length = extent(tx, tz)
+                    for k in range(1, length + 1):
+                        cell = cx + k * tx, y - 1, cz + k * tz
+                        wet = water(cell)
+                        if wet is not True:
+                            return pos + sign * (k - 1), None if wet is None else (cell[0], y, cell[2])
+                    return pos + sign * length, None
+
+                low, left = scan(-1)
+                high, right = scan(1)
+                strip = low, high, left, right
+                if cache is not None:
+                    cache[key] = strip
+            for bank in strip[2:]:
+                if bank is not None and (span := abs(bank[axis] - pos)) >= _TURN_LEG:
+                    yield bank, n + span
 
 
 class WaterTerrain:
@@ -59,8 +140,38 @@ class WaterTerrain:
                 return n if surface is False else -1
         return -1
 
+    def bent_water_crossing(self, source, landing, *, in_bounds=None):
+        x, y, z = source
+        a, b = landing[0] - x, landing[2] - z
+        ax, az = (a // abs(a), 0), (0, b // abs(b))
+        unknown = False
+        for first, second, dist in ((ax, az, abs(a)), (az, ax, abs(b))):
+            corner = x + first[0] * dist, y, z + first[1] * dist
+            bend = _WaterBend(corner, first, second, dist)
+            if in_bounds is not None and not bend.fits(in_bounds, abs(a) + abs(b)):
+                continue
+            shore = self.wading_water_crossing(source, *first, abs(a) + abs(b), bend=bend)
+            if isinstance(shore, _WadingShore):
+                return shore
+            unknown |= shore is None
+        return None if unknown else False
+
+    def turn_clearance(self, corner):
+        x, y, z = corner
+        offsets = range(-_TURN_RADIUS, _TURN_RADIUS + 1)
+        unknown = False
+        for i in offsets:
+            for j in offsets:
+                for h in range(-3, 3):
+                    pos = x + i, y + h, z + j
+                    ok = self.still_water(pos) if h < 0 else self.stance_clearance(pos)
+                    if ok is False:
+                        return False
+                    unknown |= ok is None
+        return None if unknown else True
+
     def wading_water_crossing(
-        self, source, dx, dz, stride, *, stop_at_unknown_surface=False,
+        self, source, dx, dz, stride, *, stop_at_unknown_surface=False, bend=None,
     ) -> _WadingShore | bool | None:
         if (not self.world.hashed_runtime_ids or self.world._protocol not in (2225, 2259)
                 or self.world._protocol == 2259 and not self.world._can_read_block_state()):
@@ -68,6 +179,8 @@ class WaterTerrain:
         x, y, z = source
 
         def at(n, height):
+            if bend is not None:
+                return bend.at(n, height)
             return x + n * dx, height, z + n * dz
 
         def dry(n):
@@ -105,7 +218,7 @@ class WaterTerrain:
         checks.extend(self.stance_clearance(at(n, y + 2)) for n in (stride, stride + 1))
         if (verdict := _terrain_verdict(checks)) is not True:
             return verdict
-        if all(d == 1 for d in depths[entry:]):
+        if bend is None and all(d == 1 for d in depths[entry:]):
             return _WadingShore(tuple(depths), None, entry)
         if depths[-1] != 1 or 3 not in depths:
             return False
@@ -115,7 +228,14 @@ class WaterTerrain:
                 or any(b < a for a, b in zip(depths[:deep], depths[1:deep]))
                 or any(a - b not in (0, 1) for a, b in zip(depths[shoal - 1:], depths[shoal:]))):
             return False
-        return _WadingShore(tuple(depths), deep, shoal)
+        if bend is not None:
+            # Keep the swim entry and the shelf approach outside the
+            # steering area with a further two columns to settle heading.
+            if deep > bend.offset - 5 or shoal < bend.offset + 5:
+                return False
+            if (clear := self.turn_clearance(bend.corner)) is not True:
+                return clear
+        return _WadingShore(tuple(depths), deep, shoal, bend=bend)
 
     def roofed_water_crossing(self, source, dx, dz, stride) -> _RoofedWaterShore | bool | None:
         if self.world._protocol != 2225 or not self.world.hashed_runtime_ids or stride != 4:

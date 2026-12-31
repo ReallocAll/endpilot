@@ -224,10 +224,21 @@ water. Keep the observed floor and jump input edge separate from the
 predicted rise. After a grounded landing following a swim, the
 driver can predict the walk to the bank while the support and pose hold.
 A new correction supersedes that prediction. A descending correction
-at the exact bed height against the lip can also supply a predicted
-launch after settling. Keep the original ground flag. On the upper bank,
+against the lip can also settle on the bed if the next vertical step
+reaches it. Keep the original ground flag. Use ground friction for
+braking once the whole moving footprint has dry support. On the upper bank,
 a corrected center can still leave the rear footprint over water. Finish
 that stride before handing off to dry movement.
+
+A single right-angle swim remains one bank-to-bank edge. The turn
+column and direction order belong to the selected crossing. Keep the
+turn in `NavigationPlan.water_turns` for inspection and check it before
+entry. A new route between the same banks can use a different corner.
+The wading driver keeps the same motion owner and confirmed swim through
+the turn. It switches axes inside the checked deep area when projected
+coasting reaches the outgoing centerline, then steers against lateral
+drift. The outgoing axis determines shelf contact and dry runout.
+The turn column never enters the set of standing goals or handoff points.
 
 After a water crossing, a found route to a fixed cell can keep its dry
 suffix once swimming ends and the player stops. A current grounded

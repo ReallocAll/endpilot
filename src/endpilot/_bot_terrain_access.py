@@ -180,7 +180,7 @@ class TerrainAccess:
     def observed_wading_crossing(
         self, source: tuple[int, int, int], landing: tuple[int, int, int],
     ) -> bool | None:
-        """Check cached geometry for a same-height axial wading crossing.
+        """Check cached geometry for a same-height wading crossing with at most one turn.
 
         True identifies the observed wading shape. False means invalid or
         incompatible geometry or an unsupported palette. None means more
@@ -195,8 +195,11 @@ class TerrainAccess:
         span = _water_crossing_span(source, landing)
         if span is None:
             return False
-        dx, dz = (landing[0] - source[0]) // span, (landing[2] - source[2]) // span
-        shore = blocks.terrain.wading_water_crossing(source, dx, dz, span, stop_at_unknown_surface=True)
+        if landing[0] != source[0] and landing[2] != source[2]:
+            shore = blocks.terrain.bent_water_crossing(source, landing)
+        else:
+            dx, dz = (landing[0] - source[0]) // span, (landing[2] - source[2]) // span
+            shore = blocks.terrain.wading_water_crossing(source, dx, dz, span, stop_at_unknown_surface=True)
         return None if shore is None else shore is not False
 
     def observed_block_name(self, position: tuple[int,int,int], *, layer: int=0) -> str | None:

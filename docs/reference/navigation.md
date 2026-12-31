@@ -1061,13 +1061,29 @@ A changed landing can require another search within the original budget.
 A chain of jumps still needs observed terrain.
 
 `bot.observed_wading_crossing(source, landing)` checks cached geometry for a
-straight, same-height wading edge on supported hashed palettes for protocols
+same-height wading crossing on supported hashed palettes for protocols
 2225 and 2259. Each bank is an integer feet cell. The query checks the
 observed water depths, clearance, shelf and dry runout used by the planner.
 It returns `True` for a proved shape, `False` for incompatible geometry or
 an unsupported palette, and `None` when the terrain or shelf evidence is
 insufficient. It sends no packets. Navigation separately checks the current
 pose, air supply, search bounds and action budget.
+
+A swim can turn once at a right angle in deep still water. Both legs
+must currently span at least eight blocks, with enough deep water to
+enter the swim and align with the exit. The planner checks a five-by-five
+area around the turn for three blocks of water depth and overhead clearance.
+The far bank needs a shallow approach and a dry stopping area.
+Allow room for the turn and runout inside the search window. For example,
+use `NavigationRules(search_radius=16, allow_swimming=True)` for a turn
+nine blocks out and a bank nine blocks to the side. The default radius
+of eight cannot fit that turn from the starting bank.
+
+`plan.nodes` contains the two banks. Each entry in `plan.water_turns`
+gives the start bank, turn column and landing bank at the banks’ feet
+height. Use these triples to draw the route or inspect it in a guard.
+The turn column guides steering while swimming. It cannot serve as a
+standing goal or a place to pause. Both legs count toward the water cost.
 
 With `allow_swimming=True`, the bot can walk across a straight channel
 of still water one block deep and hold jump to climb the far bank.

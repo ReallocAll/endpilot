@@ -12,6 +12,7 @@ from itertools import count, pairwise
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
+from ._water_terrain import BendBanks
 from .navigation import (
     Cell, FootGoal, NavigationPlan, _ENTRY_STEPS,
 )
@@ -67,6 +68,7 @@ class SearchPass:
         self.prefix_graph = (search.graph if allow_edits and search.graph.allow_parkour
                              and not optimistic and not search.prove_across_windows else self.search_graph)
         self.strides = search.moves.for_pass(self.prefix_graph)
+        self.banks = BendBanks(search.graph.blocks) if search.water else None
         self.search_goal = self.search.terrain_goal if self.optimistic and self.search.terrain_goal is not None else self.search.goal
         bounds = search.goal_bounds if allow_edits else search.unedited_bounds
         # Price the longest stride, but use the cheaper post-edit ladder
@@ -235,18 +237,20 @@ class SearchPass:
             self.search.uncertain |= matches is None
             if (not self.optimistic and matches is True
                     and (not self.search.prove_across_windows or not self.search.window.require_edit or edits.dug or edits.placed)):
-                nodes, actions, passages = yield from self.search.route_to(state, self.previous, using_states=self.using_states,
+                nodes, actions, passages, turns = yield from self.search.route_to(state, self.previous, using_states=self.using_states,
                                                                 edits_by_arrival=self.edits_by_arrival, ranks=self.ranks)
-                return NavigationPlan(*self.search.args, "found", nodes, faces, rank.cost, self.search.expanded, actions, passages)
+                return NavigationPlan(*self.search.args, "found", nodes, faces, rank.cost, self.search.expanded, actions, passages,
+                                      water_turns=turns)
 
             if (self.search.exit_axes and not self.optimistic and not self.using_states
                     and self.search.settled_exit(cell)):
-                nodes, _, _ = yield from self.search.route_to(state, self.previous)
+                nodes, _, _, turns = yield from self.search.route_to(state, self.previous)
                 if self.search.timed_out():
                     return self.search.budget_result()
                 # The confirmed pass checked the approach. It ends on
                 # dry ground, including when the next move is a swim.
-                return NavigationPlan(*self.search.args, "partial", nodes, cost=rank.cost, expanded=self.search.expanded)
+                return NavigationPlan(*self.search.args, "partial", nodes, cost=rank.cost, expanded=self.search.expanded,
+                                      water_turns=turns)
 
             node = Expansion(state, rank, cell, edits, origin, window, graph, is_start, entering)
             self.expand(node)
@@ -464,8 +468,7 @@ class SearchPass:
     def neighbor_moves(self, graph, cell, dx, dz, entering):
         prices = self.search.moves
         if not (dx and dz or entering or prices.ordinary):
-            moves = self.direction_moves(graph, cell, dx, dz)
-            yield from graph._moves_toward(cell, dx, dz, moves, prices.up, prices.down, prices.walk)
+            yield from self.direction_moves(graph, cell, dx, dz)
             return
         candidates = prices.local_steps(dx and dz, entering)
         x, y, z = cell
@@ -474,16 +477,24 @@ class SearchPass:
 
     def direction_moves(self, graph, cell, dx, dz):
         strides = self.strides if graph.allow_parkour else self.search.moves.steps
-        if not self.search.water:
-            return strides
-        axis, sign = (0, dx) if dx else (2, dz)
-        limit = graph.rules.search_radius + sign * (graph.origin[axis] - cell[axis])
-        span = graph.blocks.terrain.water_surface_extent(cell, dx, dz, limit + 1)
-        if span == -1:
-            self.search.unresolved_exit = True
-        if span is None:
-            return strides
-        return self.search.moves.water_steps(strides, span)
+        prices = self.search.moves
+
+        def extent(tx, tz):
+            return graph.rules.search_radius + tx * (graph.origin[0] - cell[0]) + tz * (graph.origin[2] - cell[2])
+
+        span = None
+        if graph.allow_water:
+            limit = extent(dx, dz)
+            span = graph.blocks.terrain.water_surface_extent(cell, dx, dz, limit + 1)
+            if span == -1:
+                self.search.unresolved_exit = True
+            if span is not None:
+                strides = prices.water_steps(strides, span)
+        yield from graph._moves_toward(cell, dx, dz, strides, prices.up, prices.down, prices.walk)
+        if span is not None:
+            end = limit if span == -1 else min(span - 1, limit)
+            for landing, length in self.banks.landings(graph, cell, dx, dz, end, extent, self.search.expired):
+                yield landing, length, length * (prices.walk + prices.water_penalty)
 
     def capture_frontier(self, state, previous, ranks, *, using_states, exit_to=None, goal_missing=(),
                          observation_only=False, clipped_observation=False):
@@ -634,9 +645,9 @@ class SearchPass:
                                 best_state = state
         if best is not None:
             _, cost, _, _ = best
-            nodes, _, passages = yield from self.search.route_to(best_state, self.previous, using_states=self.using_states,
+            nodes, _, passages, turns = yield from self.search.route_to(best_state, self.previous, using_states=self.using_states,
                                                       edits_by_arrival=self.edits_by_arrival)
-            self.search.partial = nodes, cost, passages
+            self.search.partial = nodes, cost, passages, turns
         else:
             for (state, neighbor), cell in self.unknown_steps.items():
                 yield from self.search.pause()
