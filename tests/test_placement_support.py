@@ -9,6 +9,22 @@ from native_ground import RULES, RegionNativeModel, put_block
 
 
 class PlacementSupport(IsolatedAsyncioTestCase):
+    def test_placement_search_respects_session_reach_and_shorter_explicit_limit(self):
+        bot = Client("Builder", protocol=2259)
+        bot._live.movement, bot._live.blocks = RegionNativeModel().fixture(2259)
+        targets = ((10, 66, 0), (10, 66, 3), (10, 66, -3))
+        rules = replace(RULES, search_radius=10, max_expansions=28)
+        for reach, distance in ((None, 4), (3.25, 8)):
+            choices = tuple(BlockPlacementGoal(p, max_distance=reach, center_faces=(1,)) for p in targets)
+            for goal in (choices[0], AnyGoal(choices)):
+                with self.subTest(goal=goal):
+                    plan = bot.plan_navigation(goal, rules=rules)
+                    self.assertEqual((plan.status, plan.cost, plan.endpoint),
+                                     ("found", distance, (distance, 66, 0)))
+                    match, = plan.matches
+                    self.assertEqual((match.destination, match.position, match.face),
+                                     (targets[0], (10, 65, 0), 1))
+
     def test_live_placement_ray_uses_input_and_checks_neighbor_overlap(self):
         actor, blocks = RegionNativeModel().fixture()
         bot = Client("Builder", protocol=2259)

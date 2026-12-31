@@ -432,6 +432,12 @@ class _GoalBounds:
             # that extra block and an off-center eye anywhere in the cell.
             x, _, z = destination.position
             columns = cls._radius_columns(x, z, math.floor(destination.max_distance) + 2)
+        elif isinstance(destination, BlockPlacementGoal):
+            # Every valid support is a full cube. Its clicked face belongs
+            # to the boundary of the destination, whichever side is used.
+            x, _, z = destination.destination
+            reach = _placement_reach(destination, graph.blocks)
+            columns = cls._radius_columns(x, z, math.floor(reach) + 1)
         elif near_bound is not None:
             columns = cls._radius_columns(*near_bound.position, math.floor(near_bound.radius))
         return cls(goal_xz, face_cells, near_bound, heights=state.cell_heights(), columns=columns)
@@ -642,6 +648,10 @@ def _interaction_face_probe(blocks, position, max_distance, outline_at, *, face=
     return trace
 
 
+def _placement_reach(goal, blocks):
+    return blocks.ordinary_placement_selection_range if goal.max_distance is None else goal.max_distance
+
+
 def _placement_anchors(goal, blocks, *, track_terrain=False):
     """Enumerate potential supports without constructing ray probes."""
     x, y, z = goal.destination
@@ -680,8 +690,7 @@ def _block_placement_probe(goal: BlockPlacementGoal, blocks, *, track_terrain=Fa
         return None
     destination_known = all(block is not None and block.is_air is True for block in layers)
 
-    max_distance = (blocks.ordinary_placement_selection_range if goal.max_distance is None
-                    else goal.max_distance)
+    max_distance = _placement_reach(goal, blocks)
     candidates = []
     for face, support, supported, support_missing in _placement_anchors(goal, blocks, track_terrain=track_terrain):
         confirmed = destination_known and supported is True

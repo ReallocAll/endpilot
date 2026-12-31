@@ -475,8 +475,10 @@ Regions describe **planned centerline exposure**, not a physical collision volum
 | `EntityVisibilityGoal(entity_id, *, aim_offset, max_distance, expected_actor_type=None, expected_player_uuid=None)` | A stance with a clear block ray to a world-axis offset from the observed entity's latest verified feet. |
 | `AnyGoal(goals)`, `AllGoal(goals)` | One stance that satisfies any or all children in a nonempty goal sequence. Matching block faces follow child order. |
 
-For `BlockInteractionGoal`, the planner estimates travel to the area
-within reach of the block. With `AnyGoal` it can approach whichever target
+For `BlockInteractionGoal` and `BlockPlacementGoal`, the planner estimates
+travel to the area within reach of a possible click. Placement considers
+the faces bordering the destination and uses the session's placement
+range unless you specify `max_distance`. With `AnyGoal` it can approach whichever target
 offers a cheaper route. Only the final stance and ray check establish
 a match. A block in range can still be hidden behind another block.
 
