@@ -158,7 +158,7 @@ def rejoin_corrected_walk(owner):
         return False
     owner.route_observation_sequence = actor._positions.sequence
     owner.cursor.discard_preview()
-    owner.window_continuation = None
+    owner.cursor.continuation = None
     owner.launch.begin_approach()
     owner.travel.dry_paced_step = None
     _reset_walk_evidence(owner)

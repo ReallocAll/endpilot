@@ -70,16 +70,10 @@ def window_approach(owner):
     cursor = owner.cursor
     if (stance := _window_stance(owner, preview=False)) is None:
         return None
-    # A turn may already have been selected during the last approach.
-    # Unrelated block updates must not restart that same search each tick.
-    if (owner.local_window_attempt is not None
-            and owner.local_window_attempt[0] is cursor.plan and owner.window_continuation is not None):
-        saved, capabilities = owner.window_continuation
-        if (saved.plan.start == stance and saved.plan.goal == cursor.current_goal.goal
-                and saved.activation_reads.current and capabilities == window_capabilities(owner.actor, owner.world)):
-            return None
     exit_cell = tuple(b + (b - a) for a, b in zip(cursor.anchor, stance, strict=True))
-    if owner.world.graph.in_bounds(exit_cell):
+    # An adopted approach owns one rolling attempt. Unrelated terrain
+    # updates cannot restart it. At rest the live search can still replan.
+    if cursor.active.attempted_exit == (stance, exit_cell) or owner.world.graph.in_bounds(exit_cell):
         return None
     return stance, exit_cell
 
@@ -135,7 +129,7 @@ async def settle_preview(owner, current) -> bool:
     """Finish a parked forecast before rebasing. Recheck arrival after yielding."""
     preview = owner.cursor.preview
     if (preview is None or preview.stance != current or not preview.current(owner)
-            or owner.window_continuation is not None):
+            or owner.cursor.continuation is not None):
         return False
     if not preview.job.done:
         if owner.controls.release_input or owner.controls.release_sneak or owner.expired():

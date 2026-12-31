@@ -174,6 +174,7 @@ class RouteCursor:
     aimed_cell: Cell | None = None
     staging_window: bool = False
     preview: WindowPreview | None = None
+    continuation: tuple[RouteCandidate, tuple] | None = None
 
     def discard_preview(self):
         if self.preview is not None:
@@ -211,6 +212,7 @@ class RouteCursor:
         active = ActiveRoute(candidate, self._serial + 1, opened, crossing=crossing)
         self._serial = active.identity
         self.discard_preview()
+        self.continuation = None
         self.active = active
         self.aimed_cell = None
         return active
@@ -246,9 +248,11 @@ class RouteCursor:
         if self.emit_event is not None:
             self.emit_event(NavigationEvent("plan", self.target.goal, plan=plan, adopted=adopted))
 
-    def retire(self) -> NavigationPlan | None:
+    def retire(self, *, keep_continuation=False) -> NavigationPlan | None:
         """Silently relinquish a plan at a completed transition or handoff."""
         self.discard_preview()
+        if not keep_continuation:
+            self.continuation = None
         plan = self.plan
         self.active = None
         self.aimed_cell = None

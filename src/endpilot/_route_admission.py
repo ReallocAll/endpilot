@@ -448,7 +448,7 @@ async def resolve_goal(run: NavigationRun, step: RouteStep):
                               else run.travel.water_window_approach[0])
                     run.travel.water_window_approach = (origin, approach) if approach else None
                 run.world.advance_window(step.current)
-                run.cursor.retire()
+                run.cursor.retire(keep_continuation=True)
             else:
                 run.invalidate("goal_unmatched")
         else:

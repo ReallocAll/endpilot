@@ -166,6 +166,11 @@ after the ordinary transition checks. [Mineflayer Pathfinder resumes its A* cont
 At a settled boundary with input released, finish the current search
 before moving the graph origin. Recheck arrival and forecast validity
 after yielding. Only a usable path enters normal departure checks.
+[Mineflayer Pathfinder filters updates near the path](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L408-L424).
+Each adopted route can try its rolling exit once. A global terrain
+revision cannot restart that attempt. The cursor carries a continuation
+across a completed window boundary only. At rest, validate the saved
+terrain and capabilities or search again from the actual stance.
 Discarded work still counts against the action budget.
 
 ## Composite goal costs

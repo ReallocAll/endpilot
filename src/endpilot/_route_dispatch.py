@@ -165,20 +165,18 @@ async def advance(run: NavigationRun, step: RouteStep):
     approach = window_approach(run)
     if approach is not None and approach[0][1] == step.current_y and run.surfaces.direct_grounded(step.current_y):
         step.stance, exit_cell = approach
-        attempt = run.cursor.plan, run.world.blocks._navigation_revision
-        if run.local_window_attempt != attempt:
-            run.local_window_attempt = attempt
-            staged = await direct_window_handoff(run,step.current, run.cursor.current_goal, exit_cell,
-                                                 approach=approach)
-            if isinstance(staged, NavigationResult):
-                return staged
-            if staged is None:
-                return RECHECK
-            continued = await walk_direct(run,exit_cell, local_crossing=staged)
-            if isinstance(continued, NavigationResult):
-                return continued
-            if continued:
-                return RECHECK
+        run.cursor.active.attempted_exit = approach
+        staged = await direct_window_handoff(run, step.current, run.cursor.current_goal, exit_cell,
+                                             approach=approach)
+        if isinstance(staged, NavigationResult):
+            return staged
+        if staged is None:
+            return RECHECK
+        continued = await walk_direct(run, exit_cell, local_crossing=staged)
+        if isinstance(continued, NavigationResult):
+            return continued
+        if continued:
+            return RECHECK
 
     step.idle_contact = run.actor._idle_motion.contact_at(run.world.blocks, step.current_y)
     step.sprint_strip = run.surfaces.sprint_runout(run.cursor.anchor, run.cursor.route, step.extra, deck_walk=step.deck_walk, descent_walk=step.descent_walk,

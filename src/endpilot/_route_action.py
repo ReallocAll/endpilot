@@ -156,8 +156,6 @@ class NavigationRun:
         self.moving_anchors = ()
         self.world.graph.shared_passages = self.leases.shared_passages
         self.has_passage_permissions = bool(self.world.rules.allow_open_doors or self.world.rules.open_passages or self.world.rules.pressure_passages)
-        self.local_window_attempt = None
-        self.window_continuation = None
         if self.world.rules.pressure_passages and self.actor._supported_pressure_carpet_start(self.world.graph, self.world.start):
             self.controls.bind_contact(self.actor._idle_motion.unreported_reference(
                 self.world.blocks,self.actor._unreported_ground_pose(self.world.blocks),self.actor.input_position))
@@ -355,12 +353,12 @@ class NavigationRun:
         # A search at the end of a moving prefix has no authority over input.
         # Only a clear dry corridor qualifies for a rolling exit. Other
         # continuations return to normal selection and movement dispatch.
-        self.window_continuation = None
+        self.cursor.continuation = None
         if (candidate.handoffs or candidate.descent_certificate or candidate.expected_eye is not None
                 or self.has_passage_permissions or self.leases.opened_passages or self.leases.pressure_passages
                 or candidate.activation_reads is None or not candidate.activation_reads.current):
             return
-        self.window_continuation = candidate, window_capabilities(self.actor, self.world)
+        self.cursor.continuation = candidate, window_capabilities(self.actor, self.world)
 
     def detour_current(self, path, resources=None):
         if path is None or path.edit_proof is None:
@@ -377,10 +375,10 @@ class NavigationRun:
         path = candidate.detour
         if path is not None:
             segment = path.after(candidate.handoffs, self.world.graph)
-            self.window_continuation = (segment, path.capabilities) if segment is not None else None
+            self.cursor.continuation = (segment, path.capabilities) if segment is not None else None
 
     def take_window(self, current, goal, *, resources=None, rolling=False) -> RouteCandidate | None:
-        saved, self.window_continuation = self.window_continuation, None
+        saved, self.cursor.continuation = self.cursor.continuation, None
         if saved is None:
             return None
         candidate, capabilities = saved
@@ -418,7 +416,7 @@ class NavigationRun:
         self.world.advance_window(handoff.stance)
         plan = handoff.plan
         continuation = None
-        if local_crossing is not None and self.window_continuation is not None:
+        if local_crossing is not None and self.cursor.continuation is not None:
             continuation = self.take_window(handoff.stance, self.cursor.current_goal, rolling=True)
             if continuation is not None and continuation.plan is not plan:
                 continuation = None
@@ -514,7 +512,7 @@ class NavigationRun:
                     and self.walk_recovery.search_filter is None and not self.has_passage_permissions):
                 proof = self.planner.route_after_edit(hint, current, goal, bounds, start_eye, self._used_ascents, resources)
         else:
-            self.window_continuation = None
+            self.cursor.continuation = None
         if proof is None:
             proof = await self.search_live(
                 current,
@@ -688,7 +686,6 @@ class NavigationRun:
         return NavigationResult(status, self.budget.submitted, self.budget.expanded, cell, matches, reason)
 
     def invalidate(self, reason, *, preserve_cruise=False):
-        self.window_continuation = None
         # A new target can replace the path while the current footprint still
         # straddles a cell from the previous, already checked cruise.
         if self.cursor.route is not None and (preserve_cruise or (self.goal_spec.follow_wake is not None and reason == "goal_unmatched")):

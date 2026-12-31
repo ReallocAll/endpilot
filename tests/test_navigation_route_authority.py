@@ -34,7 +34,7 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                                         cost=len(nodes) - 1, expanded=9)
                 target = RouteTarget(goal=goal, preferred_goal=None, instances={}, follow_wake=None, pickup=None)
                 cursor = RouteCursor(target=target, emit_event=None)
-                run = NS(world=NS(advance_window=Mock()), cursor=cursor, window_continuation=None,
+                run = NS(world=NS(advance_window=Mock()), cursor=cursor,
                          travel=NS(cruise=Mock()), flat_watch=NS(update=Mock()),
                          before_first_input=AsyncMock())
                 await NavigationRun.activate_crossing(run, _DirectWindowHandoff(*nodes[:2], staged),

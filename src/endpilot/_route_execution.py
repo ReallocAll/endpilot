@@ -194,6 +194,7 @@ class ActiveRoute(Sequence[Cell]):
         self.identity = identity
         self.movement_frames_at_adoption = 0
         self.pending_exit: Cell | None = None
+        self.attempted_exit: tuple[Cell, Cell] | None = None
         self.index = 0
         self.phase_end: int | None = None
         self.action: NavigationEdit | NavigationPassage | None = None
