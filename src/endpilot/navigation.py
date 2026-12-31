@@ -269,18 +269,16 @@ class BlockPlacementGoal:
 
 
 @dataclass(frozen=True, slots=True)
-class EntityNearGoal:
-    """Stand near a supported actor by unique ID, optionally verifying identity."""
+class _EntityGoal:
+    """Bind the same identity evidence for proximity and sight."""
 
     entity_id: int
-    radius: float
     expected_actor_type: str | None = field(default=None, kw_only=True)
     expected_player_uuid: str | UUID | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         if not isinstance(self.entity_id, int) or self.entity_id == 0:
             raise ValueError("expected a nonzero actor unique ID")
-        object.__setattr__(self, "radius", _radius(self.radius))
         actor_type = self.expected_actor_type
         if actor_type is not None and (not isinstance(actor_type, str) or not actor_type.strip()):
             raise ValueError("expected a nonempty actor type")
@@ -298,16 +296,25 @@ class EntityNearGoal:
 
 
 @dataclass(frozen=True, slots=True)
-class EntityVisibilityGoal:
+class EntityNearGoal(_EntityGoal):
+    """Stand near a supported actor by unique ID, optionally verifying identity."""
+
+    radius: float
+
+    def __post_init__(self):
+        _EntityGoal.__post_init__(self)
+        object.__setattr__(self, "radius", _radius(self.radius))
+
+
+@dataclass(frozen=True, slots=True)
+class EntityVisibilityGoal(_EntityGoal):
     """Stand within range of a feet-relative aim point with a clear block ray."""
 
-    entity_id: int
     aim_offset: Point = field(kw_only=True)
     max_distance: float = field(kw_only=True)
 
     def __post_init__(self):
-        if not isinstance(self.entity_id, int) or self.entity_id == 0:
-            raise ValueError("expected a nonzero actor unique ID")
+        _EntityGoal.__post_init__(self)
         offset = tuple(map(float, self.aim_offset))
         if len(offset) != 3 or not all(map(math.isfinite, offset)):
             raise ValueError("aim_offset must contain three finite world-axis coordinates")

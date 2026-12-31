@@ -28,7 +28,7 @@ from .navigation import (
     BlockFaceGoal,
     Cell,
     EntityNearGoal,
-    EntityVisibilityGoal,
+    _EntityGoal,
     NavigationEvent,
     NavigationGoal,
     NavigationPlan,
@@ -38,7 +38,7 @@ from .navigation import (
     _matches_by_cell,
     _require_goal,
 )
-from ._navigation_goals import PlacementProbe, _GoalState, _resolve_goal, _VisibilityScanBudget
+from ._navigation_goals import PlacementProbe, _resolve_goal, _VisibilityScanBudget
 from ._navigation_search import SearchLaunch, SearchWindow
 from ._navigation_graph import _StandingGraph
 
@@ -55,20 +55,18 @@ from ._route_execution import RouteGuardMonitor, selected_walk_reads
 
 
 class RouteAdmission:
-    def _navigation_instances(self, *goals: NavigationGoal | None) -> dict[int | EntityNearGoal, object | None]:
+    def _navigation_instances(self, *goals: NavigationGoal | None) -> dict[int | _EntityGoal, object | None]:
         """Bind visible targets before an action can queue behind other movement."""
-        instances: dict[int | EntityNearGoal, object | None] = {}
+        instances: dict[int | _EntityGoal, object | None] = {}
         entities = self._entities
         if entities is None:
             return instances
 
         def bind(goal: NavigationGoal | None) -> None:
-            if isinstance(goal, EntityNearGoal):
+            if isinstance(goal, _EntityGoal):
                 self._navigation_entity_feet(goal, instances)
                 if goal._checks_identity:
                     instances.setdefault(goal, None)
-            elif isinstance(goal, EntityVisibilityGoal):
-                self._navigation_entity_feet(goal.entity_id, instances)
             elif isinstance(goal, (AnyGoal, AllGoal)):
                 for child in goal.goals:
                     bind(child)
@@ -81,13 +79,13 @@ class RouteAdmission:
         return instances
 
     def _navigation_entity_feet(
-        self, entity: int | EntityNearGoal, instances: dict[int | EntityNearGoal, object | None] | None,
+        self, entity: int | _EntityGoal, instances: dict[int | _EntityGoal, object | None] | None,
     ) -> Point | None:
         entities = self._entities
         if entities is None:
             return None
-        guarded = isinstance(entity, EntityNearGoal) and entity._checks_identity
-        entity_id = entity.entity_id if isinstance(entity, EntityNearGoal) else entity
+        guarded = isinstance(entity, _EntityGoal) and entity._checks_identity
+        entity_id = entity.entity_id if isinstance(entity, _EntityGoal) else entity
         key = entity if guarded else entity_id
         if instances is not None and key in instances and instances[key] is None:
             return None
@@ -106,16 +104,10 @@ class RouteAdmission:
         return feet
 
     def _navigation_goal(
-        self, blocks, goal: NavigationGoal, instances: dict[int | EntityNearGoal, object | None] | None = None, *,
+        self, blocks, goal: NavigationGoal, instances: dict[int | _EntityGoal, object | None] | None = None, *,
         visibility_budget: _VisibilityScanBudget | None = None, track_terrain=False,
     ):
-        if isinstance(goal, EntityNearGoal):
-            return _GoalState(goal, point=self._navigation_entity_feet(goal, instances))
-        if isinstance(goal, (AllGoal, AnyGoal)):
-            children = tuple(self._navigation_goal(blocks, child, instances, visibility_budget=visibility_budget,
-                                                   track_terrain=track_terrain) for child in goal.goals)
-            return _GoalState(goal, children=children)
-        return _resolve_goal(goal, blocks, lambda entity_id: self._navigation_entity_feet(entity_id, instances),
+        return _resolve_goal(goal, blocks, lambda target: self._navigation_entity_feet(target, instances),
                              visibility_budget, track_terrain=track_terrain)
 
     def _require_follow_reader(self, failure: Exception | None = None) -> None:

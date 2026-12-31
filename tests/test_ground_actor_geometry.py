@@ -430,6 +430,36 @@ class GroundActorGeometry(IsolatedAsyncioTestCase):
                 self.assertEqual(target is not None,recovered)
                 self.assertEqual(bot.observed_entity_geometry(rid).bounding_box is not None,recovered)
 
+    async def test_2259_visibility_uses_the_bound_target_for_rays_and_between_slices(self):
+        from endpilot import AnyGoal, EntityVisibilityGoal
+        from endpilot._navigation_goals import _VisibilityScanBudget
+
+        bot = self.bot(protocol=2259)
+        wire = self.peer(bot)
+        b = wire.protocol.binding
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.connect(bot, wire)
+        actor, blocks = bot._live.movement, bot._live.blocks
+        await self.applied(bot, wire, self.spawn(b, 80, kind="sheep", size=(.9, 1.3)),
+                           self.move(b, 80, is_on_ground=True))
+        goals = AnyGoal(tuple(EntityVisibilityGoal(-80, aim_offset=(0., .4, 0.), max_distance=3.,
+                                                   expected_actor_type=kind)
+                              for kind in (None, "minecraft:pig", "minecraft:sheep")))
+        bound = actor._navigation_instances(goals)
+        def points():
+            return actor._navigation_goal(blocks, goals, bound).moving_points()
+
+        self.assertEqual(points(), (None, None, (4., 64.4, 3.)))
+        with patch.object(blocks, "_outline_at", return_value=((), False)):
+            state = actor._navigation_goal(blocks, goals, bound, visibility_budget=_VisibilityScanBudget(32))
+            self.assertTrue(state.check((2, 64, 3))[0])
+            self.assertFalse(state.children[2].check((0, 64, 3))[0])
+        await self.applied(bot, wire, b.RemoveActorPacket(entity_id=-80),
+                           self.spawn(b, 80, kind="sheep", size=(.9, 1.3)),
+                           self.move(b, 80, is_on_ground=True))
+        self.assertIsNotNone(bot.observed_navigation_target(80))
+        self.assertEqual(points(), (None, None, None))
+
     async def test_2259_sheep_death_does_not_rebind_an_existing_near_goal(self):
         from endpilot import EntityNearGoal
         bot=self.bot(protocol=2259)

@@ -414,17 +414,18 @@ Regions describe **planned centerline exposure**, not a physical collision volum
 | `BlockInteractionGoal(position, max_distance=5.0)` | A clear ray to a supported sampled point on the target outline from the standing eye. The match adds a block-local `click_pos` for `use_item_on()`. |
 | `BlockPlacementGoal(destination, max_distance=None, *, center_faces=None)` | A clear ray to a supported face adjoining the observed air destination. The omitted distance uses the session's ordinary placement selection range. The match adds `destination` to the support `position`, `face`, and `click_pos`. |
 | `EntityNearGoal(entity_id, radius, *, expected_actor_type=None, expected_player_uuid=None)` | A stance within a three-dimensional radius of the verified feet of a supported observed actor identified by unique actor ID. The optional keywords verify the actor type or player identity. |
-| `EntityVisibilityGoal(entity_id, *, aim_offset, max_distance)` | A stance with a clear block ray to a world-axis offset from the observed entity's latest verified feet. |
+| `EntityVisibilityGoal(entity_id, *, aim_offset, max_distance, expected_actor_type=None, expected_player_uuid=None)` | A stance with a clear block ray to a world-axis offset from the observed entity's latest verified feet. |
 | `AnyGoal(goals)`, `AllGoal(goals)` | One stance that satisfies any or all children in a nonempty goal sequence. Matching block faces follow child order. |
 
 Entity goals use the same verified feet as `bot.observed_navigation_target(runtime_id)`.
 Alongside remote players and ordinary villagers, protocol 2225 supports adult
 cows, sheep, pigs, mooshrooms and chickens with a known feet reference, a
 ground report and ordinary body dimensions. Protocol 2259 also admits the
-verified feet of upright adult sheep for
-`EntityNearGoal(..., expected_actor_type="minecraft:sheep")`. The explicit
-type is required on 2259. This capability covers feet observation and typed
-near goals for sheep. The moving goal stays bound to the
+verified feet of grounded adult sheep. Pass
+`expected_actor_type="minecraft:sheep"` to either `EntityNearGoal` or
+`EntityVisibilityGoal` for sheep on 2259. A jump can temporarily make
+the feet unknown. An aim offset is relative to these feet, so the ray
+requires a current target. The moving goal stays bound to the
 current appearance and cannot continue against a replacement after death
 or removal. Recheck after a jump, lost sight or a change of pose. If every option requires an actor whose feet are
 unknown, the planner can return `unknown` without expanding terrain.

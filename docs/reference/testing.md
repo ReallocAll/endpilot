@@ -255,7 +255,7 @@ result = await bot.place_block(
 A replacement request without that observation or a default request on known
 short grass returns `precondition_failed` before sending a click.
 
-The MCP tool `observed_block(x, y, z, layer=0)` reads the cache without
+The MCP tool `get_block(x, y, z, layer=0)` reads the cache without
 requesting terrain. The result shows `observed: false` for unknown blocks and
 `is_air: true` for observed air. Use the MCP tool
 `place_block(x, y, z, expected_runtime_id, face=1, click_pos=None, timeout=15)`
@@ -526,6 +526,16 @@ started six blocks away and stopped about one block from the sheep. On the
 unmodified control, the body was observed but the near search returned
 `unknown` without expansions. Swimming movement and removal made the
 candidate's feet unavailable as well.
+
+In a fresh peaceful Survival world on 1.26.71.1 over NetherNet HTTP,
+an MCP script used `EntityVisibilityGoal` with a 0.4-block vertical aim
+offset and 2.8-block range. Without the sheep type, planning returned
+`unknown` with no expansions. With the type, three approaches stopped
+when the sheep's verified feet became unavailable. A fourth approach to
+the same actor reached the goal in 28 movement frames. BDS `querytarget`
+confirmed the player's final X/Z within 0.001 blocks of prediction.
+The client checked visibility. The server position check alone cannot
+establish the ray or the result of an interaction.
 
 In a separate controlled hunt with explicit caller opt-in, complete ordinary
 XYZ contacts restored the same adult's feet after knockback. Retaining

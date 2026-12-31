@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from endpilot import AnyGoal, Bot, BoxGoal, Client, FootGoal, NavigationEdit, NavigationEditReceipt
+from endpilot import AnyGoal, Bot, BoxGoal, Client, EntityVisibilityGoal, FootGoal, NavigationEdit, NavigationEditReceipt
 from endpilot.mcp_server import create_server
 from endpilot.navigation import NavigationResult
 
@@ -18,7 +18,8 @@ class PlayerApi(IsolatedAsyncioTestCase):
 
         bot = Client()
         box = BoxGoal((-3, 65, 1), (4, 67, 2))
-        for goal in (box, AnyGoal((FootGoal((0, 65, 0)), box))):
+        sight = EntityVisibilityGoal(-80, aim_offset=(0, .4, 0), max_distance=3, expected_actor_type="minecraft:sheep")
+        for goal in (box, AnyGoal((FootGoal((0, 65, 0)), box)), sight):
             with self.subTest(goal=goal):
                 wire = json.loads(_encode({"args": [goal]}, default=_argument))
                 self.assertEqual(_bind(bot.navigate, wire["args"], {}).arguments["goal"], goal)

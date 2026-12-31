@@ -93,6 +93,11 @@ async def main(bot, entity_id, actor_type):
             "feet_position": bot.feet_position}
 ```
 
+When a clear block ray matters, use `EntityVisibilityGoal(entity_id,
+aim_offset=(0, 0.4, 0), max_distance=2.8, expected_actor_type=actor_type)`
+for a low aim point on an adult sheep. A moving animal can temporarily
+lose its verified feet. Check for `unknown` before trying again.
+
 Before interacting, recheck `bot.observed_navigation_target(runtime_id)`
 and its `entity.entity_id`. A runtime ID can be reused. Submitting
 `interact_entity` alone does not prove an effect.

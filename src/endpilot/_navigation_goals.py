@@ -711,7 +711,7 @@ def _interaction_probe(goal: BlockInteractionGoal | BlockPlacementGoal, blocks, 
 
 
 def _resolve_goal(
-    goal: NavigationGoal, blocks, entity_feet: Callable[[int], Point | None],
+    goal: NavigationGoal, blocks, entity_feet: Callable[[EntityNearGoal | EntityVisibilityGoal], Point | None],
     visibility_budget: _VisibilityScanBudget | None, *, track_terrain=False,
 ) -> _GoalState:
     if isinstance(goal, BlockFaceGoal):
@@ -721,15 +721,16 @@ def _resolve_goal(
     if isinstance(goal, NearGoal):
         return _GoalState(goal, point=goal.position)
     if isinstance(goal, EntityNearGoal):
-        return _GoalState(goal, point=entity_feet(goal.entity_id))
+        return _GoalState(goal, point=entity_feet(goal))
     if isinstance(goal, EntityVisibilityGoal):
-        feet = entity_feet(goal.entity_id)
+        feet = entity_feet(goal)
         if feet is not None:
             point = tuple(value + offset for value, offset in zip(feet, goal.aim_offset, strict=True))
             if all(map(math.isfinite, point)):
-                assert visibility_budget is not None
-                return _GoalState(goal, point=point,
-                                  visibility_probe=_entity_visibility_probe(goal, point, blocks, visibility_budget))
+                # Between search slices only moving points are compared. No ray is evaluated.
+                probe = (None if visibility_budget is None else
+                         _entity_visibility_probe(goal, point, blocks, visibility_budget))
+                return _GoalState(goal, point=point, visibility_probe=probe)
     if isinstance(goal, (AnyGoal, AllGoal)):
         children = tuple(_resolve_goal(child, blocks, entity_feet, visibility_budget, track_terrain=track_terrain)
                          for child in goal.goals)
