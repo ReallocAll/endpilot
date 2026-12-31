@@ -562,6 +562,9 @@ def _ordinary_step_edge(
             return coast
     unknown = False
     patterns = ((1, 1.), (0, 1.), (2, 1.), (3, 1.)) if kind == "jump" else ((0, 1.), (0, .65), (0, .4))
+    if contact_ascent and kind == "jump":
+        # Try a standing takeoff before a run-up on an already proved rise.
+        patterns = ((0, 1.), (1, 1.), (2, 1.), (3, 1.))
     if stationary_launch and kind == "jump":
         patterns = ((0, 1.),)
     offsets = ((0., 0.),) if axial_source is not None else ((0., 0.), (-.18, 0.), (.18, 0.), (0., -.18), (0., .18))

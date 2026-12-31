@@ -6,7 +6,7 @@ from unittest.mock import patch
 from endpilot import Client,FootGoal
 from endpilot.block_data import _hashes_for_name
 from endpilot._movement_intent import FrameIntent
-from native_ground import RegionNativeModel,RULES
+from native_ground import RegionNativeModel,RULES,put_block
 from test_public_wire_receipts import block_changes
 
 
@@ -20,6 +20,44 @@ class NavigationInputReceipts(IsolatedAsyncioTestCase):
         bot=Client("NativeHandoff",protocol=2259)
         bot._live.movement,bot._live.blocks=actor,blocks
         return actor,blocks,bot,replace(RULES,preserve_ordinary_route=True)
+
+    async def test_dry_rise_reaches_under_tight_budget_and_honors_cleanup_reserve(self):
+        for ticks, changed_support in ((16, False), (17, False), (17, True)):
+            with self.subTest(ticks=ticks, changed_support=changed_support):
+                actor, blocks, bot, _ = self.fixture()
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                for x in range(1, 8):
+                    for z in range(-3, 4):
+                        put_block(blocks, (x, 66, z, 0), stone)
+                rules = replace(RULES, vertical_radius=3, prefer_feasible_ordinary=True)
+                attempts = []
+
+                async def send(packet, before_send=None):
+                    if changed_support and directional(packet) and not attempts:
+                        attempts.append(packet)
+                        air, = _hashes_for_name("minecraft:air", protocol=2259)
+                        put_block(blocks, (1, 66, 0, 0), air)
+                    if before_send:
+                        before_send()
+
+                with patch.object(actor, "_send_typed_input", side_effect=send):
+                    result = await bot.navigate(FootGoal((1, 67, 0)), rules=rules,
+                                                ticks=ticks, timeout=5)
+                self.assertFalse(result.input_release_unconfirmed)
+                if changed_support:
+                    self.assertTrue(attempts)
+                    self.assertFalse(result.arrived)
+                    self.assertEqual(result.movement_frames_handed_off, 0)
+                    self.assertEqual(result.frames, 0)
+                    continue
+                if ticks == 16:
+                    self.assertEqual((result.status, result.charged_ticks), ("budget", 0))
+                    self.assertFalse(result.input_attempted)
+                else:
+                    self.assertTrue(result.arrived)
+                    self.assertEqual(result.stand_position, (1, 67, 0))
+                    self.assertLessEqual(result.charged_ticks, ticks)
+                    self.assertIsNotNone(bot.stationary_supported_feet())
 
     async def test_idle_and_block_payload_share_handoff_without_early_commit(self):
         actor, _, _, _ = self.fixture()
