@@ -454,6 +454,28 @@ evaluate every candidate, even with `limit=0`. The worker proxy bounds
 retained candidates per run and applies its usual reply size limit to the
 final result.
 
+## Observe specific blocks
+
+Use `Client.observe_blocks` or `Bot.world.observe_blocks` for a small set of
+cells. The MCP tool `observe_blocks` takes the same positions as an array of
+XYZ triples and marks missing entries with `observed=false`.
+
+```python
+support, destination = await client.observe_blocks(
+    [(10, 63, -4), (10, 64, -4)], timeout=2
+)
+if support is not None and destination is not None:
+    print(support.is_air, destination.is_air)
+```
+
+The call accepts cached observations and requests each missing section at
+most once when the server permits it. Results keep the input order, including
+duplicates. Timeout returns a current snapshot with `None` for unknown cells.
+Use `timeout=0` to read only the cache or `layer=1` for the auxiliary layer.
+A dimension change raises `ColumnCoverageInvalidated`. Disconnect raises
+`ConnectionError`. Cache hits provide no evidence of a new action. Use the
+action's receipt to establish what happened after a click.
+
 ## Wait for terrain coverage
 
 Use `bot.column_coverage((chunk_x, chunk_z))` to read one column's current

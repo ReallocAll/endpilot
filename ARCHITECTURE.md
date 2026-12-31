@@ -76,6 +76,14 @@ the search sample. Reuse the failure only while the terrain proof and
 player position hold. An inconclusive comparison wakes the planner.
 Item pursuit still uses the exact supported drop anchor.
 
+## Terrain observation
+
+[Mineflayer waits for missing columns using load events](https://github.com/PrismarineJS/mineflayer/blob/34bcfd254585f6cda0da17cb4b0f88537fdc7659/lib/plugins/blocks.js#L70-L105).
+Bedrock can first announce a column and then accept individual section
+requests. `observe_blocks` watches terrain revisions so new announcements,
+section responses and individual block updates can each advance the read.
+It returns one current view, never a union of samples from different times.
+
 ## Hotbar selection
 
 [Mineflayer equip](https://github.com/PrismarineJS/mineflayer/blob/34bcfd254585f6cda0da17cb4b0f88537fdc7659/lib/plugins/simple_inventory.js#L87-L123)

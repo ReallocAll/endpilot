@@ -8,6 +8,7 @@ from .skin import Skin
 class World:
     def __init__(self, client: Client):
         self.get_block = client.observed_block
+        self.observe_blocks = client.observe_blocks
         self.get_block_name = client.observed_block_name
         self.find_block = client.find_block
         self.find_blocks = client.find_blocks

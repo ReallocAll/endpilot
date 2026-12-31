@@ -1,6 +1,9 @@
 """Terrain Access for the joined player."""
 
+import asyncio
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack
+from math import isfinite
 from typing import Literal
 
 from bedrock_protocol import nbt
@@ -39,6 +42,75 @@ class TerrainAccess:
     ) -> BlockObservation | None:
         """Last server-supplied block, or None until that position is known."""
         return joined(self._live.blocks).observed_block(position, layer=layer)
+
+    async def observe_blocks(
+        self, positions: Iterable[tuple[int, int, int]], *, layer: int = 0, timeout: float = 15,
+    ) -> tuple[BlockObservation | None, ...]:
+        """Read cells together, requesting missing sections once as they become available.
+
+        Preserve input order and duplicates. Timeout returns the latest snapshot
+        with None for missing observations. Zero timeout reads only the cache.
+        A cache hit does not prove a recent change or an action's outcome.
+        """
+        if type(layer) is not int or layer not in (0, 1):
+            raise ValueError("layer must be 0 or 1")
+        if type(timeout) not in (int, float) or not isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout must be finite and nonnegative")
+        cells = tuple(_cell(position) for position in positions)
+        blocks = joined(self._live.blocks)
+        epoch = blocks._terrain_epoch
+
+        def snapshot():
+            if (self._live.blocks is not blocks or blocks._closed or self.session_end is not None
+                    or blocks.packets._reader_end_result()[0]):
+                raise ConnectionError("session ended while observing blocks")
+            if blocks._terrain_epoch != epoch or blocks.movement._changing_dimension:
+                raise ColumnCoverageInvalidated("dimension_changed")
+            return tuple(blocks.observed_block(cell, layer=layer) for cell in cells)
+
+        values = snapshot()
+        if not timeout or None not in values:
+            return values
+        changed = asyncio.Event()
+        requested = set()
+        revision = blocks._navigation_revision
+
+        def received(_):
+            # A LevelChunk announcement can make a section requestable before
+            # the first coverage event. Sparse updates can resolve single cells.
+            if blocks._navigation_revision != revision or blocks._terrain_epoch != epoch or blocks._closed:
+                changed.set()
+
+        with ExitStack() as listeners:
+            listeners.callback(blocks.packets.subscribe_raw(received))
+            listeners.callback(blocks.packets.subscribe_reader_end(lambda _: changed.set()))
+            listeners.callback(self.subscribe_session_end(lambda _: changed.set()))
+            limit = asyncio.timeout(timeout)
+            try:
+                async with limit:
+                    while None in values:
+                        changed.clear()
+                        revision = blocks._navigation_revision
+                        for cell, value in zip(cells, values, strict=True):
+                            if value is not None:
+                                continue
+                            section = tuple(axis >> 4 for axis in cell)
+                            if section in requested:
+                                continue
+                            column = blocks._requestable_column(cell)
+                            if column is None or section[1] in column.pending:
+                                continue
+                            requested.add(section)
+                            await blocks.request_sub_chunk(cell)
+                            if changed.is_set():
+                                break
+                        await changed.wait()
+                        values = snapshot()
+            except TimeoutError:
+                if not limit.expired():
+                    raise
+                return snapshot()
+        return values
 
     def observed_placement_support(self, position: tuple[int, int, int]) -> bool | None:
         """Check an ordinary standing click against cached support geometry.

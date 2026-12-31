@@ -8,7 +8,7 @@ terrain in the background. Joining does not guarantee a complete map.
 | --- | --- |
 | Inspect the player | `position`, `health`, `hunger`, `player_id` |
 | Communicate | `chat(message)`, `command(command)`, `events.on_chat(callback)` |
-| Find blocks | `world.get_block(position)`, `world.find_blocks(name)` |
+| Find blocks | `world.get_block(position)`, `world.observe_blocks(positions)`, `world.find_blocks(name)` |
 | Interact | `mine(position)`, `world.place(...)`, `world.collect(position)` |
 | Find or follow actors | `entities.observed`, `entities.nearest(...)`, `entities.follow(runtime_id)` |
 | Navigate | `goto(x, y, z)`, `navigation.plan(goal)`, `navigation.navigate(goal, rules=...)` |

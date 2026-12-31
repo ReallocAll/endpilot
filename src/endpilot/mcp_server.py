@@ -698,6 +698,7 @@ def create_server(
     server.tool()(player.stop_walk)
     server.tool()(player.disconnect)
     server.tool()(player.get_block)
+    server.tool()(player.observe_blocks)
     server.tool()(player.place_block)
     server.tool()(player.request_sub_chunk)
     player._accounts.register(server)

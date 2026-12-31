@@ -379,7 +379,19 @@ class PlayerActions:
         """Read the latest block snapshot in the current dimension without sending a packet."""
         position = (x, y, z)
         bot = self.connected_bot()
-        block = bot.observed_block(position, layer=layer)
+        return self._block_snapshot(bot, position, layer, bot.observed_block(position, layer=layer))
+
+    async def observe_blocks(
+        self, positions: list[tuple[StrictInt, StrictInt, StrictInt]], layer: StrictInt = 0, timeout: float = 15,
+    ) -> list[_BlockSnapshot]:
+        """Read cells in order, requesting missing sections. Unobserved cells remain unknown at timeout."""
+        with self._connection_action() as bot:
+            blocks = await bot.observe_blocks(positions, layer=layer, timeout=timeout)
+            return [self._block_snapshot(bot, cell, layer, block)
+                    for cell, block in zip(positions, blocks, strict=True)]
+
+    @staticmethod
+    def _block_snapshot(bot, position, layer, block):
         return {"name": bot.observed_block_name(position, layer=layer),
                 "position": position, "layer": layer, "observed": block is not None,
                 "runtime_id": None if block is None else block.runtime_id,
