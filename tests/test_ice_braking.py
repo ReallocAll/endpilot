@@ -48,6 +48,11 @@ class IceArrival(IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(bot.movement_state.feet_position[0], 3.5, delta=.01)
                 self.assertFalse(result.input_release_unconfirmed)
                 self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+                feet = bot.movement_state.feet_position
+                self.assertFalse(blocks.terrain.dry_footprint(feet))
+                self.assertEqual(bot.stationary_supported_feet(), feet)
+                actor._motion.velocity = (.0005, 0., 0.)
+                self.assertIsNone(bot.stationary_supported_feet())
 
     async def test_continuous_ice_travel_and_short_budget(self):
         for protocol, floor, ground, ticks in (
@@ -82,3 +87,8 @@ class IceArrival(IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(bot.movement_state.feet_position[0], 7.5, delta=.01)
                 self.assertFalse(result.input_release_unconfirmed)
                 self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+                feet = bot.movement_state.feet_position
+                self.assertFalse(blocks.terrain.dry_footprint(feet))
+                self.assertEqual(bot.stationary_supported_feet(), feet)
+                actor._motion.velocity = (.0005, 0., 0.)
+                self.assertIsNone(bot.stationary_supported_feet())

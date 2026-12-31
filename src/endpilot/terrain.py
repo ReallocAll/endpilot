@@ -783,8 +783,8 @@ class Terrain:
     def ordinary_stone_support(self, position: tuple[int, int, int]) -> bool | None:
         return self.world._dry_full_support(position, ("minecraft:stone",))
 
-    def dry_footprint(self, feet) -> bool:
-        """Require a full ordinary floor under every column the stationary body overlaps."""
+    def dry_footprint(self, feet, *, allow_ice=False) -> bool:
+        """Require full dry support under each column. Only settled observers may include ice."""
         x, y, z = feet
         level = round(y)
         if abs(y - level) > _POSE_TOLERANCE:
@@ -793,8 +793,10 @@ class Terrain:
         rows = range(floor(z - _PLAYER_HALF_WIDTH), ceil(z + _PLAYER_HALF_WIDTH))
         for i, j in product(columns, rows):
             cell = i, level - 1, j
-            if (self.world._dry_full_support(cell, ordinary_friction=True) is not True
-                    or self.world.observed_block_collision_boxes(cell) != (_UNIT_BOX,)):
+            ordinary = self.world._dry_full_support(cell, ordinary_friction=True) is True
+            if not ordinary and not (allow_ice and self.ice_stance((i, level, j))):
+                return False
+            if self.world.observed_block_collision_boxes(cell) != (_UNIT_BOX,):
                 return False
         return True
 

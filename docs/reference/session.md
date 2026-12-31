@@ -518,6 +518,8 @@ joined session.
 ordinary Survival input feet, known dry full support and live body clearance,
 including after a supported ordinary movement when ground is unreported. It
 returns the current input feet or `None` if the evidence is insufficient.
+On ice and packed ice this observation requires zero modeled velocity.
+A released key alone cannot establish rest while the player slides.
 This read-only check does not change `on_ground` or `predicted_support_contact`,
 confirm a server position, establish placement or mining success, or grant an
 action. Recheck before interacting and use the action's normal server receipts.

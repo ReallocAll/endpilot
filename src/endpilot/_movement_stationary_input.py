@@ -226,7 +226,10 @@ class StationaryInput:
         if pose is None:
             return None
         feet = pose[2]
-        if blocks.terrain.dry_footprint(feet) and blocks.terrain.level_walk_clearance(feet, feet) is True:
+        # Ordinary rest tolerance still permits measurable drift on ice.
+        still = not any(self._motion.velocity)
+        if (blocks.terrain.dry_footprint(feet, allow_ice=still)
+                and blocks.terrain.level_walk_clearance(feet, feet) is True):
             return feet
         return None
 
