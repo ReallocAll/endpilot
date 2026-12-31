@@ -634,6 +634,19 @@ class NavigationRules:
         return self._region_cost(feet, center) is not None
 
 
+def _collection_rules(rules: NavigationRules | None, radius: int = 8) -> NavigationRules:
+    """A collection grants mining of its selected block only, never route edits."""
+    if rules is None:
+        return NavigationRules(search_radius=int(radius), max_digs=0, max_placements=0,
+                               allow_swimming=False, allow_parkour=False, allow_sprinting=False)
+    if not isinstance(rules, NavigationRules):
+        raise TypeError("expected NavigationRules")
+    if (rules.max_digs != 0 or rules.max_placements != 0 or rules.allow_open_doors
+            or rules.open_passages or rules.pressure_passages):
+        raise ValueError("collection routes require zero edit limits and no passage actions")
+    return rules
+
+
 @dataclass(frozen=True, slots=True)
 class BlockFaceMatch:
     position: Cell

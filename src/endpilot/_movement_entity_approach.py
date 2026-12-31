@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 
 from .entities import Entities
 from .entity_state import EntityState
-from .navigation import Cell, EntityNearGoal, NavigationResult, NavigationRules, Point
+from .navigation import Cell, EntityNearGoal, NavigationResult, NavigationRules, Point, _collection_rules
 from .simulation import (
     _PLAYER_HALF_WIDTH,
 )
@@ -252,7 +252,7 @@ class EntityApproach:
                              resolve: Callable[[int], EntityState | None], *, ticks: int,
                              deadline: float | None, search_radius: int | None = None,
                              on_route: Callable[[], None] | None = None,
-                             route_guard=None,
+                             route_guard=None, rules: NavigationRules | None = None,
                              on_route_result: Callable[[NavigationResult, Cell | None], None] | None = None,
                              _pickup: _DropAttempt | None = None, on_parked: Callable[[], None] | None = None) -> None:
         self._require_prediction()
@@ -270,9 +270,7 @@ class EntityApproach:
                               on_route_result, on_parked=on_parked)
         if on_route is not None:
             on_route()
-        radius = {} if search_radius is None else {"search_radius": int(search_radius)}
-        rules = NavigationRules(**radius, allow_swimming=False, allow_sprinting=False,
-                                allow_parkour=False, max_digs=0, max_placements=0)
+        rules = _collection_rules(rules, 8 if search_radius is None else search_radius)
         await self._navigate_goal(blocks, EntityNearGoal(target.entity_id, _LEDGE_RADIUS),
                                   rules, attempt.budget, pickup=pickup, route_guard=route_guard,
                                   on_plan=pickup.adopted)

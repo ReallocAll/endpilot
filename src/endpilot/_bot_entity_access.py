@@ -6,6 +6,7 @@ from uuid import UUID
 
 
 from ._navigation_attempt import NavigationRouteView
+from .navigation import NavigationRules, _collection_rules
 from .authentication import (
     _OnlineIdentity,
 )
@@ -507,10 +508,12 @@ class EntityAccess:
 
     async def collect_drop(
         self, runtime_id: int | EntityState | PendingItemPickup, *, ticks: int = 120, timeout: float = 15,
+        rules: NavigationRules | None = None,
         route_guard: Callable[[NavigationRouteView], bool] | None = None, park_timeout: float | None = None,
     ) -> ItemPickup:
         """Approach the observed drop and confirm the matching own pickup.
 
+        Supply rules for a terrain-aware approach without edits or passage actions.
         A pending pickup or item snapshot binds its original actor instance.
         A runtime ID binds the actor visible at entry. The returned Take
         contains the item snapshot. Inventory income needs separate evidence.
@@ -527,6 +530,7 @@ class EntityAccess:
         return await collect_observed_drop(
             self._live.entities, self._live.movement, runtime_id, self.player_id, ticks=ticks, timeout=timeout, blocks=self._live.blocks,
             route_guard=route_guard, park_timeout=park_timeout,
+            rules=None if rules is None else _collection_rules(rules),
         )
 
     async def wait_for_item_drop(self, timeout: float = 15) -> EntityState:

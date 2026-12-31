@@ -100,7 +100,7 @@ class _DropAttempt:
 
 async def collect_observed_drop(
     entities, movement, runtime_id: int | EntityState | PendingItemPickup, player_id: int, *,
-    ticks: int = 120, timeout: float = 15, blocks=None, route_guard=None, park_timeout: float | None = None,
+    ticks: int = 120, timeout: float = 15, blocks=None, route_guard=None, park_timeout: float | None = None, rules=None,
 ) -> ItemPickup:
     """Approach an observed drop and return only after this player's pickup."""
     if park_timeout is not None and (type(park_timeout) not in (int, float)
@@ -141,7 +141,7 @@ async def collect_observed_drop(
         return pending.live_item if selected == runtime_id else None
 
     try:
-        if blocks is None and route_guard is not None:
+        if blocks is None and (route_guard is not None or rules is not None):
             raise RuntimeError("guarded pickup requires terrain observations")
         pickup = pending._next_own_take()
         if blocks is None:
@@ -151,7 +151,7 @@ async def collect_observed_drop(
         else:
             approach = movement._approach_drop(
                 blocks, entities, drop, resolve, ticks=ticks, deadline=deadline.when(),
-                route_guard=allowed if route_guard is not None else None,
+                rules=rules, route_guard=allowed if route_guard is not None else None,
                 on_route_result=record, _pickup=attempt,
                 on_parked=shorten_parked_wait if park_timeout is not None else None,
             )

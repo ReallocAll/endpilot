@@ -17,7 +17,7 @@ from .harvest import HarvestToolAcquisition, HarvestToolChest
 from .inventory import _InventoryMoveNotSubmitted, _MAIN_INVENTORY_SIZE, _stack_snapshot
 from .item_registry import vanilla_item_stack_limits
 from .movement import BlockApproach
-from .navigation import AllGoal, BlockFaceGoal, BlockInteractionGoal, BlockInteractionMatch, FootGoal, NavigationRules
+from .navigation import AllGoal, BlockFaceGoal, BlockInteractionGoal, BlockInteractionMatch, FootGoal, NavigationRules, _collection_rules
 from .protocol import _supports_feature
 
 
@@ -108,7 +108,7 @@ class _BlockAttempt:
     def __init__(self, session, position, before, dimension, epoch, *, timeout, ticks=0, search_radius=0,
                  progress=None, supply=_CollectionSupply(), bot=None, requested_drop_id=None,
                  cutoffs=_CollectionCutoffs(), fixed=None, prefer_current=False, route_guard=None,
-                 pickup_wait_timeout=None):
+                 pickup_wait_timeout=None, rules=None):
         self.session = session
         self.blocks = session.blocks
         self.movement = session.movement
@@ -122,7 +122,8 @@ class _BlockAttempt:
         self.requested_drop_id = requested_drop_id
         self.timeout = timeout
         self.ticks = ticks
-        self.search_radius = search_radius
+        self.rules = rules
+        self.search_radius = search_radius if rules is None else rules.search_radius
         self.cutoffs = cutoffs
         self.pickup_wait_timeout = pickup_wait_timeout
         self.fixed = fixed
@@ -317,8 +318,7 @@ class _BlockAttempt:
     def _navigation_rules(self):
         if not (0 <= self.ticks < math.inf and 0 <= self.search_radius < math.inf):
             raise ValueError("ticks and search radii must be finite and nonnegative")
-        return NavigationRules(search_radius=int(self.search_radius), allow_swimming=False,
-                               allow_sprinting=False, allow_parkour=False, max_digs=0, max_placements=0)
+        return _collection_rules(self.rules, self.search_radius)
 
     def _admit_start(self):
         self.require_target()
@@ -693,7 +693,9 @@ class _BlockAttempt:
             return
         attempt = observation.follow = _DropAttempt()
         attempt.budget = NavigationBudget(allowance=ticks, deadline=deadline)
-        rules = replace(self._navigation_rules(), search_radius=1, max_expansions=16)
+        rules = self._navigation_rules()
+        rules = replace(rules, search_radius=1, max_expansions=min(16, rules.max_expansions),
+                        allow_swimming=False, allow_sprinting=False, allow_parkour=False)
         observation.drop_origin_route = await self.movement._navigate_goal(
             self.blocks, FootGoal(target), rules, attempt.budget, route_guard=guard)
         return attempt
@@ -763,7 +765,7 @@ class _BlockAttempt:
                 end = min(end, cutoffs.pickup)
             await blocks.movement._approach_drop(
                 blocks, entities, current, resolve, ticks=ticks, deadline=end,
-                search_radius=self.search_radius, route_guard=allowed if route_guard is not None else None,
+                rules=self.rules, search_radius=self.search_radius, route_guard=allowed if route_guard is not None else None,
                 _pickup=attempt, on_route_result=lambda route, endpoint: observation.pickup_routes.append(
                     PickupRouteObservation(current.runtime_id, current.entity_id, route, endpoint)),
             )

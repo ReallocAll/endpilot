@@ -9,6 +9,7 @@ from weakref import ref
 from bedrock_protocol import GameType
 
 from ._navigation_attempt import NavigationRouteView
+from .navigation import NavigationRules, _collection_rules
 from .block_raycast import MiningFaceResult
 from .block_location import _cell
 from .blocks import (
@@ -615,10 +616,12 @@ class BlockActions:
     async def collect_block(
         self, position: tuple[int, int, int], *, ticks: int = 160,
         search_radius: int = 8, timeout: float = 15, prefer_current: bool = False,
-        route_guard: Callable[[NavigationRouteView], bool] | None = None,
+        rules: NavigationRules | None = None, route_guard: Callable[[NavigationRouteView], bool] | None = None,
     ) -> BlockCollection:
         """Approach an observed block, equip a tool and try one break and pickup.
 
+        Optional rules select movement for the approach and bound drop pursuit.
+        They replace search_radius and must disable route edits and passage actions.
         Return the evidence available when the attempt ends. Collection
         requires a matching drop, pickup by this player and a confirmed main
         inventory increase. Approach and active pickup share ticks, including
@@ -635,7 +638,7 @@ class BlockActions:
         self._require_inventory_enabled()
         return await joined(self._live.block_collector).collect(
             position, ticks=ticks, search_radius=search_radius, timeout=timeout,
-            prefer_current=prefer_current, route_guard=route_guard,
+            prefer_current=prefer_current, route_guard=route_guard, rules=_collection_rules(rules, search_radius),
         )
 
     async def collect_target_at_stance(
@@ -753,11 +756,14 @@ class BlockActions:
         self, names: str | int | Iterable[str] | Iterable[int], *, item_id: int, count: int,
         radius: int = 16, refresh_candidates: bool = False, wait_for_candidates: bool = False,
         work_timeout: float | None = None, ticks: int = 160, search_radius: int = 8, timeout: float = 15,
+        rules: NavigationRules | None = None,
         tool_chest: HarvestToolChest | None = None, tool_chests: Sequence[HarvestToolChest] | None = None,
         storage: CollectionStorage | None = None,
     ) -> CountedBlockCollection:
         """Collect a positive count of one item from nearby observed matching blocks.
 
+        Optional rules replace search_radius for block and pickup routes.
+        They must disable route edits and passage actions.
         Set wait_for_candidates to wait for the first match or a complete
         empty search when terrain is still loading. A shared work_timeout
         limits admission of further actions across the entire collection.
@@ -780,7 +786,7 @@ class BlockActions:
         return await joined(self._live.block_collector).collect_by_count(
             self, names, item_id=item_id, count=count, radius=radius, refresh_candidates=refresh_candidates, ticks=ticks,
             search_radius=search_radius, timeout=timeout, tool_chest=tool_chest, tool_chests=tool_chests,
-            storage=storage, wait_for_candidates=wait_for_candidates, work_timeout=work_timeout,
+            rules=_collection_rules(rules, search_radius), storage=storage, wait_for_candidates=wait_for_candidates, work_timeout=work_timeout,
         )
 
     async def collect_vein_by_count(

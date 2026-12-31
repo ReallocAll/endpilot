@@ -202,13 +202,13 @@ class _BlockCollector:
         if self._closed:
             raise ConnectionError("block collection session is closed")
 
-    async def collect(self, position, *, ticks, search_radius, timeout, prefer_current=False, route_guard=None):
+    async def collect(self, position, *, ticks, search_radius, timeout, prefer_current=False, route_guard=None, rules=None):
         if not isinstance(prefer_current, bool):
             raise TypeError("expected boolean prefer_current")
         if not (0 <= ticks < math.inf and 0 <= search_radius < math.inf):
             raise ValueError("expected finite nonnegative movement limits")
         return await self._collect_single(_cell(position), timeout, route_guard, ticks=ticks,
-                                          search_radius=search_radius, prefer_current=prefer_current)
+                                          search_radius=search_radius, prefer_current=prefer_current, rules=rules)
 
     async def collect_target_at_stance(
         self, target: MiningTarget, *, stand_position: tuple[int, int, int], expected_item_id: int,
@@ -360,7 +360,7 @@ class _BlockCollector:
     async def collect_by_count(
         self, bot: "Client", names: str | int | Iterable[str] | Iterable[int], *, item_id: int, count: int,
         radius: int = 16, refresh_candidates: bool = False, wait_for_candidates: bool = False,
-        work_timeout: float | None = None, ticks: int = 160, search_radius: int = 8, timeout: float = 15,
+        rules=None, work_timeout: float | None = None, ticks: int = 160, search_radius: int = 8, timeout: float = 15,
         tool_chest: HarvestToolChest | None = None, tool_chests: Sequence[HarvestToolChest] | None = None,
         storage: CollectionStorage | None = None,
     ) -> CountedBlockCollection:
@@ -376,7 +376,7 @@ class _BlockCollector:
 
         return await self._collect_counted(
             bot, find_candidates, refresh_candidates=refresh_candidates,
-            wait_for_candidates=wait_for_candidates, work_timeout=work_timeout,
+            wait_for_candidates=wait_for_candidates, work_timeout=work_timeout, rules=rules,
             item_id=item_id, count=count, ticks=ticks, search_radius=search_radius, timeout=timeout,
             tool_chest=tool_chest, tool_chests=tool_chests, storage=storage,
         )
@@ -398,7 +398,7 @@ class _BlockCollector:
         self, bot: "Client", find_candidates: Callable[[], BlockSearchResult], *, item_id: int, count: int,
         ticks: int, search_radius: int, timeout: float, tool_chest: HarvestToolChest | None,
         tool_chests: Sequence[HarvestToolChest] | None, storage: CollectionStorage | None,
-        refresh_candidates: bool = False, wait_for_candidates: bool = False, work_timeout: float | None = None,
+        refresh_candidates: bool = False, wait_for_candidates: bool = False, work_timeout: float | None = None, rules=None,
     ) -> CountedBlockCollection:
         if not isinstance(item_id, int) or isinstance(item_id, bool) or item_id == 0:
             raise ValueError("collection item ID must be a nonzero integer")
@@ -466,7 +466,7 @@ class _BlockCollector:
 
                 await self._run(self._collect_batch(
                     bot, progress, targets(), epoch, ticks=ticks, search_radius=search_radius,
-                    timeout=timeout, supply=supply, requested_drop_id=item_id, cutoffs=cutoffs,
+                    timeout=timeout, supply=supply, requested_drop_id=item_id, cutoffs=cutoffs, rules=rules,
                 ))
         except (Exception, asyncio.CancelledError) as error:
             error.collection_progress = progress.snapshot()
@@ -540,7 +540,7 @@ class _BlockCollector:
         self, bot: "Client | None", progress: _BatchProgress,
         targets: Iterable[tuple[_Target, BlockObservation | None]], epoch: int, *,
         ticks: int, search_radius: int, timeout: float, supply: _CollectionSupply = _CollectionSupply(),
-        requested_drop_id: int | None = None, cutoffs: _CollectionCutoffs = _CollectionCutoffs(), selected=None,
+        requested_drop_id: int | None = None, cutoffs: _CollectionCutoffs = _CollectionCutoffs(), selected=None, rules=None,
     ) -> None:
         async with self._lock:
             drops = None
@@ -564,7 +564,7 @@ class _BlockCollector:
                         result = await _BlockAttempt(
                             self, target, before, progress.dimension_id, ticks=ticks, search_radius=search_radius,
                             timeout=timeout, epoch=epoch, progress=progress, supply=supply,
-                            requested_drop_id=requested_drop_id, bot=bot, cutoffs=cutoffs,
+                            requested_drop_id=requested_drop_id, bot=bot, cutoffs=cutoffs, rules=rules,
                         ).run()
                     if not progress.commit(result):
                         break

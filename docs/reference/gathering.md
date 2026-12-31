@@ -383,6 +383,33 @@ async def main():
 asyncio.run(main())
 ```
 
+## Choose movement for gathering
+
+`collect_block`, `collect_by_count` and `collect_drop` take an optional
+`rules` argument. The same rules apply to the initial approach and to
+pursuit of a specific item actor. The rules supply the search radius.
+Without them the player uses dry movement without sprinting or parkour.
+
+```python
+from endpilot import NavigationRules
+
+travel = NavigationRules(
+    max_digs=0, max_placements=0, search_radius=12,
+    allow_sprinting=True, allow_swimming=False, allow_parkour=False,
+)
+receipt = await client.collect_by_count(
+    "oak_log", item_id=oak_log_id, count=4, radius=16,
+    rules=travel, wait_for_candidates=True, work_timeout=90,
+)
+```
+
+A collection can break its selected block. It cannot authorize extra digs,
+placements or door operations along the route. Use `max_digs=0` and
+`max_placements=0` and leave passage actions off. The short approach to
+a group of scattered drops stays local and dry. An actor can fall below
+its initial landing, so the vertical search can grow to include its new
+support. The original time and input budgets still apply.
+
 ## Collect by item count
 
 `await bot.collect_by_count("oak_log", item_id=oak_log_id, count=4, radius=8)`

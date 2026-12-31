@@ -61,6 +61,7 @@ class Entities:
         self.nearest = client.nearest_entity
         self.interact = client.interact_entity
         self.follow = client.follow_entity
+        self.collect_drop = client.collect_drop
 
     @property
     def observed(self):
