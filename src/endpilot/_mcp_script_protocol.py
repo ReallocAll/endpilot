@@ -62,7 +62,7 @@ def _member_kind(owner, name):
 
 
 _INPUT_RECORDS = {cls.__name__: cls for cls in (
-    navigation.FootGoal, navigation.XZGoal, navigation.NearXZGoal, navigation.YGoal, navigation.NearGoal,
+    navigation.FootGoal, navigation.BoxGoal, navigation.XZGoal, navigation.NearXZGoal, navigation.YGoal, navigation.NearGoal,
     navigation.BlockFaceGoal, navigation.BlockInteractionGoal, navigation.BlockPlacementGoal,
     navigation.EntityNearGoal, navigation.EntityVisibilityGoal, navigation.AnyGoal, navigation.AllGoal,
     navigation.NavigationRules, navigation.NavigationCosts, navigation.BlockRef,

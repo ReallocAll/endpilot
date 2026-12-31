@@ -1,14 +1,34 @@
 """Public player shortcuts and MCP share the same client and movement evidence."""
 import asyncio
+import json
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from endpilot import Bot, Client, FootGoal, NavigationEdit, NavigationEditReceipt
+from endpilot import AnyGoal, Bot, BoxGoal, Client, FootGoal, NavigationEdit, NavigationEditReceipt
 from endpilot.mcp_server import create_server
 from endpilot.navigation import NavigationResult
 
 
 class PlayerApi(IsolatedAsyncioTestCase):
+    def test_mcp_script_box_goal_round_trips(self):
+        from endpilot._mcp_script_protocol import _encode
+        from endpilot._mcp_script_worker import _argument
+        from endpilot._mcp_scripts import _bind
+
+        bot = Client()
+        box = BoxGoal((-3, 65, 1), (4, 67, 2))
+        for goal in (box, AnyGoal((FootGoal((0, 65, 0)), box))):
+            with self.subTest(goal=goal):
+                wire = json.loads(_encode({"args": [goal]}, default=_argument))
+                self.assertEqual(_bind(bot.navigate, wire["args"], {}).arguments["goal"], goal)
+
+        for lower in ([5, 65, 1], [0, 65], [True, 65, 1]):
+            with self.subTest(lower=lower):
+                wire = json.loads(_encode({"args": [box]}, default=_argument))
+                wire["args"][0]["fields"]["lower"] = lower
+                with self.assertRaises((TypeError, ValueError)):
+                    _bind(bot.navigate, wire["args"], {})
+
     async def test_single_owner_and_edit_permissions(self):
         receipt = NavigationResult("unknown", 2, input_release_unconfirmed=True)
         with patch.object(Client, "close", new_callable=AsyncMock) as close, \
