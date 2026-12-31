@@ -49,6 +49,9 @@ class SearchPass:
         self.search = search
         self.optimistic = optimistic
         self.allow_edits = allow_edits
+        self.mixed = (allow_edits and not optimistic and not search.prove_across_windows
+                      and search.graph.rules.edit_policy == "cost")
+        self.collect_unedited = not allow_edits or self.mixed
         self.needs_dig = allow_edits and search.dig_enabled and search.needs_dig
         self.using_states = self.allow_edits or self.search.can_use_passages
         self.search_graph = search.graph._for_edit_pass() if allow_edits else search.graph
@@ -67,8 +70,7 @@ class SearchPass:
         if self.using_states and bounds.children:
             # Edits and passage histories share one distance per cell in this pass.
             self.lower_bound = cache(self.lower_bound)
-        # Weight only the queue priority. Cost receipts and admissible pruning
-        # still use the original movement prices and lower bound.
+        # Weight only the queue priority. Receipts keep the original prices.
         weight = Fraction(self.search_graph.rules.edit_heuristic_weight) if allow_edits else 1
         if self.search.window.detour:
             weight = Fraction(self.search_graph.rules.detour_heuristic_weight)
@@ -101,14 +103,14 @@ class SearchPass:
         # Weighted searches already prefer progress. Keep their cheaper
         # arrival first on a tie. Never compare distinct terrain states.
         tie = (rank,) if self.closed is not None else (rank.openings, rank.height_changes, -rank.cost)
+        if self.mixed:
+            # On equal estimates, exhaust unmodified alternatives first.
+            # A pending write already pays its cost but has no state yet.
+            edited = isinstance(state, PendingEdit) or bool(state[1].dug or state[1].placed)
+            tie = (edited, *tie)
         return (score, tie, next(self.sequence)), rank, state
 
-    def run(self, *, cheaper_than=None):
-        if cheaper_than is not None:
-            moves = self.search.moves
-            first_edit = min(price for price, enabled in (
-                (moves.dig, self.search.dig_enabled), (moves.place, self.search.place_count),
-            ) if enabled)
+    def run(self):
         while self.queue:
             # All per-node terrain collectors have exited at this boundary.
             yield from self.search.pause()
@@ -119,26 +121,10 @@ class SearchPass:
                     continue
                 if self.search.timed_out():
                     return self.search.budget_result()
-                if (cheaper_than is not None and rank.cost + self.lower_bound(state.cell)
-                        + self.search.moves.walk + first_edit >= cheaper_than):
-                    continue
                 result = self.parkour(state)
                 if result is not None:
                     return result
                 continue
-            if cheaper_than is not None:
-                # Weighted queue priority is not a lower bound. Every new
-                # shortcut needs at least one edit. Pending edges already
-                # include that cost, even before their rays are resolved.
-                cost = rank.cost
-                if isinstance(state, PendingEdit):
-                    cell = state.proposal.destination
-                else:
-                    cell, changes, _ = state
-                    if not changes.dug and not changes.placed:
-                        cost += first_edit
-                if cost + self.lower_bound(cell) >= cheaper_than:
-                    continue
             if isinstance(state, PendingEdit):
                 # Keep every competing predecessor until its own rays succeed.
                 # Only proved arrivals participate in dominance and reconstruction.
@@ -315,7 +301,8 @@ class SearchPass:
                     continue
                 edge = self.search.walk_edge(graph, cell, neighbor, first=is_start)
                 self.search.uncertain |= edge is None
-                if (edge is None and self.search.accept_terrain is not None and not self.optimistic and not self.allow_edits
+                if (edge is None and self.search.accept_terrain is not None and not self.optimistic
+                        and self.collect_unedited and not (edits.dug or edits.placed)
                         and (not self.search.goal_in_window or any(
                             plate == neighbor for plate, _ in self.search.graph.rules.pressure_passages
                         ))):
@@ -486,7 +473,7 @@ class SearchPass:
                 return False
             # Request terrain beyond a provable opening, but approach only
             # as far as the live terrain permits with the door still closed.
-            graph = self.search_graph._with_edits(edits, None)
+            graph = self.search_graph._with_edits(edits, None) if edits.opened else self.prefix_graph
             before = edits_by_node[index]
             first = index == 0
             with self.search.graph.blocks._track_missing_sections() as missing:
@@ -526,11 +513,12 @@ class SearchPass:
         # The first fully confirmed pass has every reachable no-edit state.
         # Keep its native predecessors for follow without probing all the
         # stopping poses on the way to an otherwise complete route.
-        if self.search.follow_point is not None and not self.optimistic and not self.allow_edits:
-            self.search.follow_search = self.search_graph, self.ranks, self.previous, self.using_states, self.edits_by_arrival
+        if self.search.follow_point is not None and not self.optimistic and self.collect_unedited:
+            self.search.follow_search = self.prefix_graph, self.ranks, self.previous, self.using_states, self.edits_by_arrival
         if self.search.prove_across_windows:
             return NavigationPlan(*self.search.args, "unknown" if self.search.uncertain else "unreachable", expanded=self.search.expanded)
-        if self.search.window.window_origins is None or self.search.foot_unmatched or self.search.partial is not None or (self.allow_edits and not self.optimistic):
+        if (self.search.window.window_origins is None or self.search.foot_unmatched
+                or self.search.partial is not None or not (self.collect_unedited or self.optimistic)):
             return None
         if self.search.timed_out():
             return self.search.budget_result()
@@ -565,7 +553,7 @@ class SearchPass:
                 continue
             y = cell[1]
             distance = self.search.distance_to_goal(cell)
-            graph = self.search_graph._with_edits(edits, self.search.support) if self.using_states else self.search_graph
+            graph = self.search_graph._with_edits(edits, self.search.support) if edits.opened else self.prefix_graph
             first = state == self.initial
             entering = self.search.launch.entry_edge is not None and first
             for dx, dz in _ENTRY_STEPS if entering else self.search.moves.directions:
@@ -581,7 +569,7 @@ class SearchPass:
                     if self.optimistic or exit_edge is None:
                         if self.search.graph.rules.search_radius > 0:
                             self.search.unresolved_exit |= not self.optimistic or self.search.distance_to_goal(neighbor) < progress_limit
-                            if self.search.accept_terrain is not None and not self.allow_edits:
+                            if self.search.accept_terrain is not None and self.collect_unedited:
                                 candidate = (self.search.distance_to_goal(neighbor), rank.cost, cell, neighbor, state)
                                 if candidate[0] < progress_limit:
                                     unknown_exits.append(candidate)
@@ -643,4 +631,4 @@ class SearchPass:
                                                     clipped_observation=True)):
                         return (yield from self.search.finish_without_route("unknown"))
         if not self.optimistic:
-            self.search.confirmed = ({cell for cell, edits, _ in self.ranks if not edits.opened} if self.using_states else self.ranks.keys())
+            self.search.confirmed = ({cell for cell, edits, _ in self.ranks if edits == _NO_EDITS} if self.using_states else self.ranks.keys())

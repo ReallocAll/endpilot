@@ -220,7 +220,8 @@ preference, region costs, and `preserve_ordinary_route=True` select
 policies within that executor.
 
 When several routes have the same estimated total cost, the unweighted
-search prefers fewer door openings and, for preserved ordinary routes, fewer
+search prefers unedited states under `edit_policy="cost"`, then fewer door
+openings and, for preserved ordinary routes, fewer
 height changes. It then explores the route with less estimated travel left.
 An equally ranked arrival at the same state keeps the first path. A cheaper
 arrival can still replace it.
@@ -669,13 +670,12 @@ print(plan.status, plan.cost, plan.expanded, plan.edits)
 
 By default, `edit_policy="avoid"` prefers a fully observed route without
 edits, even when a shortcut through a wall costs less. Use `"cost"` to
-spend remaining expansions comparing a complete local route with authorized
-edits. Ties and exhausted expansion limits keep the original route if it
-is still valid. The action deadline still applies. Use `"adjacent"` to
-try a local step or dig first. The policy never grants permission to edit.
-Partial routes to a window boundary cannot establish a cheaper full route. For alternatives that each require a specific
-standing cell, the planner can use the closest required column to guide
-both searches. It still checks every selected goal against the terrain.
+rank walking, digging and placing blocks together in the same local search.
+With the default heuristic weight, an equal-cost walk wins over a route
+that edits terrain. An expansion limit can stop the search before it finds
+a complete route. Partial routes use only steps without digs or placements.
+Use `"adjacent"` to try a local step or dig first. These policies always
+respect the configured edit permissions.
 
 Each dig costs `dig + dig_tick * estimated_ticks`. The default rate
 values four mining ticks as one walk. Set `dig_tick=0` for fixed dig

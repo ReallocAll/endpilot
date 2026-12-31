@@ -480,7 +480,7 @@ class NavigationRules:
     Swimming supports calibrated orthogonal crossings with supported banks,
     including gradual submerged approaches to a dry rise.
     By default an observed route without edits takes priority. The cost
-    policy compares it with cheaper permitted local edits. The adjacent
+    policy ranks walks and permitted local edits in one queue. The adjacent
     policy tries an explicitly requested local dig before general search.
     For adjacent FootGoal alternatives, this preference tries open steps
     first, then dig steps, in the supplied order within each group.

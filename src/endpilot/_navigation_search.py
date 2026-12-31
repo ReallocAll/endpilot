@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from fractions import Fraction
 from ._route_contracts import _NavigationEditResources
 from heapq import heappop, heappush
@@ -175,27 +175,12 @@ class StandingSearch:
 
             result = yield from SearchPass(self, optimistic, allow_edits).run()
             if result is not None:
-                if (not allow_edits and not optimistic and self.can_edit and result.status == "found"
-                        and not self.needs_dig and self.graph.rules.edit_policy == "cost" and not self.exhausted()):
-                    return (yield from self.compare_edits(result))
                 return result
         if self.partial is not None:
             nodes, cost, passages = self.partial
             return NavigationPlan(*self.args, "partial", nodes, cost=cost, expanded=self.expanded, passages=passages)
         status = "unknown" if self.optimistic_match or self.unresolved_exit else "range_limited" if self.clipped else "unreachable"
         return (yield from self.finish_without_route(status))
-
-    def compare_edits(self, incumbent):
-        """Use only the remaining expansions. A tie preserves the observed route."""
-        alternative = yield from SearchPass(self, optimistic=False, allow_edits=True).run(
-            cheaper_than=incumbent.cost,
-        )
-        if self.timed_out():
-            return self.budget_result()
-        if (alternative is not None and alternative.status == "found"
-                and alternative.cost < incumbent.cost):
-            return alternative
-        return replace(incumbent, expanded=self.expanded)
 
     def admit(self):
         self.expanded = 0
@@ -295,9 +280,12 @@ class StandingSearch:
                                 else _GoalBounds.resolve(self.graph, unedited))
         self.searches = [(False, False)]
         if self.can_edit:
-            # A solid destination cannot have a complete unedited path.
-            # Keep the ordinary pass for partial progress if editing fails.
-            if self.needs_dig and self.dig_enabled:
+            if self.graph.rules.edit_policy == "cost":
+                # Empty and edited terrain states compete in one frontier.
+                self.searches = [(False, True)]
+            elif self.needs_dig and self.dig_enabled:
+                # A solid destination needs a dig. Keep the ordinary pass
+                # for partial progress when editing fails.
                 self.searches.insert(0, (False, True))
             else:
                 self.searches.append((False, True))
@@ -419,7 +407,7 @@ class StandingSearch:
             if self.timed_out():
                 return self.budget_result()
             cell, edits, _ = state if using_states else (state, _NO_EDITS, self.graph.origin)
-            if cell == self.start:
+            if cell == self.start or edits.dug or edits.placed:
                 continue
             graph = search_graph._with_edits(edits, self.support) if using_states else search_graph
             stop = graph._follow_stop_feet(cell)

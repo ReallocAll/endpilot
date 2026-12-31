@@ -86,13 +86,13 @@ Re-evaluate the tool at execution. A price confers no mining permission
 and establishes neither a completion time nor a drop.
 
 [Baritone compares moves with a shared accumulated cost](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/calc/AStarPathFinder.java#L150-L187).
-For `edit_policy="cost"`, keep the complete unedited route as an upper
-bound. The unedited pass retains parkour. The edit pass can improve that
-route with a cheaper permitted shortcut. Prune each state by the unweighted
-lower bound, including at least one edit price for unchanged terrain.
-A weighted queue can hide a cheaper state behind an expensive one.
-Charge both passes even if the first plan wins. The same live checks,
-timeout and cancellation apply to either result.
+[Mineflayer Pathfinder expands neighbors from one queue](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/astar.js#L67-L91).
+For `edit_policy="cost"`, rank walks and authorized terrain changes
+together. Include the edits and window origin in each state. On equal
+priority, prefer unedited states over pending or completed edits.
+The same pass can provide an unedited prefix for a terrain request,
+window exit or follow stop. Exclude projected digs and placements from
+those prefixes. Other policies can still prefer a full walk or a local dig.
 
 ## Dry edge prediction
 
