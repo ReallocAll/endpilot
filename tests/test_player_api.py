@@ -68,6 +68,15 @@ class PlayerApi(IsolatedAsyncioTestCase):
         with patch.object(player, "connected_bot", return_value=bot), \
              patch.object(Client, "movement_state", motion), \
              patch.object(bot, "navigate", return_value=result) as navigate:
+            actors = tuple(SimpleNamespace(entity_id=-n, runtime_id=n, actor_type=kind, name=None,
+                                           position=(1., 2., 3.))
+                           for n, kind in enumerate(("minecraft:bat", "minecraft:sheep", "minecraft:sheep"), 2))
+            with patch.object(Client, "observed_entities", actors):
+                page = (await server.call_tool("get_entities", {
+                    "actor_type": "minecraft:sheep", "limit": 1,
+                })).structured_content
+                self.assertEqual(page["total"], 2)
+                self.assertEqual([a["runtime_id"] for a in page["entities"]], [3])
             point = {"x": 1, "y": 2, "z": 3}
             with self.assertRaises(ToolError):
                 await server.call_tool("navigate_to", dict(point, allow_digs=True))

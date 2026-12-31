@@ -38,8 +38,11 @@ You can initialize the MCP connection and list tools before starting BDS.
      Use `equip_item` with a hotbar `slot` (0–8) or a session `item_id`.
      An already selected item returns `submitted=false`.
    - `nearest_entity` uses the SDK's nearest actor query. `get_entities`
-     returns more actors in snapshot order. Use `entity_id` for
-     `EntityNearGoal` and `runtime_id` for interactions. A null
+     returns more actors in snapshot order. For example,
+     `{"actor_type":"minecraft:sheep","limit":3}` returns up to three
+     observed sheep. `total` counts all matching actors in the snapshot.
+     Zero matches only describes the current cache. Use `entity_id` for
+     `EntityNearGoal` or `EntityVisibilityGoal` and `runtime_id` for interactions. A null
      `navigation_feet` means no verified navigation target for this actor.
    - `dry_exits` lists cached level and uphill steps from the center of
      the floored `feet_cell`. Unknown neighbors are omitted. A null result

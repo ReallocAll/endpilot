@@ -330,15 +330,18 @@ class PlayerActions:
         """Read observed slots including empty slots. Missing slots are unknown."""
         return {"slots": _items(self.connected_bot())}
 
-    async def get_entities(self, limit: int = 32) -> _Actors:
+    async def get_entities(self, limit: int = 32, actor_type: str | None = None) -> _Actors:
         """List actors in snapshot order. Use entity_id for entity goals and runtime_id for interactions.
 
+        An exact actor_type (e.g. minecraft:sheep) filters before limit. Total counts observed matches.
         Null navigation_feet means the SDK lacks a verified navigation target.
         """
         if limit < 1:
             raise ValueError("limit must be positive")
         bot = self.connected_bot()
         actors = bot.observed_entities
+        if actor_type is not None:
+            actors = tuple(actor for actor in actors if actor.actor_type == actor_type)
         return {"entities": [_actor(bot, a) for a in actors[:limit]], "total": len(actors)}
 
     async def find_blocks(self, name: str, radius: int = 16, limit: int = 16) -> _Search:
