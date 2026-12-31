@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ class PickupInventory(AbstractContextManager):
                  on_close: Callable[[], None] | None = None):
         if type(item_id) is not int or not item_id:
             raise ValueError("expected a nonzero item ID")
+        self._changed = asyncio.Event()
         self._rows: list[ItemPickup | tuple[int, int]] = []
         self.max_pending = max_pending
         self._client = client
@@ -95,6 +97,7 @@ class PickupInventory(AbstractContextManager):
         """Release subscriptions. Only automatic closure invokes on_close."""
         self._closed = True
         self._rows.clear()
+        self._changed.set()
         self._subscriptions.close()
 
     def __exit__(self, *exc):
@@ -112,6 +115,7 @@ class PickupInventory(AbstractContextManager):
         """Discard ambiguous evidence without opening a new observation interval."""
         self._invalid = True
         self._rows.clear()
+        self._changed.set()
 
     def _append(self, row):
         # Two gains or two Takes at the start of a pair can no longer
@@ -121,6 +125,7 @@ class PickupInventory(AbstractContextManager):
             self.invalidate()
         elif not self._invalid:
             self._rows.append(row)
+            self._changed.set()
         if self._change is not None:
             self._change(row if isinstance(row, ItemPickup) else None)
 
@@ -145,6 +150,40 @@ class PickupInventory(AbstractContextManager):
         elif take.item.item_stack.item_id == self._item:
             self._append(take)
 
+    def _gain(self, offset: int, allow_stacks: bool) -> PickupGain | None:
+        take, delta = self._rows[offset:offset + 2]
+        if isinstance(delta, ItemPickup):
+            take, delta = delta, take
+        if not isinstance(take, ItemPickup) or not isinstance(delta, tuple):
+            return None
+        count = take.item.item_count
+        if not count or count < 1 or not allow_stacks and count != 1:
+            return None
+        before, after = delta
+        return PickupGain(take, before, after) if after == before + count else None
+
+    async def wait_for_gain(self, take: ItemPickup, *, timeout: float = 15,
+                            allow_stacks: bool = False) -> PickupGain | None:
+        """Wait for the inventory half of a buffered Take without consuming any pairs.
+
+        Return None if the Take is absent, the pair mismatches or observation
+        is invalid. A pending pair raises TimeoutError at the deadline.
+        Use read() to reconcile the full interval with other pending pickups.
+        """
+        if not isinstance(take, ItemPickup) or type(allow_stacks) is not bool:
+            raise TypeError("expected an ItemPickup and a boolean allow_stacks")
+        async with asyncio.timeout(timeout):
+            while not self.invalid and self._client.inventory_count(self._item) == self._count:
+                index = next((i for i, row in enumerate(self._rows) if row is take), None)
+                if index is None:
+                    return None
+                offset = index - index % 2
+                if offset + 1 < len(self._rows):
+                    return self._gain(offset, allow_stacks)
+                self._changed.clear()
+                await self._changed.wait()
+        return None
+
     def read(self, expected: Iterable[ItemPickup], *, required: ItemPickup | None = None,
              interval: tuple[int, int] | None = None, allow_stacks: bool = False) -> tuple[PickupGain, ...] | None:
         """Consume a matching prefix or require one complete inventory interval.
@@ -167,21 +206,14 @@ class PickupInventory(AbstractContextManager):
         gains = []
         used = set()
         for offset in range(0, len(self._rows) - 1, 2):
-            take, delta = self._rows[offset:offset + 2]
-            if isinstance(delta, ItemPickup):
-                take, delta = delta, take
-            if (not isinstance(take, ItemPickup) or not isinstance(delta, tuple)
-                    or not take.item.item_count or take.item.item_count < 1
-                    or not allow_stacks and take.item.item_count != 1
-                    or allowed.get(id(take)) is not take
-                    or take.item._appearance in used):
+            gain = self._gain(offset, allow_stacks)
+            if (gain is None or allowed.get(id(gain.take)) is not gain.take
+                    or gain.take.item._appearance in used
+                    or before is not None and gain.before != before):
                 break
-            start, end = delta
-            if end != start + take.item.item_count or (before is not None and start != before):
-                break
-            gains.append(PickupGain(take, start, end))
-            used.add(take.item._appearance)
-            before = end
+            gains.append(gain)
+            used.add(gain.take.item._appearance)
+            before = gain.after
         if interval is not None and (len(gains) * 2 != len(self._rows) or before != interval[1]
                                      or self._count != before or not any(g.take is required for g in gains)):
             return None

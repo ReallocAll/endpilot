@@ -65,6 +65,39 @@ class PickupInventoryContract(IsolatedAsyncioTestCase):
                 obs.close()
                 self.assertEqual(closed, [])
 
+    async def test_wait_matches_the_buffered_take_without_consuming_the_batch(self):
+        bot, wire = await self.fixture()
+        with PickupInventory(bot, core.DIRT, max_pending=2) as obs:
+            await self.applied(bot, wire, self.slot(core.DIRT, 1))
+            first = await self.take(bot, wire, 191)
+            self.assertEqual(await obs.wait_for_gain(first), PickupGain(first, 0, 1))
+            second = await self.take(bot, wire, 192)
+            self.assertIsNone(await obs.wait_for_gain(replace(second)))
+            with self.assertRaises(TimeoutError):
+                await obs.wait_for_gain(second, timeout=0)
+            waiting = asyncio.create_task(obs.wait_for_gain(second, timeout=1))
+            await asyncio.sleep(0)
+            self.assertFalse(waiting.done())
+            await self.applied(bot, wire, self.slot(core.DIRT, 2))
+            self.assertEqual(await waiting, PickupGain(second, 1, 2))
+            self.assertEqual(obs.read((first, second), required=second, interval=(0, 2)),
+                             (PickupGain(first, 0, 1), PickupGain(second, 1, 2)))
+            self.assertIsNone(await obs.wait_for_gain(second))
+
+    async def test_shutdown_and_ambiguity_wake_a_pending_wait(self):
+        for close in (False, True):
+            bot, wire = await self.fixture()
+            with PickupInventory(bot, core.DIRT, max_pending=2) as obs:
+                take = await self.take(bot, wire)
+                waiting = asyncio.create_task(obs.wait_for_gain(take, timeout=1))
+                await asyncio.sleep(0)
+                if close:
+                    obs.close()
+                else:
+                    await self.take(bot, wire, 192)
+                self.assertIsNone(await waiting)
+                self.assertTrue(obs.invalid)
+
     async def test_identity_and_required_interval_do_not_consume_on_mismatch(self):
         bot, wire = await self.fixture()
         with PickupInventory(bot, core.DIRT) as obs:

@@ -863,10 +863,17 @@ async def pick_up_one(client, drop):
     with PickupInventory(client, item_id) as observed:
         before = client.inventory_count(item_id)
         take = await client.collect_drop(drop)
-        after = await client.wait_for_inventory_item_count(item_id, before + 1)
-        gains = observed.read((take,), required=take, interval=(before, after))
+        gain = await observed.wait_for_gain(take, timeout=5)
+        if gain is None:
+            return None
+        gains = observed.read((take,), required=take, interval=(before, gain.after))
         return gains[0] if gains else None
 ```
+
+`wait_for_gain()` waits for the inventory change paired with that exact buffered
+Take. A previous pickup of the same item cannot satisfy the wait. It leaves
+the pairs available for `read()`. A deadline raises `TimeoutError`. An absent
+Take, invalid observation or mismatched pair returns `None`.
 
 Each `PickupGain` contains the original `take` and the inventory counts
 `before` and `after`. A pickup and its unit increase can arrive in either
