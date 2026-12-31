@@ -130,15 +130,23 @@ def preview_window(owner):
     cursor.preview.job.advance()
 
 
-def remember_preview(owner, current):
-    """Offer completed work to normal departure checks without delaying input."""
+async def settle_preview(owner, current) -> bool:
+    """Finish a parked forecast before rebasing. Recheck arrival after yielding."""
     preview = owner.cursor.preview
     if (preview is None or preview.stance != current or not preview.current(owner)
             or owner.window_continuation is not None):
-        return
+        return False
+    if not preview.job.done:
+        if owner.controls.release_input or owner.controls.release_sneak or owner.expired():
+            return False
+        # The cursor still owns this job and the forecast still names the
+        # old origin. Do not advance it or commit a handoff across an await.
+        await owner.finish_search(preview.job)
+        return True
     candidate = preview.job.result
     if candidate is not None and candidate.plan.status in ("found", "partial"):
         owner.remember_window(candidate)
+    return False
 
 
 async def claim_window(owner, approach, goal, window, crossing_clear):

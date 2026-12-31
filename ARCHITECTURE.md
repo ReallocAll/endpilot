@@ -102,9 +102,11 @@ that stopped on missing equipment. The caller chooses whether to continue.
 On a dry, level route the future window depends on the endpoint, even if
 the remaining walk turns. Use spare time between inputs to search from
 that stance. The final edge determines whether a rolling crossing is
-possible. When stopping at the boundary, pass a completed forecast through
-normal departure checks. Retirement closes unfinished work and leaves
-its expansions charged to the action.
+possible. [Mineflayer Pathfinder resumes its A* context across ticks](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L452-L458).
+At a settled boundary with input released, finish the current search
+before moving the graph origin. Recheck arrival and forecast validity
+after yielding. Only a usable path enters normal departure checks.
+Discarded work still counts against the action budget.
 
 ## Composite goal costs
 
