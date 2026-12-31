@@ -381,7 +381,7 @@ class NavigationRun:
             segment = path.after(candidate.handoffs, self.world.graph)
             self.cursor.continuation = (segment, path.capabilities) if segment is not None else None
 
-    def take_window(self, current, goal, *, resources=None, rolling=False) -> RouteCandidate | None:
+    def take_window(self, current, goal, *, resources=None, crossed_plan=None) -> RouteCandidate | None:
         saved, self.cursor.continuation = self.cursor.continuation, None
         if saved is None:
             return None
@@ -395,13 +395,11 @@ class NavigationRun:
             return None
         if not self.detour_current(candidate.detour, resources):
             return None
-        # A rolling exit has already entered the second cell. It cannot
-        # re-evaluate departure from the old stance or start a new jump.
-        if rolling:
-            if not self.world.direct_corridor(plan.nodes) or any(
-                    self.world.graph.edge(a, b) is not True for a, b in pairwise(plan.nodes)):
-                return None
-            return candidate
+        # DirectLeg checked this corridor in the recentered graph and
+        # rechecked any terrain change during the crossing frame. There
+        # is no yield between that check and adoption of the same plan.
+        if crossed_plan is not None:
+            return candidate if plan is crossed_plan else None
 
         # The original terrain proof covers later edges. Recheck only the
         # actual departure and any action-local exclusions acquired since
@@ -421,9 +419,7 @@ class NavigationRun:
         plan = handoff.plan
         continuation = None
         if local_crossing is not None and self.cursor.continuation is not None:
-            continuation = self.take_window(handoff.stance, self.cursor.current_goal, rolling=True)
-            if continuation is not None and continuation.plan is not plan:
-                continuation = None
+            continuation = self.take_window(handoff.stance, self.cursor.current_goal, crossed_plan=plan)
         if local_crossing is not None and continuation is None and len(plan.nodes) > 2:
             # Without a current continuation, commit only the verified exit.
             plan = replace(plan, status="partial", nodes=plan.nodes[:2], matches=(),
