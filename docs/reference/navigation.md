@@ -728,6 +728,12 @@ can prove the remaining route through observed exits across multiple
 windows. It rechecks the stance, goal, resources and placement clearance
 before each edit and equips from observed inventory when necessary.
 
+When digging and jump placement are both permitted, a climb can
+include clearing the ceiling before takeoff. Each break consumes the
+dig allowance, even if a later jump fills that cell with a support.
+The planner counts only blocks already available for placement. It
+cannot assume that a drop will reach the inventory.
+
 For consecutive jump placements the bot rechecks the remaining column
 and available blocks after each confirmed placement. Each vertical
 takeoff counts as a movement frame. A placement receipt alone cannot

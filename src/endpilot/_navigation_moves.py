@@ -19,7 +19,6 @@ class MoveSet:
         self.up = up = Fraction(costs.up)
         self.down = down = Fraction(costs.down)
         self.place = Fraction(costs.place)
-        self.tower = up + self.place
         self.dig = Fraction(costs.dig)
         self.dig_tick = Fraction(costs.dig_tick)
         self.dig_ticks = dig_ticks
@@ -58,6 +57,9 @@ class MoveSet:
             return self.dig
         ticks = self.dig_ticks(action.position)
         return self.dig if ticks is None else self.dig + self.dig_tick * ticks
+
+    def tower_price(self, actions):
+        return self.up + sum(self.edit_price(action) for action in actions)
 
     def for_pass(self, graph):
         # Edited passes can suppress parkour independently of the launch.

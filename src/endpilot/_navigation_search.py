@@ -118,7 +118,8 @@ class StandingSearch:
         if not self.can_edit or not graph.rules.allow_tower:
             return None
         return window._tower_step(graph, source, edits, self.support, self.place_count,
-                                  self.launch.placements, self.launch.start_eye if first else None)
+                                  self.launch.placements, self.launch.start_eye if first else None,
+                                  self.resources.can_dig if self.dig_enabled else None)
 
     def recheck_route(self, nodes, expected):
         """Reprice a fixed sequence without expanding alternatives or trusting old edits."""
@@ -134,14 +135,16 @@ class StandingSearch:
             if self.timed_out() or graph.check_goal(self.goal, a)[0] is not False:
                 return None
             first = index == 0
-            if offset < len(expected) and expected[offset]._tower_landing == b:
+            if b == (a[0], a[1] + 1, a[2]) and offset < len(expected):
                 tower = self.tower_step(self.graph, graph, a, edits, first=first)
-                if tower is None or tower[0] != b or tower[2] != expected[offset]:
+                if tower is None:
                     return None
-                edits = tower[1]
+                edits, actions, confirmed = tower
+                if not confirmed or actions != expected[offset:offset + len(actions)]:
+                    return None
                 graph = self.graph._with_edits(edits, self.support)
-                offset += 1
-                cost += self.moves.tower
+                offset += len(actions)
+                cost += self.moves.tower_price(actions)
                 continue
             dy = b[1] - a[1]
             if (abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1 or dy not in prices

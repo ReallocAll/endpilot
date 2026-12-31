@@ -384,12 +384,16 @@ class SearchPass:
         graph, window, is_start = node.graph, node.window, node.is_start
         tower = self.search.tower_step(window, graph, cell, edits, first=is_start)
         if tower is not None:
-            neighbor, updated, action = tower
+            updated, actions, confirmed = tower
+            self.search.uncertain |= not confirmed
+            if not confirmed and not self.optimistic:
+                return
+            neighbor = actions[-1]._tower_landing
             next_state = neighbor, updated, origin
-            candidate = rank.cost + self.search.moves.tower
+            candidate = rank.cost + self.search.moves.tower_price(actions)
             next_rank = _RouteRank(candidate, rank.openings)
             if next_state not in self.ranks or next_rank < self.ranks[next_state]:
-                self.relax(state, neighbor, next_state, next_rank, (action,))
+                self.relax(state, neighbor, next_state, next_rank, actions)
 
     def parkour(self, node: Expansion):
         state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin

@@ -284,6 +284,32 @@ class EditReceipts(IsolatedAsyncioTestCase):
         with self.assertRaises(TypeError):
             replace(rules, allow_tower=0)
 
+    def test_pillar_through_a_ceiling_charges_each_break_and_reuses_cleared_space(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("Climb", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for layer in (0, 1):
+            put_block(blocks, (0, 71, 0, layer), HASHED_AIR_RUNTIME_ID)
+        for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            for y in range(66, 70):
+                put_block(blocks, (x, y, z, 0), stone)
+        for y in (68, 69):
+            put_block(blocks, (0, y, 0, 0), dirt)
+        goal = FootGoal((0, 69, 0))
+        rules = replace(RULES, search_radius=1, vertical_radius=3, max_digs=2, max_placements=3,
+                        support_block="minecraft:dirt", dig_blocks=("minecraft:dirt",))
+        stock = _NavigationEditResources(placement_materials=(("minecraft:dirt", 3),), can_dig=lambda _: True)
+        with patch.object(NavigationInteractions, "resources", return_value=stock):
+            plan = bot.plan_navigation(goal, rules=rules)
+            self.assertEqual(plan.status, "found")
+            self.assertEqual([(e.kind, e.position[1]) for e in plan.edits],
+                             [("dig", 68), ("dig", 69), ("place", 66), ("place", 67), ("place", 68)])
+            for limited in (replace(rules, max_digs=1), replace(rules, protected_digs=((0, 69, 0),)),
+                            replace(rules, allow_tower=False)):
+                self.assertNotEqual(bot.plan_navigation(goal, rules=limited).status, "found")
+
     def test_disabling_towers_keeps_adjacent_placement(self):
         for protocol in (2193, 2225, 2259):
             with self.subTest(protocol=protocol):

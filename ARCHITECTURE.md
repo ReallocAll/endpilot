@@ -141,7 +141,11 @@ launch or changed correction keeps the ordinary stop path.
 combines a jump with a block from remaining stock.
 [Baritone's pillar move](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementPillar.java#L82-L109)
 prices placement and overhead clearance. Search and fixed-route replay
-share `StandingSearch.tower_step`. Each confirmed placement changes both
+share `StandingSearch.tower_step`. Overhead and adjacent breaks use
+the same clearance and ordering logic. Track breaks even if a later
+placement fills the cleared cell. The placement takes precedence in
+the projected view because this path cannot dig its own placements.
+Each confirmed placement changes both
 the remaining inventory and the launch surface. Rebuild later steps with
 the new observations. Vertical takeoff counts as movement, even with
 zero horizontal input. Once airborne, the landing controller verifies

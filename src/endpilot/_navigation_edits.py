@@ -42,6 +42,8 @@ class _RouteRank:
 
 @dataclass(frozen=True, slots=True)
 class _EditState:
+    """Break history and final placements. Blocks placed by this path cannot be dug again."""
+
     dug: frozenset[Cell] = frozenset()
     placed: frozenset[tuple[Cell, int]] = frozenset()
     opened: frozenset[tuple[Cell, int]] = frozenset()
@@ -128,10 +130,12 @@ class _EditedBlockView(BlockView):
         if layer == 0:
             if position in self._opened:
                 return BlockObservation(position, self._opened[position], layer, False)
-            if position in self._edits.dug:
-                return BlockObservation(position, None, layer, True)
+            # A checked placement can fill a previously cleared cell. The
+            # break still counts against the path's mining allowance.
             if (placed := self._placed.get(position)) is not None:
                 return BlockObservation(position, placed.runtime_id, layer, False)
+            if position in self._edits.dug:
+                return BlockObservation(position, None, layer, True)
         return self._source.observed_block(position, layer=layer)
 
     def _cache_navigation_blocks(self):
@@ -266,17 +270,97 @@ class GraphEdits:
                 supports.append((support, count))
         return tuple(supports)
 
-    def _tower_step(self, graph, source, edits, support, place_count, occupied, eye):
+    def _clearance_digs(self, blocks, source, edits, clearance, can_dig):
+        """Collect authorized breaks, counting linked block parts as one action."""
+        confirmed = True
+        digs = {}
+        placed_cells = {position for position, _ in edits.placed}
+        dig_limit = self.rules.max_digs
+        dig_materials = self.rules.dig_blocks
+        protected = self.rules._resolve_dimensions(blocks.dimension_id).protected_digs if self.rules.protected_digs else ()
+        for position, vegetation in clearance:
+            clear = blocks.terrain.stance_clearance(position, allow_vegetation=vegetation)
+            if clear is not False:
+                continue
+            target = blocks._navigation_dig_target(position)
+            if can_dig is None or target is None:
+                return None
+            material, parts = target
+            affected = tuple(part.position for part in parts)
+            edit = NavigationEdit("dig", source, affected[0], material.name)
+            if edit in digs:
+                continue
+            extra = tuple(blocks.air(cell, layer=1) for cell in affected)
+            if (dig_limit is not None and edits.dig_count + len(digs) >= dig_limit or False in extra
+                    or any(cell in protected or cell in placed_cells for cell in affected)):
+                return None
+            # Equipment eligibility is independent of the secondary layer checked here.
+            if dig_materials is not None and material.name not in dig_materials or not can_dig(edit.position):
+                return None
+            confirmed &= all(extra)
+            digs[edit] = affected
+        return digs, confirmed
+
+    def _order_digs(self, edits, support, eye, digs):
+        """Check flow, falling blocks and visibility after each projected break."""
+        confirmed = True
+        actions = []
+        blocks = self._with_edits(edits, support).blocks
+        while digs:
+            unresolved = None
+            for edit, affected in digs.items():
+                safety = tuple(blocks._navigation_dig_clearance(cell) for cell in affected)
+                if False in safety:
+                    continue
+                outline_at = blocks._navigation_door_outline_at if len(affected) > 1 else blocks._outline_at
+                hit = trace_mining_face(eye, edit.position, dimension_id=blocks.dimension_id,
+                                        max_distance=blocks.ordinary_mining_selection_range, outline_at=outline_at)
+                if all(safety) and hit.status == "hit":
+                    break
+                if hit.status in ("hit", "unknown"):
+                    unresolved = edit
+            else:
+                if unresolved is None:
+                    return None
+                edit = unresolved
+                confirmed = False
+            affected = digs.pop(edit)
+            actions.append(edit)
+            edits = replace(edits, dug=edits.dug.union(affected), dig_count=edits.dig_count + 1)
+            blocks = self._with_edits(edits, support).blocks
+        return edits, blocks, actions, confirmed
+
+    def _tower_step(self, graph, source, edits, support, place_count, occupied, eye, can_dig):
         x, y, z = source
         above = x, y + 1, z
         blocks = graph.blocks
         # Stationary ordinary placement and jumping onto a freshly placed tower
         # block have different motion/receipt contracts. Keep the latter scoped.
         if (graph.blocks._protocol not in (2193, 2225, 2259) or not graph.allow_gap or not graph.allow_vertical or graph.ascent_jump_boost != 0
-                or not graph.in_bounds(above) or len(edits.placed) >= place_count or source in edits.dug
-                or _tower_column(blocks, source) is not True
+                or not graph.in_bounds(above) or len(edits.placed) >= place_count
                 or any(occupied((x, height, z)) for height in range(y, y + 4))):
             return None
+        if eye is None:
+            eye = x + .5, y + 1.62, z + .5
+        actions = []
+        confirmed = True
+        if _tower_column(blocks, source) is not True:
+            if can_dig is None:
+                return None
+            clearance = (((x, y + 2, z), False), ((x, y + 3, z), False))
+            selected = self._clearance_digs(blocks, source, edits, clearance, can_dig)
+            if selected is None:
+                return None
+            digs, known = selected
+            if not digs:
+                return None
+            resolved = self._order_digs(edits, support, eye, digs)
+            if resolved is None:
+                return None
+            edits, blocks, actions, confirmed = resolved
+            confirmed &= known
+            if _tower_column(blocks, source) is not True:
+                return None
         used = Counter(runtime_id for _, runtime_id in edits.placed)
         for state, count in support:
             if used[state.runtime_id] >= count:
@@ -284,10 +368,9 @@ class GraphEdits:
             updated = replace(edits, placed=edits.placed | {(source, state.runtime_id)})
             if _tower_column(self._with_edits(updated, support).blocks, source, placed=True) is not True:
                 continue
-            if eye is None:
-                eye = x + .5, y + 1.62, z + .5
             if _tower_top_probe(blocks, source)(eye).status == "hit":
-                return above, updated, NavigationEdit("place", source, source, state.name)
+                actions.append(NavigationEdit("place", source, source, state.name))
+                return updated, tuple(actions), confirmed
         return None
 
     def _edit_step(self, *args, expected=(), **kwargs):
@@ -342,38 +425,17 @@ class GraphEdits:
             ceiling = (x, y + 2, z)
             if blocks.terrain.ascent_low_roof(ceiling) is not True:
                 clearance.append((ceiling, False))
-        digs = {}
-        placed_cells = {position for position, _ in edits.placed}
-        dig_limit = self.rules.max_digs
-        dig_materials = self.rules.dig_blocks
-        protected = self.rules._resolve_dimensions(blocks.dimension_id).protected_digs if self.rules.protected_digs else ()
-        for position, vegetation in clearance:
-            clear = blocks.terrain.stance_clearance(position, allow_vegetation=vegetation)
-            if clear is not False:
-                continue
-            target = blocks._navigation_dig_target(position)
-            if can_dig is None or target is None:
-                return None
-            material, parts = target
-            affected = tuple(part.position for part in parts)
-            edit = NavigationEdit("dig", source, affected[0], material.name)
-            if edit in digs:
-                continue
-            extra = tuple(blocks.air(cell, layer=1) for cell in affected)
-            if (dig_limit is not None and edits.dig_count + len(digs) >= dig_limit or False in extra
-                    or any(cell in protected or cell in placed_cells for cell in affected)):
-                return None
-            # Equipment eligibility is independent of the secondary layer checked here.
-            if dig_materials is not None and material.name not in dig_materials or not can_dig(edit.position):
-                return None
-            confirmed &= all(extra)
-            digs[edit] = affected
+        selected = self._clearance_digs(blocks, source, edits, clearance, can_dig)
+        if selected is None:
+            return None
+        digs, known = selected
+        confirmed &= known
 
         placements = ()
         foundation_probe = None
         if not descending and blocks._stance_support(floor) is False:
             remaining = place_count - len(edits.placed)
-            if not support or remaining < 1 or floor in edits.dug or blocks.air(floor) is not True or occupied(floor):
+            if not support or remaining < 1 or blocks.air(floor) is not True or occupied(floor):
                 return None
             counts = Counter(runtime_id for _, runtime_id in edits.placed)
             material = next((state for state, count in support if counts[state.runtime_id] < count), None)
@@ -452,7 +514,7 @@ class _EditProposal:
         x, y, z = floor
         base = x, y - 1, z
         blocks = self.window._with_edits(self.before, self.support).blocks
-        if (base in self.before.dug or blocks.air(base) is not True
+        if (blocks.air(base) is not True
                 or blocks.air(base, layer=1) is not True or self.foundation_probe(base)):
             return None
         counts = Counter(runtime_id for _, runtime_id in self.before.placed)
@@ -483,30 +545,11 @@ class _EditProposal:
         if edge is False:
             return None
 
-        actions = []
-        blocks = self.window._with_edits(edits, support).blocks
-        while digs:
-            unresolved = None
-            for edit, affected in digs.items():
-                safety = tuple(blocks._navigation_dig_clearance(cell) for cell in affected)
-                if False in safety:
-                    continue
-                outline_at = blocks._navigation_door_outline_at if len(affected) > 1 else blocks._outline_at
-                hit = trace_mining_face(eye, edit.position, dimension_id=blocks.dimension_id,
-                                        max_distance=blocks.ordinary_mining_selection_range, outline_at=outline_at)
-                if all(safety) and hit.status == "hit":
-                    break
-                if hit.status in ("hit", "unknown"):
-                    unresolved = edit
-            else:
-                if unresolved is None:
-                    return None
-                edit = unresolved
-                confirmed = False
-            affected = digs.pop(edit)
-            actions.append(edit)
-            edits = replace(edits, dug=edits.dug.union(affected), dig_count=edits.dig_count + 1)
-            blocks = self.window._with_edits(edits, support).blocks
+        resolved = self.window._order_digs(edits, support, eye, digs)
+        if resolved is None:
+            return None
+        edits, blocks, actions, known = resolved
+        confirmed &= known
         for index, (cell, material) in enumerate(self.placements):
             probe = _block_placement_probe(BlockPlacementGoal(cell), blocks)
             if probe is None:
