@@ -7,6 +7,7 @@ import asyncio
 import math
 from collections.abc import Callable
 from contextlib import asynccontextmanager, closing
+from fractions import Fraction
 
 
 
@@ -340,12 +341,18 @@ class NavigationRun:
 
     async def activate_crossing(self, handoff, *, local_crossing):
         self.world.advance_window(handoff.stance)
-        active = self.cursor.adopt(RouteCandidate(handoff.plan), None, crossing=local_crossing is not None)
+        plan = handoff.plan
+        if local_crossing is not None and len(plan.nodes) > 2:
+            # The bounded crossing commits its exit only, including when the
+            # staged next-window search happens to have found the full goal.
+            plan = replace(plan, status="partial", nodes=plan.nodes[:2], matches=(),
+                           cost=Fraction(plan.rules.costs.walk))
+        active = self.cursor.adopt(RouteCandidate(plan), None, crossing=local_crossing is not None)
         if local_crossing is not None:
             if not self.cursor.consume(active, handoff.stance):
                 return "position_changed"
             self.travel.cruise((self.cursor.anchor, self.cursor.route[0]))
-            self.flat_watch.update(handoff.plan.nodes)
+            self.flat_watch.update(plan.nodes)
         return await self.before_first_input()
 
     async def settle_supported_ground(self, *, budgeted=False, force=False):

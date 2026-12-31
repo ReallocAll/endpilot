@@ -1,9 +1,13 @@
 """Typed route inputs, actual adopted plan ids and reentrant guard boundaries."""
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
+from types import SimpleNamespace as NS
 
-from endpilot import Client, FootGoal
+from endpilot import Client, FootGoal, NavigationPlan
+from endpilot._route_action import NavigationRun
+from endpilot._route_motion import _DirectWindowHandoff
+from endpilot._route_state import RouteCursor, RouteTarget
 from endpilot.block_data import _hashes_for_name
 import native_ground as region
 
@@ -20,6 +24,27 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
         rules=replace(region.RULES,preserve_ordinary_route=True,max_expansions=128)
         return actor,blocks,bot,rules
 
+
+    async def test_local_crossing_publishes_only_its_approved_exit(self):
+        cells = ((4, 66, 0), (5, 66, 0), (6, 66, 0))
+        for nodes in (cells, cells[:2]):
+            with self.subTest(finish_at_exit=len(nodes) == 2):
+                goal = FootGoal(nodes[-1])
+                staged = NavigationPlan(goal, region.RULES, 0, nodes[0], "found", nodes,
+                                        cost=len(nodes) - 1, expanded=9)
+                target = RouteTarget(goal=goal, preferred_goal=None, instances={}, follow_wake=None, pickup=None)
+                cursor = RouteCursor(target=target, emit_event=None)
+                run = NS(world=NS(advance_window=Mock()), cursor=cursor,
+                         travel=NS(cruise=Mock()), flat_watch=NS(update=Mock()),
+                         before_first_input=AsyncMock())
+                await NavigationRun.activate_crossing(run, _DirectWindowHandoff(*nodes[:2], staged),
+                                                      local_crossing=True)
+                run.before_first_input.assert_awaited_once()
+                self.assertEqual(cursor.plan.nodes, cells[:2])
+                self.assertEqual(tuple(cursor.route), (cells[1],))
+                self.assertEqual(cursor.plan.goal, goal)
+                self.assertEqual(cursor.plan.expanded, 9)
+                self.assertEqual(cursor.plan.status, "partial" if len(nodes) > 2 else "found")
 
     async def trial(self, mode):
         actor,blocks,bot,rules=self.fixture()
