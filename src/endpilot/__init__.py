@@ -55,7 +55,7 @@ from .item_registry import ItemRegistrySnapshot, vanilla_item_stack_limits
 from .item_use import ItemCooldownEvent
 from ._join_failure import JoinFailureDetails
 from .login import LoginRefused, SessionEnd, WorldStart, WorldStartDeclined
-from .movement import BlockApproach, ForwardInput, MovementState, PositionObservation, PredictedLanding, PredictionStep
+from .movement import BlockApproach, ForwardInput, MovementState, PositionObservation, PredictedLanding, PredictionStep, StanceSnapshot
 from ._navigation_attempt import NavigationAttempt, NavigationProposal, NavigationRouteView
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
@@ -215,6 +215,7 @@ __all__ = [
     "MixedCollectionBatch",
     "MiningTarget",
     "MovementState",
+    "StanceSnapshot",
     "PositionObservation",
     "PredictedLanding",
     "PredictionStep",

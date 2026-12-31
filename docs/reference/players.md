@@ -36,6 +36,30 @@ pose changes. Setting or clearing keys requires ordinary player input
 ownership and raises `RuntimeError` when a scheduled external input source
 owns movement.
 
+## Read a stance snapshot
+
+`client.stance_snapshot()` reads the live movement state, current support underfoot,
+interaction availability, health and rotation together. The client can
+predict local support while the last accepted position report still describes
+the player as airborne. Read `snapshot.movement.position_observation` for the
+original report. Re-read the snapshot before relying on it after an await.
+
+To observe a player during an action, sample the same connection for
+up to one second. This example logs the predicted feet and the most
+recent server report separately.
+
+```python
+async for sample in client.observe_stances(timeout=1.0, interval=0.1):
+    report = sample.movement.position_observation
+    print(sample.movement.feet_position, report.sequence if report else None)
+```
+
+A zero timeout requests one immediate sample. If a pose is unavailable,
+`stance_snapshot()` returns `None` and the stream ends. Disconnecting or
+switching connections also ends the stream. A synchronous `before_sample`
+callback can raise to interrupt the wait. Sampling sends no inputs and
+leaves no background task. Successive samples can share the same report.
+
 ## Pause local movement prediction
 
 Create `Client(movement_prediction_enabled=False)` for stationary input from the
@@ -1133,7 +1157,6 @@ filtered subscriptions and raise `RuntimeError` in pending waits.
 Subscriptions without a runtime filter continue across dimension changes.
 A deadline raises `TimeoutError`. Disconnection removes all subscriptions
 and raises `ConnectionError` in pending waits.
-
 
 ## Invisible armor (protocol 2259)
 

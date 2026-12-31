@@ -268,6 +268,22 @@ class MovementState:
     position_observation: "PositionObservation | None" = field(default=None, compare=False, repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class StanceSnapshot:
+    """Movement and dry support observed together while reading the current client.
+
+    The accepted position report remains on movement.position_observation.
+    Supported feet are local input evidence and do not change reported ground.
+    Interaction ownership is independent of support and readiness to act.
+    """
+
+    movement: MovementState
+    supported_feet: tuple[float, float, float] | None
+    interaction_idle: bool
+    health: float | None
+    rotation: tuple[float, float] | None = None
+
+
 @dataclass(slots=True)
 class _PoseIntent:
     enabled: bool

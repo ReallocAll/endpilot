@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 from ._movement_types import (
     _LookSubmission, PredictionStep as PredictionStep, BlockApproach as BlockApproach,
-    ForwardInput as ForwardInput, MovementState as MovementState, _PoseIntent, _NavigationGroundSpeed,
+    ForwardInput as ForwardInput, MovementState as MovementState, StanceSnapshot as StanceSnapshot, _PoseIntent, _NavigationGroundSpeed,
     PredictedLanding as PredictedLanding, _Control as _Control,
 )
 from ._movement_frame import FrameWriter

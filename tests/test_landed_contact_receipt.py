@@ -22,16 +22,50 @@ class LandedContactReceipt(IsolatedAsyncioTestCase):
             movement, blocks = RegionNativeModel().fixture(version)
             bot = Client("Footprint", protocol=version)
             bot._live.movement, bot._live.blocks = movement, blocks
+            bot._live.player_state = SimpleNamespace(health=20.0)
             p = movement.packets.protocol
             b = p.binding
             for x in (.68, 1.0):
                 movement._on_packet(p.encode(b.MovePlayerPacket(
                     player_id=1, pos=b.Vec3(x=x, y=67.62, z=.5),
                     rot=b.Vec2(x=0, y=0), on_ground=True, reset_position=0)))
-                self.assertEqual(bot.stationary_supported_feet(), movement.state.feet_position)
+                stance = bot.stance_snapshot()
+                self.assertEqual(stance.supported_feet, movement.state.feet_position)
+                self.assertIs(stance.movement.position_observation, bot.position_observation)
+                self.assertEqual(stance.health, 20.0)
             air, = _hashes_for_name("minecraft:air", protocol=version)
             put_block(blocks, (0, 65, 0, 0), air)
-            self.assertIsNone(bot.stationary_supported_feet())
+            self.assertIsNone(bot.stance_snapshot().supported_feet)
+            self.assertIsNotNone(stance.supported_feet)
+
+    async def test_passive_stance_stream_keeps_one_connection_and_stops_at_deadline(self):
+        movement, blocks = RegionNativeModel().fixture(2259)
+
+        class ModelClient(Client):
+            packets = object()
+
+        bot = ModelClient("PassiveStance", protocol=2259)
+        bot._live.movement, bot._live.blocks = movement, blocks
+        bot._live.player_state = SimpleNamespace(health=20.)
+        initial_connection = bot.packets
+        first = [sample async for sample in bot.observe_stances(timeout=0, interval=.01)]
+        self.assertEqual(len(first), 1)
+        self.assertIs(first[0].movement.position_observation, bot.position_observation)
+
+        def rejoin():
+            bot.packets = object()
+
+        with patch.object(movement, "_send_typed_input") as send:
+            async for sample in bot.observe_stances(timeout=.1, interval=.01):
+                self.assertIs(bot.packets, initial_connection)
+                rejoin()
+            # A caller hook can itself end or replace the active session.
+            stream = bot.observe_stances(timeout=1, before_sample=rejoin)
+            self.assertEqual([item async for item in stream], [])
+            bot._live.owned_dry_session = SimpleNamespace(allows_ordinary_input=lambda: False)
+            self.assertIsNone(bot.stance_snapshot())
+            self.assertEqual([item async for item in bot.observe_stances(timeout=1)], [])
+            send.assert_not_called()
 
     async def test_old_airborne_report_does_not_lose_valid_contact_on_neutral_mining(self):
         p=Protocol(2259);b=p.binding
@@ -52,6 +86,7 @@ class LandedContactReceipt(IsolatedAsyncioTestCase):
             pos=b.Vec3(x=.5,y=-57.52509307861328,z=.5),
             pos_delta=b.Vec3(x=0.,y=-.4474978744983673,z=0.),on_ground=False)))
         bot=Client("ContactModel",protocol=2259);bot._live.movement=m;bot._live.blocks=blocks
+        bot._live.player_state = SimpleNamespace(health=20.0)
         packets=[]
         async def send(q,before_send=None):
             if before_send:before_send()
@@ -59,8 +94,10 @@ class LandedContactReceipt(IsolatedAsyncioTestCase):
         with patch.object(m,"_send_typed_input",side_effect=send):
             for _ in range(12):
                 await m._send_input(FrameIntent(manual=ControlIntent(manual_input=True,idle_fall=True)))
-            self.assertIs(m.state.on_ground,False)
-            self.assertEqual(bot.stationary_supported_feet(),m.state.feet_position)
+            stance = bot.stance_snapshot()
+            self.assertIs(stance.movement.on_ground, False)
+            self.assertEqual(stance.supported_feet, m.state.feet_position)
+            self.assertIs(stance.movement.position_observation, bot.position_observation)
             rules=NavigationRules(max_digs=0,max_placements=0,allow_swimming=False,
                                   allow_sprinting=False,allow_parkour=False)
             route=await m.navigate(blocks,FootGoal((3,-60,0)),rules,NavigationBudget.start(80, 5))
@@ -84,4 +121,4 @@ class LandedContactReceipt(IsolatedAsyncioTestCase):
             # the old local support receipt.
             m._on_packet(p.encode(b.CorrectPlayerMovePredictionPacket(
                 tick=m._tick-1,pos=b.Vec3(x=4.5,y=-57.0,z=.5),on_ground=False)))
-            self.assertIsNone(bot.stationary_supported_feet())
+            self.assertIsNone(bot.stance_snapshot().supported_feet)

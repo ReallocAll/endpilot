@@ -1,7 +1,9 @@
 """Player Controls for the joined player."""
 
-from collections.abc import Callable
-from math import isclose
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from math import isclose, isfinite
+from time import monotonic
 from typing import Literal
 
 from bedrock_protocol import GameType
@@ -13,7 +15,7 @@ from .compression import (
 )
 from .item_user_data import read_item_user_data
 from .movement import (
-    BlockApproach, FlightResult, Movement, MovementState, PositionObservation, _Control,
+    BlockApproach, FlightResult, Movement, MovementState, PositionObservation, StanceSnapshot, _Control,
 )
 from .navigation import (
     NavigationEvent, NavigationGoal, NavigationObservation, NavigationPlan, NavigationResult, NavigationRules,
@@ -108,6 +110,61 @@ class PlayerControls:
         movement, blocks = self._live.movement, self._live.blocks
         joined(movement, blocks)
         return movement.stationary_supported_feet(blocks)
+
+    def stance_snapshot(self) -> StanceSnapshot | None:
+        """Read current movement, support and interaction ownership without sending input.
+
+        The snapshot is historical once the client advances. Read it again
+        before using its evidence to qualify an action.
+        """
+        live = self._live
+        if (self.session_end is not None or live.movement is None
+                or live.blocks is None or live.player_state is None):
+            return None
+        try:
+            movement = self.movement_state
+        except PermissionError:
+            # An exclusive movement owner may lack a current pose.
+            return None
+        return StanceSnapshot(movement, self.stationary_supported_feet(),
+                              self.interaction_idle, self.health, self.rotation)
+
+    async def observe_stances(
+        self, *, timeout: float, interval: float = .1, before_sample: Callable[[], object] | None = None,
+    ) -> AsyncIterator[StanceSnapshot]:
+        """Sample one connection without claiming movement or sending input.
+
+        A zero timeout requests a single immediate sample. The synchronous
+        before_sample hook may raise to interrupt observation. A disconnect,
+        a replaced session or unavailable motion state ends iteration.
+        """
+        if not isfinite(timeout) or timeout < 0 or not isfinite(interval) or interval <= 0:
+            raise ValueError("invalid stance observation deadline or interval")
+
+        def connection():
+            try:
+                return None if self.session_end is not None else self.packets
+            except (ConnectionError, RuntimeError):
+                return None
+
+        original = connection()
+        if original is None:
+            return
+        deadline = monotonic() + timeout
+        while connection() is original:
+            if before_sample is not None:
+                before_sample()
+                if connection() is not original:
+                    return
+            sample = self.stance_snapshot()
+            if sample is None or (timeout and monotonic() >= deadline):
+                return
+            yield sample
+            if connection() is not original or deadline - monotonic() <= interval:
+                return
+            await asyncio.sleep(interval)
+            if monotonic() >= deadline:
+                return
 
     @property
     def movement_prediction_enabled(self) -> bool:
