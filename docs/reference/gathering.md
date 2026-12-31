@@ -1030,8 +1030,9 @@ Call `observe_collect_and_store` to read the current phase and confirmed
 counts. `stop_collect_and_store` cancels the task and waits for it to settle,
 returning any confirmed partial counts. A transfer step with `confirmed: null`
 has insufficient evidence to determine the quantity moved, even if
-`stored_count` is zero. If the server drops the connection, save the task report
-before calling `disconnect` and reconnecting: this example clears the old task
-on disconnect and does not retry it. Reconnect with the same player identity
-and inspect both affected slots before retrying.
+`stored_count` is zero. After disconnect cleanup, `observe_collect_and_store` returns the last
+settled report with `detached: true`, even after reconnecting. Save it before
+starting another run or closing the MCP process. A detached report cannot
+resume a task or establish the new session's inventory. Reconnect with the
+same player identity and inspect both affected slots before retrying.
 [MCP server example](../../examples/collect_and_store_mcp.py)

@@ -31,6 +31,7 @@ class _Start(TypedDict):
 
 
 class _Report(TypedDict):
+    detached: bool
     state: Literal["running", "stopping", "finished", "cancelled", "failed"]
     phase: Literal["collecting", "approaching", "opening", "storing", "closing", "finished"] | None
     picked_up_count: int
@@ -72,7 +73,7 @@ class _CollectionRun:
         else:
             state = "finished"
 
-        return {"state": state, "phase": None if progress is None else progress.phase,
+        return {"detached": False, "state": state, "phase": None if progress is None else progress.phase,
                 "picked_up_count": 0 if progress is None else progress.picked_up_count,
                 "stored_count": 0 if progress is None else progress.stored_count,
                 "transfer": None if progress is None else progress.transfer,
@@ -83,6 +84,7 @@ class _CollectAndStoreTools:
     def __init__(self, player: MCPPlayer) -> None:
         self._player = player
         self._run: _CollectionRun | None = None
+        self._last: _Report | None = None
         player.add_connection_cleanup(self._drain)
 
     def _connected_bot(self) -> Client:
@@ -177,11 +179,11 @@ class _CollectAndStoreTools:
                 run.error = str(error) or type(error).__name__
 
         run.task = asyncio.create_task(collect())
+        self._last = None
         self._run = run
         return {"started": True}
 
     def _current_run(self) -> _CollectionRun:
-        self._connected_bot()
         if self._run is None:
             raise ToolError("start_collect_and_store must be called first")
         return self._run
@@ -189,14 +191,19 @@ class _CollectAndStoreTools:
     async def observe_collect_and_store(self) -> _Report:
         """Read the latest phase and confirmed counts, including after completion.
 
+        A detached report belongs to a released connection. It stays readable
+        until the next start or process exit and cannot be resumed.
         A null confirmed count means the evidence was insufficient to establish
         the quantity moved. The verdict can be SUCCESS when the source and
         destination counts disagree.
         """
+        if self._last is not None:
+            return self._last.copy()
         return self._current_run().report()
 
     async def stop_collect_and_store(self) -> _Report:
         """Cancel the current task and wait for its settled evidence and cleanup."""
+        self._connected_bot()
         run = self._current_run()
         await run.stop()
         return run.report()
@@ -213,6 +220,8 @@ class _CollectAndStoreTools:
                 except asyncio.CancelledError as error:
                     # A direct Task.cancel() can still interrupt a shielded scope.
                     interrupted = error
+        self._last = run.report()
+        self._last["detached"] = True
         self._run = None
         if interrupted is not None:
             raise interrupted
