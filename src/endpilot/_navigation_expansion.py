@@ -107,6 +107,15 @@ class SearchPass:
                 if self.search.exhausted():
                     return self.search.budget_result()
                 edited = pending.proposal.resolve(completed)
+                if edited is None or not edited[2]:
+                    # A nominal anchor can disappear during the preceding digs
+                    # or be hidden from this stance. Price the extra block before
+                    # comparing the new arrival with other terrain states.
+                    alternative = pending.proposal.with_foundation()
+                    if alternative is not None:
+                        price = _RouteRank(rank.cost + self.search.edit_costs["place"], rank.openings)
+                        heappush(self.queue, self.queue_entry(alternative.destination, price,
+                                                             PendingEdit(pending.parent, alternative)))
                 if edited is None:
                     continue
                 _, actions, confirmed = edited

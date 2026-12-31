@@ -137,7 +137,8 @@ class StandingSearch:
                 result = self.graph._edit_step(
                     graph, a, b, edits, self.support, self.launch.start_eye if first else None,
                     self.resources.can_dig, self.place_count, self.launch.ascent_start if first else None,
-                    self.launch.placements, clear_runout=dy == -1 and not graph.allow_short_descent)
+                    self.launch.placements, expected=expected[offset:],
+                    clear_runout=dy == -1 and not graph.allow_short_descent)
                 if result is None:
                     return None
                 edits, actions, confirmed = result

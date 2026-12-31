@@ -25,7 +25,7 @@ from .navigation import (
     BlockPlacementGoal, Cell, NavigationEdit, NavigationPassage, Point, _LADDER_STRIDE,
 )
 from ._navigation_goals import (
-    PlacementProbe, _block_placement_probe, _placement_anchors, _is_lower_slab_lane,
+    PlacementProbe, _block_placement_probe, _is_lower_slab_lane,
     _ladder_descent_geometry, _tower_column, _tower_top_probe,
     _water_crossing_span,
 )
@@ -290,8 +290,12 @@ class GraphEdits:
                 return above, updated, NavigationEdit("place", source, source, state.name)
         return None
 
-    def _edit_step(self, *args, **kwargs):
+    def _edit_step(self, *args, expected=(), **kwargs):
         proposal = self._prepare_edit(*args, **kwargs)
+        if proposal is not None and proposal.foundation_probe is not None:
+            index = len(proposal.digs)
+            if index < len(expected) and expected[index].position != proposal.placements[0][0]:
+                proposal = proposal.with_foundation()
         return None if proposal is None else proposal.resolve()
 
     def _prepare_edit(
@@ -365,32 +369,24 @@ class GraphEdits:
             confirmed &= all(extra)
             digs[edit] = affected
 
-        placements = []
+        placements = ()
+        foundation_probe = None
         if not descending and blocks._stance_support(floor) is False:
             remaining = place_count - len(edits.placed)
             if not support or remaining < 1 or floor in edits.dug or blocks.air(floor) is not True or occupied(floor):
                 return None
-            positions = (floor,)
-            # A rise can need a second support below the step. Prefer a
-            # direct click whenever the destination already has an anchor.
-            if rising and remaining >= 2 and not any(_placement_anchors(BlockPlacementGoal(floor), blocks)):
-                base = x, y - 2, z
-                if (base in edits.dug or blocks.air(base) is not True
-                        or blocks.air(base, layer=1) is not True or occupied(base)):
-                    return None
-                positions = (base, floor)
             counts = Counter(runtime_id for _, runtime_id in edits.placed)
-            for position in positions:
-                material = next((state for state, count in support if counts[state.runtime_id] < count), None)
-                if material is None:
-                    return None
-                placements.append((position, material))
-                counts[material.runtime_id] += 1
+            material = next((state for state, count in support if counts[state.runtime_id] < count), None)
+            if material is None:
+                return None
+            placements = ((floor, material),)
+            if rising and remaining >= 2:
+                foundation_probe = occupied
         if not digs and not placements:
             return None
 
         return _EditProposal(self, source, destination, edits, support, eye, ascent_start,
-                             tuple(digs.items()), tuple(placements), confirmed)
+                             tuple(digs.items()), placements, confirmed, foundation_probe)
 
     def _passage_step(self, graph, source, destination, edits, support, eye, ascent_start):
         if not self.in_bounds(destination):
@@ -446,6 +442,25 @@ class _EditProposal:
     digs: tuple[tuple[NavigationEdit, tuple[Cell, ...]], ...]
     placements: tuple[tuple[Cell, BlockState], ...]
     confirmed: bool
+    foundation_probe: PlacementProbe | None
+
+    def with_foundation(self) -> _EditProposal | None:
+        """Reserve a base and a step in inventory order as a separate terrain state."""
+        if self.foundation_probe is None:
+            return None
+        (floor, first), = self.placements
+        x, y, z = floor
+        base = x, y - 1, z
+        blocks = self.window._with_edits(self.before, self.support).blocks
+        if (base in self.before.dug or blocks.air(base) is not True
+                or blocks.air(base, layer=1) is not True or self.foundation_probe(base)):
+            return None
+        counts = Counter(runtime_id for _, runtime_id in self.before.placed)
+        counts[first.runtime_id] += 1
+        second = next((state for state, count in self.support if counts[state.runtime_id] < count), None)
+        if second is None:
+            return None
+        return replace(self, placements=((base, first), (floor, second)), foundation_probe=None)
 
     def resulting_state(self) -> _EditState:
         # Share the parent's immutable sets while queued. Only a competitive

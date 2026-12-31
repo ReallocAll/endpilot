@@ -81,10 +81,11 @@ previews, ordinary walk corrections and rechecking an edited path.
 
 [Mineflayer Pathfinder queues a foundation before an elevated step](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/movements.js#L319-L346).
 [Baritone checks adjacent anchors before backplacing](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementTraverse.java#L126-L169).
-EndPilot prefers an existing anchor. When none exists, an adjacent rise
-can reserve two supports from the same stance. The queue prices both
-placements before comparing candidates. Each click uses the terrain
-projected after the previous edit. A hidden face still fails its ray.
+EndPilot first prices a direct placement. An anchor can disappear during
+a planned dig or be hidden from the current stance. If the direct plan
+cannot be proved, enqueue a separate foundation and step at their full
+cost. Each click uses the terrain projected after the previous edit.
+Rechecking a selected route preserves the original placement order.
 Execution submits one edit at a time and rechecks the remainder against
 observations. The projected blocks never enter the live world.
 
