@@ -37,7 +37,7 @@ class UnknownWindowDetour(IsolatedAsyncioTestCase):
         # Keep terrain requests enabled. The dry proof shares the allowance
         # left after searching for an observed bank or missing section.
         blocks._columns[0, 0].received[7] = None
-        rules = replace(rules, max_expansions=90)
+        rules = replace(rules, max_expansions=82)
         for x in range(-6, 0):
             put_block(blocks, (x, 65, 0, 0), _SOURCE_WATER_HASH)
 
@@ -55,6 +55,33 @@ class UnknownWindowDetour(IsolatedAsyncioTestCase):
         self.assertEqual(plans[0].expanded, result.expanded)
         self.assertTrue(all(p.goal == goal and not (p.edits or p.passages) for p in plans))
         self.assertFalse(any(x < 0 and z == 0 for p in plans for x, _, z in p.nodes))
+
+    async def test_side_gap_beside_open_water_still_requests_the_missing_section(self):
+        actor, blocks = RegionNativeModel().fixture()
+        actor._navigation_air_supply = lambda: 300
+        bot = Client("Walker", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        b = bot.protocol.binding
+        blocks._observe_column(b.LevelChunkPacket(pos=b.ChunkPos(x=0, z=-1), sub_chunks_count=0,
+                                                  client_request_sub_chunk_limit=10))
+        # Open water to the west and a known dry exit south. Only the
+        # missing northern step leads around the wall within this window.
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for z in range(-1, 3):
+            for y in (66, 67, 68):
+                put_block(blocks, (1, y, z, 0), stone)
+        for x in range(-5, 0):
+            put_block(blocks, (x, 65, 0, 0), _SOURCE_WATER_HASH)
+        forget_block(blocks, (0, 66, -1, 0))
+        rules = replace(RULES, search_radius=2, allow_swimming=True, prefer_feasible_ordinary=True)
+        with (patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send,
+              patch.object(actor, "_observe_navigation_terrain", return_value=False) as request):
+            result = await bot.navigate(FootGoal((6, 66, 0)), rules=rules, ticks=200, timeout=10,
+                                        route_guard=lambda view: view.phase != "adopted")
+            request.assert_awaited_once()
+            self.assertEqual(request.await_args.args[1], {(0, 4, -1)})
+            self.assertEqual(result.status, "unknown")
+            send.assert_not_awaited()
 
     async def test_open_water_preserves_the_request_for_a_real_bank(self):
         actor, blocks = RegionNativeModel().fixture()

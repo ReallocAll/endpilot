@@ -317,6 +317,12 @@ class SearchPass:
         self.record(state, arrival, rank, actions)
         heappush(self.queue, self.queue_entry(neighbor, rank, arrival))
 
+    def open_water(self, cell):
+        x, y, z = cell
+        blocks = self.prefix_graph.blocks
+        water = blocks.terrain.still_water
+        return water(cell) is True or (water((x, y - 1, z)) is True and is_dry_air(blocks, cell))
+
     def expand(self, node: Expansion):
         state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
         graph, window, is_start, entering = node.graph, node.window, node.is_start, node.entering
@@ -436,15 +442,11 @@ class SearchPass:
                     continue
                 if not ranked:
                     continue
+                # A missing bank can justify a request. Known open water
+                # cannot be a speculative dry stand between the banks.
                 if (edge is None and self.search.water and self.search.unresolved_exit
-                        and not (self.using_states or wet_entry)):
-                    # Only speculative edges remain uncertain here. A missing
-                    # bank can justify a request, but known open water cannot
-                    # be a dry intermediate stand. Swims land on the far bank.
-                    i, j, k = neighbor
-                    water = graph.blocks.terrain.still_water
-                    if water(neighbor) is True or (water((i, j - 1, k)) is True and is_dry_air(graph.blocks, neighbor)):
-                        continue
+                        and not (self.using_states or wet_entry) and self.open_water(neighbor)):
+                    continue
                 self.relax(state, neighbor, next_state, next_rank, actions)
 
     def enqueue_edit(self, state, proposal, cost, rank):
@@ -805,5 +807,19 @@ class SearchPass:
                     if approach.status == "budget":
                         return approach
                     return (yield from self.search.finish_without_route("unknown", approach=approach))
+            # The goal lies outside this window and all observed exits
+            # have been tried. A speculative pass can only offer a new
+            # frontier by crossing a first unresolved edge to a new cell.
+            if (not self.optimistic and self.search.outside_window and self.search.accept_terrain is not None
+                    and self.search.window.clipped_unknown is not None and self.search.clipped
+                    and self.search.water and self.search.unresolved_exit and not self.search.wading_start):
+                for _, neighbor in self.unknown_steps:
+                    yield from self.search.pause()
+                    if self.search.timed_out():
+                        return self.search.budget_result()
+                    if neighbor not in self.ranks and not self.open_water(neighbor):
+                        break
+                else:
+                    return (yield from self.search.finish_without_route("unknown"))
         if not self.optimistic:
             self.search.confirmed = ({cell for cell, edits, _ in self.ranks if edits == _NO_EDITS} if self.using_states else self.ranks.keys())
