@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from ._route_contracts import _NavigationEditResources
 from heapq import heappop, heappush
@@ -723,6 +723,28 @@ class StandingSearch:
             return NavigationPlan(*self.args, "found", (self.start, bank), faces,
                                   span * self.moves.walk, self.expanded)
 
+    def exit_probe_done(self, fallback):
+        # Reserve most of the remaining expansions for the next windows.
+        if fallback is None:
+            return False
+        credit = 384 if self.limit is None else min(384, (self.limit - fallback.expanded) // 8)
+        return self.expanded - fallback.expanded >= credit
+
+    def exit_result(self, fallback):
+        """Keep a proved exit when only expansion credit has run out."""
+        if fallback is None or self.timed_out():
+            return self.budget_result()
+        return replace(fallback, expanded=self.expanded)
+
+    def confined_drop(self, nodes):
+        """Prefer an exit without a one-way drop under a known low ceiling."""
+        for source, landing in pairwise(nodes):
+            x, y, z = landing
+            if (source[1] > y and self.graph.blocks.terrain.stance_clearance((x, y + 3, z)) is False
+                    and self.graph.edge(landing, source) is False):
+                return source, landing
+        return None
+
     def feasible_ordinary(self):
         # Explicit feasible-first opt-in. A cheap column is only a proposal:
         # the existing complete edge and final goal checks must still accept it.
@@ -739,6 +761,7 @@ class StandingSearch:
                 and self.stance is True and not (self.can_edit or self.can_use_passages
                      or self.prove_across_windows or self.preferred_exits or self.follow_point)
                 and self.graph.blocks.terrain.flat_stance(self.start, allow_vegetation=True) is True):
+            low = None
             rejected_edges = set()
             rejected_goals = set()
             known_columns = {self.start: True}
@@ -801,8 +824,8 @@ class StandingSearch:
                 proposed = None
                 while queue and cheap_expanded < 384:
                     yield from self.pause()
-                    if self.exhausted():
-                        return self.budget_result()
+                    if self.exit_probe_done(low) or self.exhausted():
+                        return self.exit_result(low)
                     _, depth, cell = heappop(queue)
                     if depth != distances[cell]:
                         continue
@@ -849,8 +872,8 @@ class StandingSearch:
                 cost = Fraction(0)
                 for source, destination_cell in pairwise(nodes):
                     yield from self.pause()
-                    if self.exhausted():
-                        return self.budget_result()
+                    if self.exit_probe_done(low) or self.exhausted():
+                        return self.exit_result(low)
                     if (source,destination_cell) not in verified_edges:
                         self.expanded += 1
                         if observe_frontier:
@@ -869,7 +892,14 @@ class StandingSearch:
                     if self.exit_axes:
                         if self.timed_out():
                             return self.budget_result()
-                        return NavigationPlan(*self.args, "partial", tuple(nodes), cost=cost, expanded=self.expanded)
+                        candidate = NavigationPlan(*self.args, "partial", tuple(nodes), cost=cost, expanded=self.expanded)
+                        drop = self.confined_drop(nodes)
+                        if drop is None:
+                            return candidate
+                        if low is None:
+                            low = candidate
+                        rejected_edges.add(drop)
+                        continue
                     matches, faces = self.graph.check_goal(self.goal, proposed, eye=self.launch.start_eye if proposed == self.start else None,
                                                     visibility_standing=self.launch.start_visibility_standing if proposed == self.start else None,
                                                     edge_pose=self.launch.entry_edge is not None and proposed == self.start)
@@ -878,6 +908,8 @@ class StandingSearch:
                     if matches is True:
                         return NavigationPlan(*self.args, "found", tuple(nodes), faces, cost, self.expanded)
                     rejected_goals.add(proposed)
+            if low is not None:
+                return self.exit_result(low)
             # A complete verified route wins without speculative reads. Otherwise
             # try only a few goal-directed frontiers, proving every prefix edge
             # and observing the unresolved boundary with the ordinary checks.

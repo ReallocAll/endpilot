@@ -142,7 +142,10 @@ class SearchPass:
         return (score, tie, next(self.sequence)), rank, state
 
     def run(self):
+        low = None
         while self.queue:
+            if self.search.exit_probe_done(low):
+                return self.search.exit_result(low)
             # All per-node terrain collectors have exited at this boundary.
             yield from self.search.pause()
             priority, rank, state = heappop(self.queue)
@@ -267,8 +270,12 @@ class SearchPass:
                     return self.search.budget_result()
                 # The confirmed pass checked the approach. It ends on
                 # dry ground, including when the next move is a swim.
-                return NavigationPlan(*self.search.args, "partial", nodes, cost=rank.cost, expanded=self.search.expanded,
-                                      water_turns=turns)
+                candidate = NavigationPlan(*self.search.args, "partial", nodes, cost=rank.cost,
+                                           expanded=self.search.expanded, water_turns=turns)
+                if self.search.confined_drop(nodes) is None:
+                    return candidate
+                if low is None:
+                    low = candidate
 
             node = Expansion(state, rank, cell, edits, origin, window, graph, is_start, entering)
             self.expand(node)
@@ -291,6 +298,8 @@ class SearchPass:
                         result = yield from self.parkour(node)
                         if result is not None:
                             return result
+        if low is not None:
+            return self.search.exit_result(low)
         return (yield from self.finish())
 
     def record(self, state, arrival, rank, actions):

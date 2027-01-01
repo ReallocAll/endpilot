@@ -305,7 +305,11 @@ If a straight approach is blocked or needs a height change, A* can
 return a verified exit as soon as it reaches the boundary. This includes
 a one-block climb or descent into the next window, or a side exit around
 an obstacle. The approach can include a verified swim followed by a dry
-exit. The bot still checks air supply and remaining movement time before
+exit. If a route drops under a known low ceiling and the bot cannot
+step back up, the planner can spend part of the remaining search budget
+looking for another exit. It keeps the verified route if no alternative
+is found in that search. A goal inside the tunnel still allows entry.
+The bot still checks air supply and remaining movement time before
 entering the water and checks the next step again after landing.
 If a crossing extends past the current window, the planner can end the
 walk at a dry launch point inside the window. It verifies that the crossing
