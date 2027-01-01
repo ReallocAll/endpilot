@@ -1,5 +1,6 @@
-"""Keep the unused part of a walking window after a settled gap or compact drop."""
+"""Keep the unused part of a walking window after a settled transition."""
 
+import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 
@@ -119,3 +120,47 @@ class PartialLandingSuffix(IsolatedAsyncioTestCase):
             self.assertTrue(result.arrived, result)
             self.assertEqual(result.stand_position, (6, level, 0))
             self.assertEqual([p.start for p in plans], [(0, 66, 0), (4, level, 0)])
+
+    async def test_grounded_rise_keeps_the_walk_only_after_neutral_release(self):
+        for neutral in (1, 2):
+            with self.subTest(neutral=neutral):
+                await self.grounded_rise(neutral)
+
+    async def grounded_rise(self, neutral):
+        actor, blocks = RegionNativeModel().fixture()
+        bot = Client("Walker", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        ice, = _hashes_for_name("minecraft:ice", protocol=2259)
+        put_block(blocks, (0, 65, 0, 0), ice)
+        for x in range(1, 11):
+            for z in range(-6, 7):
+                put_block(blocks, (x, 66, z, 0), stone)
+        plans = []
+        stopped = 0
+
+        async def send(packet, before_send=None):
+            nonlocal stopped
+            if before_send:
+                before_send()
+            if packet.move.x or packet.move.y or packet.pos.x <= 1.2 or abs(packet.pos.y - 68.62) >= .001:
+                return
+            stopped += 1
+            if stopped == neutral:
+                b = bot.protocol.binding
+                correction = b.CorrectPlayerMovePredictionPacket(
+                    tick=packet.client_tick, on_ground=True, pos=b.Vec3(x=1.585, y=68.62, z=.5),
+                    pos_delta=b.Vec3(x=-.005, y=-.0784))
+                asyncio.get_running_loop().call_soon(actor._on_packet, bot.protocol.encode(correction))
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=4, vertical_radius=3,
+                        prefer_feasible_ordinary=True, max_expansions=512)
+        result = await bot.navigate(NearXZGoal((6, 0), 0), rules=rules, ticks=140, timeout=12,
+                                    on_plan=plans.append)
+        self.assertGreaterEqual(stopped, neutral)
+        self.assertEqual(result.status, "reached")
+        self.assertEqual(plans[0].status, "partial")
+        # An early correction still owes a release. After release, recheck
+        # the retained head and plan again only at the window boundary.
+        self.assertEqual(plans[1].start, (1, 67, 0) if neutral == 1 else plans[0].endpoint)
