@@ -10,7 +10,7 @@ from ._route_input import release
 from ._route_motion import _WADING_FACE_INSET, _WalkInterrupted, _walking_footprint
 from ._route_state import CONTROL_RELEASE, WaterStart
 from ._route_water import SwimCrossing, WadingCrossing
-from ._water_terrain import _UNSTABLE_WATER_FOOTING, _WadingShore
+from ._water_terrain import _UNSTABLE_WATER_FOOTING, _WadingShore, _SurfaceTurn
 from .block_raycast import _float32
 from .navigation_terrain_facts import is_dry_air
 from .simulation import _PLAYER_HALF_WIDTH, _PLAYER_HEIGHT, _REST_SPEED
@@ -190,6 +190,11 @@ async def cross_water(run, source, landing):
     """A stopped swimmer can clear the final submerged step on the adopted axis."""
     actor = run.actor
     generation = run.reports.pose_generation
+    if source[0] != landing[0] and source[2] != landing[2]:
+        span = abs(source[0] - landing[0]) + abs(source[2] - landing[2])
+        lane = run.world.graph._water_shore(source, landing, span)
+        if isinstance(lane, _SurfaceTurn):
+            return await _surface_turn(run, source, landing, lane, generation)
     result = await SwimCrossing(run).run(source, landing)
     if result != "submerged_step":
         return result
@@ -453,7 +458,7 @@ async def _leave(run, world, lane: _SurfaceLane, generation, launch_tick):
     return run.outcome("unknown", reason="stance_unavailable")
 
 
-async def _settle(run, world, landing, generation, entry, *, wet):
+async def _settle(run, world, landing, generation, entry, *, wet, bank=None):
     # A held jump can cross the lip before the server reports the last
     # airborne arc. Release both keys and allow one arc to finish.
     if not await release(run, budgeted=True):
@@ -462,6 +467,8 @@ async def _settle(run, world, landing, generation, entry, *, wet):
     for _ in range(20):
         _check_motion(run, generation)
         correction = run.reports.server_grounding
+        if bank is not None and bank(correction):
+            return None
         if (correction is not None and correction[0] >= entry and correction[1]
                 and correction[2] is actor.position and actor.input_position == actor.position
                 and actor._foot_cell(actor.position) == landing
@@ -477,10 +484,118 @@ async def _settle(run, world, landing, generation, entry, *, wet):
                 return run.outcome("unknown", reason="stance_unavailable")
             # An intermediate shelf on an active edge is not a new route origin.
             if world is run.world:
-                world.install(graph)
-                world.restart_window(landing)
+                if bank is None:
+                    world.install(graph)
+                    world.restart_window(landing)
                 run.travel.land(landing[1])
             return None
         await run.send_input()
         await asyncio.sleep(.05)
     return run.outcome("unknown", reason="stance_unavailable")
+
+
+async def _surface_turn(run, source, landing, lane, generation):
+    """Keep the turn inside the clear pool and require a fresh dry landing."""
+    actor, world = run.actor, run.world
+    bend, span = lane.bend, lane.span
+    plan = run.cursor.plan
+    if (not plan or (source, bend.corner, landing) not in plan.water_turns
+            or not actor._water_ready() or run.reports.observed_ground is False
+            or not actor._at_standing_height(source[1]) or run.motion.jump_was_pressed
+            or run.surfaces.horizontal_speed() >= _REST_SPEED):
+        return run.abandon("unknown", "edge_unavailable")
+    ax, az = bend.incoming
+    bx, bz = bend.outgoing
+    cx, level, cz = bend.corner
+    eye = level + 1.62
+    face = .5 + _PLAYER_HALF_WIDTH
+    end = span - bend.offset
+    entered = actor._tick
+    turned = False
+    best = -bend.offset
+    last = run.budget.loop.time()
+    reads = None
+
+    def local(p):
+        x, _, z = p
+        x, z = x - cx - .5, z - cz - .5
+        return ax * x + az * z, bx * x + bz * z
+
+    def inside(p):
+        u, v = local(p)
+        return eye - 2 <= p[1] < eye + 3 - _PLAYER_HEIGHT and (
+            (-bend.offset - .2 <= u <= 0 and abs(v) <= .2)
+            or max(abs(u), abs(v)) <= 2.19 or (abs(u) <= .2 and 0 <= v <= end + 1.2))
+
+    def verify(tick):
+        _check_motion(run, generation)
+        if (not reads.current or actor._swimming is not False or (actor._navigation_air_supply() or 0) < 80
+                or sequence == run.reports.external_motion_position_sequence
+                or actor._positions.sequence != sequence or not inside(actor.input_position)):
+            raise _WalkInterrupted(run.abandon("unknown", "edge_unavailable"))
+
+    def support(x, z):
+        return eye if landing in _walking_footprint(level, x, z) else None
+
+    def landed(report):
+        # A correction against the bank can be the last one before a
+        # fully simulated exit arc. Carry support only inside this route.
+        point = actor.input_position
+        if (report is None or report[1] or report[0] < entered or report[2] is not actor.position
+                or sequence == run.reports.external_motion_position_sequence
+                or actor._tick - report[0] > 32 or not reads.current or actor._positions.sequence != sequence
+                or abs(local(report[2])[1] - (end - face)) > .001 or abs(local(report[2])[0]) > .2
+                or not eye - 1 <= report[2][1] < eye or actor._swimming is not False
+                or run.motion.jump.floor is not None or run.motion.velocity != (0., 0., 0.)
+                or abs(point[1] - eye) > .001 or not run.settled_controls()
+                or _walking_footprint(level, point[0], point[2]) != {landing}):
+            return False
+        run.travel.water_footing = generation, sequence, frozenset((landing, bend.at(span + 1, level)))
+        run.travel.land(level)
+        return True
+
+    def constrain(origin, proposal):
+        u, v = local(proposal)
+        if not inside(proposal):
+            raise _WalkInterrupted(run.abandon("unknown", "position_changed"))
+        clipped = max(0., v - max(local(origin)[1], end - face - _WADING_FACE_INSET)) if proposal[1] < eye - .001 else 0.
+        return proposal[0] - bx * clipped, proposal[2] - bz * clipped
+
+    while True:
+        run._check_frame_allowance()
+        if reads is None or not reads.current:
+            reads = world.blocks.terrain_proof()
+            with world.blocks._track_navigation_terrain(reads):
+                if world.graph._water_shore(source, landing, span) != lane:
+                    return run.abandon("unknown", "edge_unavailable")
+        sequence = actor._positions.sequence
+        verify(None)
+        point = actor.input_position
+        u, v = local(point)
+        vx, _, vz = run.motion.velocity
+        along = vx * ax + vz * az
+        now = run.budget.loop.time()
+        if u + v > best + .35:
+            best, last = u + v, now
+        elif now - last >= 2.5:
+            run.walk_recovery.announce_recovery()
+            return run.abandon("unknown", "stance_unavailable")
+        if not turned and u >= -min(1.2, max(.05, 6 * along)):
+            turned = True
+        if turned and v >= end - .12 and point[1] >= eye - .001:
+            return await _settle(run, world, landing, generation, entered, wet=False, bank=landed)
+        if turned:
+            side = max(-.95, min(.95, -2 * u - 9 * along))
+            dx, dz = bx + side * ax, bz + side * az
+        else:
+            dx, dz = ax, az
+        actor._set_facing(0., math.degrees(math.atan2(-dx, dz)))
+        wet = point[1] < eye - .001 or (run.reports.observed_ground is False and v < end - .5)
+        await run.send_input(FrameIntent(
+            jump=JumpIntent(jump_pressed=wet, jump_edge=not run.motion.jump_was_pressed,
+                            water_exit_height=eye, jump_surface=support),
+            steering=Steering(move_vector=(0., 1.)),
+            hooks=SubmissionChecks(on_transport_send=verify),
+            ground=GroundConstraints(constrain_horizontal=constrain),
+        ), count_motion=True, ground_release=CONTROL_RELEASE)
+        await asyncio.sleep(.05)
