@@ -14,13 +14,17 @@ from native_ground import RegionNativeModel, RULES, forget_block, put_block
 
 
 class AxialWindowProposal(IsolatedAsyncioTestCase):
-    def bent_window_fixture(self):
+    def bent_window_fixture(self, *, gap=False):
         actor, blocks = RegionNativeModel().fixture(2259)
         bot = Client("Walker", protocol=2259)
         bot._live.movement, bot._live.blocks = actor, blocks
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
         for y in (66, 67):
             put_block(blocks, (6, y, 0, 0), stone)
+        if gap:
+            air, = _hashes_for_name("minecraft:air", protocol=2259)
+            for z in (-1, 1):
+                put_block(blocks, (6, 65, z, 0), air)
         return actor, bot, blocks
 
     def test_column_alternatives_share_a_verified_approach_up_a_step(self):
@@ -351,8 +355,11 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
             with self.subTest(goal=goal):
                 await self.check_changed_preview(goal)
 
-    async def check_changed_preview(self, goal):
-        actor, bot, blocks = self.bent_window_fixture()
+    async def test_new_ceiling_over_a_gap_invalidates_the_forecast(self):
+        await self.check_changed_preview(FootGoal((8, 66, 0)), gap=True)
+
+    async def check_changed_preview(self, goal, *, gap=False):
+        actor, bot, blocks = self.bent_window_fixture(gap=gap)
         original = RouteSearch.live_steps
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
         plans, invalidated, retried = [], [], []
@@ -362,8 +369,12 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
             if kwargs.get("forecast") is not None and not invalidated:
                 invalidated.append(candidate.plan)
                 x, y, z = candidate.plan.nodes[3]
-                for level in (y, y + 1):
-                    put_block(blocks, (x, level, z, 0), stone)
+                if gap:
+                    self.assertEqual((x, abs(z)), (7, 1))
+                    put_block(blocks, (6, y + 2, z, 0), stone)
+                else:
+                    for level in (y, y + 1):
+                        put_block(blocks, (x, level, z, 0), stone)
                 self.assertFalse(candidate.activation_reads.current)
             elif invalidated and args[0] == invalidated[0].start:
                 retried.append(candidate.plan)
@@ -389,8 +400,11 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
             with self.subTest(distance=distance):
                 await self.check_unused_branch(distance, status)
 
-    async def check_unused_branch(self, distance, status):
-        actor, bot, blocks = self.bent_window_fixture()
+    async def test_forecast_keeps_a_turn_into_a_gap_after_an_unrelated_update(self):
+        await self.check_unused_branch(8, "found", gap=True)
+
+    async def check_unused_branch(self, distance, status, *, gap=False):
+        actor, bot, blocks = self.bent_window_fixture(gap=gap)
         original = RouteSearch.live_steps
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
         plans, preview, retries, changed = [], [], [], []
@@ -450,6 +464,9 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertTrue(changed)
         self.assertTrue(result.arrived, result)
         self.assertFalse(result.input_release_unconfirmed)
+        if gap:
+            nodes = preview[0].nodes
+            self.assertTrue(any(math.dist(a, b) == 2 for a, b in zip(nodes, nodes[1:])))
         self.assertEqual(retries, [])
         self.assertEqual(len(plans), 2 if status == "found" else 3)
         self.assertEqual(plans[1], preview[0])

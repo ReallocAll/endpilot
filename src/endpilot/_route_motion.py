@@ -156,9 +156,11 @@ def moving_step(run, route):
     vx, vy, vz = run.motion.velocity
     graph = run.world.graph
     approach = y - run.cursor.anchor[1]
-    span = 2 if gap else 1
+    # For a gap the simulator steers from the full incoming velocity.
+    # It can turn across the lip as well as continue straight ahead.
+    forward = (landing[0] - x) * dx + (landing[2] - z) * dz
     if (abs(approach) > 1 or abs(dy) > 1 or abs(dx) + abs(dz) != 1
-            or landing != (x + span * dx, y + dy, z + span * dz)
+            or (forward < 0 if gap else landing != (x + dx, y + dy, z + dz))
             or vy or vx * dx + vz * dz < _REST_SPEED or abs(vx * dz - vz * dx) >= _REST_SPEED
             or not all(map(graph.blocks.terrain.cruise_stance, (source, landing)))
             or not run.actor._standard_ground_motion(run.world.blocks)

@@ -24,7 +24,7 @@ from ._route_state import (
 )
 from ._water_terrain import _WadingShore, _WaterShore
 from .navigation import Cell, NavigationRules, _matches_by_cell
-from ._navigation_goals import PlacementProbe, _VisibilityScanBudget, _water_crossing_span
+from ._navigation_goals import PlacementProbe, _VisibilityScanBudget, _is_gap_jump, _water_crossing_span
 from ._navigation_edits import _TerrainFrontier
 
 
@@ -123,6 +123,10 @@ class RouteSearch:
         """A forecast has centered starts without live contact or velocity hooks."""
         if abs(source[0] - landing[0]) + abs(source[2] - landing[2]) == 1:
             return abs(source[1] - landing[1]) == 1
+        # A two-cell gap has one intervening column. graph.edge reads
+        # launch, clearance through the apex and landing on the selected lane.
+        if _is_gap_jump(source, landing):
+            return True
         # Ambiguous compound moves retain the full search proof.
         span = _water_crossing_span(source, landing)
         if span is None or graph.parkour_edge(source, landing) is not False:

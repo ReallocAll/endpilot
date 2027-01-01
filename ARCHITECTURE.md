@@ -297,7 +297,10 @@ the new support and actual contact.
 
 ## Planning across bends and steps
 
-A straight dry walk can enter a level one-cell gap jump with speed.
+A dry walk can enter a level one-cell gap jump straight ahead or
+after a right-angle turn. The incoming velocity stays in world coordinates.
+A turn is viable only when the simulated trajectory clears the corner and
+can stop on the selected landing.
 [Baritone distinguishes the takeoff from the committed flight](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementParkour.java#L244-L280).
 Start simulation when the feet enter the selected launch cell. Use the
 actual velocity through the run-up, flight and stop. Braking to reach
@@ -413,6 +416,9 @@ for a stop at the boundary and recheck its terrain, capabilities and
 actual departure there. Pending searches and rolling crossings still
 depend on the original approach.
 [Mineflayer Pathfinder filters updates near the path](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L408-L424).
+For a one-cell gap, retain the selected launch, intervening column,
+headroom and landing checks. Changes to discarded branches can leave
+that forecast usable. Simulate the actual turn and jump at departure.
 Each adopted route can try its rolling exit once. A global terrain
 revision cannot restart that attempt. The cursor carries a continuation
 across a completed window boundary only. At rest, validate the saved
