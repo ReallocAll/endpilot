@@ -83,3 +83,39 @@ class ClippedGoal(IsolatedAsyncioTestCase):
         self.assertEqual(plans[-1].endpoint, (3, 66, 1))
         self.assertNotIn((2, 66, 0), plans[-1].nodes)
         self.assertLessEqual(result.expanded, rules.max_expansions)
+
+    async def test_confirmed_turn_bypasses_blocked_tangent_without_exhaustive_search(self):
+        for sealed in (False, True):
+            with self.subTest(sealed=sealed):
+                actor, blocks = RegionNativeModel().fixture()
+                bot = Client("Walk", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                # The second window touches just (10, 0). A turn at
+                # (6, 0) exposes the side columns of the same goal.
+                for z in range(-8, 9) if sealed else (0,):
+                    for y in range(66, 70):
+                        put_block(blocks, (10, y, z, 0), stone)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                actor._send_typed_input = send
+                plans = []
+                rules = replace(RULES, search_radius=5, vertical_radius=4, max_expansions=480,
+                                prefer_feasible_ordinary=True)
+                goal = NearXZGoal((11, 0), 1)
+                result = await bot.navigate(goal, rules=rules, ticks=240, timeout=15, on_plan=plans.append)
+                self.assertEqual(plans[0].endpoint, (5, 66, 0))
+                self.assertLessEqual(result.expanded, rules.max_expansions)
+                if sealed:
+                    self.assertFalse(result.arrived)
+                    self.assertFalse(any(p.endpoint == (6, 66, 0) for p in plans))
+                else:
+                    self.assertTrue(result.arrived)
+                    self.assertLess(result.expanded, 200)
+                    self.assertEqual((plans[1].status, plans[1].endpoint), ("partial", (6, 66, 0)))
+                    self.assertEqual(plans[2].start, plans[1].endpoint)
+                    self.assertTrue(all(p.goal == goal for p in plans))
+                    self.assertEqual(result.expanded, sum(p.expanded for p in plans))

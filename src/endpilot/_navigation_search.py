@@ -24,7 +24,7 @@ from .navigation import (
     NavigationPassage, NavigationPlan, NearXZGoal, Point, XZGoal, _HORIZONTAL_STEPS, _matches_by_cell, _singleton_goal,
 )
 from ._navigation_expansion import (
-    SearchPass,
+    SearchPass, clipped_goal_turn,
 )
 from ._navigation_edits import (
     _NO_EDITS, _TerrainFrontier, _WindowHandoff,
@@ -707,7 +707,7 @@ class StandingSearch:
         future.expanded = self.expanded
         plan = yield from future.feasible_axial_window()
         if plan is None:
-            plan = yield from future.feasible_ordinary()
+            plan = yield from future.feasible_ordinary(allow_turn=False)
         self.expanded = future.expanded
         return (plan is not None and plan.status in ("found", "partial")
                 and not self.graph._in_horizontal_bounds(plan.endpoint)
@@ -804,7 +804,7 @@ class StandingSearch:
                 return source, landing
         return None
 
-    def feasible_ordinary(self):
+    def feasible_ordinary(self, *, allow_turn=True):
         # Explicit feasible-first opt-in. A cheap column is only a proposal:
         # the existing complete edge and final goal checks must still accept it.
         rules = self.graph.rules
@@ -991,5 +991,5 @@ class StandingSearch:
                             return NavigationPlan(*self.args, "unknown", expanded=self.expanded)
                         break
                     cost += self.ordinary_cost(source, destination_cell)
-            # Fall through unchanged to the complete search. Its own ranking
-            # and higher movement families remain available in the same budget.
+            if allow_turn and not self.exit_axes and self.goal_in_window and not frontier_candidates:
+                return (yield from clipped_goal_turn(self, previous_cheap, distances))
