@@ -678,7 +678,6 @@ class SearchPass:
         return bool(goal_missing and self.search.accept_terrain(
             _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(goal_missing))))
 
-
     def partial_route(self, state, cost):
         nodes, _, passages, turns = yield from self.search.route_to(
             state, self.previous, using_states=self.using_states, edits_by_arrival=self.edits_by_arrival)
@@ -792,6 +791,20 @@ class SearchPass:
                     return True
         return False
 
+    def ranked_exits(self):
+        """Probe settled walk cells in winner order, excluding pending descent proposals."""
+        exits = []
+        pending = {cell for _, rank, cell in self.queue
+                   if isinstance(cell, tuple) and self.ranks.get(cell) is rank}
+        for cell, rank in self.ranks.items():
+            yield from self.search.pause()
+            if cell in pending:
+                continue
+            if self.search.timed_out():
+                return None
+            heappush(exits, (self.search.distance_to_goal(cell), rank.cost, rank.openings, cell))
+        return (heappop(exits)[-1] for _ in range(len(exits)))
+
     def finish(self, low=None):
         # A missing shelf can justify observing or approaching its dry
         # bank. Never lend the unresolved landing to a speculative route.
@@ -836,26 +849,11 @@ class SearchPass:
                             and not (self.search.graph.rules.allow_open_doors or self.search.graph.rules.open_passages
                                      or self.search.graph.rules.pressure_passages or self.search.graph.rules.allow_swimming
                                      or self.search.graph.rules.max_digs or self.search.graph.rules.max_placements))
-        # A plain walk has one settled arrival per cell. Probe exits in
-        # the same order used to select the winner, so a proved exit can
-        # finish immediately. Without one, keep every missing-terrain and
-        # side-exit candidate for the usual frontier selection below.
         ordered = (not self.optimistic and not self.using_states and not self.search.can_edit
                    and self.search.launch.defer_walk_edge is None)
-        states = self.ranks
-        if ordered:
-            exits = []
-            # A descent probe may stop before all arrivals have settled.
-            pending = {cell for _, rank, cell in self.queue
-                       if isinstance(cell, tuple) and self.ranks.get(cell) is rank}
-            for cell, rank in self.ranks.items():
-                yield from self.search.pause()
-                if cell in pending:
-                    continue
-                if self.search.timed_out():
-                    return self.search.budget_result()
-                heappush(exits, (self.search.distance_to_goal(cell), rank.cost, rank.openings, cell))
-            states = (heappop(exits)[-1] for _ in range(len(exits)))
+        states = (yield from self.ranked_exits()) if ordered else self.ranks
+        if states is None:
+            return self.search.budget_result()
         fallback = None if low is None else (low.nodes, low.cost, low.passages, low.water_turns)
         for state in states:
             rank = self.ranks[state]
@@ -872,10 +870,18 @@ class SearchPass:
             if fallback is not None and distance >= progress_limit:
                 break
             graph = self.search_graph._with_edits(edits, self.search.support) if edits.opened else self.prefix_graph
+            # Once both kinds of boundary are known, a non-advancing
+            # source can only offer a side turn or a closer observation.
+            saturated = (distance >= progress_limit and self.search.unresolved_exit and self.search.clipped
+                         and not side_observation and (side_exit is not None or not ordered or not self.search.exit_axes))
+            if saturated and (self.search.accept_terrain is None or not self.collect_unedited):
+                continue
             first = state == self.initial
             entering = self.search.launch.entry_edge is not None and first
             for dx, dz in _ENTRY_STEPS if entering else self.search.moves.directions:
                 for neighbor, _, _ in self.neighbor_moves(graph, cell, dx, dz, entering):
+                    if saturated and self.search.distance_to_goal(neighbor) >= progress_limit:
+                        continue
                     dy = neighbor[1] - y
                     if (dy == 1 and (cell, neighbor) in self.search.launch.used_ascents
                             or not graph._window_clips_edge(cell, neighbor, dx, dz)
