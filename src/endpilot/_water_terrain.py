@@ -142,7 +142,7 @@ class WaterTerrain:
         ))
 
     def wading_exit(self, source, landing):
-        """A straight shallow bed leading up to a dry bank and a braking cell."""
+        """A straight shallow bed leading up to a dry bank with a verified stop."""
         dx, dz = landing[0] - source[0], landing[2] - source[2]
         span = abs(dx) + abs(dz)
         if not span or (dx and dz) or landing[1] != source[1] + 1:
@@ -270,8 +270,9 @@ class WaterTerrain:
         runout = dry(stride + 1)
         straight_swim = (self.world._protocol == 2259 and not wet_start and bend is None
                          and depths[-1] == 1 and 3 in depths)
+        adjacent_exit = self.world._protocol == 2259 and wet_start and stride == 1
         length = 2
-        if straight_swim and runout[1] is False:
+        if (straight_swim or adjacent_exit) and runout[1] is False:
             # One dry landing can stop the exit if the next column has
             # a full step. Keep that face and its floor in the lane proof.
             checks.extend((
@@ -287,7 +288,7 @@ class WaterTerrain:
         if (verdict := _terrain_verdict(checks)) is not True:
             return verdict
         if bend is None and all(d == 1 for d in depths[entry:]):
-            return _WadingShore(tuple(depths), None, entry)
+            return _WadingShore(tuple(depths), None, entry, length=length)
         if wet_start or depths[-1] != 1 or 3 not in depths:
             return False
         deep, last_deep = depths.index(3), len(depths) - 1 - depths[::-1].index(3)

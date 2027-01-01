@@ -1262,9 +1262,11 @@ supported hashed palettes for protocols 2225 and 2259. Pass integer feet
 cells. The banks can be at the same height. For a player already standing
 in one block of still water, use the submerged feet cell as the source
 and a dry landing one block higher. This exit needs a straight, shallow
-lane with stable support and room to brake beyond the bank. Dry bank
-cells use the same foot clearance as walking, so short grass can cover
-the approach, landing or braking cell.
+lane with stable support and a verified stop beyond the bank. Normally
+the next cell provides room to brake. On 2259, when the shallow source
+is directly beside the landing, a supported full step behind it can
+stop forward movement. Dry bank cells use the same foot clearance as
+walking, so short grass can cover the approach, landing or braking cell.
 
 On protocol 2259, a fixed foot or nearby horizontal goal can end in
 one layer of still water. With swimming enabled and no edits or passage
@@ -1319,7 +1321,7 @@ goal. Missing landing evidence can leave the player afloat or ashore
 with an `unknown` result. Planning alone never performs this recovery.
 
 When no direct exit is available, navigation can move onto one adjacent
-block of supported shallow water. The dry bank and its braking cell must
+block of supported shallow water. The dry bank and its stopping space must
 be visible in the same direction and fit the search window. After releasing
 input, the player needs a fresh grounded correction and a stopped stance
 on the shelf. Navigation then plans the wading exit with the remaining
@@ -1339,6 +1341,10 @@ face at the shallow shelf if both layers of the face are confirmed
 solid. One dry landing cell can suffice when a full step behind it
 stops forward movement. The landing, step and their supports must all
 remain observed through braking.
+If the player stops at that face three blocks below the surface, the
+driver can release forward movement and rise in place. It checks both
+layers of the face, the water column and the original exit again before
+moving onto the shelf. A missing lower block prevents this recovery.
 
 A swim can turn once at a right angle in deep still water. Both legs
 must currently span at least eight blocks, with enough deep water to

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from endpilot import FootGoal
 from endpilot._route_water import WadingCrossing
-from native_ground import RULES, forget_block
+from native_ground import RULES, forget_block, put_block
 import test_wading_shelf as shelves
 
 
@@ -101,8 +101,16 @@ class SubmergedStep(IsolatedAsyncioTestCase):
             with self.subTest(case=case):
                 await self.rise_at_step(case, delayed=True)
 
+    async def test_direct_deep_step_requires_the_lower_face(self):
+        for case in ("deep", "lost_lower"):
+            with self.subTest(case=case):
+                await self.rise_at_step(case, delayed=True)
+
     async def rise_at_step(self, case, *, delayed=False):
         bot, actor, blocks, _, _ = shelves.CorrectedWadingShelf().channel(continuation=False)
+        deep = case in ("deep", "lost_lower")
+        if deep:
+            put_block(blocks, (11, 63, 0, 0), shelves._SOURCE_WATER_HASH)
         b = bot.protocol.binding
         flags = b.PlayerAuthInputPacket.InputData
         drive = WadingCrossing.drive
@@ -127,7 +135,7 @@ class SubmergedStep(IsolatedAsyncioTestCase):
                     # A rounded face correction predates the last push by
                     # 14 frames. Input remains clipped inside the face.
                     actor._tick += 16
-                    correct(actor._tick - 14, 11.7, 65.810509)
+                    correct(actor._tick - 14, 11.7, 65.810509 - int(deep))
                 else:
                     actor._tick += 2
                     correct(actor._tick - 1, 11.69986, 65.77)
@@ -150,10 +158,12 @@ class SubmergedStep(IsolatedAsyncioTestCase):
                 later(correct, tick, 11.69985, 65.786388, case == "grounded")
             elif case == "low_air" and len(frames) == 8:
                 actor._navigation_air_supply = lambda: 79
-            elif case == "late" and len(frames) == 15:
+            elif case == "lost_lower" and len(frames) == 8:
+                forget_block(blocks, (12, 63, 0, 0))
+            elif case in ("late", "deep") and len(frames) == 15:
                 # Two release frames, then twelve neutral inputs before
                 # the first server correction covering the push.
-                later(correct, tick, 11.69993, 65.778027)
+                later(correct, tick, 11.69993, 65.778027 - int(deep))
             elif not shelf and flags.WANT_UP in packet.input_data:
                 if flags.UP not in packet.input_data:
                     if case == "lost_runout":
@@ -170,11 +180,11 @@ class SubmergedStep(IsolatedAsyncioTestCase):
                                         on_event=lambda event: events.append(event.kind))
         self.assertFalse(result.release_failure)
         self.assertEqual(events.count("recovery"), 1)
-        expected = case in ("contact", "late")
+        expected = case in ("contact", "late", "deep")
         self.assertEqual(result.arrived, expected, result)
         self.assertEqual(events.count("transition_completed"), int(expected))
         if delayed:
-            end = 15 if case in ("late", "missing") else 8
+            end = 15 if case in ("late", "missing", "deep") else 8
             self.assertFalse(any(flags.UP in f or flags.WANT_UP in f for f in frames[1:end]))
             self.assertEqual(result.budget_ticks_charged, len(frames))
             if expected:
@@ -183,7 +193,7 @@ class SubmergedStep(IsolatedAsyncioTestCase):
                 self.assertEqual(len(frames), end)
                 self.assertEqual(result.reason, "edge_unavailable")
         self.assertNotIn(flags.UP, frames[1])
-        jumps = {"lost_runout": 1, "no_ground": 1, "contact": 2, "late": 2}
+        jumps = {"lost_runout": 1, "no_ground": 1, "contact": 2, "late": 2, "deep": 2}
         self.assertEqual(sum(flags.JUMP_PRESSED_RAW in f for f in frames), jumps.get(case, 0))
         self.assertEqual(shelf, expected or case == "no_ground")
         if result.arrived:

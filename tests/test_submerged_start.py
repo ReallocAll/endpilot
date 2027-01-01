@@ -35,6 +35,12 @@ class SubmergedStart(IsolatedAsyncioTestCase):
         self.actor._send_typed_input = send
 
     async def test_submerged_step_clip_matches_only_the_reported_block_face(self):
+        await self.check_face(.5)
+
+    async def test_transverse_drift_must_round_to_the_exact_wire_coordinate(self):
+        await self.check_face(.5 - 3e-9)
+
+    async def check_face(self, valid_lateral):
         from endpilot.block_raycast import _float32
         actor = self.actor
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
@@ -46,11 +52,14 @@ class SubmergedStart(IsolatedAsyncioTestCase):
                 block = stone if x == 2 and y == 66 else _SOURCE_WATER_HASH if y < 68 else air
                 put_block(self.blocks, (x, y, 0, 0), block)
                 put_block(self.blocks, (x, y, 0, 1), air)
-        for observed, predicted, accepted in ((1.7002, 1.6999, False), (1.7, 1.69, False), (1.7, 1.6999, True)):
-            with self.subTest(observed=observed, predicted=predicted):
+        for observed, predicted, lateral, accepted in (
+            (1.7002, 1.6999, .5, False), (1.7, 1.69, .5, False),
+            (1.7, 1.6999, .5 - 3e-8, False), (1.7, 1.6999, valid_lateral, True),
+        ):
+            with self.subTest(observed=observed, predicted=predicted, lateral=lateral):
                 pos = (_float32(observed), 67.62, .5)
                 actor._positions.observe(pos, "CorrectPlayerMovePrediction")
-                actor._positions.set_origin((predicted, 67.62, .5))
+                actor._positions.set_origin((predicted, 67.62, lateral))
                 actor._reports.observed_ground = False
                 actor._reports.server_grounding = (actor._tick, False, pos, (0., -.005, 0.))
                 result = await self.bot.navigate(self.goal, rules=self.rules, ticks=5, timeout=3)
@@ -153,6 +162,42 @@ class SubmergedStart(IsolatedAsyncioTestCase):
 
     async def test_rise_onto_wet_step_then_wade_from_confirmed_contact(self):
         self.wet_step()
+        await self.rise_and_wade()
+
+    def test_one_cell_dry_landing_needs_an_adjacent_shelf_and_a_full_stop_face(self):
+        from test_wading_shelf import SOURCE, WadingStart
+
+        for protocol, span in ((2225, 1), (2259, 2), (2259, 1)):
+            with self.subTest(protocol=protocol, span=span):
+                bot, _, blocks, _ = WadingStart.fixture(protocol)
+                stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+                landing = (span, 67, 0)
+                for x in (span, span + 1):
+                    put_block(blocks, (x, 66, 0, 0), stone)
+                put_block(blocks, (span + 1, 67, 0, 0), stone)
+                if protocol != 2259 or span != 1:
+                    self.assertIs(bot.observed_wading_crossing(SOURCE, landing), False)
+                    continue
+                self.assertIs(bot.observed_wading_crossing(SOURCE, landing), True)
+                air, = _hashes_for_name("minecraft:air", protocol=protocol)
+                for cell, obstacle, original in (
+                    ((2, 66, 0, 0), air, stone),
+                    ((2, 67, 0, 1), _SOURCE_WATER_HASH, air),
+                    ((2, 68, 0, 0), stone, air),
+                ):
+                    forget_block(blocks, cell)
+                    self.assertIsNone(bot.observed_wading_crossing(SOURCE, landing))
+                    put_block(blocks, cell, obstacle)
+                    self.assertIs(bot.observed_wading_crossing(SOURCE, landing), False)
+                    put_block(blocks, cell, original)
+
+    async def test_rise_to_adjacent_shelf_can_use_a_single_dry_cell_against_a_step(self):
+        self.wet_step()
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        put_block(self.blocks, (3, 68, 0, 0), stone)
+        await self.rise_and_wade()
+
+    async def rise_and_wade(self):
         send = self.actor._send_typed_input
         self.actor._navigation_air_supply = lambda: -2
         plans = []
@@ -180,11 +225,20 @@ class SubmergedStart(IsolatedAsyncioTestCase):
 
     async def test_shallow_step_requires_the_bank_and_runout_at_dispatch(self):
         self.wet_step()
+        await self.lose_runout((3, 67, 0, 0))
+
+    async def test_adjacent_shelf_requires_the_stop_face_at_dispatch(self):
+        self.wet_step()
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        put_block(self.blocks, (3, 68, 0, 0), stone)
+        await self.lose_runout((3, 68, 0, 0))
+
+    async def lose_runout(self, cell):
         send = self.actor._send_typed_input
 
         async def remove(packet, before_send=None):
             if self.flags.UP in packet.input_data:
-                forget_block(self.blocks, (3, 67, 0, 0))
+                forget_block(self.blocks, cell)
             await send(packet, before_send)
             if len(self.frames) == 1:
                 asyncio.get_running_loop().call_soon(self.correct, int(packet.client_tick), .5, 67.6, False)
