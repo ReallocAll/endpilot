@@ -139,7 +139,7 @@ class SearchPass:
                     continue
                 if self.search.timed_out():
                     return self.search.budget_result()
-                result = self.parkour(state.node, state.landing, adaptive=state.adaptive)
+                result = yield from self.parkour(state.node, state.landing, adaptive=state.adaptive)
                 if result is not None:
                     return result
                 continue
@@ -268,7 +268,7 @@ class SearchPass:
                     else:
                         # A weighted source estimate can exceed a child's
                         # priority. Generate before closing another state.
-                        result = self.parkour(node)
+                        result = yield from self.parkour(node)
                         if result is not None:
                             return result
         return (yield from self.finish())
@@ -451,7 +451,8 @@ class SearchPass:
         if landing is None:
             # The pad's actual distance and remaining estimate can price it
             # out of contention even when the source looked promising.
-            for pad in graph.parkour_landings(cell, self.search.expired):
+            pads = yield from graph.parkour_steps(cell, self.search.expired, self.search.pause)
+            for pad in pads:
                 defer(pad, False)
         else:
             state, candidate = proposal(landing, adaptive)
@@ -459,7 +460,8 @@ class SearchPass:
                 return
             if state in self.ranks and self.ranks[state] <= candidate:
                 return
-            chains = graph.parkour_chains(cell, self.search.expired, adaptive=adaptive, destination=landing)
+            chains = yield from graph.parkour_steps(cell, self.search.expired, self.search.pause,
+                                                    adaptive=adaptive, destination=landing)
             if landing in chains:
                 self.relax(node.state, landing, state, candidate, ())
             elif not adaptive:

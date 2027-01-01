@@ -460,9 +460,9 @@ class _StandingGraph(GraphEdits):
             checks.extend(self.blocks.terrain.stance_clearance((x, y + h, z)) for h in range(4))
         return _terrain_verdict(checks)
 
-    def parkour_landings(self, source, expired):
-        return self._parkour_chains.find(self.blocks, source, self.in_bounds, expired, False, None,
-                                         origin=self.origin).keys()
+    def parkour_steps(self, source, expired, pause, *, adaptive=False, destination=None):
+        return self._parkour_chains.steps(self.blocks, source, self.in_bounds, expired, adaptive, destination,
+                                          origin=self.origin, pause=pause)
 
     def parkour_chains(self, source: Cell, expired: Callable[[], bool] | None = None, *,
                        adaptive: bool = True, destination: Cell) -> dict[Cell, _ParkourChain]:
