@@ -70,6 +70,7 @@ class RespawnIdleFall:
     position: Point
     velocity: Point
     frames: tuple[PlayerSimulationState, ...]
+    path: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +97,8 @@ class IdleMotion:
         self.contact: IdleFallContact | None = None
         self.release: _IdleFallRelease | None = None
         self.respawn: RespawnIdleFall | None = None
+        self._path_landing: tuple[RespawnIdleFall, int] | None = None
+        self._respawn_rest: int | None = None
         self._coverage_requests: set[Cell] = set()
         self._last_coverage_request_tick: int | None = None
 
@@ -110,7 +113,8 @@ class IdleMotion:
         stamp=actor._unreported_ground_pose(blocks)
         return stamp is not None and ((reference is not None and reference.blocks is blocks
                 and reference.stamp==stamp and reference.position is actor.input_position)
-                or actor._settled_unreported_ground_origin())
+                or actor._settled_unreported_ground_origin()
+                or self._path_landing_current(blocks, stamp))
 
     def unreported_surface_current(self,reference,*,traversal=False):
         if self.unreported_reference(reference.blocks,reference.stamp,reference.position) is None:return False
@@ -123,6 +127,7 @@ class IdleMotion:
 
     def clear_on_observation(self) -> None:
         self.contact = self.release = self.respawn = None
+        self._path_landing = self._respawn_rest = None
         self._coverage_requests.clear()
 
     def rebase_observed_contact(self, contact, position, grounding):
@@ -133,6 +138,7 @@ class IdleMotion:
 
     def invalidate_pose(self):
         self.contact = self.release = None
+        self._path_landing = self._respawn_rest = None
 
     def capture_frame(self, blocks, origin: Point, velocity: Point) -> IdleFallFrame:
         actor = self._actor
@@ -192,16 +198,15 @@ class IdleMotion:
     ) -> None:
         if self.respawn is attempt and self._actor._positions.input_origin is position:
             # Continue only from a local prediction that the transport actually submitted.
-            self.respawn = (
-                replace(
-                    attempt,
-                    position=position,
-                    velocity=velocity,
-                    frames=attempt.frames[1:],
-                )
-                if len(attempt.frames) > 1
-                else None
+            submitted = replace(
+                attempt, position=position, velocity=velocity, frames=attempt.frames[1:]
             )
+            self.respawn = submitted if submitted.frames else None
+            if not submitted.frames and submitted.path:
+                # Equal neutral submissions replace the tuple, but only a
+                # displacement advances the origin revision. Never rejoin
+                # this contact after moving away and returning.
+                self._path_landing = submitted, self._actor._positions.origin_revision
 
     def commit_frame(
         self,
@@ -366,19 +371,38 @@ class IdleMotion:
             return None
         return actor._unreported_ground_pose(blocks)
 
+    def _respawn_evidence(self, attempt: RespawnIdleFall) -> bool:
+        actor = self._actor
+        return (
+            actor._predicted_jump_blocks is attempt.blocks
+            and actor.position_observation is attempt.observation
+            and actor._dimension_epoch == attempt.epoch
+            and actor._dry_prediction_pose(actor._ordinary_prediction_pose())
+            == attempt.prediction_pose
+            and attempt.terrain.current
+        )
+
+    def _path_landing_current(self, blocks, stamp) -> bool:
+        if self._path_landing is None:
+            return False
+        attempt, revision = self._path_landing
+        actor = self._actor
+        return (
+            actor._positions.origin_revision == revision
+            and actor.input_position == attempt.position
+            and attempt.blocks is blocks and attempt.pose == stamp
+            and actor._motion.velocity == (0.0, 0.0, 0.0)
+            and self._respawn_evidence(attempt)
+        )
+
     def respawn_current(self, attempt: RespawnIdleFall) -> bool:
         actor = self._actor
         return (
             self.respawn is attempt
-            and actor._predicted_jump_blocks is attempt.blocks
-            and actor.position_observation is attempt.observation
-            and actor._dimension_epoch == attempt.epoch
+            and self._respawn_evidence(attempt)
             and self._respawn_origin(attempt.blocks) == attempt.pose
-            and actor._dry_prediction_pose(actor._ordinary_prediction_pose())
-            == attempt.prediction_pose
             and actor._positions.input_origin is attempt.position
             and actor._motion.velocity == attempt.velocity
-            and attempt.terrain.current
         )
 
     def abandon_respawn(self, attempt: RespawnIdleFall, tick: int, *, uncertain=False):
@@ -408,16 +432,19 @@ class IdleMotion:
         blocks = actor._predicted_jump_blocks
         pose = self._respawn_origin(blocks)
         observation = actor.position_observation
-        if (
-            pose is None
-            or observation is None
-            or actor._positions.input_origin is not observation.position
-            or actor._motion.velocity != (0.0, 0.0, 0.0)
-        ):
+        if observation is None or actor._motion.velocity != (0.0, 0.0, 0.0):
+            return None
+        # A neutral frame may precede the first terrain observation.
+        original = actor._positions.input_origin is observation.position
+        if original:
+            self._respawn_rest = actor._positions.origin_revision
+        if pose is None or self._respawn_rest != actor._positions.origin_revision:
             return None
         x, eye_y, z = actor._positions.input_origin
         feet = (x, eye_y - 1.62, z)
-        if abs(feet[1] - round(feet[1])) <= _POSE_TOLERANCE:
+        level = round(feet[1])
+        path = abs(feet[1] - level) <= _POSE_TOLERANCE
+        if not path and not original:
             return None
         prediction_pose = actor._dry_prediction_pose(actor._ordinary_prediction_pose())
         if prediction_pose is None:
@@ -427,6 +454,14 @@ class IdleMotion:
             blocks._track_navigation_terrain(reads),
             blocks._track_missing_sections() as missing,
         ):
+            # Respawn can round the collision plane of a dry 15/16 path up.
+            if path:
+                for cell in _walking_footprint(level, x, z):
+                    support = blocks.terrain.dry_grass_path_stance(cell)
+                    if support is False:
+                        self._respawn_rest = None
+                    if support is not True:
+                        return None
             terrain = _capture_terrain(blocks, feet, (0.6, 1.8), ordinary=True)
             normalized = _collision_pose(terrain, feet)
             if (
@@ -454,10 +489,13 @@ class IdleMotion:
                                 landing.feet_position, landing.feet_position
                             )
                             is True
-                            and all(
-                                blocks.terrain.cruise_stance(cell)
-                                for cell in _walking_footprint(
-                                    math.floor(fy + _POSE_TOLERANCE), fx, fz
+                            and (
+                                abs(fy - (level - 1 / 16)) <= _POSE_TOLERANCE
+                                if path else all(
+                                    blocks.terrain.cruise_stance(cell)
+                                    for cell in _walking_footprint(
+                                        math.floor(fy + _POSE_TOLERANCE), fx, fz
+                                    )
                                 )
                             )
                         ):
@@ -471,6 +509,7 @@ class IdleMotion:
                                 actor._positions.input_origin,
                                 actor._motion.velocity,
                                 tuple(frame for _, frame in coast),
+                                path,
                             )
                             return self.respawn
         # The dry integrator can sweep at most one block down here.

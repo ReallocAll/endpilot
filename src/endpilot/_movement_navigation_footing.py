@@ -203,8 +203,7 @@ class NavigationFooting:
                     return "unknown"
         if (grass_path_walking is not None and grass_path_walking()
                 and self._at_standing_height(cell[1] - 1 / 16, tolerance=.001)):
-            if (self._unreported_ground_pose(blocks) is not None
-                    and self._settled_unreported_ground_origin()):
+            if self._idle_motion.unreported_standing(blocks, None):
                 x, eye, z = self._positions.input_origin
                 footprint = _walking_footprint(cell[1], x, z)
                 if all(map(graph.in_bounds, footprint)):
