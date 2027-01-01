@@ -34,6 +34,10 @@ class UnknownWindowDetour(IsolatedAsyncioTestCase):
 
     async def test_water_continues_beyond_window_beside_known_dry_exit(self):
         bot, actor, blocks, rules = self.enclosure()
+        # Keep terrain requests enabled. The dry proof shares the allowance
+        # left after searching for an observed bank or missing section.
+        blocks._columns[0, 0].received[7] = None
+        rules = replace(rules, max_expansions=90)
         for x in range(-6, 0):
             put_block(blocks, (x, 65, 0, 0), _SOURCE_WATER_HASH)
 
@@ -51,6 +55,43 @@ class UnknownWindowDetour(IsolatedAsyncioTestCase):
         self.assertEqual(plans[0].expanded, result.expanded)
         self.assertTrue(all(p.goal == goal and not (p.edits or p.passages) for p in plans))
         self.assertFalse(any(x < 0 and z == 0 for p in plans for x, _, z in p.nodes))
+
+    async def test_open_water_preserves_the_request_for_a_real_bank(self):
+        actor, blocks = RegionNativeModel().fixture()
+        actor._navigation_air_supply = lambda: 300
+        bot = Client("Walker", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        # Two high banks and two open water lanes. Neither has a known exit.
+        for x, z in ((-1, 0), (0, -1)):
+            for y in (66, 67):
+                put_block(blocks, (x, y, z, 0), stone)
+        for n in range(1, 9):
+            for x, z in ((n, 0), (0, n)):
+                put_block(blocks, (x, 65, z, 0), _SOURCE_WATER_HASH)
+        goal = NearXZGoal((6, 0), 0)
+        rules = replace(RULES, search_radius=7, vertical_radius=1, allow_swimming=True,
+                        prefer_feasible_ordinary=True, max_expansions=8)
+        self.assertEqual(bot.plan_navigation(goal, rules=rules).status, "unknown")
+        blocks._columns[0, 0].received[7] = None
+        with (patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send,
+              patch.object(RouteSearch, "terrain_coverage", return_value=(True, False)),
+              patch.object(NavigationRun, "observe_candidate", return_value=False) as observe):
+            result = await bot.navigate(goal, rules=rules, ticks=110, timeout=6)
+            self.assertEqual(result.status, "unknown")
+            observe.assert_not_awaited()
+            # A six-block crossing now has a dry bank and braking cell,
+            # but headroom at the landing still needs a real observation.
+            for x in (6, 7):
+                put_block(blocks, (x, 65, 0, 0), stone)
+            forget_block(blocks, (6, 67, 0, 0))
+            result = await bot.navigate(goal, rules=rules, ticks=110, timeout=6)
+            self.assertEqual(result.status, "unknown")
+            observe.assert_awaited_once()
+            send.assert_not_awaited()
+        put_block(blocks, (6, 67, 0, 0), air)
+        self.assertEqual(bot.plan_navigation(goal, rules=rules).nodes, ((0, 66, 0), (6, 66, 0)))
 
     async def test_missing_side_exit_needs_a_complete_proof_within_its_allowance(self):
         for limit, closed in ((160, False), (60, False), (160, True)):

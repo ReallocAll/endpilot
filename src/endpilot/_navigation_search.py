@@ -231,6 +231,13 @@ class StandingSearch:
                 # exit with a final match, even on fully observed terrain.
                 if self.partial is not None and self.outside_window:
                     break
+                # An unresolved exit already keeps this result unknown. Without
+                # terrain requests a speculative walk cannot improve it.
+                # An exact required stand can still disprove a conjunction.
+                if (self.water and self.unresolved_exit and self.accept_terrain is None
+                        and self.required_foot is None and self.partial is None
+                        and not (self.can_edit or self.can_use_passages)):
+                    break
 
             result = yield from SearchPass(self, optimistic, allow_edits).run()
             if result is not None:

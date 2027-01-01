@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from ._water_terrain import BendBanks
+from .navigation_terrain_facts import is_dry_air
 from .navigation import (
     Cell, FootGoal, NavigationPlan, NearXZGoal, XZGoal, _ENTRY_STEPS, _PARKOUR_STRIDE,
 )
@@ -435,6 +436,15 @@ class SearchPass:
                     continue
                 if not ranked:
                     continue
+                if (edge is None and self.search.water and self.search.unresolved_exit
+                        and not (self.using_states or wet_entry)):
+                    # Only speculative edges remain uncertain here. A missing
+                    # bank can justify a request, but known open water cannot
+                    # be a dry intermediate stand. Swims land on the far bank.
+                    i, j, k = neighbor
+                    water = graph.blocks.terrain.still_water
+                    if water(neighbor) is True or (water((i, j - 1, k)) is True and is_dry_air(graph.blocks, neighbor)):
+                        continue
                 self.relax(state, neighbor, next_state, next_rank, actions)
 
     def enqueue_edit(self, state, proposal, cost, rank):
