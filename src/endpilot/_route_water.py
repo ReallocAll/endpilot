@@ -38,7 +38,7 @@ def check_footing(owner, current_y):
             ):
                 return owner.abandon("unknown", "position_changed")
             owner.travel.water_footing = None
-        elif not owner.surfaces.water_has_footing(current_y):
+        elif not owner.surfaces.water_has_footing(current_y, ground_walk=owner.reports.observed_ground is True):
             return owner.abandon("unknown", "edge_unavailable")
     return None
 

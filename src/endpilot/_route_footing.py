@@ -207,7 +207,7 @@ class SurfaceChecks:
             return lambda cell: self.world.blocks.terrain.dry_grass_path_stance(cell) is True
         return self.world.blocks.terrain.cruise_stance
 
-    def water_has_footing(self, level):
+    def water_has_footing(self, level, *, ground_walk=False):
         if (
             self.travel.water_footing is None
             or self.reports.teleport_pending is not None
@@ -223,10 +223,13 @@ class SurfaceChecks:
         ):
             return False
         x, y, z = self.actor.input_position
+        # A reported ground walk uses ordinary steering and ice braking.
+        # Keep the original bank stable even when new footprint cells are ice.
         return abs(y - (level + 1.62)) <= 0.001 and all(
-            self.world.blocks.terrain.flat_stance(cell, allow_vegetation=True) is True
-            and self.world.blocks._dry_full_support((cell[0], cell[1] - 1, cell[2]), excluded=_UNSTABLE_WATER_FOOTING)
-            is True
+            (ground_walk and cell not in deck and self.world.blocks.terrain.ice_stance(cell))
+            or (self.world.blocks.terrain.flat_stance(cell, allow_vegetation=True) is True
+                and self.world.blocks._dry_full_support(
+                    (cell[0], cell[1] - 1, cell[2]), excluded=_UNSTABLE_WATER_FOOTING) is True)
             for cell in deck | _walking_footprint(level, x, z)
         )
 
