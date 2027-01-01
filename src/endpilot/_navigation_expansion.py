@@ -62,7 +62,7 @@ class SearchPass:
         self.collect_unedited = not allow_edits or self.mixed
         self.blocked_goals = search.blocked_goals if allow_edits and search.dig_enabled else frozenset()
         self.using_states = self.allow_edits or self.search.can_use_passages
-        self.search_graph = search.graph._without_jump_chains() if allow_edits else search.graph
+        self.search_graph = search.graph._for_edit_pass() if allow_edits else search.graph
         # A flight can lead to the first edit on observed terrain. Keep
         # momentum chains off speculative overlays and cross-window edit proofs.
         self.prefix_graph = (search.graph if allow_edits and search.graph.allow_parkour
@@ -260,7 +260,9 @@ class SearchPass:
             if not entering:
                 if self.allow_edits:
                     self.tower(node)
-                if graph._parkour_chains is not None:
+                # A recovery probe skips flight enumeration only. Retain
+                # the graph's rise, drop and ladder prices in the receipt.
+                if graph._parkour_chains is not None and not self.search.window.skip_jump_chains:
                     # A chain pays Manhattan distance plus at least one
                     # walk. Defer its physics until it can compete with
                     # cheaper moves, without counting a second expansion.

@@ -5,7 +5,7 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from endpilot import AnyGoal, BoxGoal, Client, NearXZGoal
+from endpilot import AnyGoal, BoxGoal, Client, FootGoal, NearXZGoal
 from endpilot._route_search import RouteSearch
 from endpilot.block_data import _hashes_for_name
 from native_ground import RULES, RegionNativeModel, put_block
@@ -83,3 +83,43 @@ class NavigationProgress(IsolatedAsyncioTestCase):
         self.assertLessEqual(result.expanded, rules.max_expansions)
         self.assertFalse(result.arrived)
         send.assert_not_awaited()
+
+    async def test_stalled_search_keeps_the_price_of_a_verified_rise(self):
+        for protocol in (2225, 2259):
+            with self.subTest(protocol=protocol):
+                actor, blocks = RegionNativeModel().fixture(protocol)
+                actor._navigation_hunger = lambda: 20
+                client = Client("Walker", protocol=protocol)
+                client._live.movement, client._live.blocks = actor, blocks
+                stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+                put_block(blocks, (1, 66, 0, 0), stone)
+                rules = replace(RULES, search_radius=4, vertical_radius=2, max_expansions=128,
+                                allow_sprinting=True, allow_parkour=True, prefer_feasible_ordinary=True)
+                goal = FootGoal((1, 67, 0))
+                normal = client.plan_navigation(goal, rules=rules)
+                self.assertEqual(normal.nodes, ((0, 66, 0), goal.position))
+                self.assertGreater(normal.cost, rules.costs.up)
+
+                loop = asyncio.get_running_loop()
+                now, offset = loop.time, 0
+                original = RouteSearch.live_steps
+                plans, events = [], []
+
+                def delayed(planner, *args, **kwargs):
+                    nonlocal offset
+                    if not offset:
+                        offset = 3.
+                        yield
+                        self.fail("stalled search resumed")
+                    return (yield from original(planner, *args, **kwargs))
+
+                with (patch.object(loop, "time", lambda: now() + offset),
+                      patch.object(RouteSearch, "live_steps", delayed),
+                      patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send):
+                    await client.navigate(goal, rules=rules, ticks=120, timeout=12, on_plan=plans.append,
+                                          on_event=events.append, route_guard=lambda view: view.phase != "adopted")
+                send.assert_not_awaited()
+                self.assertEqual([e.kind for e in events].count("recovery"), 1)
+                recovered, = plans
+                self.assertEqual((recovered.nodes, recovered.rules, recovered.cost),
+                                 (normal.nodes, normal.rules, normal.cost))

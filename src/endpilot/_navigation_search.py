@@ -54,6 +54,7 @@ class SearchWindow:
     handoffs: list[_WindowHandoff] | None = None
     preferred_handoffs: tuple[Cell, ...] = ()
     detour: bool = False
+    skip_jump_chains: bool = False
     require_edit: bool = True
     accept_terrain: Callable[[_TerrainFrontier], bool] | None = None
     follow_partial: list[NavigationPlan] | None = None
@@ -152,7 +153,7 @@ class StandingSearch:
             return None
         towers = self.moves.tower_edges(expected)
         graph, edits = self.graph, _NO_EDITS
-        edited_graph = graph._without_jump_chains()
+        edited_graph = graph._for_edit_pass()
         offset, cost = 0, Fraction()
         for index, (a, b) in enumerate(pairwise(nodes)):
             if self.timed_out() or graph.check_goal(self.goal, a)[0] is not False:
@@ -512,7 +513,7 @@ class StandingSearch:
 
         # Only the local probe uses the edit graph. Sprinting, swimming
         # and placement remain available on a subsequent general search.
-        graph = graph._without_jump_chains()
+        graph = graph._for_edit_pass()
         # A blocked candidate must not conceal an open sibling. Unknown
         # terrain stays with the regular planner, never authorizes a dig.
         blocked = []

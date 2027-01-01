@@ -243,7 +243,7 @@ class RouteSearch:
             skipped_water = False
             # Limit only the dry proof. Keep collision geometry and all live
             # execution permissions, but do not propose opening a passage.
-            graph = planning_graph._without_jump_chains() if probe else planning_graph
+            graph = planning_graph
             if detour:
                 graph = graph._with_origin(graph.origin)
                 graph.allow_water = False
@@ -284,6 +284,7 @@ class RouteSearch:
                         preferred_handoffs=preferred_handoffs,
                         require_edit=require_edit,
                         detour=detour,
+                        skip_jump_chains=probe,
                         accept_terrain=accept_terrain if out_handoffs is None and not probe else None,
                         follow_partial=follow_partial if out_handoffs is None else None,
                     ),
@@ -642,7 +643,7 @@ class RouteSearch:
             # edit pass. A new search still gets all current capabilities.
             graph = self.actor._navigation_graph(world.blocks, world.start, bounds)
             if after_edit:
-                graph = graph._without_jump_chains()
+                graph = graph._for_edit_pass()
             graph.origin = world.graph.origin
             if not graph.in_bounds(current):
                 return None
