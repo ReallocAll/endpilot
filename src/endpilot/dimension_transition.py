@@ -21,10 +21,7 @@ class _DimensionTransitions:
         self._packets = packets
         self._binding = binding = packets.protocol.binding
         self.packet_ids = (binding.ChangeDimensionPacket.ID, binding.PlayerActionPacket.ID,
-                           binding.DisconnectPacket.ID)
-        self._credits_packet_id = binding.ShowCreditsPacket.ID if packets.protocol.number == 2225 else None
-        if self._credits_packet_id is not None:
-            self.packet_ids += (self._credits_packet_id,)
+                           binding.DisconnectPacket.ID, binding.ShowCreditsPacket.ID)
         self._finished_end_credits = False
         self.active: DimensionTransition | None = None
         self._closed = False
@@ -42,13 +39,13 @@ class _DimensionTransitions:
             pos = packet.pos
             transition = DimensionTransition(
                 int(packet.dimension_id), (float(pos.x), float(pos.y), float(pos.z)),
-                bool(packet.respawn), packet.loading_screen_id,
+                bool(packet.respawn), getattr(packet, "loading_screen_id", None),
             )
             if transition.dimension_id == _END_DIMENSION and dimension_id != _END_DIMENSION:
                 self._finished_end_credits = False
             self.active = transition
-            await self._send_screen(b.ServerboundLoadingScreenPacketType.START_LOADING_SCREEN, transition)
-        elif (raw.packet_id == self._credits_packet_id and online and dimension_id == _END_DIMENSION
+            await self._send_screen(transition, start=True)
+        elif (raw.packet_id == b.ShowCreditsPacket.ID and online and dimension_id == _END_DIMENSION
               and self.active is None and not self._finished_end_credits):
             packet = self._packets.protocol.decode(raw)
             if packet.player_id == player_id and packet.credits_state == b.ShowCreditsPacket.CreditsState.START:
@@ -62,22 +59,24 @@ class _DimensionTransitions:
                 return
             # The ready action has no screen ID. It closes the current screen in wire order.
             transition = self.active
-            await self._send_screen(b.ServerboundLoadingScreenPacketType.END_LOADING_SCREEN, transition)
+            await self._send_screen(transition, start=False)
             if self._closed:
                 return
-            await self._packets.send(b.PlayerActionPacket(
-                runtime_id=player_id, action=b.PlayerActionType.CHANGE_DIMENSION_ACK,
-                pos=b.BlockPos(), result_pos=b.BlockPos(), face=0,
-            ))
+            ack = b.PlayerActionPacket()
+            ack.runtime_id = player_id
+            ack.action = b.PlayerActionType.CHANGE_DIMENSION_ACK
+            await self._packets.send(ack)
             self.active = None
             for waiter in self._waiters:
                 if not waiter.done():
                     waiter.set_result(transition)
             self._packets._notify(self._observers, transition)
 
-    async def _send_screen(self, phase, transition):
+    async def _send_screen(self, transition, *, start: bool):
         if transition.loading_screen_id is None:
             return
+        phases = self._binding.ServerboundLoadingScreenPacketType
+        phase = phases.START_LOADING_SCREEN if start else phases.END_LOADING_SCREEN
         await self._packets.send(self._binding.ServerboundLoadingScreenPacket(
             serverbound_loading_screen_packet_type=phase, loading_screen_id=transition.loading_screen_id,
         ))

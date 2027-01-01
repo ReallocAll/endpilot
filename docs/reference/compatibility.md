@@ -102,6 +102,32 @@ passing test is claimed for that cell.
 | 408 | 1.16.20 | 408 / 153 | — | — | — | — |
 | 407 | 1.16.0 | 407 / 153 | — | — | — | — |
 
+## Feedback across protocol families
+
+Run `python -m unittest discover -s tests -p test_feedback_protocols.py`
+for non-default command, experience, block, sound, container and dimension
+exchanges across the release list. These checks are separate from L1–L4.
+
+Isolated stock BDS checks used the builds above and offline login. The
+feedback runs used RakNet through 1001, RakNet and NetherNet HTTP on
+2193 and 2259, and NetherNet HTTP on 2225.
+
+- On 422, 630, 766, 776, 898, 924, 944, 975, 1001, 2193, 2225 and 2259,
+  two player commands returned matching outputs with success counts 1 and 0.
+  Granting 20 XP produced a balance of 20 points. Each reported note sound.
+- On those builds from 630 onward, a powered note block reported its tuning.
+  On 422 the sequential ID alone left the block event unclassified. A native
+  legacy click produced a sound and a separate chest click produced a lid
+  event. The normal close API confirmed the 422 window close. The standard
+  item-use helper still requires a compatible transaction schema.
+- On 924 and 944, six heads produced different instrument IDs in the two
+  builds. A skeleton head gave 17 and 21 respectively, both with pitch 9.
+  A jukebox produced `RecordStarted` on 2193, 2225 and 2259.
+- On 630, 766, 776, 898, 924, 944, 975, 2193, 2225 and 2259, entering an
+  End exit portal produced a local credits start and a return to the Overworld.
+- On 766, 776 and 2193, requesting a sub-chunk restored both sides of a
+  standing sign after clearing its cached block entity.
+
 ## Limits and reproducibility
 
 - The [registry generator](block-data.md) uses EndstoneMC/bedrock-data.

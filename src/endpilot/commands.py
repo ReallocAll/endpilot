@@ -1388,8 +1388,7 @@ class Commands:
             self.close()
         elif raw.packet_id == binding.ChangeDimensionPacket.ID:
             self._end_command_block_edits(RuntimeError, _EDIT_DIMENSION_ERROR)
-        elif (self._on_chat_output is not None and protocol.number == 2225
-              and raw.packet_id == binding.CommandOutputPacket.ID):
+        elif self._on_chat_output is not None and raw.packet_id == binding.CommandOutputPacket.ID:
             try:
                 response = protocol.decode(raw)
             except DecodeError:

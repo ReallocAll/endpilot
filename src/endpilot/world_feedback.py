@@ -8,8 +8,9 @@ from math import isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from bedrock_protocol import DecodeError, nbt
+from bedrock_protocol import DecodeError, ProtocolVersion, nbt
 
+from .block_data import _hashes_for_name
 from .blocks import Blocks
 from .compression import PacketConnection
 from .containers import _ENDER_CHEST, _SHULKER_BOXES
@@ -224,7 +225,7 @@ _PAIRABLE_CHESTS = frozenset((
 _LID_BLOCKS = _SHULKER_BOXES.union(_PAIRABLE_CHESTS, (_ENDER_CHEST,))
 _CHEST_ROOT_TAGS = {"id": nbt.StringTag, "x": nbt.IntTag, "y": nbt.IntTag, "z": nbt.IntTag,
                     "pairx": nbt.IntTag, "pairz": nbt.IntTag, "pairlead": nbt.ByteTag}
-_NOTE_INSTRUMENTS_2225 = MappingProxyType({
+_NOTE_INSTRUMENTS = MappingProxyType({
     0: "note.harp",
     1: "note.bd",
     2: "note.snare",
@@ -254,11 +255,21 @@ _NOTE_INSTRUMENTS_2225 = MappingProxyType({
 })
 
 
+# Six head sounds moved up by four slots between BDS 1.26.3 and 1.26.14.
+_BASE_INSTRUMENTS = MappingProxyType({i: _NOTE_INSTRUMENTS[i] for i in range(16)})
+_HEAD_INSTRUMENTS = MappingProxyType({
+    **_BASE_INSTRUMENTS, **{i - 4: _NOTE_INSTRUMENTS[i] for i in range(20, 26)},
+})
+_RELEASES = frozenset(v.protocol for v in ProtocolVersion.SUPPORTED_VERSIONS)
+
+
 def vanilla_note_instruments(protocol: int = 2225) -> Mapping[int, str]:
     """Return the read-only vanilla catalog of Bedrock sound identifiers by instrument ID."""
-    if type(protocol) is not int or protocol != 2225:
+    if type(protocol) is not int or protocol not in _RELEASES:
         raise ValueError(f"unsupported vanilla note instrument protocol {protocol!r}")
-    return _NOTE_INSTRUMENTS_2225
+    if protocol < 589:
+        return _BASE_INSTRUMENTS
+    return _HEAD_INSTRUMENTS if protocol < 944 else _NOTE_INSTRUMENTS
 
 
 def _xyz(pos):
@@ -418,6 +429,7 @@ class BlockEvent:
     piston_face: int | None = None
     piston_attached_blocks: tuple[_Cell, ...] | None = None
     note_tuning: int | None = None
+    _note_protocol: int = 2225
 
     @property
     def server_sound_handle(self) -> int | None:
@@ -451,7 +463,7 @@ class BlockEvent:
     def instrument_sound(self) -> str | None:
         """Return the vanilla Bedrock sound identifier for a known note instrument."""
         instrument_id = self.instrument_id
-        return None if instrument_id is None else _NOTE_INSTRUMENTS_2225.get(instrument_id)
+        return None if instrument_id is None else vanilla_note_instruments(self._note_protocol).get(instrument_id)
 
 
 class WorldFeedbackHandler(Protocol):
@@ -475,6 +487,14 @@ class WorldFeedbackHandler(Protocol):
 type WorldFeedbackFactory = Callable[[PacketConnection, WorldFeedback], WorldFeedbackHandler]
 
 
+def _level_sound_name(packet) -> str | None:
+    # Through 975 the wire carries an enum. Only map the verified note event.
+    event_id = getattr(packet, "event_id", None)
+    if event_id is not None:
+        return "note" if getattr(event_id, "name", None) == "NOTE" else None
+    return packet.sound_event if isinstance(packet.sound_event, str) else None
+
+
 class WorldFeedback:
     def __init__(self, packets: PacketConnection, blocks: Blocks, end_state: "_SessionEndState"):
         self.packets = packets
@@ -487,11 +507,11 @@ class WorldFeedback:
         if update is not None:
             self._sound_ids += (update.ID,)
         self._particle_ids = (b.SpawnParticleEffectPacket.ID,)
-        self._block_ids = (b.BlockEventPacket.ID,)
+        self._block_ids = (b.BlockEventPacket.ID, b.LevelSoundEventPacket.ID)
         if self._is_2225:
             self._sound_ids += (b.LevelEventPacket.ID,)
             self._particle_ids += (b.LevelEventPacket.ID, b.LevelEventGenericPacket.ID)
-            self._block_ids += (b.BlockActorDataPacket.ID, b.LevelEventPacket.ID, b.LevelSoundEventPacket.ID)
+            self._block_ids += (b.BlockActorDataPacket.ID, b.LevelEventPacket.ID)
         self._end_state = end_state
         self._closed = False
         self._subscriptions: dict[object, Callable[[], None]] = {}
@@ -578,7 +598,7 @@ class WorldFeedback:
         if packet.ID == b.StopSoundPacket.ID:
             return SoundEvent("stop", dimension, packet, packet.name)
         if packet.ID == b.LevelSoundEventPacket.ID:
-            name = packet.sound_event if isinstance(packet.sound_event, str) else None
+            name = _level_sound_name(packet)
             return SoundEvent("level", dimension, packet, name, _xyz(packet.pos))
         if self._is_2225 and packet.ID == b.LevelEventPacket.ID:
             name = _LEVEL_EVENT_SOUNDS_2225.get(packet.event_id)
@@ -623,6 +643,16 @@ class WorldFeedback:
         block = self.blocks.observed_block(position)
         return None if block is None else self.blocks._vanilla_state(block.runtime_id)
 
+    def _block_actor_id(self, position: _Cell) -> str | None:
+        # Older sessions may report an actor without a usable block palette.
+        root = self.blocks.observed_block_entity(position)
+        if root is None or "id" not in root or not isinstance(root["id"], nbt.StringTag):
+            return None
+        for axis, expected in zip("xyz", position):
+            if axis not in root or not isinstance(root[axis], nbt.IntTag) or root[axis].value != expected:
+                return None
+        return root["id"].value
+
     def _chest_partner(self, position: _Cell, chest_name: str) -> _Cell | None:
         first = _chest_pair(self.blocks.observed_block_entity(position), position)
         if first is None:
@@ -643,11 +673,14 @@ class WorldFeedback:
         piston_attached_blocks = None
         if packet.ID == b.BlockEventPacket.ID:
             kind = "block"
-            if self._is_2225 and packet.b0 == 1 and packet.b1 in (0, 1):
+            if packet.b0 == 1 and packet.b1 in (0, 1):
                 state = self._block_state(position)
-                if state is not None and state.name in _LID_BLOCKS:
+                lid = state is not None and state.name in _LID_BLOCKS
+                if state is None:
+                    lid = self._block_actor_id(position) in ("Chest", "EnderChest", "ShulkerBox")
+                if lid:
                     kind = "chest_open" if packet.b1 == 1 else "chest_close"
-                    if state.name in _PAIRABLE_CHESTS:
+                    if state is not None and state.name in _PAIRABLE_CHESTS:
                         chest_partner = self._chest_partner(position, state.name)
         elif packet.ID == b.BlockActorDataPacket.ID:
             tag = packet.data
@@ -668,8 +701,8 @@ class WorldFeedback:
             if kind == "crack_end" and position == (0, 0, 0):
                 # Vanilla sent an all-zero stop position after breaking a non-origin block.
                 position = None
-        elif self._is_2225 and packet.ID == b.LevelSoundEventPacket.ID and packet.sound_event == "note":
-            kind = "note"
+        elif packet.ID == b.LevelSoundEventPacket.ID and _level_sound_name(packet) == "note":
+            return BlockEvent("note", dimension, position, packet, _note_protocol=self.packets.protocol.number)
         else:
             return None
         return BlockEvent(kind, dimension, position, packet, chest_partner, piston_face, piston_attached_blocks)
@@ -685,9 +718,21 @@ class WorldFeedback:
             return None
         position = _xyz(packet.pos)
         state = self._block_state(position)
-        if state is not None and state.name == "minecraft:noteblock":
-            return BlockEvent("note_tuning", dimension, position, packet, note_tuning=packet.b1)
-        return None
+        if state is not None:
+            if state.name != "minecraft:noteblock":
+                return None
+        elif (actor := self._block_actor_id(position)) is not None:
+            if actor != "Music":
+                return None
+        else:
+            # A stateless note block has the same hash on older hashed
+            # servers (630 and 766) without a full SDK palette.
+            block = self.blocks.observed_block(position)
+            if (block is None or not self.blocks.hashed_runtime_ids or self.blocks._custom_blocks
+                    or block.runtime_id not in _hashes_for_name("minecraft:noteblock")):
+                return None
+        return BlockEvent("note_tuning", dimension, position, packet, note_tuning=packet.b1,
+                          _note_protocol=self.packets.protocol.number)
 
     @staticmethod
     def _record_started(packet, dimension: int) -> BlockEvent:
@@ -698,11 +743,10 @@ class WorldFeedback:
             packet_ids = (self.binding.LevelEventPacket.ID,) if self._is_2225 else ()
             return packet_ids, self._block_particle
         if kind == "note_tuning":
-            packet_ids = (self.binding.BlockEventPacket.ID,) if self._is_2225 else ()
-            return packet_ids, self._note_tuning
+            return (self.binding.BlockEventPacket.ID,), self._note_tuning
         if kind == "record_started":
-            packet_ids = (self.binding.RecordStartedPacket.ID,) if self._is_2225 else ()
-            return packet_ids, self._record_started
+            record_id = self.binding.packet_id("RecordStartedPacket")
+            return (() if record_id is None else (record_id,)), self._record_started
         return self._block_ids, self._block
 
     async def wait_for_block_event(self, position: _Position | None, kind: str | None, timeout: float) -> BlockEvent:

@@ -25,7 +25,7 @@ _AIR_CONTROL_EFFECTS = frozenset((24, 27))  # Levitation and slow falling.
 # Bedrock movement effects: speed, slowness, jump boost, levitation, slow falling.
 _JUMP_MOVEMENT_EFFECTS = frozenset((_SPEED_EFFECT, 2, _JUMP_BOOST_EFFECT)) | _AIR_CONTROL_EFFECTS
 _FLOAT32 = Struct("<f")
-_MAX_EXPERIENCE_LEVEL_2225 = 24791
+_MAX_EXPERIENCE_LEVEL = 24791
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +52,7 @@ class ExperienceBalance:
 
 def _experience_balance(vitals: PlayerVitals) -> ExperienceBalance | None:
     level = vitals.experience_level
-    if type(level) is not int or not 0 <= level <= _MAX_EXPERIENCE_LEVEL_2225:
+    if type(level) is not int or not 0 <= level <= _MAX_EXPERIENCE_LEVEL:
         return None
 
     # The balance at the start of this level sums all the preceding full bars.
@@ -453,9 +453,7 @@ class PlayerState:
                 value = attribute.current_value
                 if field_name != "experience_level":
                     setattr(self, field_name, float(value))
-                elif getattr(self.packets.protocol, "number", None) != 2225:
-                    self.experience_level = int(value)
-                elif 0 <= value <= _MAX_EXPERIENCE_LEVEL_2225 and value == math.floor(value):
+                elif 0 <= value <= _MAX_EXPERIENCE_LEVEL and value == math.floor(value):
                     self.experience_level = int(value)
                 else:
                     self.experience_level = None

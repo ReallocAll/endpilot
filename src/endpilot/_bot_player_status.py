@@ -23,9 +23,9 @@ class PlayerStatus:
 
     @property
     def experience_balance(self) -> ExperienceBalance | None:
-        """Derive the current protocol 2225 experience balance from observed vitals."""
+        """Derive the current experience balance from observed vitals."""
         player_state, state = self._live.player_state, self._session_end_state
-        if (self.protocol.number != 2225 or player_state is None or (state is not None and state.result is not None)
+        if (player_state is None or (state is not None and state.result is not None)
                 or player_state.packets._reader_end_result()[0]):
             return None
         return _experience_balance(player_state.vitals())

@@ -290,7 +290,7 @@ class ServerMotion:
         self._stop_requested = True
         self.route_signals.cancel_edit()
         self._respawn_pending = self._respawn_pending or packet.respawn
-        if packet.loading_screen_id is None or self._respawn_pending:
+        if self._respawn_pending or (hasattr(packet, "loading_screen_id") and packet.loading_screen_id is None):
             # A death return may place the player at a temporary loading coordinate.
             self._positions.clear()
             self._updated.clear()

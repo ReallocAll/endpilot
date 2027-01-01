@@ -34,12 +34,12 @@ inclusive cursor to `timeline.received(name, since=cursor)`. For commands,
 server text. A server disconnect received before that text raises
 `ConnectionError`. The text carries no request ID.
 
-On protocol 2225, `await bot.execute_command_output(command, timeout=...)`
+`await bot.execute_command_output(command, timeout=...)`
 returns a native `CommandOutputPacket` if the server sends one with the
 `PLAYER` origin and the matching request UUID. Replies with a success count
 of zero are still returned. The timeout covers submission and receipt.
 
-Protocol 2225 does not guarantee native output. In offline RakNet tests on
+Servers may omit native output. In offline RakNet tests on
 BDS 1.26.65.1 with `sendcommandfeedback=true`, `/packstack client` and
 `/testfor <player>` returned native output on stock BDS and
 `TextPacket` feedback of type `TEXT_OBJECT` under Endstone 0.11.16.

@@ -127,12 +127,14 @@ class _WindowSession:
             return False
         # Vanilla can acknowledge a client close with type NONE.
         return (self.window.session_id is not None
+                or not hasattr(self.packet, "container_type")
                 or self.packet.container_type.name in ("NONE", self.window.container_type))
 
     @property
     def client_close(self) -> bool:
+        # The earliest codecs report the ID alone and cannot identify the initiator.
         return (self.acknowledged and self.requested and
-                (self.window.session_id is not None or not self.packet.server_initiated_close))
+                (self.window.session_id is not None or not getattr(self.packet, "server_initiated_close", True)))
 
     async def receipt(self, timeout):
         async with asyncio.timeout(timeout):
@@ -574,7 +576,7 @@ class Containers:
     def _matches_close(self, window: ContainerWindow, packet) -> bool:
         if window.session_id is not None or int(packet.container_id) != window.container_id:
             return False
-        if window.container_type != "HORSE":
+        if window.container_type != "HORSE" or not hasattr(packet, "container_type"):
             return True
         types = self.packets.protocol.binding.ContainerType
         # BDS can reply with NONE even when the request names the horse window type.
@@ -1462,14 +1464,9 @@ class Containers:
             packet = self.packets.protocol.decode(raw)
             if self.window is not None and self._matches_close(self.window, packet):
                 self._set_window(None, close_packet=packet)
-                if packet.server_initiated_close:
-                    # A server-originated close is acknowledged with the same
-                    # window ID, window type and flag.
-                    asyncio.create_task(self.packets.send(b.ContainerClosePacket(
-                        container_id=packet.container_id,
-                        container_type=packet.container_type,
-                        server_initiated_close=True,
-                    )))
+                if getattr(packet, "server_initiated_close", False):
+                    # Echo just the fields present on the negotiated wire.
+                    asyncio.create_task(self.packets.send(packet))
 
     @property
     def slots(self) -> dict[int, object] | None:
@@ -2080,15 +2077,13 @@ class Containers:
                             before_send=before_send,
                         )
                 elif _expected_window is None or not self._window_close_requested:
-                    container_type = (
-                        int(window.container_type) if window.container_type.lstrip("-").isdigit()
-                        else b.ContainerType[window.container_type]
-                    )
-                    await self.packets.send(b.ContainerClosePacket(
-                        container_id=window.container_id,
-                        container_type=container_type,
-                        server_initiated_close=False,
-                    ), _before_send=before_send)
+                    close = b.ContainerClosePacket(container_id=window.container_id)
+                    if hasattr(close, "container_type"):
+                        close.container_type = (
+                            int(window.container_type) if window.container_type.lstrip("-").isdigit()
+                            else b.ContainerType[window.container_type]
+                        )
+                    await self.packets.send(close, _before_send=before_send)
             except _CloseAlreadyRequested:
                 pass
             await session.receipt(deadline - asyncio.get_running_loop().time())

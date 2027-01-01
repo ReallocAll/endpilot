@@ -299,9 +299,7 @@ class Blocks(BlockView):
         if _terrain_storage is not None:
             self._terrain_encoder = _TerrainEncoder(_terrain_storage.session, self._terrain_value)
         self._block_entities: dict[tuple[int, int, int], dict[tuple[int, int, int], nbt.CompoundTag]] = {}
-        self._decode_block_entity = getattr(nbt, "decode_network_compound", None)
-        if self._decode_block_entity is None and self._protocol in (2225, 2259):
-            self._decode_block_entity = self._decode_block_entity_packet
+        self._decode_block_entity = getattr(nbt, "decode_network_compound", self._decode_block_entity_packet)
         self._observe_block_entity = None
         self._unsubscribe = None
         self._unsubscribe_end = None
@@ -763,8 +761,6 @@ class Blocks(BlockView):
 
     def _read_section_block_entities(self, key, data, offset):
         decode = self._decode_block_entity
-        if decode is None:
-            return {}
         roots = {}
         while offset < len(data):
             root, next_offset = decode(data, offset)

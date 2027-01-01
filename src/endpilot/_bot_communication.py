@@ -4,7 +4,7 @@ from collections.abc import Callable, Sequence
 from re import Pattern
 from typing import Literal
 
-from bedrock_protocol import CommandOutputPacket, v898
+from bedrock_protocol import CommandOutputPacket, v407, v898
 
 from .blocks import (
     BlockEntityUpdate,
@@ -227,8 +227,10 @@ class Communication:
         """
         return await joined(self._live.commands).execute(command, timeout=timeout)
 
-    async def execute_command_output(self, command: str, *, timeout: float = 15) -> CommandOutputPacket | v898.CommandOutputPacket:
-        """Submit a player command and wait for matching native output on protocol 2225.
+    async def execute_command_output(
+        self, command: str, *, timeout: float = 15,
+    ) -> CommandOutputPacket | v407.CommandOutputPacket | v898.CommandOutputPacket:
+        """Submit a player command and wait for matching native output.
 
         A leading slash is optional. The server must send a CommandOutputPacket
         with the request UUID and PLAYER origin. Text-only feedback does not
@@ -236,8 +238,6 @@ class Communication:
         The timeout covers submission and receipt. The server may have executed
         the command before a timeout; this method does not resend it.
         """
-        if self.protocol.number != 2225:
-            raise NotImplementedError("typed command output is supported on protocol 2225")
         if self._live.commands is None:
             raise ConnectionError("player is not connected")
         return await self._live.commands.execute_output(command, timeout=timeout)

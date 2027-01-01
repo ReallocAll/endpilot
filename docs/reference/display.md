@@ -89,7 +89,7 @@ keeps its original JSON in `raw_message`, which also carries original literal
 command output where available.
 Use `subscribe_text()` for the original wire fields, including text objects.
 
-On protocol 2225, a native player command response addressed to this session
+A native player command response addressed to this session
 can contribute one chat entry per message in its received order. An empty
 message list contributes zero entries. The typed `execute_command_output()`
 method returns the original response when its request UUID matches. A

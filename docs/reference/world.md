@@ -614,7 +614,7 @@ and can be called repeatedly.
 Scheduled input pauses during the exchange. Explicit input submission raises
 `RuntimeError` if the exchange is still active when the action would send a frame.
 
-On protocol 2225, a headless player in the End automatically finishes its
+A headless player in the End automatically finishes its
 server-issued credits once per return. The usual dimension and position
 observations still follow the server's return exchange.
 
@@ -848,26 +848,30 @@ read the original NBT through `event.packet.data`. An ordinary LevelEvent with I
 `await bot.wait_for_block_event(position, kind="chest_open")` can filter by
 position and kind. Supported feedback includes raw block events, note sounds,
 chest lid changes, piston arm states and start, progress and end of cracking.
-In protocol 2225, note events expose the numeric `instrument_id` and packed
+Note events expose the numeric `instrument_id` and packed
 sound `note_pitch`. The sound pitch of a mob-head note can differ from the
 block's tuning. `instrument_sound` resolves a known ID to a vanilla Bedrock
 sound identifier such as `note.bd`. It is `None` for unknown IDs, missing or
 negative note sound data. The level sound packet carries the generic sound
 event `note`.
 
-For protocol 2225, pass `kind="note_tuning"` to `wait_for_block_event` or
+Pass `kind="note_tuning"` to `wait_for_block_event` or
 `subscribe_block_events` to read the tuning index. The event is available
-when the latest main-layer block observation at the packet position is
-`minecraft:noteblock` and the packet's `b1` is in `0..24`.
+when a block state, a matching vanilla hash or a coordinate-checked
+`Music` block entity identifies the note block and `b1` is in `0..24`.
+On older sequential palettes without this evidence, read `kind="note"`
+for sound and `kind="block"` for the raw event.
 `event.note_tuning` is that index, and `event.instrument_id` comes from
 `b0` of the same packet. `event.note_pitch` is `None` on tuning events.
 These fields are also available to MCP script waits and callbacks.
 The default stream and `kind="block"` continue to deliver generic feedback
 for those packets. Use `kind="note"` for sound pitch.
 
-Use `vanilla_note_instruments(protocol=2225)` from `endpilot` to look up these
+Use `vanilla_note_instruments(protocol=bot.protocol.number)` from `endpilot` to look up these
 identifiers without a connection. The mapping is read-only and unsupported
-protocol numbers raise `ValueError`.
+protocol numbers raise `ValueError`. Protocols before 589 expose the 16 base
+instruments. Head sounds use IDs 16–21 from 589 through 924 and 20–25
+from 944 onward, when four trumpet sounds occupy IDs 16–19.
 
 A crack-end packet with an all-zero position has `event.position` set to
 `None`. Its native `packet.pos` remains available.
@@ -881,7 +885,7 @@ signed data. In MCP scripts these are `event.event_id` and `event.data`.
 Omitting `kind` preserves the usual block-feedback stream. The same particle
 packet can also be observed through `wait_for_particle` and `subscribe_particle`.
 
-For protocol 2225, pass `kind="record_started"` to `wait_for_block_event` or
+On 2193, 2225 and 2259, pass `kind="record_started"` to `wait_for_block_event` or
 `subscribe_block_events` to receive `RecordStarted` notifications for a jukebox.
 The event gives the block position, the dimension at receipt and the integer
 `server_sound_handle`. It is also available to MCP scripts. Play and sound
@@ -899,11 +903,13 @@ after registration and end when the bot closes, receives a server disconnect,
 or its packet reader ends. The returned function stops delivery immediately
 and can be called more than once.
 
-In protocol 2225, `chest_open` and `chest_close` apply when the observed main
+`chest_open` and `chest_close` apply when the observed main
 layer at the packet's position is an ordinary chest, trapped chest, ender chest,
 vanilla copper chest in any wax or oxidation state, or vanilla shulker box,
 including dyed variants. A `BlockEventPacket` with `(b0, b1)` equal to `(1, 1)`
 reports opening and `(1, 0)` reports closing.
+If the block state is unavailable, a current `Chest`, `EnderChest` or
+`ShulkerBox` actor with matching coordinates also identifies a lid.
 The event kind is `block` for unknown or other block types. For a double chest,
 `event.chest_partner` gives the other half's position when both cells have the
 same ordinary, trapped, or copper chest block name and current, reciprocal
@@ -949,8 +955,8 @@ factory that raises cleans up resources it acquired before returning.
 `bot.observed_sign(position)` returns the observed front text, back text,
 dimension ID, and wax status of a standing or hanging sign. It returns `None`
 when the sign data is unknown. Sign data comes from standalone
-`BlockActorDataPacket` updates and, on protocols 2225 and 2259, from received
-sub-chunk payloads. Reading the observation does not request world data.
+`BlockActorDataPacket` updates and received sub-chunk payloads with
+two-sided sign data. Reading the observation does not request world data.
 
 Stand close to a sign the bot has observed. `await bot.edit_sign(position, text,
 face=2)` clicks the specified block face and edits the side the server opens.

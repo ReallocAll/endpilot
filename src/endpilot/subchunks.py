@@ -66,7 +66,7 @@ def _section_requestable(column, section, protocol, bounds) -> bool:
 def _decode_sub_chunk_actor(binding, data: bytes, offset: int):
     """Read one network compound with the session block-actor codec."""
     decode, packet = binding.decode, binding.BlockActorDataPacket
-    # On 2225 and 2259 the BlockActorData body is three coordinates followed by the same network NBT root.
+    # All supported BlockActorData codecs prefix the network NBT root with three zero varints at the origin.
     prefix = b"\x00\x00\x00"
     # Probe a bounded window instead of copying the entire remaining suffix for every small root.
     view = memoryview(data)

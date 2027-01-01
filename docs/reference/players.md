@@ -188,7 +188,7 @@ effects.
 
 ## Read the local player's experience balance
 
-On vanilla Bedrock protocol 2225, `bot.experience_balance` derives an immutable
+On vanilla Bedrock, `bot.experience_balance` derives an immutable
 `ExperienceBalance` from the last level and bar attributes in `bot.vitals`.
 The property sends no packets. It returns `None` without a readable session
 or a known integer level from 0 through 24791. An invalid level report makes

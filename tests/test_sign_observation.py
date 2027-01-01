@@ -1,11 +1,13 @@
 """Read signs from section snapshots without opening an editor."""
+from types import SimpleNamespace
 from unittest import TestCase
 
-from bedrock_protocol import nbt
+from bedrock_protocol import ProtocolVersion, nbt
 
 from endpilot import Client
+from endpilot.blocks import Blocks
+from endpilot.protocol import Protocol
 from endpilot.signs import Signs
-from native_ground import RegionNativeModel
 
 
 def sign_root(binding, x, kind, front, back):
@@ -25,11 +27,12 @@ def sign_root(binding, x, kind, front, back):
 
 class SignObservationTest(TestCase):
     def test_multiple_signs_in_one_section_and_replacement(self):
-        for protocol in (2259, 2225):
+        for protocol in (version.protocol for version in ProtocolVersion.SUPPORTED_VERSIONS):
             with self.subTest(protocol=protocol):
-                actor, blocks = RegionNativeModel().fixture(protocol)
+                packets = SimpleNamespace(protocol=Protocol(protocol))
+                blocks = Blocks(packets, None, None)
                 bot = Client("Reader", protocol=protocol)
-                bot._live.signs = Signs(blocks.packets, blocks, actor, None, 1)
+                bot._live.signs = Signs(packets, blocks, None, None, 1)
                 binding = blocks.packets.protocol.binding
                 key = (0, 4, -1)
                 data = (sign_root(binding, 1, "Sign", "免费拿取\n鱼竿", "")
