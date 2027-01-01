@@ -221,10 +221,19 @@ async def steer(run: NavigationRun, step: RouteStep):
             and run.surfaces.recoverable_sprint(command.corridor)):
         if await run.travel.pacing.finish():
             return RECHECK
+        release_tick = run.actor._tick
+        previous_walk = release_tick - 1 if run.travel.water_runout is None else None
         try:
-            previous_walk = run.actor._tick - 1 if run.travel.water_runout is None else None
             await release_sprint(run,command.corridor, step.walk_input, last_walk_tick=previous_walk)
         except _StraightWalkUnsafe:
+            # A correction and walk-speed reply can cover the same neutral
+            # turn frame. They permit a new plan, never the old steering.
+            if (sideways and previous_walk is not None
+                    and run.actor._tick == release_tick + 1
+                    and run.reports.ground_correction_tick == run.actor._movement_speed_tick == release_tick
+                    and run.actor._standard_ground_motion(run.world.blocks)
+                    and replan_corrected_walk(run)):
+                return RECHECK
             return run.abandon("unknown", "edge_unavailable")
         return RECHECK
     # The checked neutral sprint release above preserves dry contact.
@@ -264,6 +273,28 @@ async def steer(run: NavigationRun, step: RouteStep):
         elif command.validate is None:
             command.validate = partial(run.surfaces.check_cruise_step, corridor=(run.cursor.anchor, run.cursor.route[0]))
     return await submit_walk(run, step, command)
+
+
+def replan_corrected_walk(run: NavigationRun) -> bool:
+    """Discard the old corridor and brake from a fresh corrected ground pose."""
+    if not (run.world.rules.max_digs == run.world.rules.max_placements == 0
+            and not run.has_passage_permissions and run.cursor.movement_only
+            and run.reports.teleport_pending is None
+            and run.actor._positions.sequence != run.reports.external_motion_position_sequence
+            and run.reports.observed_ground is True and run.actor._ordinary_prediction_pose() is not None
+            and _fresh_walk_correction(
+                run.actor.position_observation, run.actor.input_position,
+                run.route_observation_sequence, run.recovered_walk_cells,
+                run.actor._foot_cell(run.actor.input_position), remaining=run.budget.remaining,
+                expired=run.expired(), stopped=run.actor._stop_requested)):
+        return False
+    run.recovered_walk_cells.add(run.actor._foot_cell(run.actor.input_position))
+    run.travel.dry_paced_step = None
+    run.travel.rolling = False
+    run.controls.select_release_geometry(ReleaseGeometry(height=run.controls.geometry.height,
+        sweep=GroundSweep("planning", run.surfaces.check_dry_planning_coast), direct=True))
+    run.invalidate("position_changed")
+    return True
 
 
 async def submit_walk(run: NavigationRun, step: RouteStep, command: WalkCommand):
@@ -319,29 +350,7 @@ async def submit_walk(run: NavigationRun, step: RouteStep, command: WalkCommand)
             run.travel.skipped_corner = (run.cursor.anchor, run.cursor.route[0])
             return RECHECK
         if not step.turning:
-            # A new own position correction can invalidate the previous
-            # corner corridor. Drop that proof and use the regular planner
-            # from the new pose, never a widened old corridor.
-            if (track_walk and run.actor._tick == frame_tick
-                    and run.world.rules.max_digs == run.world.rules.max_placements == 0
-                    and not (run.world.rules.allow_open_doors or run.world.rules.open_passages or run.world.rules.pressure_passages)
-                    and run.cursor.movement_only
-                    and run.reports.teleport_pending is None
-                    and run.actor._positions.sequence != run.reports.external_motion_position_sequence
-                    and run.reports.observed_ground is True and run.actor._ordinary_prediction_pose() is not None
-                    and _fresh_walk_correction(
-                        run.actor.position_observation, run.actor.input_position,
-                        run.route_observation_sequence, run.recovered_walk_cells,
-                        run.actor._foot_cell(run.actor.input_position), remaining=run.budget.remaining,
-                        expired=run.expired(), stopped=run.actor._stop_requested)):
-                run.recovered_walk_cells.add(run.actor._foot_cell(run.actor.input_position))
-                run.travel.dry_paced_step = None
-                run.travel.rolling = False
-                # Release on the freshly corrected ground pose using
-                # the existing live dry-coast proof, not the old corridor.
-                run.controls.select_release_geometry(ReleaseGeometry(height=run.controls.geometry.height,
-                    sweep=GroundSweep("planning",run.surfaces.check_dry_planning_coast), direct=True))
-                run.invalidate("position_changed")
+            if track_walk and run.actor._tick == frame_tick and replan_corrected_walk(run):
                 return RECHECK
             return run.abandon("unknown", "edge_unavailable")
         # Keep braking toward the pivot until the projected turn fits.
