@@ -151,12 +151,11 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
             and owner.partial_advances(owner.cursor.current_goal, partial_drop.endpoint)
         )
 
-    if (
-        launch is None
-        and owner.unassisted_route
-        and (owner.cursor.plan.status == "found" or current_partial_drop())
-        and owner.actor._navigation_supported_step_start(owner.world.blocks, source, landing) is not None
-    ):
+    def supported_departure():
+        return (owner.unassisted_route and (owner.cursor.plan.status == "found" or current_partial_drop())
+                and owner.actor._navigation_supported_step_start(owner.world.blocks, source, landing) is not None)
+
+    async def supported_drop():
         # Ordinary axis runout uses the same current supported
         # input witness as the other ordinary single-step drops.
         # It does not depend on the kind of the final task goal.
@@ -173,6 +172,9 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
         return await OrdinaryCrossing(owner).run(
             edge, landing, axial_source=source, departure=departure, launch="supported_drop"
         )
+
+    if launch is None and supported_departure():
+        return await supported_drop()
     if not isinstance(launch, PlayerSimulationState):
         return owner.walk_recovery.reject_launch(source, landing, launch_reads)
     with owner.world.blocks._track_navigation_terrain(launch_reads):
@@ -213,6 +215,10 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
             return result
         allow_ice = owner.world.blocks.terrain.ice_descent(source, landing)
         launch = _ordinary_launch_pose(owner.world.blocks, source, descent_departure, allow_ice=allow_ice)
+        # Centering can move the predicted origin off an uncorrected
+        # respawn pose. The new stop must prove its own dry departure.
+        if launch is None and supported_departure():
+            return await supported_drop()
         if not isinstance(launch, PlayerSimulationState):
             return owner.abandon("unknown", "edge_unavailable")
         edge = _ordinary_step_edge(owner.world.blocks, landing, "drop", launch, axial_source=source, allow_ice=allow_ice)

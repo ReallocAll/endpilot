@@ -263,6 +263,10 @@ poses using the same dry-motion rule as the corrected coast. The first
 explicit non-swimming flag can arrive in flight. It does not change a
 dry trajectory. Swimming, crawling, mounting and external motion still
 invalidate the launch. Keep the actual observed pose in descent receipts.
+Centering before a drop can move the input origin away from the last
+respawn report. When that happens, require a new supported stop on the
+upper cell and simulate the drop again from it. The same landing and
+braking checks apply after centering.
 
 A delayed vanilla sprint modifier can arrive during a walking jump or
 a one-block dry descent. Both moves can have confirmed input and a
