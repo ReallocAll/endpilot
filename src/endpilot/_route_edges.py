@@ -125,7 +125,8 @@ class RouteEdges:
         if (source[1] - destination[1] != 1
                 or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1
                 or self.controls.release_input or self.controls.release_sneak
-                or not self.cursor.movement_only or self.cursor.terrain_prefix or self.cursor.handoffs
+                or not self.cursor.movement_only or self.cursor.terrain_prefix
+                or (self.cursor.handoffs and not self.cursor.active.candidate.current_detour_segment)
                 or not self.cursor.current_goal.fixed_walk_goal()):
             return None
         graph = self.world.graph
