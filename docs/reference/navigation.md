@@ -314,7 +314,8 @@ without expanding more nodes. If it finds no alternative, it normally
 keeps the verified route.
 
 For a distant foot or horizontal goal, a walk without parkour can also
-preview the first landing of a chain of one-way drops. If the last
+preview the first and last landings of a chain of one-way drops, even
+when the route continues on level ground. If the last
 step is a one-way drop, the planner can check its landing even when
 there is only one drop. An exit above the last drop may be inaccessible
 from below. Both checks share at most one eighth of the remaining

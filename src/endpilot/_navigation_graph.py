@@ -976,10 +976,12 @@ class _StandingGraph(GraphEdits):
             return plan
         # A side exit above the final drop says nothing about the pocket below.
         # Both probes share the original landing allowance.
-        terminal = drops[-1] == plan.nodes[-2:]
-        checks = drops[:1] if len(drops) > 1 else []
-        if terminal:
-            checks.append(drops[-1])
+        if len(drops) > 1:
+            checks = (drops[0], drops[-1])
+        elif drops[0] == plan.nodes[-2:]:
+            checks = drops
+        else:
+            return plan
         for source, landing in checks:
             future = StandingSearch(
                 self._with_origin(landing), landing, goal,

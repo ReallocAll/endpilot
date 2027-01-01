@@ -134,7 +134,15 @@ class TerminalLedge(IsolatedAsyncioTestCase):
         limited = bot.plan_navigation(goal, rules=replace(rules, max_expansions=90))
         self.assertEqual((limited.status, limited.endpoint), ("partial", (4, 62, 0)))
         self.assertEqual(limited.expanded + 1, blocked.expanded)
-        for x in range(6, 11):
+        # The east corridor can cross the upper landing's window
+        # without offering an exit from the lower landing's window.
+        wider = replace(rules, search_radius=5, max_expansions=256)
+        for x in range(6, 10):
             column(x, 0, 62)
+        trapped = bot.plan_navigation(goal, rules=wider)
+        self.assertEqual((trapped.status, trapped.nodes), ("unknown", ()))
+        column(10, 0, 62)
+        through = bot.plan_navigation(goal, rules=wider)
+        self.assertEqual((through.status, through.endpoint), ("partial", (5, 62, 0)))
         open_route = bot.plan_navigation(goal, rules=rules)
         self.assertEqual((open_route.status, open_route.nodes), ("partial", limited.nodes))
