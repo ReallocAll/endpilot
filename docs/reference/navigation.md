@@ -783,8 +783,12 @@ without edits or passage operations. With swimming enabled, local
 `NearXZGoal` proposals start only after crossing a window. For distant
 `NearXZGoal`, `XZGoal` and `BoxGoal` destinations the [window exit
 proposal](#follow-a-route) can also bend around obstacles. It can stop
-on a verified dry bank when a swim fits the next window. A permitted
-swim remains available to the complete planner. A target over deep water
+on a verified dry bank when a swim fits the next window. With no water
+penalty a straight crossing from the current bank can reach a verified
+goal on the far bank in one edge. A deep wading route requires observed
+air for its whole deep leg, including any bend. The executor checks air
+again before entering. A permitted swim remains available to the complete
+planner. A target over deep water
 can still lack any admissible standing endpoint.
 
 Both proposals can choose a more expensive route. Leave

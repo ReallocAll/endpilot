@@ -5,7 +5,7 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from endpilot import Client, FootGoal, NavigationCosts
+from endpilot import Client, FootGoal, NavigationCosts, NearXZGoal
 from endpilot._route_water import WadingCrossing
 from endpilot._route_search import RouteSearch
 from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
@@ -115,6 +115,33 @@ class WadingStart(IsolatedAsyncioTestCase):
 
 
 class CorrectedWadingShelf(IsolatedAsyncioTestCase):
+    async def test_direct_crossing_requires_the_actual_goal_and_available_runout(self):
+        bot, actor, blocks, _, _ = self.channel(continuation=False)
+        goal = NearXZGoal((14, 1), 1.5)
+        rules = replace(RULES, search_radius=14, max_expansions=1, allow_swimming=True,
+                        prefer_feasible_ordinary=True, costs=NavigationCosts(walk=1.5))
+        direct = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((direct.status, direct.nodes, direct.cost, direct.expanded),
+                         ("found", (SOURCE, LANDING), 13 * 1.5, 1))
+        # The same column lies in the smaller bounding square but outside
+        # the requested disk. A shorter window excludes the braking cell.
+        for target, limits in (
+            (NearXZGoal((14, 1), 1.), rules),
+            (goal, replace(rules, search_radius=13)),
+            (goal, replace(rules, prefer_feasible_ordinary=False)),
+            (goal, replace(rules, costs=NavigationCosts(water_penalty=.25))),
+        ):
+            with self.subTest(target=target, limits=limits):
+                plan = bot.plan_navigation(target, rules=limits)
+                self.assertEqual((plan.status, plan.expanded), ("budget", 1))
+
+        with patch.object(actor, "_send_typed_input") as send:
+            result = await bot.navigate(goal, rules=rules, ticks=100, timeout=20)
+        self.assertEqual(result.status, "budget")
+        send.assert_not_awaited()
+        forget_block(blocks, (14, 65, 0, 0))
+        self.assertEqual(bot.plan_navigation(goal, rules=rules).status, "budget")
+
     async def test_deep_lane_reserves_air_at_planning_and_again_before_entry(self):
         bot, actor, blocks, air, stone = self.channel(continuation=False)
         lanes = ((0, 1, 2) + (3,) * 28 + (2, 1, 0, 0),
