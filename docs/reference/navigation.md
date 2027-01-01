@@ -260,6 +260,13 @@ If a verified prefix leads out of the local window, execution can
 recenter the horizontal search and continue toward the same goal. The
 vertical bounds stay relative to the original start.
 
+With `prefer_feasible_ordinary`, a bot that enters an exit column but
+stays one block above the intended landing can prefer a different route
+through the current window. This preference applies to the same directed
+step even when a later route continues beyond it. The original route
+remains a fallback if no alternative is available. Reaching a new window
+clears the preference.
+
 For a fixed feet cell, box, horizontal column or horizontal radius, the bot
 can start planning the next window while walking toward a bend or a
 one-block step on dry ground. The next window can start at a different
