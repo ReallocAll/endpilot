@@ -199,6 +199,13 @@ explicit non-swimming flag can arrive in flight. It does not change a
 dry trajectory. Swimming, crawling, mounting and external motion still
 invalidate the launch. Keep the actual observed pose in descent receipts.
 
+A delayed vanilla sprint modifier can arrive after a walking jump.
+Speed changes input acceleration. With both sprint states clear and the
+submitted trajectory intact, the driver can still simulate and send
+zero-input frames through landing and braking. Recheck the prediction
+at dispatch. The modifier gives no authority to steer or start another
+jump. A completed release alone cannot establish arrival.
+
 For a one-block dry rise or drop followed by a straight walk,
 the ordinary driver can end its neutral braking sequence after landing
 near the center. The simulation must still admit a safe stop. Transfer

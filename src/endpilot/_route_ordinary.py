@@ -362,6 +362,22 @@ class OrdinaryCrossing:
         step = _simulate_dry_step(current, control)
         return self.matches(expected, step) and isinstance(self.coast_from(step), tuple)
 
+    def motion_allowed(self, *, neutral_release):
+        actor = self.owner.actor
+        if actor._standard_ground_motion(self.owner.world.blocks):
+            return True
+        # A late vanilla speed change affects acceleration, not a simulated
+        # zero-input coast. It grants neither sprint ownership nor a new jump.
+        boost = actor._observed_sprint_speed_at
+        return (neutral_release and self.witnessed and self.jump_submitted
+                and boost is not None and boost[1] == self.generation
+                and self.owner.surfaces.neutral_sprint_motion()
+                and self.last_wire is not None and self.last_wire[0].confirmed
+                and self.owner.motion.unconfirmed_ground_release_tick is None
+                and not self.observed_since_prediction()
+                and actor.input_position is self.submitted_position
+                and self.predicted is not None and self.owner.motion.velocity == self.predicted.velocity)
+
     async def submit(self, control, state, *, releasing=False, before=None, launch_frames=()):
         if control.yaw is not None:
             self.owner.actor._set_facing(0.0, control.yaw)
@@ -379,7 +395,7 @@ class OrdinaryCrossing:
                 not self.pose_current()
                 or not self.prediction_pose_current()
                 or self.observed_since_prediction()
-                or not self.owner.actor._standard_ground_motion(self.owner.world.blocks)
+                or not self.motion_allowed(neutral_release=releasing and not moving)
                 or self.supported_hop
                 and (self.owner.actor.input_position is not origin or self.owner.motion.velocity != motion)
                 or self.corrected_release is not None
@@ -578,7 +594,7 @@ class OrdinaryCrossing:
 
     async def coast_step(self):
         if not (self.owner.budget.remaining > 1 and self.pose_current()
-                and self.owner.actor._standard_ground_motion(self.owner.world.blocks)):
+                and self.motion_allowed(neutral_release=True)):
             return False
         current = self.current_pose()
         if not isinstance(current,PlayerSimulationState):

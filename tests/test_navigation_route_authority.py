@@ -19,6 +19,20 @@ def directional(packet):
     return max(abs(packet.move.x), abs(packet.move.y)) > .001
 
 
+def observe_speed(bot, actor, tick, active, *, vanilla=True):
+    b = bot.protocol.binding
+    boost = b.AttributeModifier(
+        id="d208fc00-42aa-4aad-9276-d5446530de43", name="Sprinting speed boost",
+        amount=.30, operation=b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL,
+        operand=b.AttributeOperands.OPERAND_CURRENT)
+
+    attribute = b.AttributeData(name="minecraft:movement", default_value=.10,
+                                current_value=.13 if active else .10,
+                                modifiers=[boost] if active and vanilla else [])
+    actor._on_packet(bot.protocol.encode(b.UpdateAttributesPacket(
+        runtime_id=actor.player_id, tick=tick, attribute_data=[attribute])))
+
+
 class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
     def fixture(self):
         actor, blocks = region.RegionNativeModel().fixture()
@@ -149,6 +163,40 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
         self.assertGreater(launches[0], .01)
         self.assertFalse(result.input_release_unconfirmed)
 
+    async def test_airborne_boost_allows_only_the_predicted_neutral_landing(self):
+        for ground, vanilla in ((True, True), (None, True), (True, False)):
+            with self.subTest(ground=ground, vanilla=vanilla):
+                actor, blocks, bot, rules = self.fixture()
+                actor._reports.observed_ground = ground
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                for x in range(3, 10):
+                    for z in range(-5, 6):
+                        region.put_block(blocks, (x, 66, z, 0), stone)
+                boosted = False
+                coast = []
+
+                async def send(packet, before_send=None):
+                    nonlocal boosted
+                    if before_send:
+                        before_send()
+                    if boosted:
+                        coast.append(packet)
+                    elif .32 < packet.pos_delta.y < .35:
+                        boosted = True
+                        observe_speed(bot, actor, packet.client_tick - 1, True, vanilla=vanilla)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((6, 67, 0)), ticks=100, timeout=10,
+                                            rules=replace(rules, vertical_radius=1, search_radius=7))
+                self.assertTrue(boosted)
+                self.assertFalse(result.arrived)
+                self.assertEqual(result.input_release_unconfirmed, not vanilla)
+                if vanilla:
+                    self.assertTrue(coast)
+                    self.assertAlmostEqual(bot.feet_position[1], 67)
+                    self.assertFalse(any(directional(p) or any("JUMP" in f.name for f in p.input_data)
+                                         for p in coast))
+
     async def test_delayed_boost_belongs_only_to_the_continuous_sprint(self):
         actor, _, bot, rules = self.fixture()
         actor._navigation_hunger = lambda: 20
@@ -156,26 +204,14 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
         b = bot.protocol.binding
         flags = b.PlayerAuthInputPacket.InputData
         packets = []
-        boost = b.AttributeModifier(
-            id="d208fc00-42aa-4aad-9276-d5446530de43", name="Sprinting speed boost",
-            amount=.30, operation=b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL,
-            operand=b.AttributeOperands.OPERAND_CURRENT)
-
-        def observe(tick, active):
-            attribute = b.AttributeData(name="minecraft:movement", default_value=.10,
-                                        current_value=.13 if active else .10,
-                                        modifiers=[boost] if active else [])
-            actor._on_packet(bot.protocol.encode(b.UpdateAttributesPacket(
-                runtime_id=actor.player_id, tick=tick, attribute_data=[attribute])))
-
         async def send(packet, before_send=None):
             if before_send:
                 before_send()
             packets.append(packet)
             if len(packets) == 6:
-                observe(packets[1].client_tick, True)
+                observe_speed(bot, actor, packets[1].client_tick, True)
             elif len(packets) > 1 and flags.STOP_SPRINTING in packets[-2].input_data:
-                observe(packets[-2].client_tick, False)
+                observe_speed(bot, actor, packets[-2].client_tick, False)
 
         actor._send_typed_input = send
         result = await bot.navigate(FootGoal((7, 66, 0)), ticks=100, timeout=10,
