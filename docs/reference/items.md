@@ -50,6 +50,15 @@ A missing or unsettled stack yields `None` when no other match is available.
 The call never rearranges inventory. To choose a specific stack by slot or
 metadata, inspect the inventory first and use `select_hotbar(slot)`.
 
+On supported Survival sessions (2225 or 2259), call
+`await endpilot.hotbar.ensure_hotbar(client, item_id, deadline)` to find an
+already observed hotbar slot or quick-move an observed main inventory stack
+into the hotbar. Use a `time.monotonic()` deadline. The helper opens and closes
+its own personal inventory screen only when a move is needed. It returns
+`(slot, None)` for an existing hotbar item, `(slot, "SUCCESS")` for a confirmed
+move, or `(None, reason)` when no slot can be confirmed. A missing source yields
+`(None, None)`. Use `select_hotbar(slot)` separately to hold the item.
+
 ## Read item snapshots in MCP scripts
 
 In `python_repl`, use the SDK item records directly. Convert raw item
@@ -236,6 +245,37 @@ matches and the count is sufficient. It ends on timeout or replacement of the
 original window, including a new window reusing its ID. This wait does not move
 or reserve the stack. The facade exposes the same wait through
 `Bot.inventory.wait_for_container_item()`.
+
+For a sequence of requests, bind a monotonic deadline to the current
+connection. The personal inventory context confirms the exact close, including
+when the window ID could be reused by a replacement.
+
+```python
+import time
+from endpilot.interaction import InteractionDeadline, OwnedWindow
+
+budget = InteractionDeadline(time.monotonic() + 10, RuntimeError, client)
+async with OwnedWindow.personal(client, budget) as owner:
+    await client.refresh_personal_inventory(timeout=budget.remaining())
+    owner.require_current()
+    slots = dict(client.inventory_slots)
+```
+
+If the body raises, cleanup is bounded and the original error propagates.
+A close without a confirmed response requires inspection. Cleanup only retries
+an interrupted close when the SDK can establish that it was never sent.
+
+For one exact batch in an already open, observed empty ordinary furnace, use
+`endpilot.furnace.smelt_furnace_batch`. Supply the exact window returned by
+`open_container()`, the three item IDs, input and fuel counts, and a
+`time.monotonic()` deadline. The helper waits for the requested output and
+returns the server's take reply. The caller owns the window close.
+
+The optional `on_event(kind, value)` callback receives native replies for
+`put_raw`, `put_fuel`, and `take`, plus slot and progress observations.
+A refusal from `continue_if`, an exception, or cancellation can leave earlier
+transfers in effect. Use the replies and current slot observations before
+retrying.
 
 See the item
 reference for [crafting grids](#craft-from-the-observed-recipe-book),
