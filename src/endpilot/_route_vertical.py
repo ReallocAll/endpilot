@@ -21,6 +21,7 @@ from ._route_motion import (
     _OrdinaryAscentLanding,
     _recent_dry_approach,
     _StraightWalkUnsafe,
+    _WalkInterrupted,
     _walking_footprint,
 )
 
@@ -222,11 +223,22 @@ async def ascend(owner, source, landing, *, descent_footing=False, transition_ti
     if boost:
         return await BoostedAscent(owner).run(source, landing, boost)
 
+    # This fallback advances a free jump arc. A roof over takeoff requires
+    # OrdinaryCrossing's collision prediction, even if it appeared mid-route.
+    launch_roof = source[0], source[1] + 3, source[2]
+
+    def require_headroom(_tick=None):
+        if owner.world.blocks.terrain.stance_clearance(launch_roof) is not True:
+            raise _WalkInterrupted(owner.abandon("unknown", "edge_unavailable"))
+
+    require_headroom()
+
     async def submit(forward, *, jump, surface, release_after):
         tick = await owner.send_input(FrameIntent(jump=JumpIntent(
                 jump_pressed=jump, jump_surface=surface if jump else None,
                 landing_target=(landing[1], frozenset({(landing[0], landing[2])})) if jump else None,
-            ), steering=Steering(forward=forward)), count_motion=not jump and bool(forward), ground_release=CONTROL_RELEASE if release_after else None)
+            ), steering=Steering(forward=forward), hooks=SubmissionChecks(on_transport_send=require_headroom)),
+            count_motion=not jump and bool(forward), ground_release=CONTROL_RELEASE if release_after else None)
         if jump:
             owner.launched_ascent(source,landing)
         if release_after is False:

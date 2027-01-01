@@ -662,16 +662,25 @@ class Terrain(WaterTerrain):
         sx, sy, sz = source
         lx, ly, lz = landing
         ceiling = (lx, ly + 2, lz)
+        launch_roof = (sx, sy + 3, sz)
         overhead = self.stance_clearance(ceiling)
+        launch = self.stance_clearance(launch_roof)
+        # The 1.8-high body can reach into the fourth block before leaving
+        # the launch column. Only the simulated rise can clip a level roof
+        # over both columns and prove its landing and neutral coast.
+        if (launch is False and overhead is not True and ly == sy + 1
+                and abs(lx - sx) + abs(lz - sz) == 1):
+            launch = _terrain_verdict((
+                self.ascent_low_roof(launch_roof),
+                self.world._dry_full_support((sx, sy - 1, sz), ordinary_friction=True),
+                self.world._dry_full_support((lx, ly - 1, lz), ordinary_friction=True),
+            ))
         if overhead is False:
             overhead = self.ascent_low_roof(ceiling)
-        # A 1.25-block rise and 1.8-block player can enter the fourth block
-        # above the lower floor while still overlapping the launch column.
         clearance = (
             self._ordinary_stance(source), self._ordinary_stance(landing),
             self.stance_clearance((sx, sy + 2, sz)),
-            self.stance_clearance((sx, sy + 3, sz)),
-            overhead,
+            launch, overhead,
         )
         return _terrain_verdict(clearance)
 

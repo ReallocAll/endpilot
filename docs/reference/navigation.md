@@ -1409,6 +1409,13 @@ After a descent with no server ground flag, a turn onto a partial-height
 surface can start from a newly verified, stopped stance on a dry full
 block. Motion or loss of support prevents this handoff.
 
+For a one-block rise along a single axis, the bot can jump under a
+level roof spanning both cells. The lower floor needs three clear blocks
+and the upper floor needs two. Both floors must have dry full support
+with ordinary friction. Execution requires a simulated jump that accounts
+for head contact, landing and stopping. If the launch pose is uncertain,
+the bot cannot use a free jump arc under that roof.
+
 A two- or three-block dry descent can use a long landing lane or stop
 inside a single lower cell. Both require full dry support with ordinary
 friction, including mixed materials such as stone and dirt. The long
