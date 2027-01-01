@@ -886,9 +886,14 @@ input cleanup.
 An opted-in live search for a fixed cell-based goal can switch tactics
 after 2.5 seconds without a half-block change in predicted 3D position.
 This check runs between cooperative search slices, after releasing input.
-It excludes editing, passage operations, pickup, follow and searches
-launched for a future stance. Pending window handoffs prevent a restart.
+It excludes editing, passage operations, pickup and follow. Pending
+window handoffs prevent a restart.
 The timing depends on callbacks, server delays and search slices.
+
+If the bot stops short of a window boundary while waiting for a forecast,
+it can abandon that forecast and recheck the remaining approach. The
+expansions already spent still count. The forecast cannot confirm arrival
+or authorize movement from a position the bot has yet to reach.
 
 With this preference enabled, a player held against the bank above a
 shallow bed can also release forward input after the same stall interval.
@@ -1579,7 +1584,7 @@ while navigation continues.
 | `started` | After argument validation, before waiting for the movement lock. |
 | `plan` | After each execution search, including unsuccessful ones. `adopted` marks a route eligible for `on_plan`. This event comes first. |
 | `invalidated` | When execution abandons an adopted plan. `reason` is `position_changed`, `stance_unavailable`, `edge_unavailable`, `goal_unmatched`, or `dimension_changed`. A dimension reload can invalidate a route under the same ID. |
-| `recovery` | A stalled search redirects a running detour or starts a bounded alternative, or a stalled bank approach releases forward input to settle. This event alone does not establish a change in position or arrival. |
+| `recovery` | A stalled search drops an unfinished approach forecast, redirects a running detour or starts a bounded alternative, or a stalled bank approach releases forward input to settle. This event alone does not establish a change in position or arrival. |
 | `transition_completed` | After a special edge completes, such as a confirmed ascent or descent, before planning from the observed landing. |
 | `passage` | On an authorized passage action. `passage_phase` is `opened`, `passed`, `restored`, `open_unknown`, `restore_unknown`, or `external_change`. |
 | `finished` | Once the call exits and releases any movement lock it acquired. `result` is the returned result if available. An exception or cancellation sets `reason` to `error` or `cancelled` and still propagates. |
