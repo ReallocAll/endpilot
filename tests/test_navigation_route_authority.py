@@ -190,6 +190,52 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                     if dy > 0:
                         self.assertGreater(packets[frame].pos_delta.y, .4)
 
+    async def test_dry_steps_use_the_simulated_stop_across_changes_of_grade(self):
+        for terrain, ground in (("crest", True), ("crest", None), ("valley", True), ("summit", True)):
+            with self.subTest(terrain=terrain, ground=ground):
+                actor, blocks, bot, rules = self.fixture()
+                actor._reports.observed_ground = ground
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                valley = terrain == "valley"
+                for z in range(-7, 8):
+                    if valley:
+                        # The low ceiling prevents jumping over the depression.
+                        region.put_block(blocks, (2, 68, z, 0), stone)
+                        region.put_block(blocks, (3, 65, z, 0), air)
+                    else:
+                        region.put_block(blocks, (3, 66, z, 0), stone)
+                packets, landings, launches = [], [], []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packets.append(packet)
+                    if packet.pos_delta.y > .4:
+                        launches.append(actor.state.velocity[0])
+
+                def observe(event):
+                    if event.kind == "transition_completed":
+                        landings.append((len(packets), actor.state.velocity[0]))
+
+                actor._send_typed_input = send
+                target = (3, 67, 0) if terrain == "summit" else (6, 66, 0)
+                result = await bot.navigate(FootGoal(target), ticks=100, timeout=10, on_event=observe,
+                                            rules=replace(rules, vertical_radius=1, search_radius=7))
+                self.assertTrue(result.arrived, result)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertEqual(len(launches), 1)
+                self.assertGreater(launches[0], .01)
+                if terrain == "summit":
+                    self.assertEqual(actor.state.velocity, (0, 0, 0))
+                else:
+                    self.assertEqual(len(landings), 2)
+                    frame, speed = landings[0]
+                    self.assertGreater(speed, .01)
+                    self.assertTrue(directional(packets[frame]))
+                    if valley:
+                        self.assertGreater(packets[frame].pos_delta.y, .4)
+
     async def test_drop_can_coast_after_a_late_vanilla_boost(self):
         for ground, vanilla, reset in ((True, True, True), (None, True, False), (True, False, False)):
             with self.subTest(ground=ground, vanilla=vanilla, reset=reset):

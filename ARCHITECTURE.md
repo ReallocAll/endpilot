@@ -196,14 +196,17 @@ acknowledgements still require their own input evidence.
 
 [Baritone checks directions across movement types](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/path/PathExecutor.java#L368-L445).
 [Mineflayer Pathfinder uses physics to choose the next control](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L617-L638).
-When a straight walk approaches a dry one-block change of height with
-a level continuation, a right-angle turn or consecutive rises, `_route_motion.moving_step`
-simulates the crossing from the actual feet and remaining velocity. A missing ground report
+For a straight approach to a dry one-block change of height,
+`_route_motion.moving_step` simulates the crossing from the actual feet
+and remaining velocity. A rise can finish at the goal or lead straight
+into a drop because its simulation already includes a stop on the upper
+cell. A descent can feed a rise from the confirmed lower contact.
+A missing ground report
 requires the most recent dry step on the same plan and pose. Recheck that
 evidence at submission. Keep the walk and its release path until a full
 trajectory including its neutral stop fits the remaining budget.
 A moving ascent jumps on the first input without adding a run-up.
-Between straight rises or straight drops, keep the landing at the head
+Between consecutive changes of height, keep the landing at the head
 of the selected route while the next crossing is feasible. With no ground report, a confirmed
 level coast after touchdown supplies the same support evidence as a walk.
 The first crossing hands its stop to the navigation action before reporting

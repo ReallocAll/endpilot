@@ -148,7 +148,7 @@ def moving_step(run, route):
     vx, vy, vz = run.motion.velocity
     graph = run.world.graph
     approach = y - run.cursor.anchor[1]
-    if (approach not in (0, dy)
+    if (abs(approach) > 1
             or abs(dx) + abs(dz) != 1 or abs(dy) != 1
             or landing != (x + dx, y + dy, z + dz)
             or vy or vx * dx + vz * dz < _REST_SPEED or abs(vx * dz - vz * dx) >= _REST_SPEED
@@ -158,14 +158,10 @@ def moving_step(run, route):
             or run.actor._positions.sequence == run.reports.external_motion_position_sequence
             or run.motion.unconfirmed_ground_release_tick is not None):
         return None
-    straight = (exit_cell is not None and (exit_cell[0], exit_cell[2]) == (x + 2 * dx, z + 2 * dz)
-                and (exit_cell[1] == landing[1] or dy == 1 and exit_cell[1] == y + 2)
-                and graph.blocks.terrain.cruise_stance(exit_cell))
-    if dy > 0:
-        if run.actor._navigation_ascent_boost(run.world.blocks) != 0:
-            return None
-        if not straight and (exit_cell is None or not dry_turn(graph, landing, exit_cell, dx, dz)):
-            return None
+    # The simulated ascent includes a complete stop on its landing.
+    # Only a descent needs to price a potential runout beyond that cell.
+    if dy > 0 and run.actor._navigation_ascent_boost(run.world.blocks) != 0:
+        return None
     departure = None
     if run.reports.observed_ground is None:
         # Keep the same committed dry step through the first wire check.
@@ -180,7 +176,9 @@ def moving_step(run, route):
                 return (origin[0], origin[1] - 1.62, origin[2]), (vx, vz)
 
     start = departure or run.world.ordinary_departure
-    compact = dy < 0 and (not straight or graph.blocks.terrain.descent_landing(exit_cell, runout=True) is not True)
+    compact = dy < 0 and (exit_cell != (x + 2 * dx, landing[1], z + 2 * dz)
+                          or not graph.blocks.terrain.cruise_stance(exit_cell)
+                          or graph.blocks.terrain.descent_landing(exit_cell, runout=True) is not True)
     if compact:
         # Keep the graph's permission and region checks. A short drop must
         # also stop within the selected pair from every simulated input.
