@@ -143,7 +143,10 @@ class SideDetourTest(IsolatedAsyncioTestCase):
         self.previous = (-1, 66, -3)
         await self.check_live_turn(diagonal=True)
 
-    async def check_live_turn(self, *, diagonal):
+    async def test_stalled_search_uses_verified_turn_before_another_full_pass(self):
+        await self.check_live_turn(diagonal=False, stalled=True)
+
+    async def check_live_turn(self, *, diagonal, stalled=False):
         search, blocks = self.corridor(diagonal=diagonal, max_expansions=5000)
         bot = Client("Walker", protocol=2259)
         bot._live.movement, bot._live.blocks = self.actor, blocks
@@ -153,6 +156,9 @@ class SideDetourTest(IsolatedAsyncioTestCase):
             begin(run)
             run.world.window_origins.add(self.previous)
             run.world.previous_origin = self.previous
+            if stalled:
+                run.walk_recovery.note_motion()
+                run.walk_recovery.probe_pending = True
 
         async def send(packet, before_send=None):
             if before_send:
@@ -160,7 +166,14 @@ class SideDetourTest(IsolatedAsyncioTestCase):
 
         self.actor._send_typed_input = send
         plans = []
-        with patch.object(NavigationRun, "_start", resume):
+        original = StandingSearch.plans
+
+        def observe(instance, *args, **kwargs):
+            if stalled and not plans:
+                self.fail("repeated the full search before testing the verified turn")
+            return original(instance, *args, **kwargs)
+
+        with patch.object(NavigationRun, "_start", resume), patch.object(StandingSearch, "plans", observe):
             result = await bot.navigate(search.goal.goal, rules=search.graph.rules,
                                         ticks=220, timeout=20, on_plan=plans.append)
         self.assertFalse(result.arrived)
