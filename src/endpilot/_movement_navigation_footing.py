@@ -159,7 +159,9 @@ class NavigationFooting:
                 and self._motion.unconfirmed_ground_release_tick is None
                 and max(map(abs, self._motion.velocity)) < _REST_SPEED
                 and self._at_standing_height(cell[1], tolerance=.001)
-                and math.hypot(cell[0] + .5 - x, cell[2] + .5 - z) <= .12)
+                # A bank can arrest a wading player ahead of center.
+                # The whole footprint must still fit over this bed.
+                and _walking_footprint(cell[1], x, z) == {cell})
 
     def _navigation_start_status(self, graph: _StandingGraph, cell: Cell) -> Literal["unknown", "unreachable"] | None:
         if (self._motion.unconfirmed_ground_release_tick is not None

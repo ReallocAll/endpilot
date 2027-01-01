@@ -59,6 +59,35 @@ class WadingStart(IsolatedAsyncioTestCase):
                 jump, = [p for p in frames if flags.JUMP_PRESSED_RAW in p.input_data]
                 self.assertAlmostEqual(jump.pos_delta.y, .04, places=4)
 
+    async def test_respawn_against_a_bank_needs_the_whole_submerged_footprint(self):
+        for protocol in (2225, 2259):
+            for x, z, supported in ((.6998, .472, True), (.472, .6998, True),
+                                    (.7001, .472, False), (.472, .7001, False)):
+                with self.subTest(protocol=protocol, x=x, z=z):
+                    bot, actor, blocks, rules = self.fixture(protocol)
+                    stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+                    for i in (1, 2):
+                        put_block(blocks, (i, 66, 0, 0), stone)
+                    actor._positions.observe((x, 67.62, z), "Respawn")
+                    actor._positions.set_origin(actor.position)
+                    packets = []
+
+                    async def send(packet, before_send=None):
+                        if before_send:
+                            before_send()
+                        packets.append(packet)
+
+                    actor._send_typed_input = send
+                    goal = FootGoal((1, 67, 0))
+                    plan = bot.plan_navigation(goal, rules=rules)
+                    result = await bot.navigate(goal, rules=rules, ticks=100, timeout=7)
+                    self.assertEqual(plan.status, "found" if supported else "unknown")
+                    self.assertEqual(result.arrived, supported, result)
+                    self.assertEqual(bool(packets), supported)
+                    self.assertFalse(result.input_release_unconfirmed)
+                    if supported:
+                        self.assertEqual(result.stand_position, goal.position)
+
     async def test_changed_wet_lane_is_rechecked_before_wading(self):
         bot, actor, blocks, rules = self.fixture()
         packets = []

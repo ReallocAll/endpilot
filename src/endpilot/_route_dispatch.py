@@ -125,6 +125,9 @@ async def advance(run: NavigationRun, step: RouteStep):
     door_stair_start = (not stopped_here and step.current == run.cursor.anchor == run.cursor.route[0] and len(run.cursor.route) > 1
                         and is_stair_ascent(step.current, run.cursor.route[1]) and run.world.graph.is_door(run.cursor.route[1]))
     starting_route = step.current == run.cursor.anchor == run.cursor.route[0] and len(run.cursor.route) > 1
+    if starting_route and not stopped_here:
+        # Consume only the supported wet launch. Dry arrival still needs a stop.
+        stopped_here = run.actor._wading_origin(run.world.graph, step.current)
     entering_traversal = starting_route and run.world.graph.uses_traversal(step.current, run.cursor.route[1])
     entering_tread = starting_route and run.world.graph.uses_tread(step.current, run.cursor.route[1])
     tread_start = entering_traversal and run.edges.traverses(step.current, run.cursor.route[1])

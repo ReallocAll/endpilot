@@ -1179,8 +1179,10 @@ cells use the same foot clearance as walking, so short grass can cover
 the approach, landing or braking cell.
 
 To leave the shallows, use `await bot.navigate(FootGoal(bank),
-rules=NavigationRules(allow_swimming=True))` from rest near the center of
-the source cell. The initial server position can establish the starting
+rules=NavigationRules(allow_swimming=True))` from rest with the full
+footprint over the submerged source cell. This includes a player stopped
+against the bank. Dry approaches and arrivals keep their usual centering
+checks. The initial server position can establish the starting
 pose without a ground flag. An airborne report rules it out. The query checks the
 observed water depths, clearance, shelf and dry runout used by the planner.
 It returns `True` for a proved shape, `False` for incompatible geometry or

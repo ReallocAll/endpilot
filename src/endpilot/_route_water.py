@@ -557,7 +557,7 @@ class WadingCrossing:
         x, y, z = self.owner.actor.input_position
         if (
             not self.owner.actor._standard_ground_motion(self.owner.world.blocks)
-            or not self.owner.surfaces.at_center(self.source, x, z)
+            or (self.shore.depths[0] != 1 and not self.owner.surfaces.at_center(self.source, x, z))
             or not self.owner.actor._at_standing_height(start_y)
             or self.owner.reports.observed_ground is False
             or self.owner.reports.teleport_pending is not None
