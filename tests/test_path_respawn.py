@@ -1,4 +1,5 @@
 """Dry path collision after a rounded Respawn, using the native input writer."""
+from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 
 from endpilot import Client, FootGoal
@@ -35,6 +36,54 @@ class PathRespawn(IsolatedAsyncioTestCase):
     async def idle(self, actor, count=1):
         for _ in range(count):
             await actor._send_input(FrameIntent(manual=ControlIntent(manual_input=True, idle_fall=True)))
+
+    async def test_one_path_step_down_across_full_blocks_to_another_path(self):
+        goal = FootGoal((0, 65, -4))
+        rules = replace(RULES, vertical_radius=2, max_expansions=48)
+        for protocol, change in ((2225, None), (2259, None), (2259, "lip"), (2259, "floor"), (2259, "impulse")):
+            with self.subTest(protocol=protocol, change=change):
+                bot, actor, blocks, packets = self.fixture(protocol)
+                air, = _hashes_for_name("minecraft:air", protocol=protocol)
+                path, = _hashes_for_name("minecraft:grass_path", protocol=protocol)
+                for z in range(-1, -7, -1):
+                    for x in range(-1, 2):
+                        put_block(blocks, (x, 65, z, 0), air)
+                        if z <= -3:
+                            put_block(blocks, (x, 64, z, 0), path)
+                await self.idle(actor, 3)
+                report = bot.position_observation
+                plans = []
+                replaced = []
+                write = actor._send_typed_input
+
+                async def send(packet, before_send=None):
+                    # Invalidate support or rest between projection and transport.
+                    z = 0 if change == "lip" else -2
+                    if (change and not replaced and (packet.move.x or packet.move.y)
+                            and not any(actor.state.velocity) and abs(bot.feet_position[2] - z - .5) < .1):
+                        replaced.append(len(packets))
+                        if change == "impulse":
+                            p = actor.packets.protocol
+                            actor._on_packet(p.encode(p.binding.SetActorMotionPacket(
+                                runtime_id=1, motion=p.binding.Vec3(x=.2))))
+                        else:
+                            put_block(blocks, (0, 65 if z == 0 else 64, z, 0), air)
+                    await write(packet, before_send)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(goal, rules=rules, ticks=90, on_plan=plans.append)
+                self.assertEqual(plans[0].nodes[1], (0, 65, -1))
+                self.assertIs(bot.position_observation, report)
+                self.assertIsNone(actor.state.on_ground)
+                if change:
+                    self.assertTrue(replaced)
+                    self.assertFalse(result.arrived)
+                    self.assertFalse(any(p.move.x or p.move.y for p in packets[replaced[0]:]))
+                else:
+                    self.assertTrue(result.arrived)
+                    self.assertFalse(result.input_release_unconfirmed)
+                    self.assertAlmostEqual(bot.feet_position[1], 64.9375)
+                    self.assertLess(bot.feet_position[2], -3.4)
 
     async def test_only_submitted_path_landing_allows_departure(self):
         for protocol in (2225, 2259):

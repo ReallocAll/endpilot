@@ -425,7 +425,7 @@ class SurfaceChecks:
         if self.reports.observed_ground is None:
             ox, oy, oz = self.actor.input_position
             if (
-                not self.unreported_contact()
+                not (self.unreported_contact() or self.stopped_path_entry())
                 or not self.world.blocks.terrain.cruise_stance(full)
                 or not self.world.graph.in_bounds(path)
                 or not self.world.graph.in_bounds(full)
@@ -645,6 +645,13 @@ class SurfaceChecks:
 
     def unreported_contact(self):
         return self.actor._idle_motion.unreported_standing(self.world.blocks,self.controls.contact)
+
+    def stopped_path_entry(self):
+        # A dry descent can stop on a full block without a ground report.
+        # Recheck that exact stance before the first frame onto a lower path.
+        return (self.reports.observed_ground is None
+                and not any(self.motion.velocity)
+                and self.actor._supported_stationary_input(self.world.blocks, owner="navigation") is not None)
 
     def direct_grounded(self, level, *, ice=False):
         if ice and (

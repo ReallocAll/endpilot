@@ -326,6 +326,8 @@ async def submit_ground_input(
         return await sender(intent, ground_release=ground_release, receipt=receipt)
     origin = actor.input_position
     trusted = owner.surfaces.unreported_contact()
+    path_entry = (not trusted and isinstance(surface, SurfaceHeight) and surface.kind == "path"
+                  and owner.surfaces.stopped_path_entry())
     supported = traversal_proof = None
     revision = blocks._navigation_revision
     check_support = contact_cruise or contact_sweep or owner.surfaces.check_level_coast
@@ -353,7 +355,7 @@ async def submit_ground_input(
                 raise _StraightWalkUnsafe
             check_support(before, proposal)
             supported = proposal
-        elif trusted and before is origin:
+        elif (trusted or path_entry) and before is origin:
             level = actor._foot_cell(before)[1]
             path_plane = (
                 owner.surfaces.lowered_path_plane(level, before[1])
@@ -367,6 +369,9 @@ async def submit_ground_input(
 
     def submit(tick):
         nonlocal track_contact, revision
+        if path_entry and (actor._unreported_ground_pose(blocks) != stamp
+                           or not owner.surfaces.stopped_path_entry()):
+            raise _StraightWalkUnsafe
         if contact is not None:
             if not actor._idle_motion.contact_current(contact) or actor.input_position is not origin:
                 raise _StraightWalkUnsafe
@@ -399,7 +404,7 @@ async def submit_ground_input(
     try:
         checked = replace(intent, ground=replace(intent.ground, predict_grounded=True) if contact else intent.ground,
                           hooks=replace(intent.hooks, validate_step=check_step,
-                                        on_transport_send=submit if traversal or contact is not None else external))
+                                        on_transport_send=submit if traversal or contact is not None or path_entry else external))
         tick = await sender(checked, ground_release=ground_release, receipt=receipt)
         submitted_tick = receipt.tick if track_contact else None
         if contact is not None:

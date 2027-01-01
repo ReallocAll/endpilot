@@ -349,11 +349,30 @@ class NavigationFooting:
                 or max(map(abs, self._motion.velocity)) >= _REST_SPEED
                 or self._motion.velocity[1] != 0.):
             return None
-        witness = self._supported_stationary_input(
-            blocks, owner="observer" if read_only else "navigation")
-        if witness is None or not self._at_standing_height(source[1], tolerance=.001):
+        owner = "observer" if read_only else "navigation"
+        if self._at_standing_height(source[1], tolerance=.001):
+            witness = self._supported_stationary_input(blocks, owner=owner)
+            if witness is None:
+                return None
+            return witness[2], (self._motion.velocity[0], self._motion.velocity[2])
+
+        # The graph models a dry path at 15/16. Only a stationary axial
+        # step down may launch from that plane, using its actual eye pose.
+        if (source[1] - destination[1] != 1
+                or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1
+                or any(self._motion.velocity)
+                or not self._at_standing_height(source[1] - 1 / 16, tolerance=.001)
+                or not self._idle_motion.unreported_standing(blocks, None)
+                or blocks.terrain.dry_grass_path_stance(source) is not True):
             return None
-        return witness[2], (self._motion.velocity[0], self._motion.velocity[2])
+        witness = self._stopped_input_pose(blocks, owner=owner)
+        if witness is None:
+            return None
+        feet = witness[2]
+        if (math.hypot(feet[0] - source[0] - .5, feet[2] - source[2] - .5) > .12
+                or blocks.terrain.level_walk_clearance(feet, feet) is not True):
+            return None
+        return feet, (0., 0.)
 
     @staticmethod
     def _adjacent_contact_jump(source: Cell, destination: Cell) -> bool:
