@@ -401,6 +401,8 @@ class NavigationRun:
                                     if self.window_ready(candidate) else None)
 
     def detour_current(self, path, resources=None):
+        if path is not None and path.plan.status == "partial" and not path.reads.current:
+            return False
         if path is None or path.edit_proof is None:
             return True
         # Resource and occupancy evidence travels across windows. The launch

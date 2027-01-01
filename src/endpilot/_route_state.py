@@ -391,6 +391,7 @@ class RouteWorld:
     window_origins: set[Cell] | None
     ordinary_departure: Callable
     water_start: WaterStart | None = None
+    previous_origin: Cell | None = None
 
     @property
     def grass_path_walking(self):
@@ -411,12 +412,15 @@ class RouteWorld:
         return self.graph.dry_steps(nodes, level=not local_exit)
 
     def advance_window(self, cell: Cell) -> None:
+        if self.graph.origin != cell:
+            self.previous_origin = self.graph.origin
         self.window_origins.add(cell)
         self.graph.origin = cell
 
     def restart_window(self, cell: Cell) -> None:
         self.window_origins.clear()
         self.advance_window(cell)
+        self.previous_origin = None
 
     def install(self, graph: _StandingGraph) -> None:
         graph.rules = self.rules
