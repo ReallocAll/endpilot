@@ -16,8 +16,8 @@ from weakref import WeakSet
 from ._movement_wire import InputSubmission
 from ._navigation_moves import MoveSet
 from .navigation import (
-    AnyGoal, Cell, FootGoal, NavigationEditReceipt, NavigationGoal, NavigationPlan, NavigationResult,
-    NavigationRules, Point, _matches_by_cell,
+    Cell, FootGoal, NavigationEditReceipt, NavigationGoal, NavigationPlan, NavigationResult,
+    NavigationRules, Point,
 )
 
 
@@ -105,13 +105,6 @@ class NavigationProposal:
     plan: NavigationPlan
     _proof: _RouteEvidence | None = field(repr=False, compare=False)
     reason: str | None = None
-
-    def _accepts_goal(self, selected: NavigationGoal) -> bool:
-        """A cell-only search can commit to its witnessed endpoint across replans."""
-        goal = self.plan.goal
-        return (selected == goal or isinstance(goal, AnyGoal) and selected in goal.goals
-                or isinstance(selected, FootGoal) and selected.position == self.plan.endpoint
-                and self.plan.status == "found" and _matches_by_cell(goal))
 
     @property
     def executable(self) -> bool:
@@ -376,7 +369,7 @@ class NavigationAttempt:
             if not self.owns(proposal):
                 raise ValueError("proposal does not belong to this attempt")
             selected = proposal.plan.goal if goal is None else goal
-            if not proposal._accepts_goal(selected):
+            if not proposal.plan._accepts_goal(selected):
                 raise ValueError("goal was not a candidate of the prepared search")
             if preserve_ordinary_route and proposal.executable and not proposal.can_preserve_ordinary_route:
                 raise ValueError("the prepared route does not support ordinary dry steps")

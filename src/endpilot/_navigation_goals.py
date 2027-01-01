@@ -63,6 +63,14 @@ class _GoalState:
         init=False, default=None, compare=False, repr=False,
     )
 
+    def replay_endpoint(self, graph, cell: Cell) -> bool:
+        """A repriced route must still end at a goal without interaction matches."""
+        return graph.check_goal(self, cell) == (True, ())
+
+    def matches_cell(self, cell: Cell) -> bool:
+        """Check this goal's current cell witness without graph admission."""
+        return self.check(cell)[0] is True
+
     def __post_init__(self):
         # Filtering replaces children without changing the public goal.
         # Derive both shortcuts from the active alternatives each time.

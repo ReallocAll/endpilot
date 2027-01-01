@@ -332,6 +332,26 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
                     tick=actor._tick - 1, pos=b.Vec3(x=x, y=y, z=z), on_ground=True)))
                 self.assertEqual(check(actor, blocks, rules, phase="claim", plan=proposal.plan), "pose")
 
+    async def test_edited_click_goal_is_not_an_executable_replay(self):
+        _, blocks, bot, _, _ = self.fixture()
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        region.put_block(blocks, (1, 66, 0, 0), stone)
+        rules = replace(region.RULES, max_digs=1, dig_blocks=("minecraft:stone",), edit_policy="adjacent")
+        attempt = bot.navigation_attempt(rules=rules)
+        goal = AllGoal((FootGoal((1, 66, 0)), BlockInteractionGoal((2, 65, 0))))
+        try:
+            with patch.object(NavigationInteractions, "resources",
+                              return_value=_NavigationEditResources(can_dig=lambda _: True)):
+                proposal = await attempt.prepare(goal)
+            self.assertEqual(proposal.plan.status, "found")
+            self.assertTrue(proposal.plan.edits)
+            self.assertTrue(proposal.plan.matches)
+            self.assertEqual(proposal.reason, "unsupported_edit_replay")
+            self.assertFalse(proposal.can_execute_with_edits)
+            self.assertFalse(proposal.executable)
+        finally:
+            attempt.close()
+
     async def test_prepared_dig_losing_its_tool_before_input_is_invalidated(self):
         _, blocks, bot, _, _ = self.fixture()
         target = (1, 66, 0)

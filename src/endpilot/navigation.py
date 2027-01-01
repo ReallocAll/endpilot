@@ -789,6 +789,22 @@ class NavigationPlan:
             object.__setattr__(self, "water_turns", tuple(
                 turn for turn in self.water_turns if (turn[0], turn[2]) in edges))
 
+    def _accepts_goal(self, selected: NavigationGoal) -> bool:
+        """A cell-only search can commit to its witnessed endpoint across replans."""
+        goal = self.goal
+        return (selected == goal or isinstance(goal, AnyGoal) and selected in goal.goals
+                or isinstance(selected, FootGoal) and selected.position == self.endpoint
+                and self.status == "found" and _matches_by_cell(goal))
+
+    def _permits_edit_replay(self, goal: NavigationGoal) -> bool:
+        """Static eligibility only. The graph must reprice and verify the endpoint."""
+        return (self.status == "found" and not self.passages and self.goal == goal
+                and _matches_by_cell(goal))
+
+    def _partial_walk(self) -> bool:
+        return (self.status == "partial" and len(self.nodes) > 1
+                and not self.edits and _matches_by_cell(self.goal))
+
     @property
     def endpoint(self) -> Cell | None:
         return self.nodes[-1] if self.nodes else None

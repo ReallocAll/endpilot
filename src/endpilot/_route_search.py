@@ -610,8 +610,7 @@ class RouteSearch:
     def route_after_edit(self, plan, current, goal, bounds, start_eye, used_ascents, resources):
         """Use the old nodes only as geometry. Rebuild every remaining edit from live observations."""
         world = self.world
-        if (plan.status != "found" or plan.passages or plan.dimension_id != world.dimension
-                or plan.goal != goal.goal or not _matches_by_cell(plan.goal)
+        if (plan.dimension_id != world.dimension or not plan._permits_edit_replay(goal.goal)
                 or self.target.pickup is not None or self.target.follow_wake is not None
                 or self.target.preferred_goal is not None or self.target.instances
                 or world.graph.shared_passages or self.budget.expired()):
@@ -671,7 +670,7 @@ class RouteSearch:
                 or plan.start != current or world.graph.origin != current or plan.nodes[0] != current
                 or bounds != world.rules or plan.expanded > self.plan_rules.max_expansions
                 or replace(plan.rules, max_expansions=self.plan_rules.max_expansions) != self.plan_rules
-                or not candidate._accepts_goal(goal.goal)
+                or not candidate.plan._accepts_goal(goal.goal)
                 or evidence.contact_entry != (entry_edge is not None) or evidence.offset_tread != offset_tread
                 or evidence.invalidated_by(actor, world.blocks, world.rules, phase="active", plan=plan) is not None
                 or (entry_edge is not None and entry_edge(plan.nodes[1] if len(plan.nodes)>1 else current) is not True)):

@@ -483,14 +483,12 @@ class RouteAdmission:
                         return incomplete("budget")
                     if graph.rules is not public_rules:
                         plan = replace(plan, rules=public_rules)
-                    partial_walk = (plan.status == "partial" and len(plan.nodes) > 1
-                                    and not plan.edits and _matches_by_cell(goal))
-                    if not issue_proof or not (plan.status == "found" or partial_walk):
+                    if not issue_proof or not (plan.status == "found" or plan._partial_walk()):
                         return NavigationProposal(plan, None)
                     if not plan.nodes or plan.passages or instances or points:
                         return NavigationProposal(plan, None, "not_static_readonly_route")
                     if plan.edits:
-                        if (not _matches_by_cell(goal) or launch.entry_edge is not None
+                        if (not plan._permits_edit_replay(goal) or launch.entry_edge is not None
                                 or launch.offset_tread or graph.shared_passages):
                             return NavigationProposal(plan, None, "unsupported_edit_replay")
                     else:

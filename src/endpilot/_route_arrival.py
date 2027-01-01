@@ -308,15 +308,14 @@ def _reset_walk_evidence(owner):
 def _current_edit_approach(owner, active, source, landing):
     """Retain only the walk up to the next edit, never its execution."""
     goal = owner.cursor.goal
-    if not _matches_by_cell(goal) or not active:
+    if not active or not active.plan._permits_edit_replay(goal):
         return False
     plan = active.plan
     if plan.endpoint is None:
         return False
     latest = owner.planner.resolve_search_goal(goal)
-    matches = latest.check(plan.endpoint)[0] is True
-    if (plan.status != "found" or plan.goal != goal or not matches
-            or plan.passages or not plan.edits or active.action != plan.edits[0]
+    matches = latest.matches_cell(plan.endpoint)
+    if (not matches or not plan.edits or active.action != plan.edits[0]
             or active[0] != landing or active[-1] != active.action.stance
             or not active.index or plan.nodes[active.index - 1] != source):
         return False

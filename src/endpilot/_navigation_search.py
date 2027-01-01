@@ -195,7 +195,7 @@ class StandingSearch:
             if edge is not True or not self.replay_stance(graph, nodes, index + 1):
                 return None
             cost += price
-        if offset != len(expected) or graph.check_goal(self.goal, nodes[-1]) != (True, ()):
+        if offset != len(expected) or not self.goal.replay_endpoint(graph, nodes[-1]):
             return None
         return cost
 
