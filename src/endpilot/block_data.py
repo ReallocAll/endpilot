@@ -375,7 +375,8 @@ def _ordinary_dry_vegetation(state: VanillaBlockState | None, protocol: int) -> 
     if protocol != 2225 and protocol not in _HASHED_REGISTRIES:
         return state is not None and state.name in ("minecraft:fern", "minecraft:short_grass")
     return (state is not None
-            and (state.name in _ORDINARY_STATE_FREE_DRY_VEGETATION or state.name == "minecraft:leaf_litter")
+            and (state.name in _ORDINARY_STATE_FREE_DRY_VEGETATION
+                 or state.name in ("minecraft:leaf_litter", "minecraft:wildflowers"))
             # The 2225 catalog can have an explicit dry shape without
             # general collision data. Never infer either shape from a name.
             and state.dry_collision_boxes == ()
@@ -418,16 +419,17 @@ def _hashed_state(protocol: int, runtime_id: int) -> VanillaBlockState | None:
         and old.dry_collision_boxes in (None, _UNIT_COLLISION)
         and _family_collisions(protocol)[collision_id] == _UNIT_COLLISION
     )
-    # Preserve existing calibrated leaf_litter behavior. Other newly
-    # supported plants are state-free ordinary ground covers whose current
-    # explicitly empty shape and old ordinary-clearance evidence agree.
+    # The old walk classifier accepted all 32 wildflower permutations.
+    # Their containment and unchanged outline identify the known cover.
+    # Only the current exact state's collision table proves an empty body.
     dry_empty = (
         not old.unsafe_support and not old.unit_cube and ordinary_friction
         and old.collision_boxes in (None, ())
         and old.dry_collision_boxes in (None, ())
         and old.dry_feet_collision_boxes in (None, ())
         and (not properties and name in _ORDINARY_STATE_FREE_DRY_VEGETATION
-             or name == "minecraft:leaf_litter" and old.dry_collision_boxes == ())
+             or name == "minecraft:leaf_litter" and old.dry_collision_boxes == ()
+             or protocol == 2259 and name == "minecraft:wildflowers" and old.dry_owner_contained and outline)
         and _family_collisions(protocol)[collision_id] == ()
     )
     # The static-outline compatibility bit excludes translated selection
