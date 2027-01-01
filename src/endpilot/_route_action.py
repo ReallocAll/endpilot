@@ -458,7 +458,8 @@ class NavigationRun:
     def start_search(self, *args, staged_window=None, **options) -> SearchJob:
         """Retire any forecast before charging a new search to this action."""
         self.cursor.discard_preview()
-        history = SearchHistory(frozenset(self._used_ascents), self.walk_recovery.search_filter)
+        history = SearchHistory(frozenset(self._used_ascents), self.walk_recovery.search_filter,
+                                probe_detour=staged_window is None and self.walk_recovery.take_probe())
         steps = self.planner.live_steps(*args, history=history, staged_window=staged_window, **options)
         return SearchJob(steps, staged=staged_window is not None)
 
@@ -466,10 +467,18 @@ class NavigationRun:
         return await self.finish_search(self.start_search(*args, **options))
 
     async def finish_search(self, job: SearchJob) -> RouteCandidate | None:
+        # A rolling exit is optional. If the preview still needs work when
+        # the next input is due, stay on the verified approach. At rest a
+        # parked forecast may use the remaining planning budget.
+        coast_until = self.budget.loop.time() + TICK_PERIOD_NS / 1e9
         with closing(job):
             while job.advance():
                 # A staged window has no authority to interrupt the live
                 # certified coast. Ordinary planning relinquishes input.
+                if job.staged and self.controls.release_input and (
+                        self.budget.loop.time() >= coast_until
+                        or not self.budget.fits(_ordinary_release_ticks(self.surfaces.horizontal_speed()) + 1)):
+                    return None
                 if not job.staged and self.controls.release_input:
                     await release_route_input(self, planning=True)
                     self.check_active()
@@ -477,6 +486,12 @@ class NavigationRun:
                 self.check_active()
                 if self.actor.input_position is None or not self.actor._ray_pose_current:
                     raise _WalkInterrupted(self.abandon("unknown", "position_changed"))
+                self.walk_recovery.note_motion()
+                # A stationary player can be waiting for a future window.
+                # Only a search from the live stance can take a recovery probe.
+                if not job.staged and self.walk_recovery.recover_search():
+                    self.check_active()
+                    return None
             return job.result
 
     async def select_candidate(
@@ -870,6 +885,7 @@ class NavigationRun:
                         raise
 
     async def _step(self):
+        self.walk_recovery.note_motion()
         step = RouteStep()
         # Only a continuing phase may pass this observation to its successor.
         for phase in (admit_route, recover_route, resolve_goal, revalidate, select_plan,

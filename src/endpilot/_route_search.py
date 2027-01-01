@@ -52,6 +52,7 @@ class TerrainObservations:
 class SearchHistory:
     used_ascents: frozenset
     deferred_walk: Callable | None
+    probe_detour: bool = False
 
 
 @dataclass(slots=True)
@@ -219,14 +220,7 @@ class RouteSearch:
         return plan, expected_eye
 
     def search_steps(
-        self,
-        current,
-        current_goal,
-        start_eye,
-        planning_graph,
-        resources,
-        launch,
-        history,
+        self, current, current_goal, start_eye, planning_graph, resources, launch, history,
         *,
         origins=None,
         ignore_permissions=False,
@@ -242,13 +236,14 @@ class RouteSearch:
         follow_partial = [] if self.target.follow_wake is not None and self.target.pickup is None and not ignore_permissions else None
 
         def plan_from_current(
-            *, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True, detour=False
+            *, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True, detour=False,
+            probe=False,
         ):
             nonlocal refused_plan, refusals
             skipped_water = False
             # Limit only the dry proof. Keep collision geometry and all live
             # execution permissions, but do not propose opening a passage.
-            graph = planning_graph
+            graph = planning_graph._without_jump_chains() if probe else planning_graph
             if detour:
                 graph = graph._with_origin(graph.origin)
                 graph.allow_water = False
@@ -270,10 +265,14 @@ class RouteSearch:
 
             def run_plan(out_handoffs, *, defer=True):
                 used_deferrals.clear()
+                limit = self.world.rules.max_expansions - self.budget.expanded
+                if probe:
+                    # Keep work for the full solver even if both probes fail.
+                    limit = min(128 if detour else 384, limit // 2)
                 steps = graph._plan_steps(
                     current,
                     current_goal,
-                    limit=self.world.rules.max_expansions-self.budget.expanded,
+                    limit=limit,
                     expired=self.budget.expired,
                     should_pause=should_pause,
                     launch=(replace(launch, defer_walk_edge=probe_deferral)
@@ -285,7 +284,7 @@ class RouteSearch:
                         preferred_handoffs=preferred_handoffs,
                         require_edit=require_edit,
                         detour=detour,
-                        accept_terrain=accept_terrain if out_handoffs is None else None,
+                        accept_terrain=accept_terrain if out_handoffs is None and not probe else None,
                         follow_partial=follow_partial if out_handoffs is None else None,
                     ),
                 )
@@ -328,14 +327,21 @@ class RouteSearch:
 
         handoffs = []
         plan = None
-        if preferred:
+        probe = history.probe_detour and not preferred and not can_edit and origins is self.world.window_origins
+        if probe and planning_graph._parkour_chains is not None:
+            # Cheap straights, steps and swims can settle before another
+            # expensive round of multi-jump trajectory simulations.
+            plan = yield from plan_from_current(allow_edits=False, probe=True)
+        if preferred or probe and (plan is None or plan.status not in ("partial", "found")):
+            # A dry detour may backtrack only with a complete proof. A local
+            # probe limit does not exhaust the enclosing action.
             plan = yield from plan_from_current(
-                handoffs=handoffs,
-                preferred_handoffs=preferred,
-                allow_edits=False,
-                require_edit=False,
-                detour=bool(resume and resume[0].detour),
+                handoffs=handoffs, preferred_handoffs=preferred, allow_edits=False, require_edit=False,
+                detour=probe or bool(resume and resume[0].detour), probe=probe,
             )
+            if probe and plan.status != "found":
+                plan = None
+                handoffs.clear()
         if (
             self.edits.confirmed_window_edit
             and can_edit
@@ -345,7 +351,7 @@ class RouteSearch:
         ):
             # Another observed exit may reach the goal without another edit.
             plan = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False)
-        if plan is None or plan.status not in ("found", "budget"):
+        if plan is None or plan.status not in ("found", "partial", "budget"):
             plan = yield from plan_from_current()
         if preferred and can_edit and plan.status not in ("found", "budget"):
             proof = yield from plan_from_current(handoffs=handoffs, preferred_handoffs=preferred, require_edit=False)
@@ -636,7 +642,7 @@ class RouteSearch:
             # edit pass. A new search still gets all current capabilities.
             graph = self.actor._navigation_graph(world.blocks, world.start, bounds)
             if after_edit:
-                graph = graph._for_edit_pass()
+                graph = graph._without_jump_chains()
             graph.origin = world.graph.origin
             if not graph.in_bounds(current):
                 return None

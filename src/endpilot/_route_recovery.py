@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import dist
 from typing import TYPE_CHECKING
 
 from ._navigation_goals import _is_gap_jump
-from .navigation import Cell, FootGoal, NavigationPlan, NavigationResult
+from .navigation import Cell, FootGoal, NavigationEvent, NavigationPlan, NavigationResult, _matches_by_cell
 
 if TYPE_CHECKING:
     from ._terrain_proof import TerrainProof
@@ -60,6 +61,44 @@ class RouteRecovery:
         self._failures: dict[tuple[Cell, Cell], _WalkFailure] = {}
         self._certificate: tuple[NavigationPlan, tuple[Cell, Cell], tuple[_WalkFailure, ...]] | None = None
         self._handoff_used = False
+        self._progress_position = None
+        self._probed = False
+        self.probe_pending = False
+
+    def note_motion(self):
+        """A plan or a changed terrain revision is not movement."""
+        position = self.owner.actor.input_position
+        if position is not None and (self._progress_position is None or dist(self._progress_position, position) >= .5):
+            self._progress_position = position
+            self._progress_time = self.owner.budget.loop.time()
+            self._probed = self.probe_pending = False
+
+    def recover_search(self):
+        """Retire a stalled cooperative search once per stationary pose."""
+        run = self.owner
+        rules = run.world.rules
+        if (self._probed or self._progress_position is None or not rules.prefer_feasible_ordinary
+                or run.budget.loop.time() - self._progress_time < 2.5
+                or rules.max_digs != 0 or rules.max_placements != 0 or run.has_passage_permissions
+                or rules._ordinary_steps_only or run.edits.resume_handoffs
+                or run.world.window_origins is None or not _matches_by_cell(run.goal_spec.goal)
+                or run.goal_spec.pickup is not None or run.goal_spec.follow_wake is not None
+                or run.controls.release_input or run.controls.release_sneak
+                or run.budget.expanded >= rules.max_expansions or run.budget.remaining <= 0):
+            return False
+        self._probed = self.probe_pending = True
+        return True
+
+    def take_probe(self):
+        if not self.probe_pending:
+            return False
+        self.probe_pending = False
+        run = self.owner
+        notify = run.callbacks.emit_event
+        if notify is not None:
+            notify(NavigationEvent("recovery", run.goal_spec.goal))
+            run.check_active()
+        return True
 
     @property
     def search_filter(self):

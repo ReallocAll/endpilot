@@ -130,6 +130,11 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
             with self.subTest(goal=goal):
                 await self.staged_walk(goal)
 
+    async def test_paid_forecast_survives_a_missed_rolling_handoff(self):
+        # Leave no rolling search time. The approach and turn fit exactly once.
+        with patch("endpilot._route_action.TICK_PERIOD_NS", 1):
+            await self.staged_walk(FootGoal((8, 66, 0)), max_expansions=12)
+
     async def test_preview_preserves_steps_and_exclusions_until_live_adoption(self):
         goal = FootGoal((8, 66, 0))
         forbidden = NavigationRegion((6.5, 66., 1.5), .45, forbidden=True)

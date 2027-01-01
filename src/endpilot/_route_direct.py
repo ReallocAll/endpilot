@@ -195,13 +195,18 @@ async def claim_window(owner, approach, goal, window, crossing_clear):
     cursor.staging_window = True
     try:
         if preview is not None and approach is not None and preview.stance == window.origin and preview.current(owner):
+            # Do not spend the next input slot waiting for a rolling exit.
+            # Keep the cursor's paid forecast for the remaining approach and
+            # settle_preview, which can finish it after releasing input.
+            if owner.controls.release_input and not preview.job.done:
+                return None
             cursor.preview = None
             candidate = await owner.finish_search(preview.job)
             if not preview.current(owner):
                 return None
             if candidate is not None and candidate.activation_reads.current:
                 return candidate
-            if not crossing_clear():
+            if owner.walk_recovery.probe_pending or not crossing_clear():
                 return None
         else:
             cursor.discard_preview()

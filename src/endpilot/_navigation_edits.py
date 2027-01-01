@@ -237,8 +237,8 @@ class GraphEdits:
         graph.origin = origin
         return graph
 
-    def _for_edit_pass(self) -> "_StandingGraph":
-        """Retain straight runway checks. Momentum chains require the observed graph."""
+    def _without_jump_chains(self) -> "_StandingGraph":
+        """Keep straight runway checks for edit proofs and bounded recovery."""
         if not self.allow_parkour:
             return self
         graph = copy(self)

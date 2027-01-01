@@ -66,7 +66,7 @@ class _RouteEvidence:
             towers = moves.tower_edges(plan.edits)
             for a, b in pairwise(plan.nodes):
                 if a == plan.edits[0].stance:
-                    graph = graph._for_edit_pass()
+                    graph = graph._without_jump_chains()
                 if (a, b) not in towers and moves.dry_price(graph, a, b) is None:
                     return NavigationProposal(plan, None, "unsupported_edit_replay")
         failure = self.invalidated_by(actor, self.blocks, rules, phase="prepared", plan=plan)

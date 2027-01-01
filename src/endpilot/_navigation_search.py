@@ -20,8 +20,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
-    AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearXZGoal, Point, _HORIZONTAL_STEPS, _singleton_goal,
+    AnyGoal, BlockFaceGoal, BoxGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
+    NavigationPassage, NavigationPlan, NearXZGoal, Point, XZGoal, _HORIZONTAL_STEPS, _singleton_goal,
 )
 from ._navigation_expansion import (
     SearchPass,
@@ -152,7 +152,7 @@ class StandingSearch:
             return None
         towers = self.moves.tower_edges(expected)
         graph, edits = self.graph, _NO_EDITS
-        edited_graph = graph._for_edit_pass()
+        edited_graph = graph._without_jump_chains()
         offset, cost = 0, Fraction()
         for index, (a, b) in enumerate(pairwise(nodes)):
             if self.timed_out() or graph.check_goal(self.goal, a)[0] is not False:
@@ -512,7 +512,7 @@ class StandingSearch:
 
         # Only the local probe uses the edit graph. Sprinting, swimming
         # and placement remain available on a subsequent general search.
-        graph = graph._for_edit_pass()
+        graph = graph._without_jump_chains()
         # A blocked candidate must not conceal an open sibling. Unknown
         # terrain stays with the regular planner, never authorizes a dig.
         blocked = []
@@ -677,10 +677,15 @@ class StandingSearch:
         # the existing complete edge and final goal checks must still accept it.
         rules = self.graph.rules
         goals = self.destination.goals if isinstance(self.destination, AnyGoal) else (self.destination,)
+        # Retain the original local solver for short wet searches. After a
+        # window crossing the last approach may still be dry.
+        crossed = self.window.window_origins and len(self.window.window_origins) > 1
+        local = (not self.water or crossed) and all(isinstance(goal, NearXZGoal) for goal in goals)
+        distant = self.exit_axes and isinstance(self.destination, (BoxGoal, NearXZGoal, XZGoal))
         if (not rules._ordinary_steps_only and rules.prefer_feasible_ordinary
                 and rules.max_digs == rules.max_placements == 0
-                and all(isinstance(goal, NearXZGoal) for goal in goals)
-                and self.stance is True and not (self.can_edit or self.water or self.can_use_passages
+                and (local or distant)
+                and self.stance is True and not (self.can_edit or self.can_use_passages
                      or self.prove_across_windows or self.preferred_exits or self.follow_point)
                 and self.graph.blocks.terrain.flat_stance(self.start, allow_vegetation=True) is True):
             rejected_edges = set()
@@ -689,15 +694,25 @@ class StandingSearch:
             verified_edges = set()
             missing_columns = {}
             frontier_candidates = {}
-            observe_frontier = self.accept_terrain is not None and self.window.window_origins is not None
+            # A dry proposal can compete with a swim. A missing dry column
+            # must not request terrain ahead of a verified crossing.
+            observe_frontier = (not self.water and not self.exit_axes
+                                and self.accept_terrain is not None and self.window.window_origins is not None)
             cheap_expanded = 0
             # One frontier and allowance for the whole disjunction. The
             # bounding squares guide search but cannot establish arrival.
-            columns = tuple((*goal.position, math.floor(goal.radius)) for goal in goals)
+            columns = ((self.goal_bounds._horizontal_extent(),) if distant else
+                       tuple(_GoalBounds._radius_columns(*goal.position, math.floor(goal.radius)) for goal in goals))
 
             def cheap_distance(cell):
-                return min(max(0, abs(cell[0]-gx)-radius) + max(0, abs(cell[2]-gz)-radius)
-                           for gx, gz, radius in columns)
+                x, _, z = cell
+                return min(max(0, left-x, x-right) + max(0, near-z, z-far)
+                           for left, right, near, far in columns)
+
+            def proposed_endpoint(cell):
+                if self.exit_axes:
+                    return self.settled_exit(cell)
+                return any(goal._contains_column(cell[::2]) for goal in goals)
 
             def requested_sections(missing):
                 bounds = self.graph.blocks._section_range(self.graph.blocks.dimension_id)
@@ -742,7 +757,10 @@ class StandingSearch:
                         continue
                     self.expanded += 1
                     cheap_expanded += 1
-                    if cell not in rejected_goals and any(goal._contains_column(cell[::2]) for goal in goals):
+                    # A distant goal cannot match locally. Stop at a usable
+                    # boundary, then validate its whole approach just as we
+                    # would a terminal column. Keep the original goal.
+                    if cell not in rejected_goals and proposed_endpoint(cell):
                         proposed = cell
                         break
                     x,y,z = cell
@@ -750,6 +768,7 @@ class StandingSearch:
                         for dy in ((0,1,-1) if self.graph.allow_vertical else (0,)):
                             neighbor = (x+dx,y+dy,z+dz)
                             if ((cell,neighbor) in rejected_edges or not self.graph.in_bounds(neighbor)
+                                    or dy == 1 and (cell, neighbor) in self.launch.used_ascents
                                     or depth+1 >= distances.get(neighbor, float("inf"))):
                                 continue
                             if neighbor not in known_columns:
@@ -796,6 +815,10 @@ class StandingSearch:
                         verified_edges.add((source,destination_cell))
                     cost += verified_cost(source,destination_cell)
                 else:
+                    if self.exit_axes:
+                        if self.timed_out():
+                            return self.budget_result()
+                        return NavigationPlan(*self.args, "partial", tuple(nodes), cost=cost, expanded=self.expanded)
                     matches, faces = self.graph.check_goal(self.goal, proposed, eye=self.launch.start_eye if proposed == self.start else None,
                                                     visibility_standing=self.launch.start_visibility_standing if proposed == self.start else None,
                                                     edge_pose=self.launch.entry_edge is not None and proposed == self.start)

@@ -45,6 +45,21 @@ the remaining route against live bounds, terrain and costs before normal
 adoption and guard checks. The forecast retains its original expansion
 charge. No skipped edit or passage can be inferred from a correction.
 
+## Navigation progress
+
+[Baritone starts the next segment during execution](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L195-L230).
+An unfinished rolling preview stays with the cursor while its approach
+remains usable. A stationary player can finish that same job with the
+expansions already paid. A new search cannot borrow a forecast's footing.
+
+[Mineflayer Pathfinder resets stalled paths](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L643-L646).
+Here `RouteRecovery` samples displacement during live search. It can retire
+one stalled job after input release. `RouteSearch` owns the bounded
+alternatives and accounts for retired work. The executor still checks
+the current stance, permissions and terminal goal. A speed reply paired
+with a corrected neutral turn can revoke a sprint boost without certifying
+footing or granting the next movement.
+
 ## Parkour search
 
 [Baritone’s MovementParkour](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementParkour.java#L63-L166)

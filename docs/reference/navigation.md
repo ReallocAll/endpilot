@@ -778,9 +778,15 @@ To search several acceptable columns together, use
 share one search budget and the planner checks the actual landing height.
 Mixed goal types use the complete planner for local routes.
 
-This local proposal needs an observed ordinary stance and a search
-without edits, swimming or passage operations. The [window exit
-proposal](#follow-a-route) can also run when swimming is enabled.
+A local proposal needs an observed ordinary stance and a search
+without edits or passage operations. With swimming enabled, local
+`NearXZGoal` proposals start only after crossing a window. For distant
+`NearXZGoal`, `XZGoal` and `BoxGoal` destinations the [window exit
+proposal](#follow-a-route) can also bend around obstacles. It can stop
+on a verified dry bank when a swim fits the next window. A permitted
+swim remains available to the complete planner. A target over deep water
+can still lack any admissible standing endpoint.
+
 Both proposals can choose a more expensive route. Leave
 `NavigationRules.prefer_feasible_ordinary` at its default of `False` to
 use the complete planner.
@@ -803,6 +809,23 @@ original goal; it does not imply a fresh server-authoritative position
 report. A budget expiry, uncertain observation or stopped route is not a
 successful arrival. Cancellation propagates to the caller, with normal
 input cleanup.
+
+### Recovery during search
+
+An opted-in live search for a fixed cell-based goal can switch tactics
+after 2.5 seconds without a half-block change in predicted 3D position.
+This check runs between cooperative search slices, after releasing input.
+It excludes editing, passage operations, pending handoffs, pickup, follow,
+and searches launched for a future stance. It is not a wall-clock
+guarantee for arbitrary callbacks, server delays or the entire route.
+
+The next live search can try a route without momentum jump chains, then a
+dry detour. The respective probes spend up to 384 and 128 expansions,
+each capped at half the remaining allowance. Backtracking across windows
+requires a complete verified detour. Probes run at most once until the
+player moves again. The complete planner can still use the remaining
+budget. Read [the independent route check](../../scripts/navigation_check.md)
+to compare recovery events with actual movement on a test server.
 
 ### Bounded ordinary-route acceptance
 
@@ -1305,6 +1328,7 @@ while navigation continues.
 | `started` | After argument validation, before waiting for the movement lock. |
 | `plan` | After each execution search, including unsuccessful ones. `adopted` marks a route eligible for `on_plan`. This event comes first. |
 | `invalidated` | When execution abandons an adopted plan. `reason` is `position_changed`, `stance_unavailable`, `edge_unavailable`, `goal_unmatched`, or `dimension_changed`. A dimension reload can invalidate a route under the same ID. |
+| `recovery` | A stalled live search starts a bounded alternative under the original goal and limits. This event alone does not establish a change in position or arrival. |
 | `transition_completed` | After a special edge completes, such as a confirmed ascent or descent, before planning from the observed landing. |
 | `passage` | On an authorized passage action. `passage_phase` is `opened`, `passed`, `restored`, `open_unknown`, `restore_unknown`, or `external_change`. |
 | `finished` | Once the call exits and releases any movement lock it acquired. `result` is the returned result if available. An exception or cancellation sets `reason` to `error` or `cancelled` and still propagates. |

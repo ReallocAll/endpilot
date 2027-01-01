@@ -955,7 +955,7 @@ class NavigationResult:
 class NavigationEvent:
     """An observation from one execution of the requested navigation goal."""
 
-    kind: Literal["started", "plan", "invalidated", "transition_completed", "passage", "finished"]
+    kind: Literal["started", "plan", "invalidated", "recovery", "transition_completed", "passage", "finished"]
     goal: NavigationGoal
     plan: NavigationPlan | None = None
     adopted: bool | None = None
