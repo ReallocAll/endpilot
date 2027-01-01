@@ -358,7 +358,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
         (water and (not fixed or active is None or active.plan.status != "found"
                     or owner.cursor.handoffs or owner.cursor.action is not None
                     or not _shore_ready(owner, landing, suffix)))
-        or (not water and abs(source[1] - landing[1]) != 1)
+        or (not water and not terminal and abs(source[1] - landing[1]) != 1)
         or not (fixed or block_face or interaction or isinstance(owner.cursor.goal, (NearGoal, EntityNearGoal)))
         or owner.cursor.preferred_goal is not None
         or owner.cursor.terrain_prefix

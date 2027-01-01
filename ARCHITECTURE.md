@@ -307,6 +307,10 @@ invalidates the planned jump. After landing, the next walking cell is
 one step from the bank even though the jump covered two steps.
 Carry speed only if the predicted contact and the exit still match.
 Keep the stationary launch available when the moving approach fails.
+For a final cell goal, recheck a settled gap landing against the adopted
+plan and the live goal. A new position report during the completion
+callback invalidates that handoff. An unchanged landing needs no extra
+search expansion to rediscover the cell underfoot.
 
 A missing ground report can leave the last server pose behind a flat
 approach. Search and execution use the same stationary dry support

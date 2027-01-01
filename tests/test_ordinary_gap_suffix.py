@@ -284,7 +284,7 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
                     put_block(blocks, (x, y, z, 0), stone)
         return actor, bot
 
-    async def trial(self, goal, *, correct=False):
+    async def trial(self, goal, *, correct=False, rules=RULES):
         actor, bot = self.fixture()
         protocol = bot.protocol
         binding = protocol.binding
@@ -311,9 +311,25 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
                 invalidations.append((record.reason, len(frames)))
 
         with patch.object(actor, "_send_typed_input", side_effect=send):
-            result = await bot.navigate(goal, rules=RULES, ticks=120, timeout=8,
+            result = await bot.navigate(goal, rules=rules, ticks=120, timeout=8,
                                         on_plan=plans.append, on_event=event)
         return result, plans, transitions, invalidations
+
+    async def test_terminal_gap_needs_no_search_after_a_settled_landing(self):
+        goal = FootGoal((2, 66, 0))
+        result, plans, transitions, _ = await self.trial(goal, rules=replace(RULES, max_expansions=2))
+        self.assertTrue(result.arrived, result)
+        self.assertFalse(result.input_release_unconfirmed)
+        plan, = plans
+        self.assertEqual(plan.nodes, ((0, 66, 0), goal.position))
+        self.assertEqual(result.expanded, plan.expanded)
+        self.assertIs(transitions[0][0], plan)
+
+        # A newer server observation at completion requires a fresh decision.
+        corrected, replans, _, _ = await self.trial(goal, correct=True)
+        self.assertTrue(corrected.arrived, corrected)
+        self.assertEqual(len(replans), 2)
+        self.assertEqual(replans[1].start, goal.position)
 
     async def test_supported_gap_retains_the_same_adopted_route(self):
         end = (4, 66, 0)
