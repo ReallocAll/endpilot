@@ -567,6 +567,13 @@ class SearchPass:
             if dx and dz:
                 return
             x, y, z = cell
+            # A rounded bank contact is usable along the bank normal only.
+            # Match the lateral bound. A backward departure can clear the face.
+            eye = self.search.launch.start_eye
+            if eye is not None:
+                u, v = eye[0] - x - .5, eye[2] - z - .5
+                if abs(u * dz - v * dx) > .20:
+                    return
             for span in range(1, graph.rules.search_radius + 1):
                 surface = x + span * dx, y, z + span * dz
                 if graph.blocks.terrain.still_water(surface) is not True:
