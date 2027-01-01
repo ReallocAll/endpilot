@@ -121,12 +121,12 @@ class PartialLandingSuffix(IsolatedAsyncioTestCase):
             self.assertEqual(result.stand_position, (6, level, 0))
             self.assertEqual([p.start for p in plans], [(0, 66, 0), (4, level, 0)])
 
-    async def test_grounded_rise_keeps_the_walk_only_after_neutral_release(self):
-        for neutral in (1, 2):
-            with self.subTest(neutral=neutral):
-                await self.grounded_rise(neutral)
+    async def test_grounded_rise_keeps_only_a_supported_clear_walk_after_release(self):
+        for case in ("early", "clear", "blocked", "coasting"):
+            with self.subTest(case=case):
+                await self.grounded_rise(case)
 
-    async def grounded_rise(self, neutral):
+    async def grounded_rise(self, case):
         actor, blocks = RegionNativeModel().fixture()
         bot = Client("Walker", protocol=2259)
         bot._live.movement, bot._live.blocks = actor, blocks
@@ -136,13 +136,20 @@ class PartialLandingSuffix(IsolatedAsyncioTestCase):
         for x in range(1, 11):
             for z in range(-6, 7):
                 put_block(blocks, (x, 66, z, 0), stone)
-        plans = []
+        plans, invalidations = [], []
+        neutral = 1 if case == "early" else 2
+        blocked = False
         stopped = 0
 
         async def send(packet, before_send=None):
-            nonlocal stopped
+            nonlocal stopped, blocked
             if before_send:
                 before_send()
+            # Change a later edge after the retained walk has started.
+            if case == "blocked" and stopped >= neutral and not blocked and (packet.move.x or packet.move.y):
+                blocked = True
+                for y in (67, 68):
+                    put_block(blocks, (4, y, 0, 0), stone)
             if packet.move.x or packet.move.y or packet.pos.x <= 1.2 or abs(packet.pos.y - 68.62) >= .001:
                 return
             stopped += 1
@@ -150,17 +157,23 @@ class PartialLandingSuffix(IsolatedAsyncioTestCase):
                 b = bot.protocol.binding
                 correction = b.CorrectPlayerMovePredictionPacket(
                     tick=packet.client_tick, on_ground=True, pos=b.Vec3(x=1.585, y=68.62, z=.5),
-                    pos_delta=b.Vec3(x=-.005, y=-.0784))
+                    pos_delta=b.Vec3(x=.45 if case == "coasting" else -.005, y=-.0784))
                 asyncio.get_running_loop().call_soon(actor._on_packet, bot.protocol.encode(correction))
+
+        def observe(event):
+            if event.kind == "invalidated":
+                invalidations.append(event.reason)
 
         actor._send_typed_input = send
         rules = replace(RULES, search_radius=4, vertical_radius=3,
                         prefer_feasible_ordinary=True, max_expansions=512)
         result = await bot.navigate(NearXZGoal((6, 0), 0), rules=rules, ticks=140, timeout=12,
-                                    on_plan=plans.append)
+                                    on_plan=plans.append, on_event=observe)
         self.assertGreaterEqual(stopped, neutral)
         self.assertEqual(result.status, "reached")
         self.assertEqual(plans[0].status, "partial")
-        # An early correction still owes a release. After release, recheck
-        # the retained head and plan again only at the window boundary.
-        self.assertEqual(plans[1].start, (1, 67, 0) if neutral == 1 else plans[0].endpoint)
+        self.assertFalse(result.input_release_unconfirmed)
+        # Replan on the landing if release is pending, the neutral coast
+        # would leave the cell, or a later edge has just become blocked.
+        self.assertEqual(invalidations, ["edge_unavailable"] if case == "blocked" else [])
+        self.assertEqual(plans[1].start, plans[0].endpoint if case == "clear" else (1, 67, 0))

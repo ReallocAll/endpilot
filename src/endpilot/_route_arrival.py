@@ -23,16 +23,16 @@ from .simulation import _REST_SPEED, _runout
 
 
 def _landing_aligned(owner, landing, settling, window):
-    origin = owner.actor.input_position
-    x, y, z = origin
+    x, _, z = owner.actor.input_position
     if not settling:
         return owner.surfaces.reached_cell(landing, x, z)
-    if owner.surfaces.at_center(landing, x, z):
-        return True
-    if not window:
-        return False
-    # A straight window seam is an intermediate stance. The whole player
-    # must fit and remain supported here even if the next plan is vetoed.
+    return owner.surfaces.at_center(landing, x, z) or (window and _coast_on_landing(owner, landing))
+
+
+def _coast_on_landing(owner, landing):
+    """Keep the full footprint supported here even if the next input is vetoed."""
+    origin = owner.actor.input_position
+    x, y, z = origin
     vx, _, vz = owner.motion.velocity
     try:
         owner.surfaces.check_cruise_step(origin, (x + vx, y, z + vz), (landing,))
@@ -514,7 +514,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
 
 
 def _grounded_rise_suffix(owner, active, landing, completion):
-    """Keep the head for admission's grounded straight departure, never skip it."""
+    """Normal dispatch must still reach the retained head before walking on."""
     ground = owner.ascent_grounding
     actor, cursor = owner.actor, owner.cursor
     if (ground is None or owner.reports.server_grounding is not ground
@@ -532,7 +532,8 @@ def _grounded_rise_suffix(owner, active, landing, completion):
                                        (), landing, remaining=owner.budget.remaining,
                                        expired=owner.expired(), stopped=actor._stop_requested)
             and owner.partial_advances(cursor.current_goal, active.plan.endpoint)
-            and owner.world.direct_corridor(active[:])
+            and _coast_on_landing(owner, landing)
+            and owner.world.direct_corridor(active)
             and owner.edges.walks(landing, active[1], live_departure=True) is True)
 
 
@@ -681,6 +682,8 @@ async def cross(owner, mode, movement, *, prefix=None, compact_drop=False):
             owner, source, landing, completion_stamp=completion, water=True):
         return RECHECK
     if mode == "rise" and _grounded_rise_suffix(owner, active, landing, completion):
+        owner.ascent_grounding = None
+        owner.flat_watch.update(active)
         anchor_transition_suffix(owner, landing)
         return RECHECK
     if ordinary or (mode in ("rise", "drop") and owner.ascent_grounding is None
