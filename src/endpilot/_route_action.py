@@ -235,21 +235,30 @@ class NavigationRun:
         if self.budget.remaining <= 0 or self.expired():
             raise _WalkInterrupted(self.outcome("budget"))
 
+    def _needs_ground_reserve(self, ground_release: ReleaseGeometry | None) -> bool:
+        if self.reports.observed_ground is True:
+            return self.controls.release_input and self.motion.fall_velocity is None
+        # A submitted landing can retain the airborne report and its fall
+        # velocity. Even the first walk input after a settled hop starts a
+        # new coast on that contact. Check it only when time is short.
+        return (ground_release is not None and not ground_release.ice
+                and self.actor._idle_motion.contact_at(self.world.blocks) is not None)
+
     def _account_frame(self, check, moving, *, business, ground_release: ReleaseGeometry | None = None, receipt: InputReceipt | None = None):
         def allowance():
             self._check_frame_allowance()
             # Include one possible directional impulse: this check runs before
             # the next handoff, so current speed alone underestimates its coast.
             if (moving and self.budget.deadline is not None
-                    and self.budget.movement_frames_handed_off and self.controls.release_input
+                    and self.budget.movement_frames_handed_off
                     and self.unassisted_route and not self.has_passage_permissions
-                    and self.reports.observed_ground is True
                     and not self.controls.geometry.ice
                     and self.motion.jump.floor is None and self.motion.pending_landing is None
-                    and self.motion.fall_velocity is None and not self.motion.jump_was_pressed
+                    and not self.motion.jump_was_pressed
                     and self.actor._standard_ground_motion(self.world.blocks)
                     and self.budget.deadline - self.budget.loop.time()
-                    < _ordinary_release_seconds(self.surfaces.horizontal_speed() + self.actor._movement_speed)):
+                    < _ordinary_release_seconds(self.surfaces.horizontal_speed() + self.actor._movement_speed)
+                    and self._needs_ground_reserve(ground_release)):
                 raise _WalkInterrupted(self.outcome("budget"))
 
         def verify(tick):

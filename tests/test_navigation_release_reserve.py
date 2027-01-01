@@ -6,6 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot import Client, FootGoal
+from endpilot._movement_intent import ControlIntent, FrameIntent
 from endpilot.block_data import _hashes_for_name
 from native_ground import RegionNativeModel, RULES, put_block
 from endpilot._route_action import NavigationRun, _ordinary_release_seconds
@@ -17,6 +18,62 @@ from test_navigation_route_authority import observe_speed
 
 class NavigationReleaseReserve(IsolatedAsyncioTestCase):
     fixture = receipts.NavigationInputReceipts.fixture
+
+    async def test_walk_on_local_contact_reserves_release_after_a_settled_hop(self):
+        for seconds, delayed in ((.23, False), (.32, False), (.32, True), (2., False)):
+            with self.subTest(seconds=seconds, delayed=delayed):
+                actor, blocks, bot, _ = self.fixture()
+                b = bot.protocol.binding
+                packets, landed = [], []
+                original = NavigationRun._start
+
+                async def send(packet, before_send=None):
+                    before_send()
+                    packets.append(packet)
+
+                def event(record):
+                    if record.kind == "transition_completed":
+                        landed.append(len(packets))
+
+                def start(run):
+                    original(run)
+
+                    def now():
+                        if not landed:
+                            return run.budget.deadline - 5
+                        elapsed = (len(packets) - landed[0]) * (.4 if delayed else .05)
+                        return run.budget.deadline - seconds + elapsed
+
+                    run.budget.loop = SimpleNamespace(time=now)
+
+                # The most recent correction is still airborne as we settle,
+                # climb a dry step, then walk across the new floor.
+                actor._send_typed_input = send
+                actor._tick = 7
+                actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                    tick=6, on_ground=False, pos=b.Vec3(x=.5, y=68.48, z=.5),
+                    pos_delta=b.Vec3(x=0., y=-.4475, z=0.))))
+                for _ in range(12):
+                    await actor._send_input(FrameIntent(manual=ControlIntent(manual_input=True, idle_fall=True)))
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                for x in range(1, 6):
+                    for z in range(-2, 3):
+                        put_block(blocks, (x, 66, z, 0), stone)
+                rules = replace(RULES, vertical_radius=1, prefer_feasible_ordinary=True)
+                with patch.object(NavigationRun, "_start", start):
+                    result = await bot.navigate(FootGoal((2, 67, 0)), rules=rules, ticks=60, timeout=5, on_event=event)
+                self.assertIs(actor.state.on_ground, False)
+                self.assertEqual(result.status, "reached" if seconds == 2. else "budget", result)
+                self.assertEqual(result.input_release_unconfirmed, delayed)
+                self.assertEqual(result.cleanup_ticks_charged, int(delayed))
+                self.assertEqual(len(landed), 1)
+                walk = list(map(receipts.directional, packets[landed[0]:]))
+                if seconds == .23:
+                    self.assertEqual(walk, [])
+                    self.assertEqual(actor.state.velocity, (0., 0., 0.))
+                elif seconds == .32:
+                    self.assertEqual(walk, [True, False] if delayed else [True, False, False])
+                    self.assertEqual(result.release_frames_handed_off, 1 if delayed else 2)
 
     async def test_sprint_leaves_room_for_neutral_inputs_at_link_handoff(self):
         cases = ((2259, "steady"), (2225, "queued"), (2259, "short"),
