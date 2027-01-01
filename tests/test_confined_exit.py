@@ -1,4 +1,4 @@
-"""A dry, verified exit can still lead under a one-way ceiling."""
+"""A dry, verified exit can still lack a verified return."""
 
 from dataclasses import replace
 from unittest import TestCase
@@ -12,18 +12,20 @@ RULES = NavigationRules(search_radius=4, vertical_radius=2, max_digs=0, max_plac
                         prefer_feasible_ordinary=True, allow_swimming=False, allow_parkour=False)
 
 
-def corridor(*, roof=True, side=True):
+def corridor(*, roof="normal_stone_slab", side=True):
     actor, blocks = RegionNativeModel().fixture()
     bot = Client("Bend", protocol=2259)
     bot._live.movement, bot._live.blocks = actor, blocks
     stone, = _hashes_for_name("minecraft:stone", protocol=2259)
     air, = _hashes_for_name("minecraft:air", protocol=2259)
+    # A slab leaves room to walk down, but the clipped return jump
+    # requires a known full roof. A solid stone roof permits both.
+    ceiling = _hashes_for_name("minecraft:" + roof, protocol=2259)[0] if roof else air
     for x in range(-6, 12):
         for z in range(-6, 7):
             if z == 0 and x >= 1:
                 put_block(blocks, (x, 65, z, 0), air)
-                if roof:
-                    put_block(blocks, (x, 68, z, 0), stone)
+                put_block(blocks, (x, 68, z, 0), ceiling)
             elif z != 0 and not (side and (z == 3 or x == 0 and 0 < z < 3)):
                 for y in range(66, 69):
                     put_block(blocks, (x, y, z, 0), stone)
@@ -40,8 +42,9 @@ class ConfinedExit(TestCase):
                 limited = bot.plan_navigation(goal, rules=replace(RULES, max_expansions=limit))
                 self.assertEqual(limited.expanded, limit)
                 only = corridor(side=False).plan_navigation(goal, rules=RULES)
-                direct = corridor(roof=False).plan_navigation(goal, rules=RULES)
-                for plan in (only, limited, direct):
+                direct = corridor(roof=None).plan_navigation(goal, rules=RULES)
+                reversible = corridor(roof="stone").plan_navigation(goal, rules=RULES)
+                for plan in (only, limited, direct, reversible):
                     self.assertEqual((plan.status, plan.nodes[-1]), ("partial", (4, 65, 0)))
                     self.assertEqual(plan.cost, direct.cost)
                 spare = corridor(side=False).plan_navigation(goal, rules=replace(RULES, max_expansions=32))

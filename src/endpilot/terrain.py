@@ -665,11 +665,9 @@ class Terrain(WaterTerrain):
         launch_roof = (sx, sy + 3, sz)
         overhead = self.stance_clearance(ceiling)
         launch = self.stance_clearance(launch_roof)
-        # The 1.8-high body can reach into the fourth block before leaving
-        # the launch column. Only the simulated rise can clip a level roof
-        # over both columns and prove its landing and neutral coast.
-        if (launch is False and overhead is not True and ly == sy + 1
-                and abs(lx - sx) + abs(lz - sz) == 1):
+        # A 1.8-high body can hit the launch roof even when the upper
+        # step is open. Execution must simulate that clip and the coast.
+        if launch is False and ly == sy + 1 and abs(lx - sx) + abs(lz - sz) == 1:
             launch = _terrain_verdict((
                 self.ascent_low_roof(launch_roof),
                 self.world._dry_full_support((sx, sy - 1, sz), ordinary_friction=True),

@@ -39,6 +39,8 @@ class BlockFamilies(unittest.TestCase):
                 self.assertIsNot(blocks.terrain.ascent_step(source, landing), True)
                 put(cell, "short_grass")
             put((0, 69, 0), "stone")
+            self.assertIs(blocks.terrain.ascent_step(source, landing), True)
+            put((0, 68, 0), "stone")
             self.assertIs(blocks.terrain.ascent_step(source, landing), False)
 
     def test_version_specific_hashes_do_not_guess_from_the_latest_catalog(self):
