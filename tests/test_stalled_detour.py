@@ -18,17 +18,21 @@ class StalledDetour(IsolatedAsyncioTestCase):
                 with self.subTest(weight=weight, delayed=delayed):
                     await self.cross_wall(weight, limit, delayed)
 
-    async def cross_wall(self, weight, limit, delayed):
+    def wall(self, end):
         actor, blocks = RegionNativeModel().fixture()
         client = Client("Walker", protocol=2259)
         client._live.movement, client._live.blocks = actor, blocks
         actor._navigation_air_supply = lambda: 300
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
         # The goal is in the initial window. The nearest way around the
-        # wall goes through z=3, outside it and initially away from the goal.
-        for z in range(-7, 3):
+        # wall first leaves that window, away from the goal.
+        for z in range(-7, end):
             for y in (66, 67, 68):
                 put_block(blocks, (1, y, z, 0), stone)
+        return client, actor, blocks, stone
+
+    async def cross_wall(self, weight, limit, delayed):
+        client, actor, _, _ = self.wall(3)
 
         async def send(packet, before_send=None):
             if before_send:
@@ -65,6 +69,59 @@ class StalledDetour(IsolatedAsyncioTestCase):
         self.assertLessEqual(result.expanded, rules.max_expansions)
         self.assertEqual((plans[0].status, plans[0].endpoint), ("partial", (0, 66, 2)))
         self.assertEqual(plans[0].expanded, result.expanded)
+
+    async def test_only_a_live_dry_detour_can_redirect_with_pending_handoffs(self):
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                client, actor, blocks, stone = self.wall(5)
+                moved = False
+                # A change in swimming readiness prevents reuse of the
+                # old capabilities. The remaining dry exits are still known.
+                actor._navigation_air_supply = lambda: 60 if moved else 300
+
+                async def send(packet, before_send=None):
+                    nonlocal moved
+                    if before_send:
+                        before_send()
+                    if not moved and blocked:
+                        for y in (66, 67, 68):
+                            put_block(blocks, (0, y, 4, 0), stone)
+                    moved = True
+
+                actor._send_typed_input = send
+                loop = asyncio.get_running_loop()
+                now, offset = loop.time, 0
+                pause = StandingSearch.pause
+                redirected, events, plans = [], [], []
+
+                def slow_slice(search):
+                    nonlocal offset
+                    # Delay the first complete proof, then the search after
+                    # moving two blocks. A blocked exit forces the second
+                    # pause into the ordinary pass after the proof failed.
+                    first = not offset and search.window.detour
+                    next_window = offset == 3 and search.start == (0, 66, 2)
+                    if (search.expanded >= 2 and (first or next_window and search.window.detour != blocked)):
+                        offset += 3
+                        yield search.expanded
+                        progress = search.window.detour_progress
+                        redirected.append(bool(progress and progress.favor_unseen))
+                    yield from pause(search)
+
+                limit = 84 if blocked else 90
+                rules = replace(RULES, search_radius=2, allow_swimming=True, prefer_feasible_ordinary=True,
+                                detour_heuristic_weight=3., max_expansions=limit)
+                goal = NearXZGoal((2, 0), 0)
+                with (patch.object(loop, "time", lambda: now() + offset),
+                      patch.object(StandingSearch, "pause", slow_slice)):
+                    result = await client.navigate(goal, rules=rules, ticks=230, timeout=30,
+                                                   on_event=events.append, on_plan=plans.append)
+                self.assertEqual(redirected, [True, not blocked])
+                self.assertEqual([e.goal for e in events if e.kind == "recovery"], [goal] * (1 if blocked else 2))
+                self.assertEqual(plans[0].endpoint, (0, 66, 2))
+                self.assertEqual(result.status, "budget" if blocked else "reached")
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertLessEqual(result.expanded, limit)
 
     async def test_observed_goal_beyond_a_wall_can_use_two_windows_beside_open_water(self):
         for limit, delayed, succeeds in ((800, False, False), (1300, False, True), (1300, True, True)):

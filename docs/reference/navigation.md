@@ -874,9 +874,9 @@ input cleanup.
 An opted-in live search for a fixed cell-based goal can switch tactics
 after 2.5 seconds without a half-block change in predicted 3D position.
 This check runs between cooperative search slices, after releasing input.
-It excludes editing, passage operations, pending handoffs, pickup, follow,
-and searches launched for a future stance. It is not a wall-clock
-guarantee for arbitrary callbacks, server delays or the entire route.
+It excludes editing, passage operations, pickup, follow and searches
+launched for a future stance. Pending window handoffs prevent a restart.
+The timing depends on callbacks, server delays and search slices.
 
 With this preference enabled, a player held against the bank above a
 shallow bed can also release forward input after the same stall interval.
@@ -892,8 +892,10 @@ limit or interruption ends it first.
 
 If a complete dry detour is already being searched, recovery preserves its
 open set and predecessors. Weighted search gives more priority to unseen
-cells. With a weight of 1 this preference only breaks ties. Recovery
-keeps the original movement prices and expansion accounting.
+cells. With a weight of 1 this preference only breaks ties. After moving
+to a new window, a stalled dry detour can change priority again while
+rechecking its remaining walking exits. Recovery keeps those constraints,
+the original movement prices and the cumulative expansion count.
 
 For a distant `XZGoal` or `NearXZGoal`, a recovered dry detour with
 weight above 1 can use already explored ground to verify one closer turn.

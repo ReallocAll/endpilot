@@ -102,12 +102,8 @@ class SearchPass:
         self.closed = set() if weight != 1 else None
         self.detour_costs = None
         self.turn = None
-        self.seen_cells = None
         progress = self.search.window.detour_progress
-        if progress is not None and not search.can_edit:
-            progress.active = True
-            if weight == 1:
-                self.seen_cells = set()
+        self.seen_cells = set() if progress is not None and not search.can_edit and weight == 1 else None
         if self.search.window.detour and not search.can_edit and weight > 1:
             self.detour_costs = {}
             self.extra_weight = weight - 1

@@ -10,6 +10,7 @@ from ._navigation_goals import _is_gap_jump
 from .navigation import Cell, FootGoal, NavigationEvent, NavigationPlan, NavigationResult, _matches_by_cell
 
 if TYPE_CHECKING:
+    from ._navigation_search import DetourProgress
     from ._terrain_proof import TerrainProof
 
 
@@ -86,19 +87,29 @@ class RouteRecovery:
         self.announce_recovery()
         return True
 
-    def recover_search(self):
-        """Retire a stalled cooperative search once per stationary pose."""
+    def retire_stalled_search(self, detour: DetourProgress) -> bool:
+        """Redirect a running dry search in place, or retire it for a probe."""
         run = self.owner
         rules = run.world.rules
         if (not self.stalled()
                 or rules.max_digs != 0 or rules.max_placements != 0 or run.has_passage_permissions
-                or rules._ordinary_steps_only or run.edits.resume_handoffs
+                or rules._ordinary_steps_only
                 or run.world.window_origins is None or not _matches_by_cell(run.goal_spec.goal)
                 or run.goal_spec.pickup is not None or run.goal_spec.follow_wake is not None
                 or run.controls.release_input or run.controls.release_sneak
                 or run.budget.expanded >= rules.max_expansions or run.budget.remaining <= 0):
             return False
-        self._probed = self.probe_pending = True
+        # Pending exits preclude a restart. A running walk-only proof can
+        # still prefer unseen ground without discarding its required exits.
+        pending = run.edits.resume_handoffs
+        if pending and not (detour.active and all(h.detour and h.before_edit for h in pending)):
+            return False
+        self._probed = True
+        if detour.active:
+            detour.favor_unseen = True
+            self.announce_recovery()
+            return False
+        self.probe_pending = True
         return True
 
     def take_probe(self):

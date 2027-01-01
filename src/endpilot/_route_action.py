@@ -501,14 +501,7 @@ class NavigationRun:
                 self.walk_recovery.note_motion()
                 # A forecast becomes eligible once we have actually arrived
                 # at its origin. Until then it owns its already paid work.
-                if (parked or not job.staged) and self.walk_recovery.recover_search():
-                    if job.detour.active:
-                        # We are already proving a way around the obstacle.
-                        # Keep predecessors and redirect repeated positions
-                        # behind new ground instead of paying for a restart.
-                        job.detour.favor_unseen = True
-                        self.walk_recovery.take_probe()
-                        continue
+                if (parked or not job.staged) and self.walk_recovery.retire_stalled_search(job.detour):
                     self.check_active()
                     return None
             return job.result
