@@ -146,8 +146,15 @@ class SideDetourTest(IsolatedAsyncioTestCase):
     async def test_stalled_search_uses_verified_turn_before_another_full_pass(self):
         await self.check_live_turn(diagonal=False, stalled=True)
 
-    async def check_live_turn(self, *, diagonal, stalled=False):
+    async def test_silent_ground_on_a_detour_needs_current_support(self):
+        for removed in (False, True):
+            with self.subTest(removed=removed):
+                await self.check_live_turn(diagonal=False, silent=True, removed=removed)
+
+    async def check_live_turn(self, *, diagonal, stalled=False, silent=False, removed=False):
         search, blocks = self.corridor(diagonal=diagonal, max_expansions=5000)
+        if silent:
+            self.actor._reports.observed_ground = None
         bot = Client("Walker", protocol=2259)
         bot._live.movement, bot._live.blocks = self.actor, blocks
         begin = NavigationRun._start
@@ -166,6 +173,12 @@ class SideDetourTest(IsolatedAsyncioTestCase):
 
         self.actor._send_typed_input = send
         plans = []
+
+        def adopted(plan):
+            plans.append(plan)
+            if removed and len(plans) == 1:
+                forget_block(blocks, (2, 66, 0, 0))
+
         original = StandingSearch.plans
 
         def observe(instance, *args, **kwargs):
@@ -175,8 +188,12 @@ class SideDetourTest(IsolatedAsyncioTestCase):
 
         with patch.object(NavigationRun, "_start", resume), patch.object(StandingSearch, "plans", observe):
             result = await bot.navigate(search.goal.goal, rules=search.graph.rules,
-                                        ticks=220, timeout=20, on_plan=plans.append)
+                                        ticks=220, timeout=20, on_plan=adopted)
         self.assertFalse(result.arrived)
+        if removed:
+            self.assertFalse(any(p.reused for p in plans))
+            self.assertLess(self.actor.input_position[0], 2)
+            return
         height = 64 if diagonal else 66
         self.assertEqual([(p.status, p.endpoint, p.reused) for p in plans[:4]], [
             ("partial", (3, 67, 0), False), ("partial", (6, height, 0), True),

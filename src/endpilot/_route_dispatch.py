@@ -361,7 +361,8 @@ async def rise(run: NavigationRun, step: RouteStep):
     if not isinstance(edge, _OrdinaryEdge):
         if step.idle_contact is not None:
             return run.abandon("unknown", "landing_unconfirmed")
-        if run.unassisted_route and not (run.leases.opened_passages or run.leases.pressure_passages):
+        if ((run.unassisted_route or run.cursor.supported_detour)
+                and not (run.leases.opened_passages or run.leases.pressure_passages)):
             departure = partial(run.actor._navigation_supported_ascent_start, run.world.blocks, source, landing)
             if departure() is not None:
                 edge = run.actor._proved_axis_ascent_edge(run.world.graph, source, landing, supported_ascent=True)
