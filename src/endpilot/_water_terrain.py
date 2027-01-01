@@ -156,12 +156,60 @@ class WaterTerrain:
         return self.wading_water_crossing(source, dx // span, dz // span, span, wet_start=True,
                                           stop_at_unknown_surface=True)
 
+    def shallow_targets(self, cell, bounds, directions):
+        left, right, near, far = bounds
+        x, y, z = cell
+        wet = [(dx, dz) for dx, dz in directions
+               if self.still_water((x + dx, y - 1, z + dz)) is True]
+        for dx, dz in wet:
+            if (dx and near <= z <= far) or (dz and left <= x <= right):
+                for span in range(2, 9):
+                    yield (x + span * dx, y - 1, z + span * dz), span
+        if not wet or right - left > 4 or far - near > 4:
+            return
+        for i in range(left, right + 1):
+            for k in range(near, far + 1):
+                a, b = abs(i - x), abs(k - z)
+                if not (2 <= min(a, b) <= 8 and max(a, b) <= 12):
+                    continue
+                if (a <= 8 and ((i - x) // a, 0) in wet) or (b <= 8 and (0, (k - z) // b) in wet):
+                    yield (i, y - 1, k), a + b
+
+    def shallow_turn(self, source, landing, in_bounds):
+        x, y, z = landing
+        dx, dz = x - source[0], z - source[2]
+        a, b = abs(dx), abs(dz)
+        if min(a, b) < 2 or max(a, b) > 12:
+            return False
+        east, south = (dx // a, 0), (0, dz // b)
+        missing = False
+        for first, second, n in ((east, south, a), (south, east, b)):
+            corner = source[0] + n * first[0], y, source[2] + n * first[1]
+            bend = _WaterBend(corner, first, second, n)
+            if in_bounds and not in_bounds(bend.at(a + b + 2, y)):
+                continue
+            entry = self.shallow_arrival(source, corner, in_bounds=in_bounds)
+            if not entry:
+                missing |= entry is None
+                continue
+            # The first leg has its own braking strip. Require continuous
+            # shallow support and two more braking cells after the turn.
+            verdict = _terrain_verdict([self.shallow_footing(bend.at(i, y)) for i in range(n + 1, a + b + 3)])
+            if verdict is True:
+                return _WadingShore((1,) * (a + b + 2), None, 0, bend=bend)
+            missing |= verdict is None
+        return None if missing else False
+
     def shallow_arrival(self, source, landing, *, in_bounds=None) -> _WadingShore | bool | None:
         """Check the return lane, including two more wet cells for braking."""
         x, y, z = landing
         dx, dz = x - source[0], z - source[2]
         span = abs(dx) + abs(dz)
-        if self.world._protocol != 2259 or dx and dz or not 2 <= span <= 8 or source[1] != y + 1:
+        if self.world._protocol != 2259 or source[1] != y + 1:
+            return False
+        if dx and dz:
+            return self.shallow_turn(source, landing, in_bounds)
+        if not 2 <= span <= 8:
             return False
         # The reverse wade proves continuous support under every wet cell
         # as well as clearance, the dry bank and a dry stopping position.

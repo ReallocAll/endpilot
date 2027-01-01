@@ -764,8 +764,9 @@ class NavigationPassage:
 class NavigationPlan:
     """Read-only route snapshot with conditional edits and reusable dimension-bound rules.
 
-    Each water_turns entry is (start bank, turn column, landing bank).
-    The turn guides steering within one edge and has no standing position.
+    Each water_turns entry is (start bank, turn column, destination).
+    The turn guides steering within one edge. A shallow arrival can
+    stop there to turn, but cannot use it as an intermediate goal.
     """
 
     goal: NavigationGoal
