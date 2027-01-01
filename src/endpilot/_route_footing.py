@@ -233,7 +233,7 @@ class SurfaceChecks:
             for cell in deck | _walking_footprint(level, x, z)
         )
 
-    def bank_rise_contact(self, source):
+    def bank_walk_contact(self, source):
         """Bind a stopped dry walk after a shelf exit to its last water correction."""
         actor, blocks = self.actor, self.world.blocks
         position, report = actor.input_position, self.reports.server_grounding

@@ -1408,6 +1408,10 @@ The next navigation call can reuse a dry landing after the last server
 correction at the submerged shelf if the release completed, the player
 is at rest and the pose and supporting terrain still match. This local
 contact provides no new ground report or stationary interaction rights.
+A walk that stops short of its target after leaving the water can also
+retain this contact for navigation. The player must be at rest on dry
+ground with controls released. The next walk checks both the original
+bank and the current footprint. The first result remains incomplete.
 A released, settled walk on a lowered grass path can also transfer
 its dry support across calls under the same checks.
 

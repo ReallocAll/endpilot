@@ -5,6 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot import FootGoal, NearXZGoal
+from endpilot._route_action import NavigationRun
 from endpilot._route_water import WadingCrossing
 from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
 from native_ground import RULES, forget_block, put_block
@@ -193,3 +194,44 @@ class ShoreTurn(IsolatedAsyncioTestCase):
         flags = b.PlayerAuthInputPacket.InputData
         self.assertEqual(any(flags.JUMP_PRESSED_RAW in p.input_data for p in frames), grounded)
         self.assertFalse(result.input_release_unconfirmed)
+
+    async def test_incomplete_walk_preserves_only_current_shore_support(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                await self.walk_again(changed)
+
+    async def walk_again(self, changed):
+        bot, actor, blocks, air, _ = test_wading_shelf.CorrectedWadingShelf().channel(continuation=True)
+        put_block(blocks, (11, 63, 0, 0), _SOURCE_WATER_HASH)
+        drive, step = WadingCrossing.drive, NavigationRun._step
+
+        async def against_bank(crossing):
+            test_wading_shelf.submerged_lip(crossing, actor, bot.protocol)
+            result = await drive(crossing)
+            # Only the carried footing remains after walking off the landing.
+            actor._idle_motion.discard_contact()
+            return result
+
+        async def stop_after_walk(run):
+            if actor.input_position[0] >= 14.4 and run.settled_controls() and run.motion.velocity == (0., 0., 0.):
+                return run.outcome("unknown")
+            return await step(run)
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=17, vertical_radius=2, allow_swimming=True, prefer_feasible_ordinary=True)
+        with patch.object(WadingCrossing, "drive", against_bank), patch.object(NavigationRun, "_step", stop_after_walk):
+            first = await bot.navigate(FootGoal((14, 66, 0)), rules=rules, ticks=180, timeout=12)
+        self.assertEqual(first.status, "unknown")
+        self.assertFalse(first.release_failure)
+        self.assertIsNone(bot.stationary_supported_feet())
+        self.assertIs(bot.movement_state.on_ground, False)
+        if changed:
+            put_block(blocks, (13, 65, 0, 0), air)
+        second = await bot.navigate(FootGoal((15, 66, 0)), rules=rules, ticks=70, timeout=5)
+        self.assertEqual(second.arrived, not changed, second)
+        if changed:
+            self.assertEqual(second.frames, 0)

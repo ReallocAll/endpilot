@@ -123,6 +123,10 @@ class NavigationRun:
         # Both releases are final only after all input and edit tasks drain.
         if not unresolved and self.dimension_is_current() and self.path_stop is not None:
             self.actor._idle_motion.accept_path_release(self.path_stop)
+        elif (not unresolved and self.dimension_is_current() and self.travel.water_footing is not None
+              and result.status in ("unknown", "unreachable", "budget") and result.reason is None
+              and not self.edits.receipts and self.actor.input_position is not None and self.settled_controls()):
+            self.surfaces.bank_walk_contact(self.actor._foot_cell(self.actor.input_position))
         return self.mining.outcome(_input_release_outcome(
             replace(result, edit_receipts=self.edits.receipts), unconfirmed=unresolved))
 

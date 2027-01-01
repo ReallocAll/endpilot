@@ -371,7 +371,7 @@ async def rise(run: NavigationRun, step: RouteStep):
             return await release_and_recheck(run)
         if (result := run.interrupted()) is not None:
             return result
-        step.idle_contact = run.surfaces.bank_rise_contact(source)
+        step.idle_contact = run.surfaces.bank_walk_contact(source)
     edge = run.actor._proved_axis_ascent_edge(run.world.graph, source, landing)
     departure = None
     if not isinstance(edge, _OrdinaryEdge):
