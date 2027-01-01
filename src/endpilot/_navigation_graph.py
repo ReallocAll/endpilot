@@ -957,7 +957,6 @@ class _StandingGraph(GraphEdits):
         with self.blocks._cache_navigation_blocks() if isinstance(self.blocks, BlockView) else nullcontext():
             return _finish_navigation_search(self._plan_steps(start, goal, **options))
 
-
     def _plan_steps(
         self, start: Cell, goal: _GoalState, *, limit: int | None,
         launch: SearchLaunch, resources: _NavigationEditResources, window: SearchWindow,
@@ -976,9 +975,8 @@ class _StandingGraph(GraphEdits):
         if not credit or not drops or (len(drops) == 1 and drops[0] != plan.nodes[-2:]):
             return plan
 
-        # A single drop at the handoff can strand us just like a chain.
-        # The step beyond the window may be the last available step.
-        # Check the lower component once, using only confirmed movement.
+        # Even a single drop at the handoff can strand us. Check the
+        # lower component once, using only confirmed movement.
         source, landing = drops[0]
         future = StandingSearch(
             self._with_origin(landing), landing, goal,
@@ -995,6 +993,8 @@ class _StandingGraph(GraphEdits):
             return search.budget_result()
         if result is not None or future.partial or source in probe.ranks or future.clipped:
             return replace(plan, expanded=search.expanded)
-        # A missing observation cannot establish unreachability. The caller
-        # can still search for a complete detour under the original budget.
-        return (yield from search.finish_without_route("unknown" if future.uncertain else "range_limited"))
+        approach = (yield from probe.approach_before_drop(search, plan)) if len(drops) == 1 else None
+        if search.timed_out():
+            return search.budget_result()
+        status = "unknown" if future.uncertain else "range_limited"
+        return (yield from search.finish_without_route(status, approach=approach))

@@ -680,7 +680,12 @@ class StandingSearch:
     def advancing_cell(self, cell):
         return cell not in self.window.window_origins and self.exit_metric(cell) < self.exit_limit
 
-    def opens_window(self, prefix):
+    def ordinary_cost(self, source, destination):
+        dy = destination[1] - source[1]
+        cost = self.moves.up if dy > 0 else self.moves.down if dy < 0 else self.moves.walk
+        return self.moves.price_landing(self.graph, source, destination, cost)
+
+    def opens_window(self, prefix, *, limit=None, avoid=()):
         """Prove a reversible approach and an advancing exit beyond this window."""
         turn = prefix[-1]
         shifted = self.graph._with_origin(turn)
@@ -690,11 +695,13 @@ class StandingSearch:
                 return False
         # Use the ordinary dry proposal only. No speculative search or
         # nested lookahead. Charge even a discarded proposal to this pass.
+        if limit is None:
+            limit = self.expanded + self.exit_credit(self.expanded)
         future = StandingSearch(
             shifted, turn, self.goal,
             SearchLaunch(placements=self.launch.placements, used_ascents=self.launch.used_ascents),
             self.resources, SearchWindow(window_origins=self.window.window_origins | {turn}),
-            self.expanded + self.exit_credit(self.expanded), self.expired, self.should_pause)
+            limit, self.expired, self.should_pause)
         if future.admit() is not None or future.select_passes() is not None:
             return False
         future.expanded = self.expanded
@@ -704,6 +711,7 @@ class StandingSearch:
         self.expanded = future.expanded
         return (plan is not None and plan.status in ("found", "partial")
                 and not self.graph._in_horizontal_bounds(plan.endpoint)
+                and not any(cell in avoid for cell in plan.nodes)
                 and set(prefix).isdisjoint(plan.nodes[1:]))
 
     def settled_exit(self, cell):
@@ -863,11 +871,6 @@ class StandingSearch:
                 if old is None or len(path) < len(old):
                     frontier_candidates[key] = tuple(path)
 
-            def verified_cost(source, destination):
-                dy = destination[1]-source[1]
-                cost = self.moves.up if dy > 0 else self.moves.down if dy < 0 else self.moves.walk
-                return self.moves.price_landing(self.graph, source, destination, cost)
-
             for _ in range(6):
                 queue = [(cheap_distance(self.start), 0, self.start)]
                 previous_cheap = {self.start: None}
@@ -938,7 +941,7 @@ class StandingSearch:
                             rejected_edges.add((source,destination_cell))
                             break
                         verified_edges.add((source,destination_cell))
-                    cost += verified_cost(source,destination_cell)
+                    cost += self.ordinary_cost(source, destination_cell)
                 else:
                     if self.exit_axes:
                         if self.timed_out():
@@ -987,6 +990,6 @@ class StandingSearch:
                                 and self.accept_terrain(_TerrainFrontier(prefix,cost,sections))):
                             return NavigationPlan(*self.args, "unknown", expanded=self.expanded)
                         break
-                    cost += verified_cost(source,destination_cell)
+                    cost += self.ordinary_cost(source, destination_cell)
             # Fall through unchanged to the complete search. Its own ranking
             # and higher movement families remain available in the same budget.

@@ -693,6 +693,19 @@ class SearchPass:
         if search.timed_out():
             return search.budget_result()
 
+    def approach_before_drop(self, search, plan):
+        """Spend only unused landing credit on one reversible turn above the pocket."""
+        if len(plan.nodes) < 3 or self.search.exhausted():
+            return
+        turn = min(plan.nodes[1:-1], key=search.exit_metric)
+        prefix = plan.nodes[:plan.nodes.index(turn) + 1]
+        if (not search.advancing_cell(turn) or not search.graph.dry_steps(prefix, level=False)
+                or not search.window.window_origins.isdisjoint(prefix[1:])):
+            return
+        if (yield from search.opens_window(prefix, limit=self.search.limit, avoid=self.ranks)):
+            cost = sum(search.ordinary_cost(a, b) for a, b in pairwise(prefix))
+            return NavigationPlan(*search.args, "partial", prefix, cost=cost, expanded=search.expanded)
+
     def can_observe_boundary(self):
         """Replay the first uncertain edges that a speculative route could expose."""
         search = self.search

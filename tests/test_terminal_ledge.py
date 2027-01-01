@@ -1,7 +1,7 @@
 """A single irreversible drop can end a partial route in a closed pocket."""
 
 from dataclasses import replace
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase
 
 from endpilot import Client, FootGoal, NearXZGoal
 from endpilot.block_data import _hashes_for_name
@@ -14,7 +14,7 @@ LANDING = (4, 64, 1)
 DISTANT = NearXZGoal((11, 1), 0)
 
 
-def turn_at_ledge(*, end=5):
+def turn_at_ledge(*, end=5, bypass=False):
     actor, blocks = RegionNativeModel().fixture()
     bot = Client("Turn", protocol=2259)
     bot._live.movement, bot._live.blocks = actor, blocks
@@ -23,8 +23,11 @@ def turn_at_ledge(*, end=5):
     # Turn south on the eastern boundary. The drop has a clear braking
     # lane and an eastward step beyond the window in both variants.
     for x in range(-3, 11):
-        for z in range(-3, 6):
+        for z in range(-6, 6):
             if z == 0 and 0 <= x <= 4:
+                floor = 66
+            elif bypass and (x == 4 and -4 <= z < 0 or z == -4 and 4 < x <= 8
+                             or x == 8 and -4 < z <= 3 or (x, z) == (9, 3)):
                 floor = 66
             elif x == 4 and 1 <= z <= 3 or z == 1 and 5 <= x <= end:
                 floor = 64
@@ -37,7 +40,51 @@ def turn_at_ledge(*, end=5):
     return bot
 
 
-class TerminalLedge(TestCase):
+class TerminalLedge(IsolatedAsyncioTestCase):
+    async def test_before_the_drop_a_dry_turn_can_open_a_different_exit(self):
+        # The north bend at (4,-4) is farther from the target than
+        # spawn. From the lip, the return leg around the pocket fits.
+        goal = NearXZGoal((10, 7), 0)
+        bot = turn_at_ledge(bypass=True)
+        rules = replace(WINDOW, max_expansions=512, costs=replace(WINDOW.costs, walk=2.5))
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        bot._live.movement._send_typed_input = send
+        plans = []
+        result = await bot.navigate(
+            goal, rules=rules, ticks=220, timeout=15, on_plan=plans.append,
+            route_guard=lambda view: view.phase != "adopted" or len(plans) < 2)
+        self.assertEqual(result.status, "stopped")
+        self.assertGreater(result.frames, 0)
+        self.assertEqual([p.endpoint for p in plans], [(4, 66, 0), (8, 66, 3)])
+        self.assertEqual(plans[0].cost, 10)
+        self.assertTrue(all(p.status == "partial" and LANDING not in p.nodes for p in plans))
+        self.assertTrue(set(plans[0].nodes).isdisjoint(plans[1].nodes[1:]))
+        self.assertEqual(result.expanded, sum(p.expanded for p in plans))
+        self.assertLessEqual(result.expanded, rules.max_expansions)
+
+    def test_no_turn_without_spare_landing_credit_or_at_a_previous_origin(self):
+        goal = NearXZGoal((10, 7), 0)
+        bot = turn_at_ledge(bypass=True)
+        # Enough to exhaust the lower component, but not to prove
+        # the bypass. Both searches share one eighth of the remainder.
+        limited = bot.plan_navigation(goal, rules=WINDOW)
+        self.assertEqual((limited.status, limited.nodes), ("unknown", ()))
+        rules = replace(WINDOW, max_expansions=512)
+        self.assertEqual(bot.plan_navigation(goal, rules=rules).endpoint, (4, 66, 0))
+        actor = bot._live.movement
+        graph, start, target, _, _, options = actor._prepare_navigation_plan(bot._live.blocks, goal, WINDOW)
+        options["window"] = replace(options["window"], window_origins={start, (4, 66, 0)})
+        repeated = graph.plan(start, target, **options)
+        self.assertEqual((repeated.status, repeated.nodes), ("unknown", ()))
+        # The repeated origin stops after the four lower cells. The
+        # limited plan spends exactly the remaining credit on the turn.
+        before_landing = repeated.expanded - 4
+        self.assertEqual(limited.expanded, before_landing + (WINDOW.max_expansions - before_landing) // 8)
+
     def test_decline_a_dead_end_but_keep_an_outlet_and_a_nearby_goal(self):
         bot = turn_at_ledge()
         trapped = bot.plan_navigation(DISTANT, rules=WINDOW)
@@ -53,5 +100,7 @@ class TerminalLedge(TestCase):
         # Leave room for part, but not all, of the four-cell pocket.
         short = bot.plan_navigation(DISTANT, rules=replace(WINDOW, max_expansions=40))
         self.assertEqual((short.status, short.endpoint), ("partial", LANDING))
-        complete = bot.plan_navigation(DISTANT, rules=WINDOW)
+        # Exactly enough for four cells, with no spare credit for a turn.
+        complete = bot.plan_navigation(DISTANT, rules=replace(WINDOW, max_expansions=52))
+        self.assertEqual(complete.status, "unknown")
         self.assertEqual(complete.expanded - short.expanded, 2)
