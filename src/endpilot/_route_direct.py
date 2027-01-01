@@ -511,7 +511,11 @@ class DirectLeg:
             yaw = math.radians(previous_rotation[1])
             directions = core.actor._ground_target_directions(0., 0., yaw, ice_cruise=self.ice)
         else:
-            directions = surfaces.ground_directions(dx,dz,ice=self.ice)
+            # Keep the turn's strafe through a rolling exit. Pressing forward
+            # again just after the pivot can trigger a double-tap sprint.
+            sideways = (self.local_crossing is not None and core.travel.corner_corridor is not None
+                        and not core.has_passage_permissions)
+            directions = surfaces.ground_directions(dx, dz, ice=self.ice, sideways=sideways)
         if directions is None:
             core.actor.restore_heading(previous_rotation)
             return await self.failed()

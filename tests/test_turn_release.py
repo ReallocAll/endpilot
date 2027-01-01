@@ -1,15 +1,54 @@
-"""A neutral turn can be corrected before the walk-speed reply arrives."""
+"""Walking turns, sprint attributes and release across handoffs."""
 import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
 
 from endpilot import Client, FootGoal
-from native_ground import RegionNativeModel, RULES
+from endpilot.block_data import _hashes_for_name
+from native_ground import RegionNativeModel, RULES, put_block
 from test_navigation_route_authority import observe_speed
 
 
 class CorrectedTurn(IsolatedAsyncioTestCase):
+    async def test_turn_into_window_exit_does_not_tap_forward_again(self):
+        for mode in ("turn", "straight", "boost"):
+            with self.subTest(mode=mode):
+                actor, blocks = RegionNativeModel().fixture()
+                bot = Client("Turn", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                # Shift the first wall to put the last turn either at the
+                # start or one step before the window boundary (x=3).
+                end = 0 if mode == "straight" else 2
+                for x, z in ((1, 1), (1, end), (3, 0), (3, 1)):
+                    for y in (66, 67):
+                        put_block(blocks, (x, y, z, 0), stone)
+                crossing = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    if 2.7 < packet.pos.x < 4:
+                        crossing.append(packet.move)
+                        if mode == "boost" and len(crossing) <= 2:
+                            # A real speed change still invalidates the walk.
+                            asyncio.get_running_loop().call_soon(
+                                observe_speed, bot, actor, packet.client_tick, len(crossing) == 1)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((5, 66, 2)), rules=replace(RULES, search_radius=3),
+                                            ticks=60, timeout=5)
+                self.assertTrue(crossing, result)
+                self.assertEqual(result.arrived, mode != "boost", result)
+                self.assertEqual(result.input_release_unconfirmed, mode == "boost", result)
+                if mode == "boost":
+                    self.assertEqual(result.reason, "input_release_unconfirmed")
+                elif mode == "straight":
+                    self.assertTrue(all(move.y > .9 for move in crossing))
+                else:
+                    self.assertTrue(all(abs(move.y) < .25 and abs(move.x) > .8 for move in crossing))
+
     async def test_ground_correction_can_release_speed_but_does_not_authorize_walking(self):
         for veto in (None, "grounded", "expired", "moving", "displaced", "impulse", "owner", "air"):
             with self.subTest(veto=veto):
