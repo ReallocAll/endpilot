@@ -531,15 +531,15 @@ class WadingCrossing:
     def __init__(self,owner):
         self.owner=owner
 
-    async def run(self, source, landing, shore, *, lift=False):
+    async def run(self, source, landing, shore, *, lift=False, graph=None):
+        self.graph = self.owner.world.graph if graph is None else graph
         self.source = source
         self.landing = landing
         self.shore = shore
         self.sx, start_y, self.sz = self.source
-        lx, self.sy, lz = self.landing
-        self.span = len(self.shore.depths)
-        self.bend = shore.bend
-        self.offset = 0
+        lx, self.sy, lz = landing
+        self.span = len(shore.depths)
+        self.bend, self.offset = shore.bend, 0
         if self.bend is None:
             self.dx, self.dz = (lx - self.sx) // self.span, (lz - self.sz) // self.span
             exit_dx, exit_dz = self.dx, self.dz
@@ -573,8 +573,8 @@ class WadingCrossing:
         self.wet_ticks = self.settled = self.waiting_for_shelf = 0
         self.shelf_after = self.first_tick
         self.approach_jump = False
-        if self.shore.depths[0] == 1:
-            if not lift and not actor._wading_origin(self.owner.world.graph, self.source):
+        if shore.depths[0] == 1:
+            if not lift and not actor._wading_origin(self.graph, source):
                 return self.owner.abandon("unknown", "edge_unavailable")
             self.wet_origin = self.jump_sequence = self.owner.actor._positions.sequence
             self.phase = "jump" if lift else "shelf_approach"
@@ -611,7 +611,7 @@ class WadingCrossing:
         distance = self.offset + (pos[0] - self.sx - .5) * self.dx + (pos[2] - self.sz - .5) * self.dz
         if (-.2 - _POSE_TOLERANCE <= distance < -.2 and self.shore.depths[0] == 1
                 and self.owner.actor._tick == self.first_tick and pos == self.owner.actor.position
-                and self.owner.actor._wading_origin(self.owner.world.graph, self.source)):
+                and self.owner.actor._wading_origin(self.graph, self.source)):
             return -.2
         return distance
 
@@ -781,7 +781,7 @@ class WadingCrossing:
             # A clipped prediction can be a full step behind the dry lip.
             # Release pressure. Only a confirmed swim exit may await footing.
             if not can_settle:
-                return self.owner.abandon("unknown", "edge_unavailable")
+                return "submerged_step"
             if self.held_sprint:
                 actor.steer_sprint(False)
             self.phase, self.shelf_after = "await_shelf", actor._tick
@@ -875,7 +875,7 @@ class WadingCrossing:
                     blocks = self.owner.world.blocks
                     reads = blocks.terrain_proof()
                     with blocks._track_navigation_terrain(reads):
-                        current = self.owner.world.graph._water_shore(self.source, self.landing, self.span)
+                        current = self.graph._water_shore(self.source, self.landing, self.span)
                 status = self.owner.surfaces.stance_failure(
                     None if current is None else current == self.shore,
                     self.owner.actor._standard_motion(self.owner.world.blocks, owns_sprint=self.held_sprint, owns_sneak=self.held_sneak),

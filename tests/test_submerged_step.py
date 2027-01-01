@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from endpilot import FootGoal
 from endpilot._route_water import WadingCrossing
-from native_ground import RULES
+from native_ground import RULES, forget_block
 import test_wading_shelf as shelves
 
 
@@ -90,3 +90,101 @@ class SubmergedStep(IsolatedAsyncioTestCase):
             self.assertFalse(jumps)
             self.assertEqual(neutral, list(range(2, len(packets) + 1)))
             self.assertLess(len(packets), 20)
+
+    async def test_rise_at_the_last_step_stays_on_the_adopted_lane(self):
+        for case in ("contact", "stale", "outside_window", "lost_runout", "no_ground"):
+            with self.subTest(case=case):
+                await self.rise_at_step(case)
+
+    async def test_late_step_correction_after_neutral_release(self):
+        for case in ("late", "missing", "grounded", "changed_bank", "low_air"):
+            with self.subTest(case=case):
+                await self.rise_at_step(case, delayed=True)
+
+    async def rise_at_step(self, case, *, delayed=False):
+        bot, actor, blocks, _, _ = shelves.CorrectedWadingShelf().channel(continuation=False)
+        b = bot.protocol.binding
+        flags = b.PlayerAuthInputPacket.InputData
+        drive = WadingCrossing.drive
+        frames, events = [], []
+        recovery = None
+        shelf = False
+
+        def correct(tick, x, y, ground=False):
+            actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                tick=tick, on_ground=ground, pos=b.Vec3(x=x, y=y, z=.5), pos_delta=b.Vec3(y=-.005))))
+
+        async def at_face(crossing):
+            nonlocal recovery
+            if crossing.source == shelves.SOURCE:
+                # The last swim input has no matching swim metadata. The
+                # server reports an upright player against the bed step.
+                recovery = crossing.owner.walk_recovery
+                crossing.phase, crossing.swim_tick = "swim_start", actor._tick
+                actor.steer_sprint(True)
+                crossing.held_sprint = True
+                if delayed:
+                    # A rounded face correction predates the last push by
+                    # 14 frames. Input remains clipped inside the face.
+                    actor._tick += 16
+                    correct(actor._tick - 14, 11.7, 65.810509)
+                else:
+                    actor._tick += 2
+                    correct(actor._tick - 1, 11.69986, 65.77)
+            return await drive(crossing)
+
+        async def send(packet, before_send=None):
+            nonlocal shelf
+            if before_send:
+                before_send()
+            frames.append(packet.input_data)
+            tick = int(packet.client_tick)
+            later = asyncio.get_running_loop().call_soon
+            if len(frames) == 1:
+                recovery._progress_time -= 2.5
+                if not delayed and case != "stale":
+                    later(correct, tick, 11.69986, 65.754)
+            elif delayed and len(frames) == 8 and case in ("grounded", "changed_bank"):
+                if case == "changed_bank":
+                    forget_block(blocks, (14, 65, 0, 0))
+                later(correct, tick, 11.69985, 65.786388, case == "grounded")
+            elif case == "low_air" and len(frames) == 8:
+                actor._navigation_air_supply = lambda: 79
+            elif case == "late" and len(frames) == 15:
+                # Two release frames, then twelve neutral inputs before
+                # the first server correction covering the push.
+                later(correct, tick, 11.69993, 65.778027)
+            elif not shelf and flags.WANT_UP in packet.input_data:
+                if flags.UP not in packet.input_data:
+                    if case == "lost_runout":
+                        forget_block(blocks, (14, 65, 0, 0))
+                    later(correct, tick, 11.69986, 66.68)
+                else:
+                    shelf = True
+                    later(correct, tick, 12.69986, 66.62001, case != "no_ground")
+
+        rules = replace(RULES, search_radius=15, vertical_radius=1 if case == "outside_window" else 4,
+                        allow_swimming=True, prefer_feasible_ordinary=True)
+        with patch.object(WadingCrossing, "drive", at_face), patch.object(actor, "_send_typed_input", send):
+            result = await bot.navigate(FootGoal(shelves.LANDING), rules=rules, ticks=220, timeout=14,
+                                        on_event=lambda event: events.append(event.kind))
+        self.assertFalse(result.release_failure)
+        self.assertEqual(events.count("recovery"), 1)
+        expected = case in ("contact", "late")
+        self.assertEqual(result.arrived, expected, result)
+        self.assertEqual(events.count("transition_completed"), int(expected))
+        if delayed:
+            end = 15 if case in ("late", "missing") else 8
+            self.assertFalse(any(flags.UP in f or flags.WANT_UP in f for f in frames[1:end]))
+            self.assertEqual(result.budget_ticks_charged, len(frames))
+            if expected:
+                self.assertIn(flags.WANT_UP, frames[end])
+            else:
+                self.assertEqual(len(frames), end)
+                self.assertEqual(result.reason, "edge_unavailable")
+        self.assertNotIn(flags.UP, frames[1])
+        jumps = {"lost_runout": 1, "no_ground": 1, "contact": 2, "late": 2}
+        self.assertEqual(sum(flags.JUMP_PRESSED_RAW in f for f in frames), jumps.get(case, 0))
+        self.assertEqual(shelf, expected or case == "no_ground")
+        if result.arrived:
+            self.assertEqual(result.stand_position, shelves.LANDING)

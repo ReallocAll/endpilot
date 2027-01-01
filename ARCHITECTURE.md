@@ -379,6 +379,18 @@ braking once the whole moving footprint has dry support. On the upper bank,
 a corrected center can still leave the rear footprint over water. Finish
 that stride before handing off to dry movement.
 
+On a straight wading crossing, forward input can pin the player below
+the final shallow shelf. A stall without a confirmed swim exit releases
+the input first. On protocol 2259, an airborne correction covering the
+last push can qualify the same two-deep column for the submerged-start
+ascent. This correction can arrive twelve inputs after release. While
+the correction tick alone is stale, send up to twelve neutral inputs
+against the same budget. Recheck the column, exit, pose and air before
+each input. Keep the original search window. Only the original
+shelf, bank and braking cell can authorize steering after a new surface
+report. Require a fresh grounded shelf report before resuming the bank
+climb. A missing report leaves the crossing incomplete.
+
 The last correction can stay on the wet shelf through a walk and a dry
 rise. After a simulated rise settles, recheck the original bank and the
 dry landing following the transition callback. Their current support and

@@ -11,7 +11,7 @@ from ._route_ordinary import OrdinaryCrossing
 from ._route_stairs import SlabLane, StairAscent, descend_stair, tread_run
 from ._route_tread import TreadCrossing
 from ._route_vertical import Descent, ascend, descend_dry_ledge, ordinary_contact_drop
-from ._route_water import SwimCrossing
+from ._route_surface import cross_water
 from ._route_shallow import enter_shallows
 from functools import partial
 from typing import TYPE_CHECKING
@@ -237,7 +237,7 @@ async def choose(run: NavigationRun, step: RouteStep):
         if not run.actor._wading_origin(graph, source) or graph.edge(source, landing) is not True:
             return run.abandon("unknown", "edge_unavailable")
         mode = "water"
-        crossing = SwimCrossing(run).run
+        crossing = partial(cross_water, run)
     elif (dy == -1 and len(run.cursor.route) == 1 and run.cursor.plan.status == "found"
           and graph.shallow_arrival(source, landing) is True):
         mode = "shallow"
@@ -287,7 +287,7 @@ async def choose(run: NavigationRun, step: RouteStep):
           and (not _is_lower_slab_lane(source, landing)
                or isinstance(graph._water_shore(source, landing, span), _WaterShore))):
         mode = "water"
-        crossing = SwimCrossing(run).run
+        crossing = partial(cross_water, run)
     elif _is_lower_slab_lane(source, landing):
         continuation = run.cursor.route[1] if len(run.cursor.route) > 1 else None
         crossing = partial(SlabLane(run).run, continuation=continuation)
