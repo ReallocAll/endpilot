@@ -1224,10 +1224,15 @@ On stock protocol 2259 an upright player can start submerged. For a
 fixed cell or column goal, live navigation with swimming enabled can
 recover from an observed still-water column before the first walk plan.
 It reports a `recovery` event and spends the same input and time budgets.
-It can hold jump for up to four seconds through at most six water layers.
+It can hold jump for up to four seconds through at most seven water layers.
+It requests missing sections above the water before rising and rechecks
+clearance on each input. A fresh surface correction with low air allows
+up to three additional seconds of upward input to recover breath within
+the original action budget.
 A fresh position correction near the surface and sufficient air are
 required before moving horizontally. The current surface exit covers
-up to 12 straight columns with at least two water layers, a dry landing
+up to 12 straight columns with at least two water layers, three clear
+cells above the lane for the exit arc, a dry landing
 and a full step behind it. The backstop must fit the search window.
 The player has up to ten seconds to reach the bank and stops pushing
 after 2.5 seconds without measured progress. A grounded correction on

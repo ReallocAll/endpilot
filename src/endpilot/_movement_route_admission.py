@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from ._movement_intent import FrameIntent, GroundConstraints, MotionOverride, SubmissionChecks
 from ._route_state import RouteTarget, RouteWorld
-from ._route_surface import water_start
+from ._route_surface import assess_water_start
 from ._navigation_attempt import NavigationBudget, NavigationProposal, _RouteEvidence
 from ._route_contracts import _NO_EDIT_RESOURCES, _EditResources
 from ._route_motion import (
@@ -889,8 +889,7 @@ class RouteAdmission:
                 surface = None
                 while True:
                     if not self._confirm_ground_release_from_grounding():
-                        return refusal("unknown", reason="input_release_unconfirmed",
-                                                input_release_unconfirmed=True)
+                        return refusal("unknown", reason="input_release_unconfirmed", input_release_unconfirmed=True)
                     start = self._foot_cell(self._positions.input_origin)
                     if rules.step_regions:
                         x, y, z = self._positions.input_origin
@@ -913,10 +912,10 @@ class RouteAdmission:
                         continue
                     if inherited_speed and start_status == "unreachable":
                         start_status = "unknown"
-                    if start_status is None or (
-                        local_windows and prepared is None and wake is None and budget.remaining > 0
-                        and _matches_by_cell(goal) and (surface := water_start(self, graph, start)) is not None
-                    ):
+                    if (start_status is not None and local_windows and prepared is None and wake is None
+                            and budget.remaining > 0 and _matches_by_cell(goal)):
+                        start_status, surface = assess_water_start(self, graph, start, start_status, missing)
+                    if start_status is None:
                         break
                     if start_status != "unknown" or not missing:
                         return refusal(start_status)

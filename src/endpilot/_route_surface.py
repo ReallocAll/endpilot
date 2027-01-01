@@ -10,13 +10,25 @@ from ._route_state import CONTROL_RELEASE, WaterStart
 from ._route_water import WadingCrossing
 from ._water_terrain import _UNSTABLE_WATER_FOOTING, _WadingShore
 from .navigation_terrain_facts import is_dry_air
-from .simulation import _REST_SPEED
+from .simulation import _PLAYER_HEIGHT, _REST_SPEED
 
 
 def _open_column(blocks, start, top):
     x, y, z = start
     return (all(blocks.terrain.still_water((x, j, z)) is True for j in range(y, top))
             and all(is_dry_air(blocks, (x, j, z)) for j in range(top, top + 4)))
+
+
+def assess_water_start(actor, graph, start, status, missing):
+    """A rejected walking stance may only lack the section above the water."""
+    with graph.blocks._track_missing_sections() as sections:
+        surface = water_start(actor, graph, start)
+    if surface is not None:
+        return None, surface
+    if sections:
+        missing.update(sections)
+        return "unknown", None
+    return status, None
 
 
 def water_start(actor, graph, start):
@@ -55,9 +67,9 @@ def water_start(actor, graph, start):
                 if isinstance(shore, _WadingShore):
                     return WaterStart(y + 1, (bank, shore))
         return None
-    # The four-second ascent window covers six full blocks of source water
+    # The four-second ascent window covers seven full blocks of source water
     # on stock 2259. Longer ascents need their own correction and air traces.
-    for top in range(y + (1 if submerged else 2), y + 7):
+    for top in range(y + (1 if submerged else 2), y + 8):
         if not graph.in_bounds((x, top, z)):
             break
         if _open_column(blocks, (x, y, z), top):
@@ -116,17 +128,26 @@ async def _rise(run):
 
     run.walk_recovery.announce_recovery()
     until = run.budget.loop.time() + 4
-    for index in range(80):
+    # A depleted launch can take about 2.5 seconds of breathing at
+    # four air units per tick to regain the crossing reserve. Allow
+    # that time once, only after a new correction at the surface.
+    breathing = False
+    for index in range(140):
         run._check_frame_allowance()
         verify(None)
-        if run.budget.loop.time() >= until:
+        if run.budget.loop.time() >= until or (not breathing and index >= 80):
             break
         await run.send_input(FrameIntent(
             jump=JumpIntent(jump_pressed=True, jump_edge=index == 0, water_exit_height=top + 1.62),
             hooks=SubmissionChecks(on_transport_send=verify),
         ), count_motion=True, ground_release=CONTROL_RELEASE)
         await asyncio.sleep(.05)
-        if _surface_report(run, launch_tick) and actor._water_ready():
+        if _surface_report(run, launch_tick):
+            if not actor._water_ready():
+                if not breathing:
+                    breathing = True
+                    until += 3
+                continue
             verify(None)
             lane = _exit(run)
             if lane is None:
@@ -148,7 +169,7 @@ def _span(world, dx, dz):
     # in the current window. Do not infer a bank at an observation edge.
     for distance in range(min(13, world.rules.search_radius)):
         i, k = x + dx * distance, z + dz * distance
-        if not all(is_dry_air(blocks, (i, top + j, k)) for j in range(4)):
+        if not all(is_dry_air(blocks, (i, top + j, k)) for j in range(3)):
             break
         if all(blocks.terrain.still_water((i, top - h, k)) is True for h in (1, 2)):
             continue
@@ -197,7 +218,7 @@ async def _leave(run, lane, generation, launch_tick):
             raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
         for point in (actor.position, actor.input_position):
             if (point is None or abs(dz * (point[0] - x - .5) - dx * (point[2] - z - .5)) > .2
-                    or not -.2 <= distance(point) <= span + .201 or not eye - 2 <= point[1] <= eye + 1.3):
+                    or not -.2 <= distance(point) <= span + .201 or not eye - 2 <= point[1] < eye + 3 - _PLAYER_HEIGHT):
                 raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
         # Air metadata and corrections can change before the link owns the
         # first direction. Once underway use the ordinary swim reserve.
@@ -212,6 +233,10 @@ async def _leave(run, lane, generation, launch_tick):
                 raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
 
     def constrain(origin, proposal):
+        # Once clear of the launch column, only three cells above
+        # the water are known free. Include the whole upright body.
+        if proposal[1] + _PLAYER_HEIGHT >= eye + 3:
+            raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
         limit = span + .2 if proposal[1] >= eye - .001 else span - .8
         excess = max(0, distance(proposal) - max(distance(origin), limit))
         return proposal[0] - dx * excess, proposal[2] - dz * excess

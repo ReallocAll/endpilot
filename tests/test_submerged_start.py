@@ -77,6 +77,29 @@ class SubmergedStart(IsolatedAsyncioTestCase):
         self.assertEqual(sum(self.flags.JUMP_RELEASED_RAW in f for f in self.frames), 1)
         self.assertFalse(self.actor._motion.jump_was_pressed)
 
+    async def test_seven_layer_ascent_observes_the_next_section_before_rising(self):
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        for y in range(66, 76 + 1):
+            for layer in (0, 1):
+                put_block(self.blocks, (0, y, 0, layer), _SOURCE_WATER_HASH if y < 73 and not layer else air)
+        forget_block(self.blocks, (0, 76, 0, 0))
+        observed = []
+
+        async def observe(blocks, sections, current):
+            self.assertTrue(current())
+            self.assertFalse(self.frames)
+            observed.append(sections)
+            put_block(blocks, (0, 76, 0, 0), air)
+            return True
+
+        self.actor._observe_navigation_terrain = observe
+        result = await self.bot.navigate(self.goal, rules=replace(self.rules, vertical_radius=12),
+                                         ticks=3, timeout=3)
+        self.assertEqual(observed, [{(0, 4, 0)}])
+        self.assertEqual((result.status, result.frames), ("budget", 3))
+        self.assertFalse(result.arrived)
+        self.assertTrue(all(self.flags.WANT_UP in f for f in self.frames[:3]))
+
     def bank(self):
         air, = _hashes_for_name("minecraft:air", protocol=2259)
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
@@ -96,6 +119,9 @@ class SubmergedStart(IsolatedAsyncioTestCase):
 
     async def test_new_grounding_on_bank_restores_the_original_goal(self):
         self.bank()
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for x in (1, 2):
+            put_block(self.blocks, (x, 71, 0, 0), stone)
         send = self.actor._send_typed_input
 
         async def cross(packet, before_send=None):
@@ -112,6 +138,21 @@ class SubmergedStart(IsolatedAsyncioTestCase):
         self.assertFalse(result.release_failure)
         self.assertIn(self.flags.UP, self.frames[1])
         self.assertNotIn(self.flags.WANT_UP, self.frames[10])
+
+    async def test_two_clear_cells_cannot_accommodate_the_exit_arc(self):
+        self.bank()
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        put_block(self.blocks, (1, 70, 0, 0), stone)
+        send = self.actor._send_typed_input
+
+        async def surface(packet, before_send=None):
+            await send(packet, before_send)
+            asyncio.get_running_loop().call_soon(self.correct, int(packet.client_tick), .5, 67.6, False)
+
+        self.actor._send_typed_input = surface
+        result = await self.bot.navigate(NearXZGoal((2, 0), 0), rules=self.rules, ticks=60, timeout=4)
+        self.assertEqual(result.reason, "stance_unavailable")
+        self.assertFalse(any(self.flags.UP in frame for frame in self.frames))
 
     async def test_removed_backstop_releases_before_another_direction_frame(self):
         self.bank()
