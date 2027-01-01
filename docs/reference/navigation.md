@@ -499,6 +499,11 @@ least two ticks and at most eight. It does not guarantee release if observations
 or transport are delayed. The result is still `budget`, not arrival. If a safe
 release cannot be confirmed, it remains explicitly unconfirmed.
 
+Before starting a straight sprint and before submitting each sprint
+direction, navigation reserves input ticks for braking and time for the
+walking speed update. It can return `budget` before the first sprint
+input. A delayed write can still leave release unconfirmed.
+
 On level approaches to ice and packed ice, ordinary walking selects
 friction under the current feet and can apply opposing input to stop at
 the target. On straight stretches it can cross intermediate cells without

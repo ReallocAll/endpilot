@@ -191,6 +191,19 @@ class NavigationRun:
         if until is not None and self.budget.loop.time() >= until:
             raise _WalkInterrupted(self.outcome("budget"))
 
+    def check_sprint_budget(self):
+        # GroundRelease sends two neutral frames, or a longer coast
+        # inherited from a landing. Include the next sprint impulse.
+        neutral = 2
+        if self.controls.geometry.direct:
+            neutral = _ordinary_release_ticks(self.surfaces.horizontal_speed() + .13)
+        if self.budget.remaining <= neutral:
+            raise _WalkInterrupted(self.outcome("budget"))
+        if self.budget.deadline is not None:
+            # Allow one slot each for the direction, a late walking-speed
+            # reply and link handoff. Waiting does not charge input ticks.
+            self.check_control_budget(self.budget.deadline - (neutral + 3) * TICK_PERIOD_NS / 1e9)
+
     @asynccontextmanager
     async def control_window(self, until):
         if self.actor._stop_requested:

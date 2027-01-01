@@ -209,12 +209,22 @@ async def steer(run: NavigationRun, step: RouteStep):
         if await run.travel.pacing.finish():
             return RECHECK
         if run.travel.sprint_start is None:
+            run.check_sprint_budget()
             run.travel.sprint_start = run.actor._tick, run.reports.pose_generation
             run.actor.steer_sprint(True)
+
+        def submit_sprint(tick):
+            # Queueing the packet may have consumed the release reserve
+            # or superseded the speed evidence used to project this frame.
+            if not run.actor._sprint_key or not run.surfaces.sprint_motion():
+                raise _StraightWalkUnsafe
+            run.check_sprint_budget()
+
         run.travel.sprint_corridor = step.sprint_strip
         command.corridor = step.sprint_strip
         command.validate = partial(run.surfaces.check_cruise_step, corridor=command.corridor, sprinting=True)
-        step.walk_input = replace(step.walk_input, hooks=replace(step.walk_input.hooks, track_controls=True))
+        hooks = replace(step.walk_input.hooks, track_controls=True, on_transport_send=submit_sprint)
+        step.walk_input = replace(step.walk_input, hooks=hooks)
     elif run.travel.sprint_start is not None:
         result = await brake_sprint(run)
         if result is not None:

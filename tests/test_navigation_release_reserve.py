@@ -1,4 +1,5 @@
 """Ordinary direction handoffs leave bounded time for their release."""
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
@@ -11,10 +12,70 @@ from endpilot._route_action import NavigationRun, _ordinary_release_seconds
 from endpilot._route_motion import _WalkInterrupted
 from endpilot._route_state import CONTROL_RELEASE
 import test_navigation_input_receipts as receipts
+from test_navigation_route_authority import observe_speed
 
 
 class NavigationReleaseReserve(IsolatedAsyncioTestCase):
     fixture = receipts.NavigationInputReceipts.fixture
+
+    async def test_sprint_leaves_room_for_neutral_inputs_at_link_handoff(self):
+        cases = ((2259, "steady"), (2225, "queued"), (2259, "short"),
+                 (2259, "entered"), (2259, "changed"), (2225, "three_ticks"))
+        for protocol, case in cases:
+            with self.subTest(protocol=protocol, case=case):
+                actor, blocks = RegionNativeModel().fixture(protocol)
+                bot = Client("Sprint", protocol=protocol)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                actor._navigation_hunger = lambda: 20
+                flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+                packets = []
+                original = NavigationRun._start
+                left = .13 if case == "short" else .6
+                ticks = 3 if case == "three_ticks" else 120
+
+                def start(run):
+                    original(run)
+                    run.budget.loop = SimpleNamespace(time=lambda: run.budget.deadline - left)
+
+                async def send(packet, before_send=None):
+                    nonlocal left
+                    if len(packets) == 1 and receipts.directional(packet):
+                        if case == "queued":
+                            left = .19
+                        elif case == "changed":
+                            # The same speed without the stock sprint modifier
+                            # cannot authorize the queued direction.
+                            observe_speed(bot, actor, packets[0].client_tick, True, vanilla=False)
+                    before_send()
+                    packets.append(packet)
+                    left -= .05
+                    if flags.START_SPRINTING in packet.input_data:
+                        if case == "entered":
+                            left = -.01
+                        asyncio.get_running_loop().call_soon(observe_speed, bot, actor, packet.client_tick, True)
+                    if flags.STOP_SPRINTING in packet.input_data:
+                        asyncio.get_running_loop().call_soon(observe_speed, bot, actor, packet.client_tick, False)
+
+                actor._send_typed_input = send
+                with patch.object(NavigationRun, "_start", start):
+                    result = await bot.navigate(FootGoal((8, 66, 0)), ticks=ticks, timeout=10,
+                                                rules=replace(RULES, allow_sprinting=True))
+                self.assertEqual(result.status, "unknown" if case == "changed" else "budget", result)
+                self.assertEqual(result.input_release_unconfirmed, case == "entered", result)
+                if case == "short":
+                    self.assertEqual(packets, [])
+                    continue
+                self.assertIn(flags.START_SPRINTING, packets[0].input_data)
+                if case == "entered":
+                    self.assertEqual(result.reason, "input_release_unconfirmed")
+                    continue
+                self.assertIn(flags.STOP_SPRINTING, packets[-2].input_data)
+                self.assertFalse(any(map(receipts.directional, packets[-2:])))
+                self.assertEqual(result.release_frames_handed_off, 2)
+                self.assertEqual(result.cleanup_ticks_charged, 0)
+                self.assertGreater(left, 0)
+                if case in ("queued", "changed", "three_ticks"):
+                    self.assertEqual(result.frames, 1)
 
     async def test_ice_walk_brakes_before_the_wall_clock_expires(self):
         for overrun in (False, True):
