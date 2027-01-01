@@ -7,7 +7,7 @@ from ._route_direct import preview_window, sidestep_passage
 from ._route_input import (
     brake_sprint,
     check_door_step,
-    release as release_route_input,
+    release_and_recheck,
     release_sprint,
     send_ground_frame,
 )
@@ -374,9 +374,7 @@ async def turn(run: NavigationRun, step: RouteStep):
     _, yaw = await run.actor.look_at((step.cell_x + 0.5, step.y, step.cell_z + 0.5))
     if run.controls.release_input and abs(math.remainder(yaw - previous_yaw, 360)) >= 45:
         # BDS can carry the previous leg's velocity through a sharp turn.
-        if not await release_route_input(run,budgeted=True):
-            return run.outcome("budget")
-        return RECHECK
+        return await release_and_recheck(run)
     try:
         await run.send_input(replace(step.walk_input, steering=Steering(forward=True)), ground_release=ReleaseGeometry(step.walk_input.ground.walk_height))
     except _StraightWalkUnsafe:

@@ -11,7 +11,7 @@ from time import perf_counter_ns
 from .navigation_terrain_facts import footprint_cells
 from ._movement_intent import FrameIntent, GroundConstraints, MotionOverride, Steering, SubmissionChecks
 from ._movement_wire import InputReceipt
-from ._route_state import SurfaceHeight, GroundSweep, ReleaseGeometry
+from ._route_state import RECHECK, SurfaceHeight, GroundSweep, ReleaseGeometry
 from ._route_motion import (
     _SPRINT_FORWARD_THRESHOLD,
     _ICE_RETENTION, _ICE_REST_SPEED,
@@ -587,6 +587,13 @@ async def release(
     if released:
         return owner.settled_controls(sneak=sneak_changed)
     return False
+
+async def release_and_recheck(owner):
+    """Discard the pending departure after a budgeted neutral input."""
+    if not await release(owner, budgeted=True):
+        return owner.outcome("budget")
+    return RECHECK
+
 
 async def brake_sprint(owner):
     if owner.budget.remaining <= 0 or not await release(owner,budgeted=True):

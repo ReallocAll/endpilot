@@ -2,7 +2,7 @@
 from __future__ import annotations
 from ._route_arrival import _can_carry_transition, cross
 from ._route_direct import direct_window_handoff, walk_direct, window_approach
-from ._route_input import brake_sprint, release as release_route_input
+from ._route_input import brake_sprint, release_and_recheck
 from ._route_jumps import GapCrossing, cross_parkour, recenter_gap_entry
 from ._route_parkour import ParkourChain
 from ._route_ladders import LadderClimb, LadderPlatform
@@ -306,9 +306,7 @@ async def choose(run: NavigationRun, step: RouteStep):
             return RECHECK
     if contact is not None:
         if run.controls.release_input:
-            if not await release_route_input(run, budgeted=True):
-                return run.outcome("budget")
-            return RECHECK
+            return await release_and_recheck(run)
         return await cross(run, mode, ordinary_contact_drop(run, source, landing, contact))
     return await cross(run, mode, crossing(source, landing))
 
@@ -324,9 +322,7 @@ async def ordinary_departure(run, landing):
         if await run.travel.pacing.finish():
             return RECHECK
         if run.controls.release_input:
-            if not await release_route_input(run,budgeted=True):
-                return run.outcome("budget")
-            return RECHECK
+            return await release_and_recheck(run)
         if (result := run.interrupted()) is not None:
             return result
         step_departure, edge, reads = run.edges.supported_step(run.cursor.anchor, landing)

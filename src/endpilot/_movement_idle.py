@@ -751,6 +751,70 @@ class IdleMotion:
         if self.contact is contact:
             self.contact = None
 
+    def _release_step(self, blocks, release: _IdleFallRelease) -> PlayerSimulationState | Literal[False]:
+        """Simulate one neutral frame from a current landing or tread release."""
+        actor = self._actor
+        if release.forward is None:
+            # Only coast on the exact dry floor just reached by a
+            # submitted collision step. Never turn this into authority.
+            if (
+                not release.grounded
+                or release.revision != blocks._navigation_revision
+                or actor._motion.velocity != release.velocity
+            ):
+                self.release = None
+                return False
+        else:
+            vx, _, vz = release.velocity
+            dx, dz = release.forward
+            # Only the low-speed carry along the verified tread is modeled on release.
+            if vx * dx + vz * dz < 0 or abs(vx * dz - vz * dx) >= _REST_SPEED:
+                return False
+        x, eye_y, z = release.position
+        state = _capture_pose(
+            blocks,
+            (x, eye_y - 1.62, z),
+            (0.6, 1.8),
+            actor._rotation[1],
+            ordinary=True,
+            on_ground=release.grounded,
+            velocity=release.velocity,
+        )
+        if not isinstance(state, PlayerSimulationState):
+            return False
+        if release.forward is None:
+            step = _simulate_dry_step(state, PlayerSimulationControls())
+            if (
+                not isinstance(step, PlayerSimulationState)
+                or not step.on_ground
+                or step.feet_position[1] != release.floor
+                or not all(
+                    cell[::2] in release.columns
+                    for cell in _walking_footprint(
+                        actor._foot_cell(release.position)[1],
+                        step.feet_position[0],
+                        step.feet_position[2],
+                    )
+                )
+                or blocks.terrain.level_walk_clearance(
+                    state.feet_position, step.feet_position
+                )
+                is not True
+            ):
+                return False
+            return step
+        coast = _ordinary_coast(state, release.floor)
+        if not coast or any(
+            (
+                math.floor(step.feet_position[0]),
+                math.floor(step.feet_position[2]),
+            )
+            not in release.columns
+            for _, step in coast
+        ):
+            return False
+        return coast[0][1]
+
     def step(self) -> PlayerSimulationState | Literal[False] | None:
         actor = self._actor
         blocks = actor._predicted_jump_blocks
@@ -764,76 +828,7 @@ class IdleMotion:
                 and release.grounding is actor._reports.server_grounding
                 and release.pose == actor._ordinary_prediction_pose()
             ):
-                if release.forward is None:
-                    # Only coast on the exact dry floor just reached by a
-                    # submitted collision step. Never turn this into authority.
-                    if (
-                        not release.grounded
-                        or release.revision != blocks._navigation_revision
-                        or actor._motion.velocity != release.velocity
-                    ):
-                        self.release = None
-                        return False
-                    x, eye_y, z = release.position
-                    state = _capture_pose(
-                        blocks,
-                        (x, eye_y - 1.62, z),
-                        (0.6, 1.8),
-                        actor._rotation[1],
-                        ordinary=True,
-                        on_ground=True,
-                        velocity=release.velocity,
-                    )
-                    if not isinstance(state, PlayerSimulationState):
-                        return False
-                    step = _simulate_dry_step(state, PlayerSimulationControls())
-                    if (
-                        not isinstance(step, PlayerSimulationState)
-                        or not step.on_ground
-                        or step.feet_position[1] != release.floor
-                        or not all(
-                            cell[::2] in release.columns
-                            for cell in _walking_footprint(
-                                actor._foot_cell(release.position)[1],
-                                step.feet_position[0],
-                                step.feet_position[2],
-                            )
-                        )
-                        or blocks.terrain.level_walk_clearance(
-                            state.feet_position, step.feet_position
-                        )
-                        is not True
-                    ):
-                        return False
-                    return step
-                vx, _, vz = release.velocity
-                dx, dz = release.forward
-                # Only the low-speed carry along the verified tread is modeled on release.
-                if vx * dx + vz * dz < 0 or abs(vx * dz - vz * dx) >= _REST_SPEED:
-                    return False
-                x, eye_y, z = release.position
-                state = _capture_pose(
-                    blocks,
-                    (x, eye_y - 1.62, z),
-                    (0.6, 1.8),
-                    actor._rotation[1],
-                    ordinary=True,
-                    on_ground=release.grounded,
-                    velocity=release.velocity,
-                )
-                if not isinstance(state, PlayerSimulationState):
-                    return False
-                coast = _ordinary_coast(state, release.floor)
-                if not coast or any(
-                    (
-                        math.floor(step.feet_position[0]),
-                        math.floor(step.feet_position[2]),
-                    )
-                    not in release.columns
-                    for _, step in coast
-                ):
-                    return False
-                return coast[0][1]
+                return self._release_step(blocks, release)
             self.release = None
         vx, vy, vz = actor._motion.velocity
         if (
