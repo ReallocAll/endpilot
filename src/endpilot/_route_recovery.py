@@ -73,12 +73,24 @@ class RouteRecovery:
             self._progress_time = self.owner.budget.loop.time()
             self._probed = self.probe_pending = False
 
+    def stalled(self):
+        return (not self._probed and self._progress_position is not None
+                and self.owner.world.rules.prefer_feasible_ordinary
+                and self.owner.budget.loop.time() - self._progress_time >= 2.5)
+
+    def settle_bank(self):
+        """Let a stopped swimmer sink onto the shelf before trying to climb."""
+        if not self.stalled():
+            return False
+        self._probed = True
+        self.announce_recovery()
+        return True
+
     def recover_search(self):
         """Retire a stalled cooperative search once per stationary pose."""
         run = self.owner
         rules = run.world.rules
-        if (self._probed or self._progress_position is None or not rules.prefer_feasible_ordinary
-                or run.budget.loop.time() - self._progress_time < 2.5
+        if (not self.stalled()
                 or rules.max_digs != 0 or rules.max_placements != 0 or run.has_passage_permissions
                 or rules._ordinary_steps_only or run.edits.resume_handoffs
                 or run.world.window_origins is None or not _matches_by_cell(run.goal_spec.goal)
@@ -93,12 +105,15 @@ class RouteRecovery:
         if not self.probe_pending:
             return False
         self.probe_pending = False
+        self.announce_recovery()
+        return True
+
+    def announce_recovery(self):
         run = self.owner
         notify = run.callbacks.emit_event
         if notify is not None:
             notify(NavigationEvent("recovery", run.goal_spec.goal))
             run.check_active()
-        return True
 
     @property
     def search_filter(self):

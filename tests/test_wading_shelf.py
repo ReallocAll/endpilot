@@ -396,6 +396,63 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
             with self.subTest(changed_support=changed):
                 await self.cross("grounded_shelf", wide_shelf=True, lost_shelf=changed)
 
+    async def test_stalled_swim_releases_forward_but_only_jumps_after_contact(self):
+        for contact in (True, False):
+            with self.subTest(contact=contact):
+                bot, actor, _, _, _ = self.channel(continuation=False, wide_shelf=True)
+                protocol, binding = actor.packets.protocol, actor.packets.protocol.binding
+                drive = WadingCrossing.drive
+                packets, jumps, recoveries, neutral = [], [], [], []
+                flag = binding.PlayerAuthInputPacket.InputData.JUMP_PRESSED_RAW
+
+                def correct(tick, grounded):
+                    actor._on_packet(protocol.encode(binding.CorrectPlayerMovePredictionPacket(
+                        tick=tick, on_ground=grounded,
+                        pos=binding.Vec3(x=12.69997, y=66.62001 if grounded else 66.85, z=.507004),
+                        pos_delta=binding.Vec3(x=0., y=0. if grounded else -.005, z=0.))))
+
+                async def at_exit(crossing):
+                    crossing.phase = "rise"
+                    crossing.swim_tick, crossing.swim_confirmed = 157, 158
+                    actor._swim_metadata_tick, actor._swimming = 170, False
+                    actor._tick += 2
+                    correct(actor._tick - 1, False)
+                    return await drive(crossing)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packet = protocol.decode(protocol.encode(packet))
+                    packets.append(packet)
+                    if flag in packet.input_data:
+                        jumps.append(len(packets))
+                    if not (packet.move.x or packet.move.y):
+                        neutral.append(len(packets))
+                    # Forward pressure keeps the player suspended at the
+                    # bank. Only one server confirms a floor after release.
+                    if not jumps and (not neutral or not contact or len(neutral) == 1):
+                        asyncio.get_running_loop().call_soon(
+                            correct, int(packet.client_tick), bool(neutral and contact))
+
+                def observe(event):
+                    if event.kind == "recovery":
+                        recoveries.append(len(packets))
+
+                rules = replace(RULES, search_radius=15, allow_swimming=True, prefer_feasible_ordinary=True)
+                with patch.object(WadingCrossing, "drive", at_exit), patch.object(actor, "_send_typed_input", send):
+                    result = await bot.navigate(FootGoal(LANDING), rules=rules, ticks=220, timeout=14,
+                                                on_event=observe)
+                self.assertEqual(recoveries, [neutral[0] - 1])
+                self.assertLess(neutral[0], 100)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertEqual(result.arrived, contact, result)
+                if contact:
+                    self.assertEqual(len(jumps), 1)
+                    self.assertGreater(jumps[0], neutral[0])
+                else:
+                    self.assertEqual(result.status, "unknown")
+                    self.assertFalse(jumps)
+
     async def test_ungrounded_shelf_contact_and_partial_bank_landing(self):
         for gap, vy, airborne in ((0., -.005, False), (.023, -.304, False), (.03, -.005, True)):
             with self.subTest(gap=gap, velocity=vy):

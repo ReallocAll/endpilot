@@ -663,6 +663,10 @@ class WadingCrossing:
     def at_lip(self):
         return self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.10
 
+    def reaches_wall(self, position):
+        return (abs(self.along(position) - self.bed_face(self.span)) <= .001
+                and self.eye_y - 1 < position[1] < self.eye_y)
+
     def reaches_bed(self, ground):
         # A descending report can end just above the shallow floor. Only
         # project the next vertical step if it actually meets that floor
@@ -741,8 +745,13 @@ class WadingCrossing:
                     self.owner.actor.steer_sprint(False)
                 self.phase = "jump" if self.approach_jump else "shelf_approach"
             elif (
-                abs(self.owner.actor.input_position[1] - (self.eye_y - 1)) <= 0.05
-                and self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.001
+                self.along(self.owner.actor.input_position) >= self.bed_face(self.span) - 0.001
+                and (abs(self.owner.actor.input_position[1] - (self.eye_y - 1)) <= 0.05
+                     or self.phase == "await_shelf"
+                     # Forward input into the bank can hold the player just
+                     # above the bed. Release it, never infer ground contact.
+                     or (recent and not ground[1] and self.reaches_wall(ground[2])
+                         and self.owner.walk_recovery.settle_bank()))
             ):
                 if self.held_sprint:
                     self.owner.actor.steer_sprint(False)
@@ -888,6 +897,7 @@ class WadingCrossing:
                     self.phase = "rise"
                 if self.bend is not None and self.phase == "swim" and self.owner.actor._swimming is not True:
                     return self.owner.abandon("unknown", "edge_unavailable")
+                self.owner.walk_recovery.note_motion()
                 failure = self.advance_exit(ground if confirmed else None)
                 if failure is not None:
                     return failure
