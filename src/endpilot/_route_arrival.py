@@ -21,15 +21,32 @@ from .navigation import (
 from .simulation import _REST_SPEED, _runout
 
 
-def _dry_arrival_pose(owner, landing, *, settling):
+def _landing_aligned(owner, landing, settling, window):
+    origin = owner.actor.input_position
+    x, y, z = origin
+    if not settling:
+        return owner.surfaces.reached_cell(landing, x, z)
+    if owner.surfaces.at_center(landing, x, z):
+        return True
+    if not window:
+        return False
+    # A straight window seam is an intermediate stance. The whole player
+    # must fit and remain supported here even if the next plan is vetoed.
+    vx, _, vz = owner.motion.velocity
+    try:
+        owner.surfaces.check_cruise_step(origin, (x + vx, y, z + vz), (landing,))
+    except _StraightWalkUnsafe:
+        return False
+    return True
+
+
+def _dry_arrival_pose(owner, landing, *, settling, window=False):
     if (
         owner.actor._stop_requested
         or owner.expired()
         or owner.actor.input_position is None
         or owner.actor._foot_cell(owner.actor.input_position) != landing
-        or not (owner.surfaces.at_center if settling else owner.surfaces.reached_cell)(
-            landing, owner.actor.input_position[0], owner.actor.input_position[2]
-        )
+        or not _landing_aligned(owner, landing, settling, window)
         or owner.reports.teleport_pending is not None
         or owner.motion.pending_landing is not None
         or owner.motion.unconfirmed_ground_release_tick is not None
@@ -102,7 +119,7 @@ def rolling_departure(owner, landing):
             or not _matches_by_cell(owner.cursor.goal) or owner.cursor.goal != route.plan.goal
             or owner.travel.sprint_start is not None
             or owner.reports.observed_ground is False or owner.motion.fall_velocity is not None
-            or not _dry_arrival_pose(owner, landing, settling=True)):
+            or not _dry_arrival_pose(owner, landing, settling=True, window=len(route) == 1)):
         return False
     # The ordinary driver witnessed contact on the submitted trajectory.
     # Recheck the local support after callbacks without changing the report.

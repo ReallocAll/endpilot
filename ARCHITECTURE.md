@@ -383,6 +383,9 @@ level. Later dry steps can climb or descend under their own movement
 drivers. A direct leg spanning windows needs the whole corridor level.
 A grounded one-block rise or drop can carry speed into
 a completed forecast if its first step continues straight on dry ground.
+At a straight window boundary the player can arrive off center if the
+full footprint and its neutral coast fit on the landing block. This
+only permits a moving handoff. Final goals retain their arrival checks.
 Claim the forecast through the ordinary window departure checks. Publish
 the new plan and allow the guard to stop it before any further movement.
 Never wait for a search while coasting. [Mineflayer Pathfinder resumes its A* context across ticks](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L452-L458).

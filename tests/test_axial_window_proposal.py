@@ -733,7 +733,7 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                     self.assertGreater(speed, _REST_SPEED)
 
     async def test_grounded_step_carries_speed_into_the_next_approved_window(self):
-        for step, veto in ((-1, False), (1, False), (-1, True)):
+        for step, veto in ((-1, False), (1, False), (-1, True), (1, True)):
             with self.subTest(step=step, veto=veto):
                 actor, blocks = RegionNativeModel().fixture(2259)
                 bot = Client("Walker", protocol=2259)
