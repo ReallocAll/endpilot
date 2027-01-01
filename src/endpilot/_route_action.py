@@ -466,7 +466,7 @@ class NavigationRun:
     async def search_live(self, *args, **options):
         return await self.finish_search(self.start_search(*args, **options))
 
-    async def finish_search(self, job: SearchJob) -> RouteCandidate | None:
+    async def finish_search(self, job: SearchJob, *, parked=False) -> RouteCandidate | None:
         # A rolling exit is optional. If the preview still needs work when
         # the next input is due, stay on the verified approach. At rest a
         # parked forecast may use the remaining planning budget.
@@ -487,9 +487,9 @@ class NavigationRun:
                 if self.actor.input_position is None or not self.actor._ray_pose_current:
                     raise _WalkInterrupted(self.abandon("unknown", "position_changed"))
                 self.walk_recovery.note_motion()
-                # A stationary player can be waiting for a future window.
-                # Only a search from the live stance can take a recovery probe.
-                if not job.staged and self.walk_recovery.recover_search():
+                # A forecast becomes eligible once we have actually arrived
+                # at its origin. Until then it owns its already paid work.
+                if (parked or not job.staged) and self.walk_recovery.recover_search():
                     self.check_active()
                     return None
             return job.result

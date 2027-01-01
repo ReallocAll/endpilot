@@ -182,7 +182,7 @@ async def settle_preview(owner, current) -> bool:
             return False
         # The cursor still owns this job and the forecast still names the
         # old origin. Do not advance it or commit a handoff across an await.
-        await owner.finish_search(preview.job)
+        await owner.finish_search(preview.job, parked=True)
         return True
     owner.remember_window(preview.job.result)
     return False
