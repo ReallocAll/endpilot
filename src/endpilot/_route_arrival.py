@@ -558,6 +558,14 @@ async def cross(owner, mode, movement, *, prefix=None, compact_drop=False):
                     or (owner.actor._supported_stop_feet(owner.world.blocks, owner="navigation") is None
                         and owner.surfaces.dry_edge_center(landing) is None)):
                 return owner.abandon("unknown", result)
+        if (result in ("position_changed", "edge_unavailable") and mode == "ordinary" and owner.cursor.partial
+                and owner.cursor.movement_only and owner.world.window_origins is not None
+                and owner.world.rules.prefer_feasible_ordinary and active.plan.endpoint == landing
+                and source[1] == landing[1] + 1 and owner.actor.input_position is not None
+                and owner.actor._foot_cell(owner.actor.input_position) == (landing[0], source[1], landing[2])):
+            # The body entered the column but stayed on the lip. Prefer a
+            # different approach in this window without forbidding a retry.
+            owner.world.missed_exit = source, landing
         owner.invalidate(result)
         return RECHECK
 

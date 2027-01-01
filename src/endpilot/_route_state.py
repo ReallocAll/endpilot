@@ -400,6 +400,7 @@ class RouteWorld:
     ordinary_departure: Callable
     water_start: WaterStart | None = None
     previous_origin: Cell | None = None
+    missed_exit: tuple[Cell, Cell] | None = None
 
     @property
     def grass_path_walking(self):
@@ -422,6 +423,7 @@ class RouteWorld:
     def advance_window(self, cell: Cell) -> None:
         if self.graph.origin != cell:
             self.previous_origin = self.graph.origin
+        self.missed_exit = None
         self.window_origins.add(cell)
         self.graph.origin = cell
 
