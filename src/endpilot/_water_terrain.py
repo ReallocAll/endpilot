@@ -150,6 +150,23 @@ class WaterTerrain:
         return self.wading_water_crossing(source, dx // span, dz // span, span, wet_start=True,
                                           stop_at_unknown_surface=True)
 
+    def shallow_arrival(self, source, landing, *, in_bounds=None) -> _WadingShore | bool | None:
+        """Check the return lane, including two more wet cells for braking."""
+        x, y, z = landing
+        dx, dz = x - source[0], z - source[2]
+        span = abs(dx) + abs(dz)
+        if self.world._protocol != 2259 or dx and dz or not 2 <= span <= 8 or source[1] != y + 1:
+            return False
+        # The reverse wade proves continuous support under every wet cell
+        # as well as clearance, the dry bank and a dry stopping position.
+        stop = x + 2 * (dx // span), y, z + 2 * (dz // span)
+        if in_bounds is not None and not in_bounds(stop):
+            return False
+        wet = self.still_water(landing)
+        if wet is not True:
+            return wet
+        return self.wading_exit(stop, source)
+
     def water_surface_extent(self, source, dx, dz, limit):
         span, _ = self._water_surface_scan(source, dx, dz, limit)
         return span

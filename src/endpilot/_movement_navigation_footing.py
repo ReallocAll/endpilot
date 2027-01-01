@@ -151,7 +151,8 @@ class NavigationFooting:
             return False
         x, _, z = self._positions.input_origin
         return (self._standard_ground_motion(graph.blocks) and self._swimming is False
-                and self._positions.input_origin == self.position
+                and (self._positions.input_origin == self.position or self._motion.shallow_rest == (
+                    self._positions.sequence, self._positions.origin_revision, self._reports.pose_generation))
                 and self._reports.observed_ground is not False and self._reports.teleport_pending is None
                 and self._positions.sequence != self._reports.external_motion_position_sequence
                 and self._motion.pending_landing is None and not self._motion.jump_was_pressed
@@ -177,6 +178,8 @@ class NavigationFooting:
                 return False
         elif not report[1] or report[2] is not self.position or not -.005 <= report[3][1] <= 0:
             return False
+        elif footprint == {cell}:
+            return True
         i, y, k = cell
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             distance = (x - i - .5) * dx + (z - k - .5) * dz

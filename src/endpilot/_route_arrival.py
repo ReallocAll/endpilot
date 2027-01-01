@@ -630,6 +630,14 @@ async def cross(owner, mode, movement, *, prefix=None, compact_drop=False):
         if not owner.cursor.consume(active, prefix[-1], retain=True):
             return owner.abandon("unknown", "position_changed")
         return RECHECK
+    if mode == "shallow":
+        if (stop := owner.interrupted()) is not None:
+            return stop
+        if (completion.changed_reason(transition_completion_stamp(owner)) is not None
+                or not owner.actor._wading_origin(owner.world.graph, landing)):
+            return owner.abandon("unknown", "position_changed")
+        await owner.release_at_arrival(landing)
+        return RECHECK
     if mode == "water" and await retain_ordinary_transition_arrival(
             owner, source, landing, completion_stamp=completion, water=True):
         return RECHECK

@@ -98,6 +98,8 @@ class _ReleaseDebt:
 
 @dataclass(slots=True)
 class LocalMotion:
+    # A stopped prediction on a server-witnessed bed. Never a position report.
+    shallow_rest: tuple[int, int, int] | None = None
     velocity: Point = (0.0, 0.0, 0.0)
     fall_velocity: float | None = None
     predicted_descent: _PredictedDescent | None = None

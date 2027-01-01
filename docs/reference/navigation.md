@@ -1208,6 +1208,18 @@ lane with stable support and room to brake beyond the bank. Dry bank
 cells use the same foot clearance as walking, so short grass can cover
 the approach, landing or braking cell.
 
+On protocol 2259, a fixed foot or nearby horizontal goal can end in
+one layer of still water. With swimming enabled and no edits or passage
+operations, the player can enter straight from a dry bank two to eight
+blocks away. The full bed must support a return to the bank. Two more
+shallow cells beyond the goal leave room to brake. The endpoint needs
+a fresh grounded correction after moving and a stopped, centered pose.
+If the server last corrected the advancing player inside the destination
+cell, the player can finish braking there within 32 ticks of that correction.
+This needs six consecutive stationary neutral frames. A change of position
+report, pose generation or predicted origin invalidates that stop.
+A prediction alone cannot establish arrival.
+
 To leave the shallows, use `await bot.navigate(FootGoal(bank),
 rules=NavigationRules(allow_swimming=True))` from rest with the full
 footprint over the submerged source cell. This includes a player stopped

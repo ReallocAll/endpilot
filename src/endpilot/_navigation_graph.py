@@ -326,6 +326,17 @@ class _StandingGraph(GraphEdits):
         return (abs(cell[0] - self.origin[0]) <= self.rules.search_radius
                 and abs(cell[2] - self.origin[2]) <= self.rules.search_radius)
 
+    def permits_shallow_arrival(self) -> bool:
+        rules = self.rules
+        return (self.allow_water and rules.max_digs == rules.max_placements == 0
+                and not (rules.allow_open_doors or rules.open_passages or rules.pressure_passages))
+
+    def shallow_arrival(self, source: Cell, landing: Cell, *, entry=False) -> bool | None:
+        if not self.permits_shallow_arrival() or not self.in_bounds(landing):
+            return False
+        shore = self.blocks.terrain.shallow_arrival(source, landing, in_bounds=self.in_bounds)
+        return (not entry or self._water_entry_allowed(shore)) if isinstance(shore, _WadingShore) else shore
+
     def wading_start(self, cell):
         return (self.allow_water and cell == self.origin
                 and self.blocks.terrain.shallow_footing(cell) is True)
@@ -558,7 +569,9 @@ class _StandingGraph(GraphEdits):
     def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True,
              bounded: bool = True, ascent_start: tuple[Point, tuple[float, float]] | None = None,
              tread_origin: Point | None = None, allow_ordinary: bool = True,
-             ordinary_start=None, allow_parkour: bool = True) -> bool | None:
+             ordinary_start=None, allow_parkour: bool = True, shallow_arrival: bool = False) -> bool | None:
+        if shallow_arrival:
+            return self.shallow_arrival(source, destination, entry=True)
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
         if self.rules._ordinary_steps_only and self._region_step_cost(source, destination) is None:

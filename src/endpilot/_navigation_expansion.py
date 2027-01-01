@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 from ._water_terrain import BendBanks
 from .navigation_terrain_facts import is_dry_air
 from .navigation import (
-    Cell, FootGoal, NavigationPlan, NearXZGoal, XZGoal, _ENTRY_STEPS, _PARKOUR_STRIDE,
+    Cell, FootGoal, NavigationPlan, NearXZGoal, XZGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _PARKOUR_STRIDE,
 )
 from ._navigation_edits import (
     _EditProposal, _EditState, _NO_EDITS, _RouteRank, _TerrainFrontier,
@@ -75,6 +75,12 @@ class SearchPass:
         self.banks = BendBanks(search.graph.blocks) if search.water else None
         self.search_goal = self.search.terrain_goal if self.optimistic and self.search.terrain_goal is not None else self.search.goal
         bounds = search.goal_bounds if allow_edits else search.unedited_bounds
+        self.shallow_bounds = None
+        self.missing_arrivals = []
+        if (not (optimistic or self.using_states or search.outside_window)
+                and isinstance(self.search_goal.goal, (NearXZGoal, FootGoal))
+                and search.graph.permits_shallow_arrival()):
+            self.shallow_bounds = bounds._horizontal_extent()
         # Price the longest stride, but use the cheaper post-edit ladder
         # floor as well. The bound must apply to both halves of the route.
         self.lower_bound = bounds.estimate_for(
@@ -323,6 +329,34 @@ class SearchPass:
         water = blocks.terrain.still_water
         return water(cell) is True or (water((x, y - 1, z)) is True and is_dry_air(blocks, cell))
 
+    def shallow_arrivals(self, node):
+        # Only an exact match can enter the queue. It will finish at the
+        # normal goal check, never become a stand for another step or exit.
+        left, right, near, far = self.shallow_bounds
+        x, y, z = node.cell
+        prices = self.search.moves
+        defer = self.search.launch.defer_walk_edge
+        for dx, dz in _HORIZONTAL_STEPS:
+            if not (near <= z <= far if dx else left <= x <= right):
+                continue
+            if node.graph.blocks.terrain.still_water((x + dx, y - 1, z + dz)) is not True:
+                continue
+            for span in range(2, 9):
+                landing = x + span * dx, y - 1, z + span * dz
+                if not self.search_goal.matches_cell(landing):
+                    continue
+                cost = prices.down + (span - 1) * prices.walk + span * prices.water_penalty
+                rank = _RouteRank(node.rank.cost + cost)
+                if landing in self.ranks and self.ranks[landing] <= rank:
+                    continue
+                edge = node.graph.edge(node.cell, landing, shallow_arrival=True)
+                if edge is None:
+                    self.search.optimistic_match = True
+                    if self.search.accept_terrain is not None:
+                        self.missing_arrivals.append((node.cell, landing))
+                elif edge and not (defer and defer(node.graph, node.cell, landing)):
+                    self.relax(node.state, landing, landing, rank, ())
+
     def expand(self, node: Expansion):
         state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin
         graph, window, is_start, entering = node.graph, node.window, node.is_start, node.entering
@@ -346,6 +380,9 @@ class SearchPass:
         can_dig = self.search.dig_enabled and (dig_limit is None or edits.dig_count < dig_limit)
         can_place = len(edits.placed) < self.search.place_count
         wet_entry = is_start and self.search.wading_start
+        if (self.shallow_bounds is not None and not entering
+                and not (is_start and (wet_entry or self.search.traversal_start or self.search.tread_start))):
+            self.shallow_arrivals(node)
         can_edit = self.allow_edits and self.search.can_edit and not (entering or wet_entry) and (can_dig or can_place)
         for dx, dz in _ENTRY_STEPS if entering else self.search.moves.directions:
             for neighbor, stride, cost in self.neighbor_moves(graph, cell, dx, dz, entering):
@@ -679,6 +716,17 @@ class SearchPass:
         return False
 
     def finish(self):
+        # A missing shelf can justify observing or approaching its dry
+        # bank. Never lend the unresolved landing to a speculative route.
+        for bank, landing in self.missing_arrivals:
+            yield from self.search.pause()
+            if self.search.timed_out():
+                return self.search.budget_result()
+            with self.prefix_graph.blocks._track_missing_sections() as missing:
+                edge = self.prefix_graph.edge(bank, landing, shallow_arrival=True)
+            if edge is None and missing and (yield from self.capture_frontier(
+                    bank, self.previous, self.ranks, using_states=False, goal_missing=missing)):
+                return (yield from self.search.finish_without_route("unknown"))
         # The first fully confirmed pass has every reachable no-edit state.
         # Keep its native predecessors for follow without probing all the
         # stopping poses on the way to an otherwise complete route.

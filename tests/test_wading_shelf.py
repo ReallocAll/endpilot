@@ -60,6 +60,19 @@ class WadingStart(IsolatedAsyncioTestCase):
                 jump, = [p for p in frames if flags.JUMP_PRESSED_RAW in p.input_data]
                 self.assertAlmostEqual(jump.pos_delta.y, .04, places=4)
 
+    async def test_liquid_gravity_at_rest_needs_current_bed_contact(self):
+        for grounded, vy, expected in ((True, -.005, True), (True, -.006, False),
+                                       (False, -.005, False), (True, .005, False)):
+            with self.subTest(grounded=grounded, vy=vy):
+                bot, actor, _, rules = self.fixture()
+                b = bot.protocol.binding
+                actor._tick = 10
+                actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                    tick=9, on_ground=grounded, pos=b.Vec3(x=.5, y=67.62001, z=.5),
+                    pos_delta=b.Vec3(y=vy))))
+                result = await bot.navigate(FootGoal(SOURCE), rules=rules, ticks=40, timeout=4)
+                self.assertEqual((result.arrived, result.frames), (expected, 0))
+
     async def test_grounded_correction_at_wet_bank_preserves_both_exits(self):
         for target, x, z, allowed in ((1, .700003, .496, True), (-2, .700003, .496, True),
                                       (1, .7001, .496, False), (1, .700003, .700003, False)):

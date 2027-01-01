@@ -12,6 +12,7 @@ from ._route_stairs import SlabLane, StairAscent, descend_stair, tread_run
 from ._route_tread import TreadCrossing
 from ._route_vertical import Descent, ascend, descend_dry_ledge, ordinary_contact_drop
 from ._route_water import SwimCrossing
+from ._route_shallow import enter_shallows
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -237,6 +238,10 @@ async def choose(run: NavigationRun, step: RouteStep):
             return run.abandon("unknown", "edge_unavailable")
         mode = "water"
         crossing = SwimCrossing(run).run
+    elif (dy == -1 and len(run.cursor.route) == 1 and run.cursor.plan.status == "found"
+          and graph.shallow_arrival(source, landing) is True):
+        mode = "shallow"
+        crossing = partial(enter_shallows, run)
     elif graph.ladder_platform_edge(source, landing) is True:
         crossing = LadderPlatform(run).run
     elif graph.ladder_edge(source, landing) is True:
@@ -302,8 +307,9 @@ async def choose(run: NavigationRun, step: RouteStep):
         # Still on the runway. Once sprint starts the flight driver owns recovery.
         run.invalidate("edge_unavailable")
         return RECHECK
-    if mode == "water":
-        shore = run.world.graph._water_shore(source, landing, span)
+    if mode in ("water", "shallow"):
+        shore = (run.world.blocks.terrain.shallow_arrival(source, landing) if mode == "shallow"
+                 else run.world.graph._water_shore(source, landing, span))
         if isinstance(shore, _WaterShore) and not run.planner.water_entry_fits(shore):
             run.invalidate("edge_unavailable")
             return RECHECK

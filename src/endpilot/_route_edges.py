@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     import asyncio
     from .movement import Movement
 from ._route_footing import SurfaceChecks
+from .navigation import FootGoal, NearXZGoal
 from .simulation import PlayerSimulationState, _ordinary_launch_pose, _ordinary_step_edge
 
 
@@ -144,11 +145,20 @@ class RouteEdges:
                     self.world.graph.ascent_jump_boost
                 ),
             )
+        # A two-column descent can also describe dry stairs. Revalidate
+        # the actual final wet edge without enabling any earlier stops.
+        plan = self.cursor.plan
+        shallow = (self.world.graph.allow_water and destination[1] == source[1] - 1
+                   and plan is not None and plan.status == "found"
+                   and isinstance(plan.goal, (FootGoal, NearXZGoal))
+                   and plan.nodes[-2:] == (source, destination)
+                   and self.world.blocks.terrain.still_water(destination) is True)
         ordinary = self.world.graph.edge(
             source,
             destination,
             ordinary_start=self.world.ordinary_departure if live_departure else None,
             allow_parkour=self.allows_parkour(),
+            shallow_arrival=shallow,
         )
         if ordinary is None and live_departure:
             # Revalidate the live dry launch instead of using the old spawn
