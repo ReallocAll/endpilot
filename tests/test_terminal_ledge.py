@@ -104,3 +104,37 @@ class TerminalLedge(IsolatedAsyncioTestCase):
         complete = bot.plan_navigation(DISTANT, rules=replace(WINDOW, max_expansions=52))
         self.assertEqual(complete.status, "unknown")
         self.assertEqual(complete.expanded - short.expanded, 2)
+
+    def test_upper_side_exit_does_not_open_the_pocket_after_the_second_drop(self):
+        actor, blocks = RegionNativeModel().fixture()
+        bot = Client("Pocket", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+
+        def column(x, z, floor):
+            for y in range(61, 71):
+                put_block(blocks, (x, y, z, 0), stone if y < floor else air)
+                put_block(blocks, (x, y, z, 1), air)
+
+        for x in range(-4, 11):
+            for z in range(-6, 6):
+                if z == 0 and 0 <= x <= 5:
+                    column(x, z, 66 - 2 * min(x // 2, 2))
+                elif x == 2 and z < 0:
+                    column(x, z, 64)
+                else:
+                    column(x, z, 71)
+        goal = NearXZGoal((13, 0), 0)
+        rules = replace(WINDOW, vertical_radius=6)
+        # The upper north exit is real. Reaching it from the lower
+        # east corridor would require climbing back up two blocks.
+        blocked = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((blocked.status, blocked.nodes), ("unknown", ()))
+        limited = bot.plan_navigation(goal, rules=replace(rules, max_expansions=90))
+        self.assertEqual((limited.status, limited.endpoint), ("partial", (4, 62, 0)))
+        self.assertEqual(limited.expanded + 1, blocked.expanded)
+        for x in range(6, 11):
+            column(x, 0, 62)
+        open_route = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((open_route.status, open_route.nodes), ("partial", limited.nodes))

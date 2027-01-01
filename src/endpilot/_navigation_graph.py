@@ -972,29 +972,25 @@ class _StandingGraph(GraphEdits):
         drops = [(a, b) for a, b in pairwise(plan.nodes)
                  if _is_dry_ledge_drop(a, b) and self.edge(b, a) is False]
         credit = search.exit_credit(plan.expanded)
-        if not credit or not drops or (len(drops) == 1 and drops[0] != plan.nodes[-2:]):
+        if not credit or not drops:
             return plan
-
-        # Even a single drop at the handoff can strand us. Check the
-        # lower component once, using only confirmed movement.
-        source, landing = drops[0]
-        future = StandingSearch(
-            self._with_origin(landing), landing, goal,
-            SearchLaunch(placements=launch.placements, used_ascents=launch.used_ascents),
-            resources, SearchWindow(window_origins=window.window_origins | {landing}),
-            plan.expanded + credit, expired, should_pause)
-        if future.admit() is not None or future.select_passes() is not None:
-            return plan
-        future.expanded = plan.expanded
-        probe = SearchPass(future, False, False)
-        result = yield from probe.run()
-        search.expanded = future.expanded
-        if search.timed_out():
-            return search.budget_result()
-        if result is not None or future.partial or source in probe.ranks or future.clipped:
-            return replace(plan, expanded=search.expanded)
-        approach = (yield from probe.approach_before_drop(search, plan)) if len(drops) == 1 else None
-        if search.timed_out():
-            return search.budget_result()
-        status = "unknown" if future.uncertain else "range_limited"
-        return (yield from search.finish_without_route(status, approach=approach))
+        # A side exit above the final drop says nothing about the pocket below.
+        # Both probes share the original landing allowance.
+        terminal = drops[-1] == plan.nodes[-2:]
+        checks = drops[:1] if len(drops) > 1 else []
+        if terminal:
+            checks.append(drops[-1])
+        for source, landing in checks:
+            future = StandingSearch(
+                self._with_origin(landing), landing, goal,
+                SearchLaunch(placements=launch.placements, used_ascents=launch.used_ascents),
+                resources, SearchWindow(window_origins=window.window_origins | {landing}),
+                plan.expanded + credit, expired, should_pause)
+            if future.admit() is not None or future.select_passes() is not None:
+                break
+            future.expanded = search.expanded
+            probe = SearchPass(future, False, False)
+            decision = yield from probe.check_landing(search, source, plan, turn=len(drops) == 1)
+            if decision is not None:
+                return decision
+        return replace(plan, expanded=search.expanded)

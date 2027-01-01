@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import cache
 from heapq import heappop, heappush
@@ -692,6 +692,23 @@ class SearchPass:
                                   cost=self.ranks[turn].cost, expanded=search.expanded)
         if search.timed_out():
             return search.budget_result()
+
+    def check_landing(self, search, source, plan, *, turn):
+        """Keep incomplete probes inconclusive. Only a closed landing rules out the route."""
+        result = yield from self.run()
+        future = self.search
+        search.expanded = future.expanded
+        if search.timed_out():
+            return search.budget_result()
+        if result is not None or future.partial:
+            return replace(plan, expanded=search.expanded)
+        if source in self.ranks or future.clipped:
+            return None
+        approach = (yield from self.approach_before_drop(search, plan)) if turn else None
+        if search.timed_out():
+            return search.budget_result()
+        status = "unknown" if future.uncertain else "range_limited"
+        return (yield from search.finish_without_route(status, approach=approach))
 
     def approach_before_drop(self, search, plan):
         """Spend only unused landing credit on one reversible turn above the pocket."""
