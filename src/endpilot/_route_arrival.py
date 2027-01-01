@@ -579,6 +579,13 @@ async def cross(owner, mode, movement, *, prefix=None, compact_drop=False):
         await asyncio.sleep(0)
     if owner.cursor.route is not active:
         return owner.abandon("unknown", "position_changed")
+    # The last correction can still be on the wet shelf. A completed
+    # ordinary rise has its own dry landing. Recheck both supports after
+    # the completion callback before retiring the carried bank witness.
+    if (ordinary and landing[1] == source[1] + 1 and owner.travel.water_footing is not None
+            and ordinary_transition_arrival_proven(owner, landing)
+            and owner.surfaces.water_has_footing(landing[1])):
+        owner.travel.water_footing = None
     if mode == "flight" and _current_flight_route(owner, active, source, landing, completion):
         # The flight retained the landing at the head. Normal admission
         # rechecks contact, goal and next edge before issuing more input.

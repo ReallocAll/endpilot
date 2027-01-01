@@ -19,7 +19,7 @@ from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _PO
 
 
 def check_footing(owner, current_y):
-    """Retire a carried shore witness only on a matching grounded correction."""
+    """Validate carried shore support until a grounded correction or a proved dry rise."""
     if owner.travel.water_footing is not None:
         generation, sequence, _ = owner.travel.water_footing
         correction = owner.reports.server_grounding

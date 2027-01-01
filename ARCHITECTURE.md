@@ -379,6 +379,12 @@ braking once the whole moving footprint has dry support. On the upper bank,
 a corrected center can still leave the rear footprint over water. Finish
 that stride before handing off to dry movement.
 
+The last correction can stay on the wet shelf through a walk and a dry
+rise. After a simulated rise settles, recheck the original bank and the
+dry landing following the transition callback. Their current support and
+the settled landing allow the bank witness to retire. The next descent
+still needs its own launch checks.
+
 [Baritone excludes the running movement from its lookahead threshold](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L225-L231).
 During a wading exit, the water driver can advance the cursor's existing
 window search between inputs once ordinary motion is available. The
