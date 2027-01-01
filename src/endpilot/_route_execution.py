@@ -108,11 +108,15 @@ class DetourPath:
         segment = replace(
             self.plan, start=passed.stance, nodes=self.plan.nodes[start:end],
             cost=cost - passed.prefix_cost, expanded=0, reused=True, edits=(),
-            status="partial" if remaining else "found",
+            status="partial" if remaining else self.plan.status,
             matches=() if remaining else self.plan.matches,
         )
         reads = self.reads
         if not reads.current:
+            # Backtracking towards an intermediate exit depends on the
+            # entire proof, including the way forward past that exit.
+            if self.plan.status == "partial":
+                return None
             # The search also visited dead ends and the completed prefix.
             # A change there need not invalidate this window. Reprove only
             # ordinary dry steps whose costs depend solely on their deltas.

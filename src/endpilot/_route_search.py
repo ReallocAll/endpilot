@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ._navigation_detour import probe_side_detour
 from ._navigation_search import DetourProgress, SearchLaunch, SearchWindow, StandingSearch
 from contextlib import closing
 from collections.abc import Callable, Generator
@@ -273,6 +274,39 @@ class RouteSearch:
                         return extended
         return min(128, remaining // 2)
 
+    def side_exit(self, plan, graph, goal, origins, launch, should_pause):
+        """Try a verified turn when a side exit immediately doubles back."""
+        previous = self.world.previous_origin if origins is self.world.window_origins else self.world.graph.origin
+        if previous is None or plan.start != graph.origin or not isinstance(plan.goal, NearXZGoal):
+            return
+        # A regular forward exit already has the better local proof. Probe
+        # on an unknown exit or a return to the preceding window's axis.
+        x, _, z = plan.start
+        px, _, pz = previous
+        ex, _, ez = plan.endpoint or plan.start
+        radius = graph.rules.search_radius
+        if plan.endpoint and not ((abs(x - px) == radius and ex == px and ez == z)
+                or (abs(z - pz) == radius and ez == pz and ex == x)):
+            return
+        base = self.budget.expanded
+        limit = self.world.rules.max_expansions - base
+        if limit < 8 or self.budget.expired():
+            return
+        search = StandingSearch(graph, graph.origin, goal, launch, _NO_EDIT_RESOURCES,
+                                SearchWindow(window_origins=origins), limit, self.budget.expired, should_pause)
+        if search.admit() is not None or search.select_passes() is not None:
+            return
+        try:
+            with closing(probe_side_detour(search, previous)) as steps:
+                while True:
+                    try:
+                        self.budget.expanded = base + next(steps)
+                    except StopIteration as done:
+                        return done.value
+                    yield
+        finally:
+            self.budget.expanded = base + search.expanded
+
     def search_steps(
         self, current, current_goal, start_eye, planning_graph, resources, launch, history,
         *, origins=None, ignore_permissions=False, resume=(), accept_terrain=None, should_pause=None,
@@ -457,10 +491,26 @@ class RouteSearch:
                 plan = proof
         if uncertain and plan is clipped and turn is not None:
             plan = turn
+        return (yield from self.select_exit(
+            plan, current_goal, planning_graph, origins, launch, should_pause, handoffs, start_eye,
+            history, before, used_deferrals, follow_partial, refusals if plan is refused_plan else (),
+            allow_side=not (resume or can_edit or ignore_permissions),
+        ))
+
+    def select_exit(self, plan, current_goal, planning_graph, origins, launch, should_pause, handoffs,
+                    start_eye, history, before, used_deferrals, follow_partial, rejected, *, allow_side):
+        """Keep the original path and its evidence unless a verified exit replaces it."""
         full_detour = (plan if handoffs and handoffs[0].detour and plan.status == "found"
                        and handoffs[0].before_edit and not plan.passages and _matches_by_cell(plan.goal) else None)
-        rejected = refusals if plan is refused_plan else ()
-        plan, expected_eye = self.window_prefix(plan, handoffs, current, start_eye)
+        side = None
+        if (plan.status in ("partial", "unknown") and origins and allow_side and not (
+                handoffs or plan.passages or plan.edits or plan.water_turns or history.deferred_walk
+                or self.target.pickup or self.target.follow_wake)):
+            side = yield from self.side_exit(plan, planning_graph, current_goal, origins, launch, should_pause)
+            if side is not None:
+                plan = full_detour = side.plan
+                handoffs.extend(side.handoffs)
+        plan, expected_eye = self.window_prefix(plan, handoffs, plan.start, start_eye)
         # Publish the call's permissions, including other dimensions. Searches
         # account for spent edits separately, for the lifetime of this action.
         plan = replace(plan, rules=self.plan_rules, expanded=self.budget.expanded - before)
@@ -471,6 +521,7 @@ class RouteSearch:
             else None
         )
         candidate = RouteCandidate(plan, expected_eye=expected_eye, handoffs=tuple(handoffs),
+                                   activation_reads=side.reads if side else None,
                                    descent_certificate=descent_certificate, refused_launches=rejected)
         return candidate, approach, full_detour
 
@@ -559,10 +610,11 @@ class RouteSearch:
             proof = (terrain_reads, observations, launch.placements) if track_edits else None
             detour = None
             if full_detour is not None:
-                detour = DetourPath(replace(full_detour, rules=self.plan_rules), terrain_reads,
+                detour = DetourPath(replace(full_detour, rules=self.plan_rules),
+                                    candidate.activation_reads or terrain_reads,
                                     window_capabilities(self.actor, self.world),
                                     (resources.stamp, launch.placements) if full_detour.edits else None)
-            activation = terrain_reads if staged_window is not None or (detour and detour.edit_proof) else None
+            activation = terrain_reads if staged_window is not None or (detour and detour.edit_proof) else candidate.activation_reads
             if not self.target.instances and (plan.status == "found" or (
                     plan.status == "partial" and (forecast is not None or not track_edits))):
                 if initial is not None and not (plan.passages or candidate.handoffs or full_detour

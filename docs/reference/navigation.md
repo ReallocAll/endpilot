@@ -916,6 +916,16 @@ reach a closer exit beyond the old window without retracing the approach.
 Only the approach becomes a `partial` plan. The next search starts at the
 actual landing. If the check fails, the same detour search continues.
 
+With ordinary walking preferred and edits and parkour disabled, a
+distant `NearXZGoal` can also use the last sideways window exit. When
+a local route doubles back or remains unknown, the planner can follow
+the same side past the obstacle. It checks that each step is reversible,
+that the route ends closer beyond the previous boundary and that one
+more forward step is available. The check spends up to 384 expansions
+or one eighth of the remaining allowance, whichever is smaller. Each
+window remains partial, including the last. Changed terrain can cancel
+the remaining route. Navigation replans at the actual landing.
+
 Otherwise the next live search can try a route without momentum jump chains,
 then a dry detour. The first probe spends up to 384 expansions and the dry
 probe normally spends up to 128. Both are capped at half the remaining
