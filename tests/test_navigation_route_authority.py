@@ -226,6 +226,49 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                 if vanilla:
                     self.assertEqual(actor.state.velocity, (0, 0, 0))
 
+    async def test_rise_can_steer_into_a_level_turn_before_stopping(self):
+        for ground, veto in ((True, False), (None, False), (True, True)):
+            with self.subTest(ground=ground, veto=veto):
+                actor, blocks, bot, rules = self.fixture()
+                actor._reports.observed_ground = ground
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                for x in range(3, 10):
+                    for z in range(-5, 7):
+                        region.put_block(blocks, (x, 66, z, 0), stone)
+                # A side wall makes the turn start at the top of the rise.
+                for x in range(-8, 3):
+                    for z in range(1, 7):
+                        for y in (66, 67, 68):
+                            region.put_block(blocks, (x, y, z, 0), stone)
+                packets, landings = [], []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packets.append(packet)
+
+                def observe(event):
+                    if event.kind == "transition_completed":
+                        landings.append((len(packets), actor.state.velocity[0]))
+
+                def guard(view):
+                    return not (veto and landings and view.nodes and view.nodes[0] == (3, 67, 1))
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((3, 67, 4)), ticks=100, timeout=10,
+                                            rules=replace(rules, vertical_radius=1, search_radius=7),
+                                            on_event=observe, route_guard=guard)
+                self.assertFalse(result.input_release_unconfirmed, result)
+                (frame, speed), = landings
+                self.assertGreater(speed, .01)
+                self.assertEqual(result.arrived, not veto)
+                if veto:
+                    self.assertFalse(any(directional(p) for p in packets[frame:]))
+                    self.assertEqual(actor.state.velocity, (0, 0, 0))
+                else:
+                    self.assertGreater(packets[frame].pos_delta.z, .05)
+                    self.assertGreater(packets[frame].pos_delta.x, 0)
+
     async def test_airborne_boost_allows_only_the_predicted_neutral_landing(self):
         for ground, vanilla in ((True, True), (None, True), (True, False)):
             with self.subTest(ground=ground, vanilla=vanilla):

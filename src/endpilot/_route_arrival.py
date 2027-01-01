@@ -10,7 +10,7 @@ from ._movement_types import _fresh_walk_correction
 from ._route_recovery import window_capabilities
 from ._route_execution import _RouteActivationStamp
 from ._route_state import GroundSweep, ReleaseGeometry, RECHECK
-from ._route_motion import _OrdinaryAscentLanding, moving_step
+from ._route_motion import _OrdinaryAscentLanding, _StraightWalkUnsafe, dry_turn, moving_step
 from ._route_input import can_release_input, release as release_route_input
 
 from .navigation import (
@@ -93,7 +93,7 @@ def _has_landing_preview(owner, landing, next_cell):
 
 
 def rolling_departure(owner, landing):
-    """Check whether a selected straight step or finished window can take over."""
+    """Check whether a selected step or finished window can take over."""
     route = owner.cursor.route
     if (not route or route[0] != landing
             or not _can_carry_transition(owner) or owner.cursor.terrain_prefix or owner.cursor.handoffs
@@ -115,8 +115,21 @@ def rolling_departure(owner, landing):
     next_cell = _runout(owner.cursor.anchor, landing)
     vx, _, vz = owner.motion.velocity
     dx, dz = next_cell[0] - landing[0], next_cell[2] - landing[2]
-    if not (vx * dx + vz * dz >= _REST_SPEED and abs(vx * dz - vz * dx) < _REST_SPEED
-            and owner.world.graph.dry_steps((landing, next_cell), level=True)):
+    if not (vx * dx + vz * dz >= _REST_SPEED and abs(vx * dz - vz * dx) < _REST_SPEED):
+        return False
+    if len(route) > 1 and route[1] != next_cell:
+        next_cell = route[1]
+        if not dry_turn(owner.world.graph, landing, next_cell, dx, dz):
+            return False
+        # Steering interpolates between the inertial stop and the target.
+        # Keep the whole stop in the outgoing corridor before handing off.
+        origin = owner.actor.input_position
+        try:
+            owner.surfaces.check_cruise_step(
+                origin, (origin[0] + vx, origin[1], origin[2] + vz), (landing, next_cell))
+        except _StraightWalkUnsafe:
+            return False
+    elif not owner.world.graph.dry_steps((landing, next_cell), level=True):
         return False
     if len(route) == 1:
         return not owner.world.rules._ordinary_steps_only and _has_landing_preview(owner, landing, next_cell)

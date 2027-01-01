@@ -126,6 +126,12 @@ def _recent_dry_approach(blocks, source, step, plan, pose, position) -> bool:
     return blocks.terrain.level_walk_clearance((x, feet_y, z), (nx, feet_y, nz)) is True
 
 
+def dry_turn(graph, landing, target, dx, dz):
+    """A perpendicular walking exit from the selected height change."""
+    return ((target[0] - landing[0]) * dx + (target[2] - landing[2]) * dz == 0
+            and graph.dry_steps((landing, target), level=True))
+
+
 def moving_step(run, route):
     """Try the next dry step from the actual approach before braking to rest."""
     if (len(route) < 2 or route[1][1] == route[0][1]
@@ -155,8 +161,11 @@ def moving_step(run, route):
     straight = (exit_cell is not None and (exit_cell[0], exit_cell[2]) == (x + 2 * dx, z + 2 * dz)
                 and (exit_cell[1] == landing[1] or dy == 1 and exit_cell[1] == y + 2)
                 and graph.blocks.terrain.cruise_stance(exit_cell))
-    if dy > 0 and (not straight or run.actor._navigation_ascent_boost(run.world.blocks) != 0):
-        return None
+    if dy > 0:
+        if run.actor._navigation_ascent_boost(run.world.blocks) != 0:
+            return None
+        if not straight and (exit_cell is None or not dry_turn(graph, landing, exit_cell, dx, dz)):
+            return None
     departure = None
     if run.reports.observed_ground is None:
         # Keep the same committed dry step through the first wire check.

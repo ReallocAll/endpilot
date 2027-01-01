@@ -195,7 +195,7 @@ acknowledgements still require their own input evidence.
 [Baritone checks directions across movement types](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/path/PathExecutor.java#L368-L445).
 [Mineflayer Pathfinder uses physics to choose the next control](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L617-L638).
 When a straight walk approaches a dry one-block change of height with
-a level continuation or consecutive rises, `_route_motion.moving_step`
+a level continuation, a right-angle turn or consecutive rises, `_route_motion.moving_step`
 simulates the crossing from the actual feet and remaining velocity. A missing ground report
 requires the most recent dry step on the same plan and pose. Recheck that
 evidence at submission. Keep the walk and its release path until a full
@@ -208,6 +208,12 @@ The first crossing hands its stop to the navigation action before reporting
 completion. After callbacks, normal dispatch rechecks the route and simulates
 the next crossing from the current velocity before consuming the landing.
 A veto here leaves the first crossing's stop available.
+
+At a right-angle turn, test the incoming velocity against the outgoing
+walking corridor. The ground controller steers between the predicted
+neutral stop and the target. If the body would drift out of that corridor,
+finish braking on the original trajectory. The walk still checks the
+actual next input and its full coast before submission.
 
 A level walk can inherit that stop. Before submitting each directional
 frame on ordinary ground with a direct coast, use the projected movement
