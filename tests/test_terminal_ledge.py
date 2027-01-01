@@ -159,3 +159,21 @@ class TerminalLedge(IsolatedAsyncioTestCase):
         self.assertEqual((through.status, through.nodes[-2:]), ("partial", (LANDING, (5, 64, 1))))
         nearby = bot.plan_navigation(FootGoal((6, 64, 1)), rules=rules)
         self.assertEqual((nearby.status, nearby.nodes), ("partial", through.nodes))
+
+    def test_a_settled_gap_exit_can_avoid_the_drop(self):
+        bot = turn_at_ledge()
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        # The north lane ends at the boundary. Its next move spans a
+        # gap, so the quick one-step check only sees the eastern drop.
+        for z in range(-6, 0):
+            for y in range(64 if z == -5 else 66, 71):
+                for layer in (0, 1):
+                    put_block(bot._live.blocks, (3, y, z, layer), air)
+        # At 38 the gap approach is still queued. At 48 it has settled,
+        # but another node remains. A larger allowance empties the queue.
+        pending = bot.plan_navigation(DISTANT, rules=replace(WINDOW, max_expansions=38))
+        self.assertEqual(pending.endpoint, LANDING)
+        for limit in (48, 128):
+            plan = bot.plan_navigation(DISTANT, rules=replace(WINDOW, max_expansions=limit))
+            self.assertEqual((plan.status, plan.endpoint), ("partial", (3, 66, -4)))
+            self.assertNotIn(LANDING, plan.nodes)

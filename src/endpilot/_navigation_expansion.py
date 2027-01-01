@@ -156,7 +156,7 @@ class SearchPass:
         low = None
         while self.queue:
             if self.search.exit_probe_done(low):
-                return self.search.exit_result(low)
+                break
             # All per-node terrain collectors have exited at this boundary.
             yield from self.search.pause()
             priority, rank, state = heappop(self.queue)
@@ -315,9 +315,17 @@ class SearchPass:
                         result = yield from self.parkour(node)
                         if result is not None:
                             return result
-        if low is not None:
+        # The quick exit check only sees ordinary outward steps. Compare
+        # settled exits when the queue or the extra search credit runs out.
+        result = yield from self.finish(low)
+        if low is None or result is not None:
+            return result
+        partial = self.search.partial
+        if partial is None or self.search.confined_drop(partial[0]) is not None:
             return self.search.exit_result(low)
-        return (yield from self.finish())
+        nodes, cost, passages, turns = partial
+        return NavigationPlan(*self.search.args, "partial", nodes, cost=cost, expanded=self.search.expanded,
+                              passages=passages, water_turns=turns)
 
     def record(self, state, arrival, rank, actions):
         if actions:
@@ -756,10 +764,10 @@ class SearchPass:
                 return True
         return False
 
-    def finish(self):
+    def finish(self, low=None):
         # A missing shelf can justify observing or approaching its dry
         # bank. Never lend the unresolved landing to a speculative route.
-        for bank, landing in self.missing_arrivals:
+        for bank, landing in self.missing_arrivals if low is None else ():
             yield from self.search.pause()
             if self.search.timed_out():
                 return self.search.budget_result()
@@ -809,13 +817,18 @@ class SearchPass:
         states = self.ranks
         if ordered:
             exits = []
+            # A descent probe may stop before all arrivals have settled.
+            pending = {cell for _, rank, cell in self.queue
+                       if isinstance(cell, tuple) and self.ranks.get(cell) is rank}
             for cell, rank in self.ranks.items():
                 yield from self.search.pause()
+                if cell in pending:
+                    continue
                 if self.search.timed_out():
                     return self.search.budget_result()
                 heappush(exits, (self.search.distance_to_goal(cell), rank.cost, rank.openings, cell))
             states = (heappop(exits)[-1] for _ in range(len(exits)))
-        fallback = None
+        fallback = None if low is None else (low.nodes, low.cost, low.passages, low.water_turns)
         for state in states:
             rank = self.ranks[state]
             yield from self.search.pause()

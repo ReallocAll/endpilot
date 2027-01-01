@@ -308,17 +308,17 @@ an obstacle. The approach can include a verified swim followed by a dry
 exit. If a route drops two or more blocks or descends under a known
 low ceiling and the reverse step is blocked, the planner can look for
 another exit while the goal is still beyond the next window. It spends at most one eighth of the remaining
-expansions on this preference, capped at 384. After exhausting the
-ordinary search it can also compare already reached boundary cells
-without expanding more nodes. If it finds no alternative, it normally
-keeps the verified route.
+expansions on this preference, capped at 384. When this allowance runs out or the
+queue empties, it can also compare settled boundary cells
+without expanding more nodes. This can uncover a way across a gap
+that the initial check for an adjacent step missed. The verified
+descent remains available if no safer exit is found.
 
 For a distant foot or horizontal goal, a walk without parkour can also
-preview the first and last landings of a chain of one-way drops, even
-when the route continues on level ground. If the last
-step is a one-way drop, the planner can check its landing even when
-there is only one drop. An exit above the last drop may be inaccessible
-from below. Both checks share at most one eighth of the remaining
+preview the landing of a single one-way drop or the first and last
+landings in a chain. The check applies even when the route continues
+after the drop. A few walkable steps below the ledge can still lead
+into a closed pocket. All landing checks share at most one eighth of the remaining
 expansions, capped at 384, within the same action budget.
 If the observed lower area has no exit or return, the bot can withhold
 that partial path and report missing terrain or a range limit. A preview
