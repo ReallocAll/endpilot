@@ -608,7 +608,7 @@ class StandingSearch:
         if (not rules.prefer_feasible_ordinary or any(region.extra_cost for region in rules.step_regions)
                 or origins is None
                 or not (self.goal.fixed_walk_goal() or self.goal.fixed_click_goal())
-                or self.stance is not True or self.launch.entry_edge is not None
+                or self.stance is not True
                 or rules.max_digs != 0 or rules.max_placements != 0
                 or self.can_edit or self.can_use_passages
                 or self.window.handoffs is not None
@@ -627,9 +627,9 @@ class StandingSearch:
         self.exit_metric = metric
         self.exit_limit = min(metric(self.start), metric(graph.origin))
 
-        # A straight probe stays level. A* can reach the same side after
-        # climbing or descending, even when the launch is on another level.
-        if not self.goal.permits_height(self.start[1], self.start[1]):
+        # Contact starts need the first-edge callback in the normal pass.
+        # The straight probe also cannot climb or descend to another level.
+        if self.launch.entry_edge is not None or not self.goal.permits_height(self.start[1], self.start[1]):
             return
 
         # A missing column on one axis must not force an observation when
