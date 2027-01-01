@@ -203,6 +203,14 @@ class RouteCursor:
         plan = self.plan
         return plan is not None and not (plan.edits or plan.passages)
 
+    @property
+    def supported_detour(self) -> bool:
+        """Local support may launch a step only on a still-proven walking segment."""
+        return bool(self.partial and self.movement_only and not self.terrain_prefix
+                    and self.active.candidate.current_detour_segment
+                    and self.current_goal is not None and self.current_goal.fixed_walk_goal()
+                    and self.plan.goal == self.current_goal.goal)
+
     def select_goal(self, plan: NavigationPlan) -> bool:
         """A preferred stance wins only with a complete route from this search."""
         if self.preferred_goal is None:
