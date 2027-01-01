@@ -374,7 +374,7 @@ def _shore_ready(owner, landing, suffix):
             and ground[2] == owner.actor.input_position)
 
 
-async def retain_ordinary_transition_arrival(owner, source, landing, *, completion_stamp, water=False):
+async def retain_ordinary_transition_arrival(owner, source, landing, *, completion_stamp, water=False, compact_drop=False):
     if not water and await retain_transition_window_arrival(owner,landing):
         return True
     block_face = isinstance(owner.cursor.goal, BlockFaceGoal)
@@ -389,7 +389,10 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
         (water and (not fixed or active is None or active.plan.status != "found"
                     or owner.cursor.handoffs or owner.cursor.action is not None
                     or not _shore_ready(owner, landing, suffix)))
-        or (not water and not terminal and abs(source[1] - landing[1]) != 1)
+        # A compact descent ends inside its landing cell. Keep a complete
+        # walk only through the same settled pose and live next-edge checks.
+        or (not water and not terminal and abs(source[1] - landing[1]) != 1
+            and not (compact_drop and fixed and suffix is not None and suffix.plan.status == "found"))
         or not (fixed or block_face or interaction or isinstance(owner.cursor.goal, (NearGoal, EntityNearGoal)))
         or owner.cursor.preferred_goal is not None
         or owner.cursor.terrain_prefix
@@ -521,7 +524,7 @@ def _current_flight_route(owner, active, source, landing, completion):
             and active.plan.goal == owner.cursor.goal)
 
 
-async def cross(owner, mode, movement, *, prefix=None):
+async def cross(owner, mode, movement, *, prefix=None, compact_drop=False):
     """Execute against one adoption and publish only its confirmed transition.
 
     Physical drivers own their trajectories. The cursor advances here, after
@@ -633,7 +636,8 @@ async def cross(owner, mode, movement, *, prefix=None):
     if ordinary or (mode in ("rise", "drop") and owner.ascent_grounding is None
                     and (landing != active.plan.endpoint
                          or active.plan.status == "found" and _matches_by_cell(owner.cursor.goal))):
-        if await retain_ordinary_transition_arrival(owner, source, landing, completion_stamp=completion):
+        if await retain_ordinary_transition_arrival(
+                owner, source, landing, completion_stamp=completion, compact_drop=compact_drop):
             return RECHECK
     if not ordinary and owner.cursor.partial:
         if mode == "water" and len(active) > 1 and active.action is None:

@@ -1366,7 +1366,10 @@ friction, including mixed materials such as stone and dirt. The long
 maneuver reserves two extra braking cells. Without them, the planner
 simulates the player's body and checks that releasing input after each
 forward frame can stop safely on the lip or the landing. Unknown support
-or an obstructed fall prevents the compact descent.
+or an obstructed fall prevents the compact descent. Dry, noncolliding
+ground cover can remain at foot level on the compact landing. After
+stopping there, the bot can continue a complete walk to a fixed cell
+goal without another search if the pose, goal and next step still check out.
 
 Use `NavigationRules(max_ledge_drop=1)` to search for another route before
 committing to a multi-block dry drop. This does not guarantee a return path.

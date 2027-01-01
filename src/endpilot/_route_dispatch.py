@@ -340,7 +340,7 @@ async def ordinary_departure(run, landing):
     mode = "ordinary_gap" if _is_gap_jump(run.cursor.anchor, landing) else "ordinary"
     axial = run.cursor.anchor if edge.compact_drop else None
     return await cross(run, mode, OrdinaryCrossing(run).run(
-        edge, landing, departure=step_departure, launch=launch, axial_source=axial))
+        edge, landing, departure=step_departure, launch=launch, axial_source=axial), compact_drop=edge.compact_drop)
 
 
 async def rise(run: NavigationRun, step: RouteStep):

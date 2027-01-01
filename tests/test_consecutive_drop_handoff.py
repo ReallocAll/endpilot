@@ -179,3 +179,47 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
                 self.assertTrue(result.arrived, result)
                 self.assertLessEqual(max(p.pos.x for p in packets), 1.7)
                 self.assertEqual(client.movement_state.velocity, (0., 0., 0.))
+
+    async def test_compact_descent_can_turn_within_the_original_search_budget(self):
+        for depth, ground, obstruct in ((3, True, False), (2, None, False), (3, True, True)):
+            with self.subTest(depth=depth, obstruct=obstruct):
+                actor, blocks = RegionNativeModel().fixture()
+                client = Client("Walker", protocol=2259)
+                client._live.movement, client._live.blocks = actor, blocks
+                actor._reports.observed_ground = ground
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                floor = 66 - depth
+                for z in (0, 1):
+                    for y in range(floor - 1, 66):
+                        put_block(blocks, (1, y, z, 0), stone if y < floor else air)
+                        put_block(blocks, (1, y, z, 1), air)
+                goal = FootGoal((1, floor, 1))
+                rules = replace(RULES, search_radius=1, vertical_radius=depth, max_ledge_drop=depth)
+                # One proof pays for the descent and the following turn.
+                plan = client.plan_navigation(goal, rules=rules)
+                self.assertEqual(plan.nodes, ((0, 66, 0), (1, floor, 0), (1, floor, 1)))
+                rules = replace(rules, max_expansions=plan.expanded)
+                settled = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                def observe(event):
+                    if event.kind == "transition_completed":
+                        settled.append(client.feet_position)
+                        if obstruct:
+                            put_block(blocks, (1, floor + 1, 1, 0), stone)
+
+                with patch.object(actor, "_send_typed_input", send):
+                    result = await client.navigate(goal, rules=rules, ticks=100, timeout=6, on_event=observe)
+                self.assertEqual(len(settled), 1)
+                self.assertEqual(result.expanded, plan.expanded)
+                self.assertFalse(result.release_failure)
+                if obstruct:
+                    self.assertFalse(result.arrived)
+                    self.assertLess(client.feet_position[2], 1.)
+                else:
+                    self.assertTrue(result.arrived, result)
+                    self.assertEqual(result.stand_position, (1, floor, 1))
