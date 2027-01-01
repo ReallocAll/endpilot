@@ -117,6 +117,92 @@ class SubmergedStart(IsolatedAsyncioTestCase):
         self.actor._on_packet(protocol.encode(b.CorrectPlayerMovePredictionPacket(
             tick=tick, on_ground=grounded, pos=b.Vec3(x=x, y=y + 1.62, z=.5), pos_delta=b.Vec3())))
 
+    def wet_step(self):
+        self.bank()
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        # Two deep at the start, then one supported water block and a
+        # two-block dry bank. Neither side of the bank is a backstop.
+        put_block(self.blocks, (1, 66, 0, 0), stone)
+        put_block(self.blocks, (3, 68, 0, 0), air)
+
+    async def test_rise_onto_wet_step_then_wade_from_confirmed_contact(self):
+        self.wet_step()
+        send = self.actor._send_typed_input
+        self.actor._navigation_air_supply = lambda: -2
+        plans = []
+
+        async def cross(packet, before_send=None):
+            await send(packet, before_send)
+            frame = len(self.frames)
+            if frame == 3:
+                self.actor._navigation_air_supply = lambda: 187
+            if frame <= 10:
+                x = min(1.5, .5 + .2 * max(0, frame - 3))
+                grounded = frame >= 9
+                asyncio.get_running_loop().call_soon(
+                    self.correct, int(packet.client_tick), x, 67. if grounded else 67.5, grounded)
+
+        self.actor._send_typed_input = cross
+        result = await self.bot.navigate(NearXZGoal((2, 0), 0), rules=self.rules,
+                                         ticks=90, timeout=6, on_plan=plans.append)
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(result.stand_position, (2, 68, 0))
+        self.assertEqual(plans[0].nodes[:2], ((1, 67, 0), (2, 68, 0)))
+        self.assertFalse(any(self.flags.UP in frame for frame in self.frames[:3]))
+        self.assertIn(self.flags.UP, self.frames[3])
+        self.assertFalse(result.release_failure)
+
+    async def test_shallow_step_requires_the_bank_and_runout_at_dispatch(self):
+        self.wet_step()
+        send = self.actor._send_typed_input
+
+        async def remove(packet, before_send=None):
+            if self.flags.UP in packet.input_data:
+                forget_block(self.blocks, (3, 67, 0, 0))
+            await send(packet, before_send)
+            if len(self.frames) == 1:
+                asyncio.get_running_loop().call_soon(self.correct, int(packet.client_tick), .5, 67.6, False)
+
+        self.actor._send_typed_input = remove
+        result = await self.bot.navigate(NearXZGoal((2, 0), 0), rules=self.rules, ticks=10, timeout=3)
+        self.assertEqual((result.status, result.reason), ("unknown", "edge_unavailable"))
+        self.assertFalse(any(self.flags.UP in frame for frame in self.frames))
+        self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[1])
+
+    async def test_shelf_with_braking_space_outside_window_cannot_direct_input(self):
+        self.wet_step()
+        send = self.actor._send_typed_input
+
+        async def rise(packet, before_send=None):
+            await send(packet, before_send)
+            if len(self.frames) == 1:
+                asyncio.get_running_loop().call_soon(self.correct, int(packet.client_tick), .5, 67.6, False)
+
+        self.actor._send_typed_input = rise
+        result = await self.bot.navigate(NearXZGoal((2, 0), 0), rules=replace(self.rules, search_radius=2),
+                                         ticks=10, timeout=3)
+        self.assertEqual((result.status, result.reason), ("unknown", "stance_unavailable"))
+        self.assertFalse(any(self.flags.UP in frame for frame in self.frames))
+
+    async def test_crossing_above_the_shelf_cannot_replace_ground_contact(self):
+        self.wet_step()
+        send = self.actor._send_typed_input
+
+        async def hover(packet, before_send=None):
+            await send(packet, before_send)
+            x = min(1.5, .5 + .2 * (len(self.frames) - 1))
+            asyncio.get_running_loop().call_soon(self.correct, int(packet.client_tick), x, 67.5, False)
+
+        self.actor._send_typed_input = hover
+        plans = []
+        result = await self.bot.navigate(NearXZGoal((1, 0), 0), rules=self.rules,
+                                         ticks=15, timeout=3, on_plan=plans.append)
+        self.assertEqual((result.status, result.charged_ticks, plans), ("budget", 15, []))
+        self.assertFalse(result.arrived)
+        self.assertTrue(any(self.flags.UP in frame for frame in self.frames))
+        self.assertFalse(result.release_failure)
+
     async def test_new_grounding_on_bank_restores_the_original_goal(self):
         self.bank()
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)

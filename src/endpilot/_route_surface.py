@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+from typing import NamedTuple
 
 from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering, SubmissionChecks
 from ._route_input import release
@@ -152,7 +153,7 @@ async def _rise(run):
             lane = _exit(run)
             if lane is None:
                 break
-            if actor.input_position[1] >= top + .1:
+            if actor.input_position[1] >= lane.entry_height(top):
                 return await _leave(run, lane, generation, launch_tick)
     return run.outcome("unknown", reason="stance_unavailable")
 
@@ -180,30 +181,63 @@ def _span(world, dx, dz):
     return None
 
 
+def _wet_step(world, dx, dz):
+    """One submerged step with a known wading exit and its dry runout."""
+    x, _, z = world.start
+    top = world.water_start.level
+    if not world.graph.in_bounds((x + 3 * dx, top, z + 3 * dz)):
+        return False
+    if not _open_column(world.blocks, (x, top - 2, z), top):
+        return False
+    shore = world.blocks.terrain.wading_exit((x + dx, top - 1, z + dz), (x + 2 * dx, top, z + 2 * dz))
+    return isinstance(shore, _WadingShore)
+
+
+class _SurfaceLane(NamedTuple):
+    dx: int
+    dz: int
+    span: int
+    wet: bool = False
+
+    def entry_height(self, top):
+        # Clear the shallow floor before steering, including at dispatch.
+        return top - 1 + 1.62 - .001 if self.wet else top + .1
+
+
 def _exit(run):
     world = run.world
     x, _, z = world.start
     goal = run.planner.resolve_search_goal(run.goal_spec.goal)
-    banks = []
-    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        span = _span(world, dx, dz)
-        if span is not None:
+    # Prefer an uninterrupted swim. A shelf is a separate landing one
+    # step before the dry bank used to rank the available directions.
+    for wet in (False, True):
+        banks = []
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            if wet:
+                if not _wet_step(world, dx, dz):
+                    continue
+                span = 2
+            else:
+                span = _span(world, dx, dz)
+                if span is None:
+                    continue
             distance = goal.progress_distance((x + span * dx, world.water_start.level, z + span * dz))
             banks.append((span, distance or 0, dx, dz))
-    if banks:
-        span, _, dx, dz = min(banks)
-        return dx, dz, span
+        if banks:
+            span, _, dx, dz = min(banks)
+            return _SurfaceLane(dx, dz, 1 if wet else span, wet)
     return None
 
 
-async def _leave(run, lane, generation, launch_tick):
+async def _leave(run, lane: _SurfaceLane, generation, launch_tick):
     actor, world = run.actor, run.world
     top = world.water_start.level
     x, _, z = world.start
-    dx, dz, span = lane
+    dx, dz, span, wet = lane
     eye = top + 1.62
+    floor_eye = eye - 1 if wet else eye
     heading = math.degrees(math.atan2(-dx, dz))
-    landing = (x + span * dx, top, z + span * dz)
+    landing = (x + span * dx, top - 1 if wet else top, z + span * dz)
     entry = actor._tick
     start = run.budget.loop.time()
     last_progress = start
@@ -214,7 +248,8 @@ async def _leave(run, lane, generation, launch_tick):
 
     def verify(tick):
         _check_motion(run, generation)
-        if _span(world, dx, dz) != span:
+        available = _wet_step(world, dx, dz) if wet else _span(world, dx, dz) == span
+        if not available:
             raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
         for point in (actor.position, actor.input_position):
             if (point is None or abs(dz * (point[0] - x - .5) - dx * (point[2] - z - .5)) > .2
@@ -223,7 +258,7 @@ async def _leave(run, lane, generation, launch_tick):
         # Air metadata and corrections can change before the link owns the
         # first direction. Once underway use the ordinary swim reserve.
         if tick == entry:
-            if not _surface_report(run, launch_tick) or actor.input_position[1] < top + .1:
+            if not _surface_report(run, launch_tick) or actor.input_position[1] < lane.entry_height(top):
                 raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
             if not actor._water_ready():
                 raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
@@ -237,12 +272,12 @@ async def _leave(run, lane, generation, launch_tick):
         # the water are known free. Include the whole upright body.
         if proposal[1] + _PLAYER_HEIGHT >= eye + 3:
             raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
-        limit = span + .2 if proposal[1] >= eye - .001 else span - .8
+        limit = span + .2 if proposal[1] >= floor_eye - .001 else span - .8
         excess = max(0, distance(proposal) - max(distance(origin), limit))
         return proposal[0] - dx * excess, proposal[2] - dz * excess
 
     def support(px, pz):
-        return eye if landing in _walking_footprint(top, px, pz) else None
+        return floor_eye if landing in _walking_footprint(landing[1], px, pz) else None
 
     while run.budget.loop.time() - start < 10:
         run._check_frame_allowance()
@@ -255,13 +290,13 @@ async def _leave(run, lane, generation, launch_tick):
             run.walk_recovery.announce_recovery()
             break
         current = actor.input_position
-        if distance(current) >= span - .15 and current[1] >= eye - .001:
-            return await _settle(run, landing, generation, entry)
+        if distance(current) >= span - .15 and current[1] >= floor_eye - .001:
+            return await _settle(run, landing, generation, entry, wet=wet)
         # The server may ground the front of the body before the rear
         # clears the lip. Finish that stride without starting a dry jump.
         ground = run.reports.server_grounding
         grounded = (ground is not None and ground[0] >= entry and ground[1]
-                    and ground[2] is actor.position and abs(actor.position[1] - eye) < .001)
+                    and ground[2] is actor.position and abs(actor.position[1] - floor_eye) < .001)
         actor._set_facing(0., heading)
         await run.send_input(FrameIntent(
             jump=JumpIntent(jump_pressed=not grounded, jump_edge=False, jump_surface=support,
@@ -274,7 +309,7 @@ async def _leave(run, lane, generation, launch_tick):
     return run.outcome("unknown", reason="stance_unavailable")
 
 
-async def _settle(run, landing, generation, entry):
+async def _settle(run, landing, generation, entry, *, wet=False):
     # A held jump can cross the lip before the server reports the last
     # airborne arc. Release both keys and allow one arc to finish.
     if not await release(run, budgeted=True):
@@ -287,8 +322,13 @@ async def _settle(run, landing, generation, entry):
                 and correction[2] is actor.position and actor.input_position == actor.position
                 and actor._foot_cell(actor.position) == landing
                 and run.surfaces.horizontal_speed() < _REST_SPEED):
-            graph = actor._navigation_graph(world.blocks, world.start, world.rules)
-            if (world.blocks.terrain.flat_stance(landing) is not True
+            graph = actor._navigation_graph(world.blocks, landing if wet else world.start, world.rules)
+            if wet:
+                # An observed wet landing returns control to the ordinary
+                # wading search. It never authorizes a dry step by itself.
+                if not actor._wading_origin(graph, landing):
+                    return run.outcome("unknown", reason="stance_unavailable")
+            elif (world.blocks.terrain.flat_stance(landing) is not True
                     or actor._navigation_start_status(graph, landing) is not None):
                 return run.outcome("unknown", reason="stance_unavailable")
             world.install(graph)

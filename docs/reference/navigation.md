@@ -1267,7 +1267,7 @@ clearance on each input. A fresh surface correction with low air allows
 up to three additional seconds of upward input to recover breath within
 the original action budget.
 A fresh position correction near the surface and sufficient air are
-required before moving horizontally. The current surface exit covers
+required before moving horizontally. The direct surface exit covers
 up to 12 straight columns with at least two water layers, three clear
 cells above the lane for the exit arc, a dry landing
 and a full step behind it. The backstop must fit the search window.
@@ -1276,6 +1276,13 @@ after 2.5 seconds without measured progress. A grounded correction on
 the dry landing allows ordinary navigation to resume toward the original
 goal. Missing landing evidence can leave the player afloat or ashore
 with an `unknown` result. Planning alone never performs this recovery.
+
+When no direct exit is available, navigation can move onto one adjacent
+block of supported shallow water. The dry bank and its braking cell must
+be visible in the same direction and fit the search window. After releasing
+input, the player needs a fresh grounded correction and a stopped stance
+on the shelf. Navigation then plans the wading exit with the remaining
+budget. Floating over the shelf alone cannot confirm a landing.
 
 At a one-layer still-water shelf, the last correction can show the
 player descending even after it stops against a bank. On 2259 a player
