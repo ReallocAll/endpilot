@@ -52,52 +52,6 @@ class PendingEdit:
     proposal: _EditProposal
 
 
-def clipped_goal_turn(search, previous, depths):
-    """Verify one cheap prefix when only part of the goal lies in view."""
-    graph = search.graph
-    origins = search.window.window_origins
-    goal = search.destination
-    if (not isinstance(goal, NearXZGoal) or search.start != graph.origin
-            or not origins or len(origins) < 2 or search.window.handoffs is not None
-            or search.launch.entry_edge is not None or search.launch.defer_walk_edge is not None
-            or any(region.extra_cost for region in graph.rules.step_regions)):
-        return
-    radius = graph.rules.search_radius
-    x, z = goal.position
-    ox, _, oz = graph.origin
-    if max(abs(x - ox), abs(z - oz)) <= radius:
-        return
-    metric = graph._window_metric(search.goal, static_progress=True)
-    if metric is None:
-        return
-    limit = search.expanded + search.exit_credit(search.expanded)
-    # Only use a predecessor already seen by the cheap search. The
-    # chosen window must include the center and improve on this origin.
-    turn = min((c for c in previous if c not in origins and
-                max(abs(c[0] - x), abs(c[2] - z)) <= radius),
-               key=lambda c: (depths[c], metric(c)), default=None)
-    if turn is None or metric(turn) >= metric(graph.origin):
-        return
-    path = [turn]
-    while path[-1] != search.start:
-        path.append(previous[path[-1]])
-    prefix = tuple(reversed(path))
-    if (len(prefix) + search.expanded > limit or not origins.isdisjoint(prefix[1:])
-            or not graph.dry_steps(prefix, level=False)):
-        return
-    cost = 0
-    for a, b in pairwise(prefix):
-        yield from search.pause()
-        if search.timed_out():
-            return search.budget_result()
-        search.expanded += 1
-        if search.walk_edge(graph, a, b, first=a == search.start) is not True:
-            return
-        cost += search.ordinary_cost(a, b)
-    if (yield from search.opens_window(prefix, limit=limit)) and not search.timed_out():
-        return NavigationPlan(*search.args, "partial", prefix, cost=cost, expanded=search.expanded)
-
-
 class SearchPass:
     """Own the open set and predecessor evidence for one capability set."""
 

@@ -314,9 +314,11 @@ without expanding more nodes. If it finds no alternative, it normally
 keeps the verified route.
 
 For a distant foot or horizontal goal, a walk without parkour can also
-preview the first lower landing before committing to two or more
-one-way ledge drops. This separate check uses at most one eighth of
-the remaining expansions, capped at 384, within the same action budget.
+preview the first landing of a chain of one-way drops. If the last
+step is a one-way drop, the planner can check its landing even when
+there is only one drop. An exit above the last drop may be inaccessible
+from below. Both checks share at most one eighth of the remaining
+expansions, capped at 384, within the same action budget.
 If the observed lower area has no exit or return, the bot can withhold
 that partial path and report missing terrain or a range limit. A preview
 that runs out of expansions keeps the original route. Complete paths
@@ -334,6 +336,14 @@ at that turn if the approach is reversible and one lookahead finds a
 closer route beyond the old window without retracing the approach. This
 check spends at most one eighth of the remaining expansions, capped at 384.
 The turn is a partial result. Navigation checks the next leg again.
+
+After crossing a window, the visible part of a `NearXZGoal` may be
+blocked while its center is just outside the window. A fresh search
+can recenter on a confirmed, closer stance that includes the center.
+If the bot is already at the window origin, it can instead verify a
+reversible approach and a path beyond the old boundary. This lookahead
+uses at most one eighth of the remaining expansions, capped at 384.
+Only the approach is authorized. The original goal and budget still apply.
 
 When every possible target column lies beyond the window, a verified
 partial route takes precedence over searching unknown terrain for an

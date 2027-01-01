@@ -23,9 +23,8 @@ from .navigation import (
     AnyGoal, BlockFaceGoal, BoxGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
     NavigationPassage, NavigationPlan, NearXZGoal, Point, XZGoal, _HORIZONTAL_STEPS, _matches_by_cell, _singleton_goal,
 )
-from ._navigation_expansion import (
-    SearchPass, clipped_goal_turn,
-)
+from ._navigation_expansion import SearchPass
+from ._navigation_turn import clipped_goal_turn
 from ._navigation_edits import (
     _NO_EDITS, _TerrainFrontier, _WindowHandoff,
 )
