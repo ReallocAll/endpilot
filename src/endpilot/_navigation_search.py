@@ -796,7 +796,7 @@ class StandingSearch:
 
     def confined_drop(self, nodes):
         """Rank awkward exits last, retaining the first as a fallback."""
-        if self.window.missed_exit and tuple(nodes[-2:]) == self.window.missed_exit:
+        if self.window.missed_exit and self.window.missed_exit in pairwise(nodes):
             return self.window.missed_exit
         if not self.goal_bounds.axial_exits(nodes[-1], self.graph.rules.search_radius):
             return None

@@ -558,7 +558,7 @@ async def cross(owner, mode, movement, *, prefix=None, compact_drop=False):
                     or (owner.actor._supported_stop_feet(owner.world.blocks, owner="navigation") is None
                         and owner.surfaces.dry_edge_center(landing) is None)):
                 return owner.abandon("unknown", result)
-        if (result == "position_changed" and mode == "ordinary" and owner.cursor.partial
+        if (result in ("position_changed", "edge_unavailable") and mode == "ordinary" and owner.cursor.partial
                 and owner.cursor.movement_only and owner.world.window_origins is not None
                 and owner.world.rules.prefer_feasible_ordinary and active.plan.endpoint == landing
                 and source[1] == landing[1] + 1 and owner.actor.input_position is not None
