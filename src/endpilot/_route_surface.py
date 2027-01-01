@@ -56,6 +56,13 @@ def _check_motion(run, generation):
         raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
 
 
+def _surface_report(run, launch_tick):
+    correction = run.reports.server_grounding
+    position = run.actor.position
+    return (correction is not None and correction[0] >= launch_tick and correction[2] is position
+            and position[1] - 1.62 >= run.world.surface - 1)
+
+
 async def rise(run):
     """Hold WANT_UP in the existing stream. Never turn a prediction into a stance."""
     actor, world = run.actor, run.world
@@ -86,15 +93,13 @@ async def rise(run):
             hooks=SubmissionChecks(on_transport_send=verify),
         ), count_motion=True, ground_release=CONTROL_RELEASE)
         await asyncio.sleep(.05)
-        correction = run.reports.server_grounding
-        if (correction is not None and correction[0] >= launch_tick and correction[2] is actor.position
-                and actor.position[1] - 1.62 >= top - 1 and actor._water_ready()):
+        if _surface_report(run, launch_tick) and actor._water_ready():
             verify(None)
             lane = _exit(run)
             if lane is None:
                 break
             if actor.input_position[1] >= top + .1:
-                return await _leave(run, lane, generation)
+                return await _leave(run, lane, generation, launch_tick)
     return run.outcome("unknown", reason="stance_unavailable")
 
 
@@ -137,7 +142,7 @@ def _exit(run):
     return None
 
 
-async def _leave(run, lane, generation):
+async def _leave(run, lane, generation, launch_tick):
     actor, world = run.actor, run.world
     top = world.surface
     x, _, z = world.start
@@ -161,6 +166,17 @@ async def _leave(run, lane, generation):
             if (point is None or abs(dz * (point[0] - x - .5) - dx * (point[2] - z - .5)) > .2
                     or not -.2 <= distance(point) <= span + .201 or not eye - 2 <= point[1] <= eye + 1.3):
                 raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
+        # Air metadata and corrections can change before the link owns the
+        # first direction. Once underway use the ordinary swim reserve.
+        if tick == entry:
+            if not _surface_report(run, launch_tick) or actor.input_position[1] < top + .1:
+                raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
+            if not actor._water_ready():
+                raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
+        elif tick is not None:
+            air = actor._navigation_air_supply()
+            if air is None or air < 80:
+                raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
 
     def constrain(origin, proposal):
         limit = span + .2 if proposal[1] >= eye - .001 else span - .8

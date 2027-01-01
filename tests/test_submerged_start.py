@@ -129,3 +129,60 @@ class SubmergedStart(IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.reason), ("unknown", "edge_unavailable"))
         self.assertEqual(sum(self.flags.UP in f for f in self.frames), 1)
         self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[2])
+
+    async def test_first_direction_requires_launch_air_at_handoff(self):
+        self.bank()
+        send = self.actor._send_typed_input
+        self.actor._navigation_air_supply = lambda: 187
+
+        async def lose_air(packet, before_send=None):
+            if self.flags.UP in packet.input_data:
+                self.actor._navigation_air_supply = lambda: 186
+            await send(packet, before_send)
+            if len(self.frames) == 1:
+                asyncio.get_running_loop().call_soon(self.correct, int(packet.client_tick), .5, 67.6, False)
+
+        self.actor._send_typed_input = lose_air
+        result = await self.bot.navigate(NearXZGoal((2, 0), 0), rules=self.rules, ticks=5, timeout=3)
+        self.assertEqual((result.status, result.reason), ("unknown", "edge_unavailable"))
+        self.assertFalse(any(self.flags.UP in f for f in self.frames))
+        self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[1])
+
+    async def test_newer_submerged_correction_invalidates_the_first_direction(self):
+        self.bank()
+        send = self.actor._send_input
+
+        async def submerge(intent):
+            if len(self.frames) == 2:
+                # After lane selection but before the next frame captures its origin.
+                self.actor._send_input = send
+                self.correct(self.actor._tick - 1, .5, 66.1, False)
+            tick = await send(intent)
+            if len(self.frames) == 2:
+                self.correct(tick - 1, .5, 67.6, False)
+            return tick
+
+        self.actor._send_input = submerge
+        result = await self.bot.navigate(NearXZGoal((2, 0), 0), rules=self.rules, ticks=5, timeout=3)
+        self.assertEqual((result.status, result.reason), ("unknown", "position_changed"))
+        self.assertFalse(any(self.flags.UP in f for f in self.frames))
+        self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[2])
+
+    async def test_underway_direction_keeps_normal_crossing_air_floor(self):
+        self.bank()
+        send = self.actor._send_typed_input
+
+        async def lose_air(packet, before_send=None):
+            if len(self.frames) == 2:
+                self.actor._navigation_air_supply = lambda: 80
+            if len(self.frames) == 3:
+                self.actor._navigation_air_supply = lambda: 79
+            await send(packet, before_send)
+            if len(self.frames) == 1:
+                asyncio.get_running_loop().call_soon(self.correct, int(packet.client_tick), .5, 67.6, False)
+
+        self.actor._send_typed_input = lose_air
+        result = await self.bot.navigate(NearXZGoal((2, 0), 0), rules=self.rules, ticks=5, timeout=3)
+        self.assertEqual((result.status, result.reason), ("unknown", "edge_unavailable"))
+        self.assertEqual(sum(self.flags.UP in f for f in self.frames), 2)
+        self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[3])
