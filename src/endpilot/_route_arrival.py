@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from itertools import pairwise
 
 from ._navigation_goals import _is_gap_jump
@@ -296,6 +297,37 @@ def anchor_transition_suffix(owner, landing):
     _reset_walk_evidence(owner)
 
 
+def _rejoin_rise(owner, source, landing, entry_tick):
+    """A corrected coast can stop on the lip before the partial route hands off."""
+    actor, cursor, world = owner.actor, owner.cursor, owner.world
+    ground = owner.reports.server_grounding
+    if (landing[1] != source[1] + 1 or not cursor.partial or not owner.unassisted_route
+            or not cursor.current_goal.fixed_walk_goal() or not _can_carry_transition(owner)
+            or world.window_origins is None
+            or max(abs(landing[i] - world.graph.origin[i]) for i in (0, 2)) != world.rules.search_radius
+            or not owner.partial_advances(cursor.current_goal, landing)
+            or owner.controls.release_input or owner.controls.release_sneak
+            or owner.travel.accepted_level != landing[1] or ground is None or not ground[1] or ground[0] < entry_tick):
+        return False
+    # The correction must still be the latest report. The released coast
+    # can put the actual feet just beyond it, on the adopted head.
+    if not _fresh_walk_correction(actor.position_observation, ground[2], owner.route_observation_sequence,
+                                  world.window_origins, landing, remaining=owner.budget.remaining,
+                                  expired=owner.expired(), stopped=actor._stop_requested):
+        return False
+    center = owner.surfaces.dry_edge_center(landing)
+    if center is None:
+        return False
+    # Constrain the entry and its runout to this cell. Only reaching
+    # the original partial endpoint can advance the window.
+    anchor_transition_suffix(owner, landing)
+    owner.travel.edge_entry = deque((center,))
+    owner.route_observation_sequence = actor._positions.sequence
+    if owner.callbacks.guard is not None:
+        owner.callbacks.guard.check()
+    return True
+
+
 def _reset_walk_evidence(owner):
     owner.cursor.aimed_cell = None
     owner.travel.reset_walk()
@@ -497,6 +529,7 @@ async def cross(owner, mode, movement, *, prefix=None):
     """
     active, source = owner.cursor.route, owner.cursor.anchor
     landing = active[0]
+    entry_tick = owner.actor._tick
     result = await movement
     owner.travel.water_window_approach = None
     if isinstance(result, NavigationResult):
@@ -507,6 +540,9 @@ async def cross(owner, mode, movement, *, prefix=None):
         owner.travel.land(result.cell[1])
         owner.ascent_grounding = result.replan_grounding
     elif result is not None and result is not ROLLING_LANDING:
+        if (mode in ("ordinary", "supported_rise") and result == "edge_unavailable"
+                and _rejoin_rise(owner, source, landing, entry_tick)):
+            return RECHECK
         if mode == "supported_rise":
             # A contradicted takeoff witness must not authorize a second
             # jump. A released coast already on the upper floor can start
