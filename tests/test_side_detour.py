@@ -17,7 +17,7 @@ from native_ground import RULES, RegionNativeModel, forget_block, put_block
 class SideDetourTest(IsolatedAsyncioTestCase):
     previous = (-3, 66, 0)
 
-    def corridor(self, protocol=2259, **options):
+    def corridor(self, protocol=2259, *, diagonal=False, **options):
         self.actor, blocks = RegionNativeModel().fixture(protocol)
         self.air, = _hashes_for_name("minecraft:air", protocol=protocol)
         self.stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
@@ -31,10 +31,18 @@ class SideDetourTest(IsolatedAsyncioTestCase):
                     put_block(blocks, (x, y, z, 0), self.air)
         for x in (2, 3):
             put_block(blocks, (x, 66, 0, 0), self.stone)
+        if diagonal:
+            # After the first reversible window the bridge steps down two
+            # blocks. A turn at x=7 gives a supported way out to the south.
+            for x in range(5, 8):
+                for z in range(7 if x == 7 else 1):
+                    for y in range(61, 66):
+                        put_block(blocks, (x, y, z, 0), self.stone if y < 64 else self.air)
+                        put_block(blocks, (x, y, z, 1), self.air)
         costs = NavigationCosts(walk=1.5, up=2.25, down=1.75)
         rules = replace(RULES, search_radius=3, vertical_radius=4, prefer_feasible_ordinary=True, costs=costs)
         g, start, goal, _, _, args = self.actor._prepare_navigation_plan(
-            blocks, NearXZGoal((0, 25), 1), replace(rules, **options))
+            blocks, NearXZGoal((-9, 31) if diagonal else (0, 25), 1), replace(rules, **options))
         window = replace(args["window"], window_origins={start, self.previous})
         search = StandingSearch(g, start, goal, args["launch"], args["resources"], window, args["limit"], None, None)
         self.assertIsNone(search.admit())
@@ -129,7 +137,14 @@ class SideDetourTest(IsolatedAsyncioTestCase):
 
 
     async def test_live_replan_crosses_only_verified_seams_and_never_reports_the_turn_as_arrival(self):
-        search, blocks = self.corridor(max_expansions=5000)
+        await self.check_live_turn(diagonal=False)
+
+    async def test_live_replan_keeps_the_proven_turn_after_a_compact_drop(self):
+        self.previous = (-1, 66, -3)
+        await self.check_live_turn(diagonal=True)
+
+    async def check_live_turn(self, *, diagonal):
+        search, blocks = self.corridor(diagonal=diagonal, max_expansions=5000)
         bot = Client("Walker", protocol=2259)
         bot._live.movement, bot._live.blocks = self.actor, blocks
         begin = NavigationRun._start
@@ -149,8 +164,25 @@ class SideDetourTest(IsolatedAsyncioTestCase):
             result = await bot.navigate(search.goal.goal, rules=search.graph.rules,
                                         ticks=220, timeout=20, on_plan=plans.append)
         self.assertFalse(result.arrived)
+        height = 64 if diagonal else 66
         self.assertEqual([(p.status, p.endpoint, p.reused) for p in plans[:4]], [
-            ("partial", (3, 67, 0), False), ("partial", (6, 66, 0), True),
-            ("partial", (7, 66, 3), True), ("partial", (7, 66, 5), True),
+            ("partial", (3, 67, 0), False), ("partial", (6, height, 0), True),
+            ("partial", (7, height, 3), True), ("partial", (7, height, 5), True),
         ])
         self.assertLessEqual(result.expanded, 5000)
+
+    def test_diagonal_exit_needs_permission_and_an_observed_route_beyond_the_drop(self):
+        self.previous = (-1, 66, -3)
+        for case in ("allowed", "denied", "missing"):
+            with self.subTest(case=case):
+                search, blocks = self.corridor(diagonal=True, max_ledge_drop=1 if case == "denied" else 2)
+                if case == "missing":
+                    forget_block(blocks, (7, 63, 6, 0))
+                result = self.probe(search)
+                if case != "allowed":
+                    self.assertIsNone(result)
+                    continue
+                self.assertIsNotNone(result)
+                self.assertEqual(result.plan.status, "partial")
+                self.assertEqual(result.onward, (7, 64, 6))
+                self.assertEqual(result.plan.cost, 9 * Fraction(3, 2) + Fraction(9, 4) + 3 * Fraction(7, 4))

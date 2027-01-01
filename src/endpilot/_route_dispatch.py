@@ -257,7 +257,9 @@ async def choose(run: NavigationRun, step: RouteStep):
           and (motion := run.edges.contact_descent(source, landing)) is not None):
         return await cross(run, "ordinary", OrdinaryCrossing(run).run(motion, landing))
     elif ((_is_gap_jump(source, landing) or dy == -1 or _is_dry_ledge_drop(source, landing)) and not graph.uses_tread(source, landing)
-          and (graph.edge(source, landing, allow_ordinary=False) is not True
+          and (dy == -2 and run.cursor.route.candidate.current_detour_segment
+               and run.cursor.route.candidate.detour.plan.status == "partial"
+               or graph.edge(source, landing, allow_ordinary=False) is not True
                or _is_gap_jump(source, landing)
                and run.actor._navigation_supported_step_start(run.world.blocks, source, landing) is not None)):
         return await ordinary_departure(run, landing)
