@@ -193,6 +193,40 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
                     self.assertTrue(result.arrived, result)
                     self.assertTrue(inputs[frame])
 
+    async def test_second_gap_uses_the_walk_from_the_first_landing(self):
+        actor, blocks = RegionNativeModel().fixture(2259)
+        bot = Client("TwoGaps", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        actor._reports.observed_ground = None
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        for x in (3, 6):
+            for z in range(-7, 8):
+                put_block(blocks, (x, 65, z, 0), air)
+        inputs, launches, landings, plans = [], [], [], []
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            inputs.append(packet.pos_delta.x)
+            if bot.protocol.binding.PlayerAuthInputPacket.InputData.START_JUMPING in packet.input_data:
+                launches.append(len(inputs))
+
+        def observe(event):
+            if event.kind == "transition_completed":
+                landings.append(len(inputs))
+
+        actor._send_typed_input = send
+        result = await bot.navigate(FootGoal((9, 66, 0)), rules=replace(RULES, search_radius=10),
+                                    ticks=120, timeout=10, on_plan=plans.append, on_event=observe)
+        self.assertTrue(result.arrived, result)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(len(launches), 2)
+        self.assertEqual(len(landings), 2)
+        self.assertLess(landings[0], launches[1])
+        approach = inputs[landings[0]:launches[1]]
+        self.assertEqual(approach, sorted(approach))
+
     async def test_gap_after_a_walk_without_a_ground_report(self):
         for material, change in (("grass_block", None), ("stone", None), ("grass_block", "bank"), ("stone", "fill")):
             with self.subTest(material=material, change=change):

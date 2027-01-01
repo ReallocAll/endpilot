@@ -299,7 +299,9 @@ the new support and actual contact.
 
 A straight dry walk can enter a level one-cell gap jump with speed.
 [Baritone distinguishes the takeoff from the committed flight](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementParkour.java#L244-L280).
-Simulate from the current velocity through the run-up, flight and stop.
+Start simulation when the feet enter the selected launch cell. Use the
+actual velocity through the run-up, flight and stop. Braking to reach
+the cell center first can discard the speed needed for the next jump.
 Check the route guard before the run-up and at takeoff. A filled gap
 invalidates the planned jump. After landing, the next walking cell is
 one step from the bank even though the jump covered two steps.

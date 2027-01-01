@@ -135,13 +135,20 @@ def dry_turn(graph, landing, target, dx, dz):
 
 def moving_step(run, route):
     """Try the next dry step from the actual approach before braking to rest."""
-    if (len(route) < 2 or (route[1][1] == route[0][1] and not _is_gap_jump(route[0], route[1]))
+    if (len(route) < 2
             or not run.travel.use_ground_velocity or not run.unassisted_route
             or run.travel.sprint_start is not None
-            or run.reports.observed_ground is False
-            or not run.surfaces.at_center(route[0], run.actor.input_position[0], run.actor.input_position[2])):
+            or run.reports.observed_ground is False):
         return None
     source, landing = route[0], route[1]
+    # A gap simulation includes the approach inside the source cell.
+    # Waiting for its center would brake before the simulator sees the walk.
+    gap = source[1] == landing[1]
+    if gap:
+        if not _is_gap_jump(source, landing):
+            return None
+    elif not run.surfaces.at_center(source, run.actor.input_position[0], run.actor.input_position[2]):
+        return None
     exit_cell = route[2] if len(route) > 2 else None
     x, y, z = source
     dx, dz = x - run.cursor.anchor[0], z - run.cursor.anchor[2]
@@ -149,7 +156,6 @@ def moving_step(run, route):
     vx, vy, vz = run.motion.velocity
     graph = run.world.graph
     approach = y - run.cursor.anchor[1]
-    gap = dy == 0
     span = 2 if gap else 1
     if (abs(approach) > 1 or abs(dy) > 1 or abs(dx) + abs(dz) != 1
             or landing != (x + span * dx, y + dy, z + span * dz)
