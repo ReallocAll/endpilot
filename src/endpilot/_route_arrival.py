@@ -438,8 +438,15 @@ async def cross(owner, mode, movement, *, prefix=None):
         owner.ascent_grounding = result.replan_grounding
     elif result is not None and result is not ROLLING_LANDING:
         if mode == "supported_rise":
-            # A contradicted takeoff witness must not authorize a second jump.
-            return owner.interrupted() or owner.abandon("unknown", result)
+            # A contradicted takeoff witness must not authorize a second
+            # jump. A released coast already on the upper floor can start
+            # a fresh search there without accepting the old route.
+            if (interruption := owner.interrupted()) is not None:
+                return interruption
+            if (result != "edge_unavailable" or not owner.unassisted_route
+                    or owner.actor._supported_stop_feet(owner.world.blocks, owner="navigation") is None
+                    or owner.actor._foot_cell(owner.actor.input_position) != landing):
+                return owner.abandon("unknown", result)
         owner.invalidate(result)
         return RECHECK
 

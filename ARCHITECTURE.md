@@ -220,7 +220,12 @@ Speed changes input acceleration. With both sprint states clear and the
 submitted trajectory intact, the driver can still simulate and send
 zero-input frames through landing and braking. Recheck the prediction
 at dispatch. The modifier gives no authority to steer or start another
-jump. A completed release alone cannot establish arrival.
+jump. A completed release alone cannot establish arrival. A newer walk
+speed reply matching a submitted neutral simulation frame restores only
+the speed estimate. It supplies no ground evidence. After an interrupted
+rise, the planner can start over on the intended upper cell when the
+stopped footprint independently proves support. Keep the original action
+and charge both searches.
 
 For a one-block dry rise or drop followed by a straight walk,
 the ordinary driver can end its neutral braking sequence after landing

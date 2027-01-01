@@ -610,10 +610,19 @@ def _reserve(self, intent: FrameIntent, captured: FrameOrigin, projected: FrameP
         or (captured.hold_position and captured.jump.tick is not None)
         or (captured.ordinary_step is not None and not captured.ordinary_step.on_ground)
     )
+    # A delayed sprint boost can overtake takeoff after the sprint key
+    # was already released. A neutral simulated frame can then attribute
+    # a walk-speed reply, but cannot establish ground or a new stance.
+    boost = self._observed_sprint_speed_at
+    neutral_coast = (not stop_sprint and captured.ordinary_step is not None and not projected.sprinting
+                     and self._active_done is not None and not self._sprint_key
+                     and not (projected.movement.x or projected.movement.y or projected.jump_down)
+                     and boost is not None and boost[1] == captured.generation)
+    airborne_stop = airborne_stop or neutral_coast
     speed_pose = self._ground_speed_pose(airborne_stop=airborne_stop)
     frame.speed_input = None
     frame.ground_stop = None
-    if speed_pose is not None and stop_sprint:
+    if speed_pose is not None and (stop_sprint or neutral_coast):
         moving = bool(projected.movement.x or projected.movement.y or projected.jump_down)
         frame.speed_input = (captured.tick, speed_pose, False, True, projected.next_pos, airborne_stop)
         if not moving and not airborne_stop and self._reports.observed_ground is True and captured.teleport_pending is None:
@@ -627,7 +636,6 @@ def _reserve(self, intent: FrameIntent, captured: FrameOrigin, projected: FrameP
         idle_release = not moving and speed_pose[0] is None
         if moving or idle_release or intent.hooks.validate_step is not None:
             # A checked approach can already be sending walk inputs with the boost released.
-            boost = self._observed_sprint_speed_at
             checked_walk = not projected.sprinting and (idle_release or (intent.hooks.validate_step is not None
                             and (not moving or (boost is not None
                                  and self._ground_speed_pose_matches(boost[3], speed_pose)))))

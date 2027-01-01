@@ -224,6 +224,42 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                     self.assertFalse(any(directional(p) or any("JUMP" in f.name for f in p.input_data)
                                          for p in coast))
 
+    async def test_neutral_coast_speed_reply_allows_a_new_route_from_the_upper_floor(self):
+        for ground, reset in ((None, True), (True, True), (None, False)):
+            with self.subTest(ground=ground, reset=reset):
+                actor, blocks, bot, rules = self.fixture()
+                actor._reports.observed_ground = ground
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                for x in range(3, 10):
+                    for z in range(-5, 6):
+                        region.put_block(blocks, (x, 66, z, 0), stone)
+                plans, coast = [], []
+                boosted = False
+
+                async def send(packet, before_send=None):
+                    nonlocal boosted
+                    if before_send:
+                        before_send()
+                    if boosted and len(plans) == 1:
+                        coast.append(packet)
+                        if reset and len(coast) == 2:
+                            observe_speed(bot, actor, coast[0].client_tick, False)
+                    elif not boosted and .24 < packet.pos_delta.y < .26:
+                        boosted = True
+                        observe_speed(bot, actor, packet.client_tick - 1, True)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((6, 67, 0)), ticks=100, timeout=10, on_plan=plans.append,
+                                            rules=replace(rules, vertical_radius=1, search_radius=7))
+                self.assertGreater(len(coast), 2)
+                self.assertFalse(any(directional(packet) for packet in coast))
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertEqual(result.arrived, reset, result)
+                if reset:
+                    self.assertEqual([plan.nodes[0] for plan in plans], [(0, 66, 0), (3, 67, 0)])
+                    self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
+                    self.assertLessEqual(result.charged_ticks, 100)
+
     async def test_delayed_boost_belongs_only_to_the_continuous_sprint(self):
         actor, _, bot, rules = self.fixture()
         actor._navigation_hunger = lambda: 20
