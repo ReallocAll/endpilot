@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ._navigation_search import SearchLaunch, SearchWindow, StandingSearch
+from ._navigation_search import DetourProgress, SearchLaunch, SearchWindow, StandingSearch
 from contextlib import closing
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
@@ -53,6 +53,7 @@ class SearchHistory:
     used_ascents: frozenset
     deferred_walk: Callable | None
     probe_detour: bool = False
+    detour: DetourProgress = field(default_factory=DetourProgress)
 
 
 @dataclass(slots=True)
@@ -61,6 +62,7 @@ class SearchJob:
 
     steps: Generator[None, None, RouteCandidate | None]
     staged: bool
+    detour: DetourProgress
     done: bool = False
     result: RouteCandidate | None = None
 
@@ -221,12 +223,7 @@ class RouteSearch:
 
     def search_steps(
         self, current, current_goal, start_eye, planning_graph, resources, launch, history,
-        *,
-        origins=None,
-        ignore_permissions=False,
-        resume=(),
-        accept_terrain=None,
-        should_pause=None,
+        *, origins=None, ignore_permissions=False, resume=(), accept_terrain=None, should_pause=None,
     ):
         before = self.budget.expanded
         used_deferrals = []
@@ -234,11 +231,26 @@ class RouteSearch:
         can_edit = resources.editable
         preferred = tuple(handoff.stance for handoff in resume) if self.budget.remaining > 0 else ()
         follow_partial = [] if self.target.follow_wake is not None and self.target.pickup is None and not ignore_permissions else None
+        clipped_unknown = None
+        offer = accept_terrain
+        rules = self.plan_rules
+        # A stalled search already tried the bounded proof. Leave all
+        # other policies and their original terrain callbacks unchanged.
+        if (rules.prefer_feasible_ordinary and rules.max_digs == rules.max_placements == 0
+                and not (rules.allow_open_doors or rules.open_passages or rules.pressure_passages
+                         or ignore_permissions or can_edit or resume or history.probe_detour)
+                and history.deferred_walk is None and _matches_by_cell(current_goal.goal)
+                and origins is not None and origins is self.world.window_origins):
+            clipped_unknown = []
+            offered = []
+            if accept_terrain is not None:
+                def offer(frontier):
+                    accepted = accept_terrain(frontier)
+                    offered.append((accepted, frontier))
+                    return accepted
 
-        def plan_from_current(
-            *, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True, detour=False,
-            probe=False,
-        ):
+        def plan_from_current(*, handoffs=None, preferred_handoffs=(), allow_edits=True,
+                              require_edit=True, detour=False, probe=False):
             nonlocal refused_plan, refusals
             skipped_water = False
             # Limit only the dry proof. Keep collision geometry and all live
@@ -285,7 +297,10 @@ class RouteSearch:
                         require_edit=require_edit,
                         detour=detour,
                         skip_jump_chains=probe,
-                        accept_terrain=accept_terrain if out_handoffs is None and not probe else None,
+                        detour_progress=(history.detour if rules.prefer_feasible_ordinary and detour
+                                         and not (probe or allow_edits) else None),
+                        clipped_unknown=clipped_unknown if out_handoffs is None and not probe else None,
+                        accept_terrain=offer if out_handoffs is None and not probe else None,
                         follow_partial=follow_partial if out_handoffs is None else None,
                     ),
                 )
@@ -367,24 +382,26 @@ class RouteSearch:
             proof = yield from plan_from_current(handoffs=handoffs)
             if proof.status in ("found", "budget", "unknown"):
                 plan = proof
+        # Only a confirmed exit in this exact failed pass can justify
+        # a probe. Preserve accepted requests and announcement waits.
+        uncertain = bool(clipped_unknown and plan is clipped_unknown[-1] and not any(
+            accepted or self.terrain_coverage(frontier, start_confirmed=True)[1] for accepted, frontier in offered))
         if (
-            plan.status == "range_limited"
-            and self.world.window_origins is not None
-            and origins is self.world.window_origins
-            and not ignore_permissions
-            and self.budget.remaining > 0
+            (plan.status == "range_limited" or uncertain)
+            and self.world.window_origins is not None and origins is self.world.window_origins
+            and not ignore_permissions and self.budget.remaining > 0
             and self.budget.expanded < self.world.rules.max_expansions
             and not self.budget.expired()
-            and _matches_by_cell(current_goal.goal)
-            and not self.world.rules.pressure_passages
+            and _matches_by_cell(current_goal.goal) and not self.world.rules.pressure_passages
         ):
             # Preserve an intact detour before exploring terrain changes.
             # A mixed route must also reach the goal in the projected world
             # before we can walk away from it. Both passes share one budget.
-            proof = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False, detour=True)
+            proof = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False,
+                                                 detour=True, probe=uncertain)
             if can_edit and proof.status not in ("found", "budget"):
                 proof = yield from plan_from_current(handoffs=handoffs, require_edit=False, detour=True)
-            if proof.status in ("found", "budget"):
+            if proof.status == "found" or proof.status == "budget" and (not uncertain or self.budget.expired()):
                 plan = proof
         full_detour = (plan if handoffs and handoffs[0].detour and plan.status == "found"
                        and handoffs[0].before_edit and not plan.passages and _matches_by_cell(plan.goal) else None)
@@ -393,18 +410,7 @@ class RouteSearch:
         # Publish the call's permissions, including other dimensions. Searches
         # account for spent edits separately, for the lifetime of this action.
         plan = replace(plan, rules=self.plan_rules, expanded=self.budget.expanded - before)
-        descent_certificate = None
-        # Failed launches can influence routing, never authorize a direct stop.
-        if (used_deferrals and all(record.handoff_eligible for record in used_deferrals)
-                and self.target.pickup is None and plan.status == "found" and not (plan.edits or plan.passages)):
-            for source, destination in pairwise(plan.nodes):
-                if (
-                    source[1] - destination[1] == 1
-                    and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) == 1
-                    and planning_graph.edge(source, destination, allow_ordinary=False) is True
-                ):
-                    descent_certificate = (source, destination), tuple(used_deferrals)
-                    break
+        descent_certificate = self.descent_certificate(plan, planning_graph, used_deferrals)
         approach = (
             replace(follow_partial[0], rules=self.plan_rules, expanded=plan.expanded)
             if follow_partial and plan.status in ("unknown", "unreachable", "range_limited")
@@ -413,6 +419,17 @@ class RouteSearch:
         candidate = RouteCandidate(plan, expected_eye=expected_eye, handoffs=tuple(handoffs),
                                    descent_certificate=descent_certificate, refused_launches=rejected)
         return candidate, approach, full_detour
+
+    def descent_certificate(self, plan, graph, used_deferrals):
+        # Failed launches can influence routing, never authorize a direct stop.
+        if (used_deferrals and all(record.handoff_eligible for record in used_deferrals)
+                and self.target.pickup is None and plan.status == "found" and not (plan.edits or plan.passages)):
+            for source, destination in pairwise(plan.nodes):
+                if (source[1] - destination[1] == 1
+                        and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) == 1
+                        and graph.edge(source, destination, allow_ordinary=False) is True):
+                    return (source, destination), tuple(used_deferrals)
+        return None
 
     def live_steps(
         self, current, current_goal, start_eye, bounds, resources, *, history, staged_window=None,

@@ -48,6 +48,13 @@ class SearchLaunch:
     defer_walk_edge: Callable[['_StandingGraph', Cell, Cell], bool] | None = None
 
 
+@dataclass(slots=True)
+class DetourProgress:
+    """A live walk-only proof can change priority without losing its open set."""
+    active: bool = False
+    favor_unseen: bool = False
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SearchWindow:
     window_origins: set[Cell] | frozenset[Cell] | None = None
@@ -55,9 +62,11 @@ class SearchWindow:
     preferred_handoffs: tuple[Cell, ...] = ()
     detour: bool = False
     skip_jump_chains: bool = False
+    detour_progress: DetourProgress | None = None
     require_edit: bool = True
     accept_terrain: Callable[[_TerrainFrontier], bool] | None = None
     follow_partial: list[NavigationPlan] | None = None
+    clipped_unknown: list[NavigationPlan] | None = None
 
 
 class _OrdinaryPlanEdgeMemo:
@@ -451,6 +460,10 @@ class StandingSearch:
 
     def finish_without_route(self, status):
         result = NavigationPlan(*self.args, status, expanded=self.expanded)
+        # A missing exit need not be the only one. Keep the unknown
+        # verdict unless a separate search proves an entire route.
+        if status == "unknown" and self.clipped and self.window.clipped_unknown is not None:
+            self.window.clipped_unknown.append(result)
         if self.follow_search is None or self.partial is not None:
             return result
         start_feet = ((self.launch.start_eye[0], self.launch.start_eye[1] - 1.62, self.launch.start_eye[2]) if self.launch.start_eye is not None

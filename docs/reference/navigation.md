@@ -823,12 +823,20 @@ It excludes editing, passage operations, pending handoffs, pickup, follow,
 and searches launched for a future stance. It is not a wall-clock
 guarantee for arbitrary callbacks, server delays or the entire route.
 
-The next live search can try a route without momentum jump chains, then a
-dry detour. The respective probes spend up to 384 and 128 expansions,
+If a complete dry detour is already being searched, recovery preserves its
+open set and predecessors. Weighted search gives more priority to unseen
+cells. With a weight of 1 this preference only breaks ties. Recovery
+keeps the original movement prices and expansion accounting.
+
+Otherwise the next live search can try a route without momentum jump chains,
+then a dry detour. The respective probes spend up to 384 and 128 expansions,
 each capped at half the remaining allowance. Backtracking across windows
 requires a complete verified detour. Probes run at most once until the
-player moves again. The complete planner can still use the remaining
-budget. Read [the independent route check](../../scripts/navigation_check.md)
+player moves again. If an unknown edge masks an observed exit, a no-edit
+search can also try the bounded dry detour before reporting `unknown`.
+Pending terrain requests and column announcements take precedence. Failure
+of that probe preserves the uncertainty. The complete planner can still
+use the remaining budget. Read [the independent route check](../../scripts/navigation_check.md)
 to compare recovery events with actual movement on a test server.
 
 ### Bounded ordinary-route acceptance
@@ -1332,7 +1340,7 @@ while navigation continues.
 | `started` | After argument validation, before waiting for the movement lock. |
 | `plan` | After each execution search, including unsuccessful ones. `adopted` marks a route eligible for `on_plan`. This event comes first. |
 | `invalidated` | When execution abandons an adopted plan. `reason` is `position_changed`, `stance_unavailable`, `edge_unavailable`, `goal_unmatched`, or `dimension_changed`. A dimension reload can invalidate a route under the same ID. |
-| `recovery` | A stalled live search starts a bounded alternative under the original goal and limits. This event alone does not establish a change in position or arrival. |
+| `recovery` | A stalled search redirects a running detour or starts a bounded alternative under the original goal and limits. This event alone does not establish a change in position or arrival. |
 | `transition_completed` | After a special edge completes, such as a confirmed ascent or descent, before planning from the observed landing. |
 | `passage` | On an authorized passage action. `passage_phase` is `opened`, `passed`, `restored`, `open_unknown`, `restore_unknown`, or `external_change`. |
 | `finished` | Once the call exits and releases any movement lock it acquired. `result` is the returned result if available. An exception or cancellation sets `reason` to `error` or `cancelled` and still propagates. |

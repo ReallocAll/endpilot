@@ -1,0 +1,118 @@
+"""A blocked goal can have a complete dry route beside an uncertain exit."""
+
+from dataclasses import replace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+from endpilot import Client, FootGoal
+from endpilot._route_action import NavigationRun
+from endpilot._route_recovery import RouteRecovery
+from endpilot._route_search import RouteSearch
+from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
+from native_ground import RULES, RegionNativeModel, forget_block, put_block
+
+
+class UnknownWindowDetour(IsolatedAsyncioTestCase):
+    def enclosure(self, protocol=2259, *, closed=False):
+        actor, blocks = RegionNativeModel().fixture(protocol)
+        actor._navigation_air_supply = lambda: 300
+        bot = Client("Walker", protocol=protocol)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+        # The east goal requires leaving through the west, then walking
+        # outside the first window. The last wall can seal that exit.
+        walls = {(x, z) for x in range(-3, 2) for z in (-2, 2)}
+        walls.update((1, z) for z in range(-1, 2))
+        if closed:
+            walls.update((-4, z) for z in range(-2, 3))
+        for x, z in walls:
+            for y in (66, 67, 68):
+                put_block(blocks, (x, y, z, 0), stone)
+        rules = replace(RULES, search_radius=2, allow_swimming=True, max_expansions=160,
+                        prefer_feasible_ordinary=True)
+        return bot, actor, blocks, rules
+
+    async def test_water_continues_beyond_window_beside_known_dry_exit(self):
+        bot, actor, blocks, rules = self.enclosure()
+        for x in range(-6, 0):
+            put_block(blocks, (x, 65, 0, 0), _SOURCE_WATER_HASH)
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        actor._send_typed_input = send
+        goal = FootGoal((6, 66, 0))
+        plans = []
+        result = await bot.navigate(goal, rules=rules, ticks=240, timeout=20, on_plan=plans.append)
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(result.stand_position, goal.position)
+        self.assertLess(plans[0].endpoint[0], 0)
+        self.assertEqual(plans[0].expanded, result.expanded)
+        self.assertTrue(all(p.goal == goal and not (p.edits or p.passages) for p in plans))
+        self.assertFalse(any(x < 0 and z == 0 for p in plans for x, _, z in p.nodes))
+
+    async def test_missing_side_exit_needs_a_complete_proof_within_its_allowance(self):
+        for limit, closed in ((160, False), (60, False), (160, True)):
+            with self.subTest(limit=limit, closed=closed):
+                bot, actor, blocks, rules = self.enclosure(2225, closed=closed)
+                forget_block(blocks, (-3, 66, 0, 0))
+                plans = []
+                with patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send:
+                    result = await bot.navigate(FootGoal((6, 66, 0)), rules=replace(rules, max_expansions=limit),
+                                                ticks=240, timeout=10, on_plan=plans.append,
+                                                route_guard=lambda view: view.phase != "adopted")
+                send.assert_not_awaited()
+                if closed or limit == 60:
+                    self.assertEqual((result.status, plans), ("unknown", []))
+                    self.assertLess(result.expanded, limit)
+                else:
+                    self.assertEqual(result.status, "stopped")
+                    self.assertLess(plans[0].endpoint[0], 0)
+
+    async def test_offer_of_unknown_direct_edge_preserves_a_request_or_announcement_wait(self):
+        for coverage in ((True, False), (False, True), (False, False)):
+            with self.subTest(coverage=coverage):
+                bot, actor, blocks, rules = self.enclosure()
+                blocks._columns[0, 0].received[7] = None
+                for y in (66, 67, 68):
+                    forget_block(blocks, (1, y, 0, 0))
+                with (patch.object(RouteSearch, "terrain_coverage", return_value=coverage),
+                      patch.object(NavigationRun, "observe_candidate", return_value=False) as observe,
+                      patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send):
+                    result = await bot.navigate(FootGoal((2, 66, 0)), rules=rules, ticks=200, timeout=10,
+                                                route_guard=lambda view: view.phase != "adopted")
+                send.assert_not_awaited()
+                if any(coverage):
+                    self.assertEqual(result.status, "unknown")
+                    observe.assert_awaited_once()
+                else:
+                    self.assertEqual(result.status, "stopped")
+                    observe.assert_not_awaited()
+
+    async def test_other_policies_keep_the_unknown_exit_without_a_probe(self):
+        for options in (dict(prefer_feasible_ordinary=False), dict(max_digs=1),
+                        dict(max_placements=1), dict(allow_open_doors=True)):
+            with self.subTest(options=options):
+                bot, actor, blocks, rules = self.enclosure()
+                forget_block(blocks, (-3, 66, 0, 0))
+                with patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send:
+                    result = await bot.navigate(FootGoal((6, 66, 0)), rules=replace(rules, **options),
+                                                ticks=240, timeout=10,
+                                                route_guard=lambda view: view.phase != "adopted")
+                self.assertEqual(result.status, "unknown")
+                send.assert_not_awaited()
+
+    async def test_stalled_recovery_does_not_pay_again_for_the_same_failed_detour(self):
+        counts = []
+        for recovering in (False, True):
+            bot, actor, blocks, rules = self.enclosure(closed=True)
+            forget_block(blocks, (-3, 66, 0, 0))
+            with (patch.object(RouteRecovery, "take_probe", return_value=recovering),
+                  patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send):
+                result = await bot.navigate(FootGoal((6, 66, 0)), rules=rules, ticks=240, timeout=10)
+            self.assertEqual(result.status, "unknown")
+            send.assert_not_awaited()
+            counts.append(result.expanded)
+        # Both orders pay once for local search and once for the dry proof.
+        self.assertEqual(*counts)

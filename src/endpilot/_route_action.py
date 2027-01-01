@@ -461,7 +461,7 @@ class NavigationRun:
         history = SearchHistory(frozenset(self._used_ascents), self.walk_recovery.search_filter,
                                 probe_detour=staged_window is None and self.walk_recovery.take_probe())
         steps = self.planner.live_steps(*args, history=history, staged_window=staged_window, **options)
-        return SearchJob(steps, staged=staged_window is not None)
+        return SearchJob(steps, staged=staged_window is not None, detour=history.detour)
 
     async def search_live(self, *args, **options):
         return await self.finish_search(self.start_search(*args, **options))
@@ -490,6 +490,13 @@ class NavigationRun:
                 # A forecast becomes eligible once we have actually arrived
                 # at its origin. Until then it owns its already paid work.
                 if (parked or not job.staged) and self.walk_recovery.recover_search():
+                    if job.detour.active:
+                        # We are already proving a way around the obstacle.
+                        # Keep predecessors and redirect repeated positions
+                        # behind new ground instead of paying for a restart.
+                        job.detour.favor_unseen = True
+                        self.walk_recovery.take_probe()
+                        continue
                     self.check_active()
                     return None
             return job.result

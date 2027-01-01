@@ -44,8 +44,8 @@ receipt status and reason, release state, frames, charged ticks and search
 expansions. It also records adopted plans as `[time_s, status, node_count]`
 and invalidations as `[time_s, reason]`. A new plan can simply extend a
 partial route. The separate `recovery_times` list contains monotonic
-timestamps when the client starts an alternative search after detecting
-a stall. The report converts them to offsets in `recovery_s` and counts
+timestamps when the client redirects a detour or starts an alternative
+search after detecting a stall. The report converts them to offsets in `recovery_s` and counts
 them in `recoveries`. Such events alone establish neither displacement
 nor a stall under the independent measurement below.
 

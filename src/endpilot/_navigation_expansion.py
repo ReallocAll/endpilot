@@ -93,6 +93,12 @@ class SearchPass:
         # or actions of its already expanded descendants.
         self.closed = set() if weight != 1 else None
         self.detour_costs = None
+        self.seen_cells = None
+        progress = self.search.window.detour_progress
+        if progress is not None and not search.can_edit:
+            progress.active = True
+            if weight == 1:
+                self.seen_cells = set()
         if self.search.window.detour and not search.can_edit and weight > 1:
             self.detour_costs = {}
             self.extra_weight = weight - 1
@@ -124,6 +130,10 @@ class SearchPass:
         # Weighted searches already prefer progress. Keep their cheaper
         # arrival first on a tie. Never compare distinct terrain states.
         tie = (rank,) if self.closed is not None else (rank.openings, rank.height_changes, -rank.cost)
+        if self.seen_cells is not None:
+            # Unweighted search must still settle the cheapest state.
+            # Change only the final tie before insertion order.
+            tie = (*tie, self.search.window.detour_progress.favor_unseen and cell in self.seen_cells)
         if self.mixed:
             # On equal estimates, exhaust unmodified alternatives first.
             # A pending write already pays its cost but has no state yet.
@@ -190,7 +200,10 @@ class SearchPass:
                     # Move g + w*h toward w*(g + h) once. Cap the
                     # adjustment at one corner-to-corner walk so that a
                     # long approach cannot indefinitely defer a repeat.
-                    extra = self.extra_weight * min(rank.cost, self.window_diameter_cost)
+                    progress = self.search.window.detour_progress
+                    penalty = (self.window_diameter_cost if progress is not None and progress.favor_unseen
+                               else min(rank.cost, self.window_diameter_cost))
+                    extra = self.extra_weight * penalty
                     heappush(self.queue, ((score + extra, tie, serial), rank, state))
                     continue
             if self.search.exhausted():
@@ -199,6 +212,8 @@ class SearchPass:
                 self.closed.add(state)
             self.search.expanded += 1
             cell, edits, origin = state if self.using_states else (state, _NO_EDITS, self.search.graph.origin)
+            if self.seen_cells is not None:
+                self.seen_cells.add(cell)
             window = self.search_graph if origin == self.search.graph.origin else self.search_graph._with_origin(origin)
             if edits == _NO_EDITS and self.prefix_graph is not self.search_graph:
                 graph = self.prefix_graph
