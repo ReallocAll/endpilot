@@ -147,6 +147,45 @@ async def recover_water_start(run):
     return result
 
 
+async def wade_from_bank(run, step, source, landing):
+    """Exchange the preceding dry support for one checked entry into a new lane."""
+    actor, blocks = run.actor, run.world.blocks
+    position = actor.input_position
+    contact, footing = step.idle_contact, run.travel.water_footing
+    span = abs(landing[0] - source[0]) + abs(landing[2] - source[2])
+    shore = run.world.graph._water_shore(source, landing, span)
+    if (not isinstance(shore, _WadingShore) or shore.bend is not None or shore.depths[0] != 0
+            or step.deck_walk or step.descent_walk or not run.unassisted_route
+            or not run.cursor.current_goal.fixed_walk_goal() or run.has_passage_permissions
+            or run.goal_spec.pickup or run.goal_spec.follow_wake):
+        return run.abandon("unknown", "edge_unavailable")
+
+    def supported():
+        if (position is None or actor.input_position is not position or actor._foot_cell(position) != source
+                or run.controls.release_sneak or run.reports.teleport_pending is not None
+                or run.motion.unconfirmed_ground_release_tick is not None
+                or not run.surfaces.reached_cell(source, position[0], position[2])
+                or blocks.terrain.cruise_stance(source) is not True):
+            return False
+        if contact is not None:
+            return (footing is None and contact.navigation_only
+                    and actor._idle_motion.contact_at(blocks, source[1]) is contact)
+        return (footing is not None and run.travel.water_footing is footing
+                and run.reports.observed_ground is True and run.surfaces.water_has_footing(source[1]))
+
+    def transfer():
+        if not supported():
+            raise _WalkInterrupted(run.abandon("unknown", "edge_unavailable"))
+        if contact is not None:
+            actor._idle_motion.discard_contact(contact)
+        run.travel.water_footing = None
+        run.travel.water_runout = None
+
+    if not supported():
+        return run.abandon("unknown", "landing_unconfirmed")
+    return await WadingCrossing(run, bank=transfer).run(source, landing, shore)
+
+
 async def cross_water(run, source, landing):
     """A stopped swimmer can clear the final submerged step on the adopted axis."""
     actor = run.actor

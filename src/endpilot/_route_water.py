@@ -528,14 +528,12 @@ class SwimCrossing:
 class WadingCrossing:
     """Evidence for a single traversal. Discard on departure from this edge."""
 
-    def __init__(self,owner):
-        self.owner=owner
+    def __init__(self, owner, *, bank=None):
+        self.owner, self.bank = owner, bank
 
     async def run(self, source, landing, shore, *, lift=False, graph=None):
         self.graph = self.owner.world.graph if graph is None else graph
-        self.source = source
-        self.landing = landing
-        self.shore = shore
+        self.source, self.landing, self.shore = source, landing, shore
         self.sx, start_y, self.sz = self.source
         lx, self.sy, lz = landing
         self.span = len(shore.depths)
@@ -558,15 +556,14 @@ class WadingCrossing:
         x, _, z = actor.input_position
         if (not actor._standard_ground_motion(self.owner.world.blocks)
             or (self.shore.depths[0] != 1 and not self.owner.surfaces.at_center(self.source, x, z))
-            or (not lift and (not actor._at_standing_height(start_y) or self.owner.reports.observed_ground is False))
+            or (not lift and (not actor._at_standing_height(start_y) or self.owner.reports.observed_ground is False and self.bank is None))
             or self.owner.reports.teleport_pending is not None
             or self.owner.motion.jump_was_pressed
             or self.owner.surfaces.horizontal_speed() >= _REST_SPEED
             or not self.shore.entry_air_fits(air)
         ):
             return self.owner.abandon("unknown", "edge_unavailable")
-        self.first_tick = self.owner.actor._tick
-        self.generation = self.owner.reports.pose_generation
+        self.first_tick, self.generation = actor._tick, self.owner.reports.pose_generation
         self.source_air = self.swim_tick = self.swim_confirmed = None
         self.jump_tick = self.jump_sequence = self.wet_origin = None
         self.phase, self.held_sneak, self.held_sprint = "wade", False, False
@@ -851,6 +848,9 @@ class WadingCrossing:
             if not reads.current or air is None or air < 80:
                 raise _WalkInterrupted(self.owner.abandon("unknown", "edge_unavailable"))
 
+            if self.bank is not None:
+                self.bank()
+                self.bank = None
         return verify
 
     async def drive(self):
