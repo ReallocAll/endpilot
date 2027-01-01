@@ -141,3 +141,55 @@ class ShoreTurn(IsolatedAsyncioTestCase):
         else:
             self.assertEqual(result.reason, "edge_unavailable")
             self.assertLess(max(p.pos.z for p in frames), 1)
+
+    async def test_next_lane_skips_a_deep_pocket_only_with_shelf_contact(self):
+        for grounded in (True, False):
+            with self.subTest(grounded=grounded):
+                await self.next_lane(grounded)
+
+    async def test_next_lane_rechecks_the_bank_before_sending(self):
+        await self.next_lane(True, lose_bank=True)
+
+    async def next_lane(self, grounded, *, lose_bank=False):
+        bot, actor, blocks, rules = test_wading_shelf.WadingStart.fixture()
+        for x in range(5, 8):
+            for z in range(-8, 9):
+                for y in range(64 if x == 6 else 66, 67):
+                    put_block(blocks, (x, y, z, 0), _SOURCE_WATER_HASH)
+        b = bot.protocol.binding
+        actor._tick = 10
+        actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
+            tick=9, on_ground=True, pos=b.Vec3(x=.5, y=67.62, z=.5), pos_delta=b.Vec3(y=-.005))))
+        corrected = removed = False
+        frames = []
+
+        async def send(packet, before_send=None):
+            nonlocal corrected, removed
+            if lose_bank and not removed and packet.pos.x > 4.55:
+                removed = True
+                forget_block(blocks, (4, 66, 0, 0))
+            if before_send:
+                before_send()
+            if corrected:
+                frames.append(packet)
+            elif packet.pos.x > 7.35:
+                corrected = True
+                actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                    tick=int(packet.client_tick), on_ground=grounded, pos=b.Vec3(x=7.49, y=67.62001, z=.5),
+                    pos_delta=b.Vec3(x=.138, y=-.005))))
+
+        actor._send_typed_input = send
+        result = await bot.navigate(FootGoal((8, 67, 0)), rules=replace(rules, prefer_feasible_ordinary=True),
+                                    ticks=180, timeout=14)
+        if lose_bank:
+            self.assertTrue(removed)
+            self.assertFalse(corrected)
+            self.assertFalse(result.arrived)
+            self.assertEqual(result.reason, "edge_unavailable")
+            return
+        self.assertTrue(frames)
+        self.assertLess(len(frames), 50)
+        self.assertEqual(result.arrived, grounded, result)
+        flags = b.PlayerAuthInputPacket.InputData
+        self.assertEqual(any(flags.JUMP_PRESSED_RAW in p.input_data for p in frames), grounded)
+        self.assertFalse(result.input_release_unconfirmed)
