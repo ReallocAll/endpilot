@@ -38,10 +38,9 @@ _WEB_DROP_TOOLS = {
     "minecraft:web": frozenset({"minecraft:shears"}),
 }
 _SILK_TOUCH_ORE_DROPS = {
-    "minecraft:diamond_ore": "minecraft:diamond",
-    "minecraft:deepslate_diamond_ore": "minecraft:diamond",
-    "minecraft:iron_ore": "minecraft:raw_iron",
-    "minecraft:deepslate_iron_ore": "minecraft:raw_iron",
+    f"minecraft:{prefix}{ore}_ore": f"minecraft:{drop}"
+    for ore, drop in (("coal", "coal"), ("diamond", "diamond"), ("iron", "raw_iron"))
+    for prefix in ("", "deepslate_")
 }
 _HASTE_I_SPEED_MULTIPLIER = 1.44
 _CRACK_PROGRESS_SCALE = 65535

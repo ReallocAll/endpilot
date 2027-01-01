@@ -172,11 +172,15 @@ specific drop. Look up the item network ID with the current session's
 `bot.item_registry.id_for_name()`. Passing `None` uses the ordinary ranking.
 An explicit drop ID requires `require_harvest=True` and `prefer_held_on_tie=False`.
 
-For iron and diamond ores, including their deepslate variants, request the
-matching ore item to select a pickaxe with Silk Touch I. Request
-`minecraft:raw_iron` or `minecraft:diamond` to select an eligible pickaxe
-without Silk Touch. For `minecraft:web`, request `minecraft:string` to select
-a sword or `minecraft:web` to select shears.
+For coal, iron and diamond ores, including their deepslate variants,
+request the matching ore item to select a pickaxe with Silk Touch I.
+For an eligible pickaxe without Silk Touch, request `minecraft:coal`,
+`minecraft:raw_iron` or `minecraft:diamond` respectively. A plain wooden
+pickaxe qualifies for coal. To preserve a deepslate coal ore block,
+request `minecraft:deepslate_coal_ore` with a Silk Touch pickaxe available.
+
+For `minecraft:web`, request `minecraft:string` to select a sword or
+`minecraft:web` to select shears.
 
 The query sends no packets. An unobserved block, an unsupported combination,
 or a lack of matching tools returns `None`. When the equip call cannot find a
@@ -516,12 +520,11 @@ shears. The same requirement applies to authorized refill chests. The bot
 checks the equipped tool again before starting to mine. A confirmed shortage
 ends the attempt with `tool_unavailable` before mining.
 
-For diamond ore and deepslate diamond ore, request `minecraft:diamond` to
-use an eligible pickaxe without Silk Touch. Request the matching ore item
-to use an eligible pickaxe with Silk Touch I. Both counted methods apply
-this rule to inventory tools and authorized refill chests. The pickaxe's
-enchantments must be readable. Fortune pickups count by the actual quantity
-confirmed in inventory.
+For coal, iron and diamond ores, including their deepslate variants,
+both counted methods apply the [same Silk Touch rules](#choose-a-tool-for-a-specific-drop)
+to inventory tools and authorized refill chests. The pickaxe's enchantments
+must be readable. Fortune pickups count by the actual quantity confirmed in
+inventory.
 
 Read `CountedBlockCollection.collected_count` for the quantity of `item_id`
 attributed to the targets and confirmed in the main inventory. A pickup or
