@@ -22,6 +22,15 @@ _BlockPosition = Annotated[tuple[StrictInt, ...], Field(min_length=3, max_length
 _SearchWeight = Annotated[float, Field(strict=True, ge=1, allow_inf_nan=False)]
 
 
+def _include_signs(bot, rows):
+    for row in rows:
+        if (row["name"] or "").endswith(("_sign", ":sign")):
+            sign = bot.observed_sign(row["position"])
+            row["sign"] = None if sign is None else dict(
+                front_text=sign.front_text, back_text=sign.back_text, waxed=sign.waxed,
+            )
+
+
 class Events:
     """Non-consuming history. Cursors advance across reconnects in this MCP process."""
 
@@ -271,30 +280,35 @@ class PlayerActions:
     ) -> dict[str, Any]:
         """Provide positions as [x, y, z] integer triples or name for nearby search.
         Positions read the cache unless timeout > 0.
+        Primary-layer signs include both texts and wax status in sign (null if unknown).
         Check observed or complete before inferring absence."""
         if (positions is None) == (name is None):
             raise ValueError("provide positions or name")
         if name is not None:
             if layer or timeout:
                 raise ValueError("layer and timeout apply only to positions")
-            return asdict(self.connected_bot().find_blocks(name, radius=radius, limit=limit))
+            bot = self.connected_bot()
+            result = asdict(bot.find_blocks(name, radius=radius, limit=limit))
+            _include_signs(bot, result["matches"])
+            return result
         if not 1 <= len(positions) <= 512:
             raise ValueError("provide 1 to 512 positions")
         with self._connection_action() as bot:
             values = await bot.observe_blocks(positions, layer=layer, timeout=timeout)
-            return {
-                "blocks": [
-                    dict(
-                        name=bot.observed_block_name(pos, layer=layer),
-                        position=pos,
-                        layer=layer,
-                        observed=b is not None,
-                        runtime_id=b.runtime_id if b else None,
-                        is_air=b.is_air if b else None,
-                    )
-                    for pos, b in zip(positions, values, strict=True)
-                ]
-            }
+            rows = [
+                dict(
+                    name=bot.observed_block_name(pos, layer=layer),
+                    position=pos,
+                    layer=layer,
+                    observed=b is not None,
+                    runtime_id=b.runtime_id if b else None,
+                    is_air=b.is_air if b else None,
+                )
+                for pos, b in zip(positions, values, strict=True)
+            ]
+            if layer == 0:
+                _include_signs(bot, rows)
+            return {"blocks": rows}
 
     @property
     def moving(self):

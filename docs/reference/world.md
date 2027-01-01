@@ -949,7 +949,7 @@ factory that raises cleans up resources it acquired before returning.
 `bot.observed_sign(position)` returns the observed front text, back text,
 dimension ID, and wax status of a standing or hanging sign. It returns `None`
 when the sign data is unknown. Sign data comes from standalone
-`BlockActorDataPacket` updates and, on protocol 2225, from received
+`BlockActorDataPacket` updates and, on protocols 2225 and 2259, from received
 sub-chunk payloads. Reading the observation does not request world data.
 
 Stand close to a sign the bot has observed. `await bot.edit_sign(position, text,

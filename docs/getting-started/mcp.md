@@ -33,7 +33,7 @@ is releasing the previous identity. Wait briefly before trying again.
 | `observe` | Read predicted feet, vitals, held item and nearby actors. Set `details=true` for support evidence and the latest server position, source and sequence. Protocol coordinates may be stale and differ from feet. |
 | `entities` | Filter loaded actors by type, name or radius. Request `type="player"` for the separate player roster. A roster entry need not have a known position. |
 | `inventory` | Read occupied slots and equipment. Request `details=true` for known durability, names and enchantments. Missing metadata means unknown. |
-| `blocks` | Pass `positions` as up to 512 XYZ triples, or search with `name` and `radius`. Unknown cells and incomplete searches cannot prove absence. |
+| `blocks` | Pass `positions` as up to 512 XYZ triples, or search with `name` and `radius`. Primary-layer signs include `sign` with `front_text`, `back_text` and `waxed`. A null `sign` means unknown data, an empty string means a blank side. Unknown cells and incomplete searches cannot prove absence. |
 | `events` | Read recent entries, then pass the returned cursor for incremental reads. The process retains 256 events across connections. Check `lost` and `more`. Use separate cursors for separate filters. |
 | `chat` | Submit a message or slash command. Verify effects separately. |
 | `navigate` | Target a feet cell with integer `x`, `y`, `z`. Digging and placing are off by default. |

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from endpilot import Client
+from endpilot import BlockMatch, BlockObservation, BlockSearchResult, Client, SignObservation
 from endpilot.mcp_server import create_server
 
 
@@ -38,6 +38,27 @@ class Session(IsolatedAsyncioTestCase):
             for bad in ([1, 2], [1, 2, 3, 4], ["1", 2, 3], [True, 2, 3], [1.5, 2, 3]):
                 with self.subTest(position=bad), self.assertRaises(ToolError):
                     await self.call("blocks", positions=[bad])
+
+    async def test_blocks_show_sign_text_on_primary_positions_and_matches(self):
+        pos = (2, 87, -8)
+        name = "minecraft:birch_wall_sign"
+        match = BlockMatch(pos, name, 42, 0)
+        expected = {"front_text": "", "back_text": "背面", "waxed": False}
+        with (
+            patch.object(Client, "observe_blocks", return_value=(BlockObservation(pos, 42, 0, False),)),
+            patch.object(Client, "observed_block_name", return_value=name),
+            patch.object(Client, "find_blocks", return_value=BlockSearchResult(pos, 0, (match,), True)),
+            patch.object(Client, "observed_sign", return_value=SignObservation(pos, 0, "", "背面", False)) as read,
+        ):
+            direct = await self.call("blocks", positions=[list(pos)])
+            search = await self.call("blocks", name=name)
+            self.assertEqual(direct["blocks"][0]["sign"], expected)
+            self.assertEqual(search["matches"][0]["sign"], expected)
+            read.return_value = None
+            missing = await self.call("blocks", positions=[list(pos)])
+            self.assertIsNone(missing["blocks"][0]["sign"])
+            extra = await self.call("blocks", positions=[list(pos)], layer=1)
+            self.assertNotIn("sign", extra["blocks"][0])
 
     async def test_cells_share_objects_but_not_results_or_output(self):
         cell = await self.call(code="values=[1]\nawait asyncio.sleep(0)\nvalues")
