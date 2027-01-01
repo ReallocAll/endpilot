@@ -147,7 +147,7 @@ class OrdinaryCrossing:
         self.gap = edge.kind == "jump" and _is_gap_jump(source, landing)
         self.step_up = (edge.kind == "jump" and landing[1] == source[1] + 1
                         and abs(source[0] - landing[0]) + abs(source[2] - landing[2]) == 1
-                        and not edge.allow_ice and self.launch in ("ordinary", "contact_rise"))
+                        and not edge.allow_ice and self.launch in ("ordinary", "contact_rise", "supported_rise"))
         self.witnessed = (self.step_down or self.gap or self.edge.allow_ice or self.contact is not None or self.from_descent or self.axial_source is not None
                           or self.contact_hop or self.launch == "supported_drop" or self.owner.goal_spec.pickup_descent)
         self.ground_hit = None

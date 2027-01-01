@@ -12,7 +12,13 @@ from test_navigation_route_authority import observe_speed
 
 class AscentSpeed(IsolatedAsyncioTestCase):
     async def test_repeated_rises_keep_the_verified_window_after_braking(self):
+        for ground in (True, None):
+            with self.subTest(ground=ground):
+                await self.repeated_rises(ground)
+
+    async def repeated_rises(self, ground):
         actor, blocks = RegionNativeModel().fixture()
+        actor._reports.observed_ground = ground
         actor._navigation_air_supply = lambda: 300
         actor._navigation_hunger = lambda: 20
         bot = Client("Steps", protocol=2259)

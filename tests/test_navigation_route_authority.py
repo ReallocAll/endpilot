@@ -1,4 +1,5 @@
 """Typed route inputs, actual adopted plan ids and reentrant guard boundaries."""
+import asyncio
 from dataclasses import replace
 from itertools import groupby, product
 import math
@@ -330,8 +331,10 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                     self.assertGreater(packets[frame].pos_delta.x, 0)
 
     async def test_airborne_boost_allows_only_the_predicted_neutral_landing(self):
-        for ground, vanilla in ((True, True), (None, True), (True, False)):
-            with self.subTest(ground=ground, vanilla=vanilla):
+        for ground, vanilla, corrected in (
+            (True, True, False), (None, True, False), (True, False, False), (None, True, True)
+        ):
+            with self.subTest(ground=ground, vanilla=vanilla, corrected=corrected):
                 actor, blocks, bot, rules = self.fixture()
                 actor._reports.observed_ground = ground
                 stone, = _hashes_for_name("minecraft:stone", protocol=2259)
@@ -346,6 +349,15 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                     if before_send:
                         before_send()
                     if boosted:
+                        if corrected and not coast:
+                            # A correction after the first neutral frame
+                            # invalidates the rest of the predicted coast.
+                            b = bot.protocol.binding
+                            report = b.CorrectPlayerMovePredictionPacket(
+                                tick=packet.client_tick, on_ground=False,
+                                pos=b.Vec3(x=packet.pos.x - .04, y=packet.pos.y, z=packet.pos.z),
+                                pos_delta=b.Vec3(x=0., y=.165, z=0.))
+                            asyncio.get_running_loop().call_soon(actor._on_packet, bot.protocol.encode(report))
                         coast.append(packet)
                     elif .32 < packet.pos_delta.y < .35:
                         boosted = True
@@ -356,10 +368,13 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                                             rules=replace(rules, vertical_radius=1, search_radius=7))
                 self.assertTrue(boosted)
                 self.assertFalse(result.arrived)
-                self.assertEqual(result.input_release_unconfirmed, not vanilla)
+                self.assertEqual(result.input_release_unconfirmed, not vanilla or corrected)
                 if vanilla:
                     self.assertTrue(coast)
-                    self.assertAlmostEqual(bot.feet_position[1], 67)
+                    if corrected:
+                        self.assertEqual(result.reason, "input_release_unconfirmed")
+                    else:
+                        self.assertAlmostEqual(bot.feet_position[1], 67)
                     self.assertFalse(any(directional(p) or any("JUMP" in f.name for f in p.input_data)
                                          for p in coast))
 
