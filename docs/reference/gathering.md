@@ -813,11 +813,15 @@ take over the original request. Reaching a waiting stance still requires
 a separate server Take for pickup success.
 
 For example, `await bot.collect_drop(drop, timeout=15, park_timeout=0.5)`
-allows up to half a second of passive waiting after an
-unreachable or unresolved search parks before any input for the same
-currently grounded item. Omit the option to keep watching for a new route.
-Search, an approach already in motion, and
-release continue to use the original deadline. On timeout, pickup progress
+allows up to half a second for a matching Take once the approach parks
+before sending any input. This applies when a search for the same grounded
+item is unreachable or unresolved. With `allow_swimming=False`, it also
+applies when the item has no usable landing and its reported center is
+in observed still water below the starting feet. A falling item above the
+water does not start the grace period.
+
+Omit `park_timeout` to keep watching for a new route. Search, an approach
+already in motion, and release continue to use the original deadline. On timeout, pickup progress
 still reports any correlated Take and current release evidence.
 
 When a planned gap jump lacks live launch evidence, the

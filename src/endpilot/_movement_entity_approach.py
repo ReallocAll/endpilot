@@ -113,6 +113,13 @@ class PickupTarget:
                     and self.clearance((x + .5, y, z + .5), anchor) is True):
                 return anchor
 
+    def below_in_water(self):
+        """A live wet position can limit passive waiting without proving a landing."""
+        point, grounded = self.actors.item_footing(self.live())
+        return (point is not None and grounded is False and _below_pickup_plane(point, self.launch[1])
+                and self.blocks.hashed_runtime_ids and self.blocks._can_read_block_state()
+                and self.blocks.terrain.still_water(tuple(map(math.floor, point))) is True)
+
     def route_bounds(self, rules, anchor):
         """Keep the searched height range as the bound item changes support."""
         item_y = math.floor(anchor[1])

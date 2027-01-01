@@ -99,8 +99,14 @@ def parked_status(owner):
     elif not stance:
         reason = "stance_unavailable"
     elif owner.goal_spec.pickup is not None and owner.goal_spec.pickup.anchor() is None:
-        # The exact live item has no current supported anchor. Do not
-        # consume another direction or search against its stale position.
+        # A dry-only pursuit cannot steer to a lower item in water. Keep
+        # the bound Take listener for the requested grace period.
+        pickup = owner.goal_spec.pickup
+        if (pickup.on_parked is not None and not owner.world.rules.allow_swimming
+                and not owner.budget.input_frames_handed_off and not owner.expired()
+                and pickup.below_in_water()):
+            pickup.on_parked()
+            return owner.outcome("unknown", reason="pickup_parked")
         return owner.outcome("budget") if owner.expired() else None
     elif (
         owner.world.graph.check_goal(

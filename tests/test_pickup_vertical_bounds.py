@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from endpilot._movement_entity_approach import PickupTarget
 from endpilot._drop_attempt import collect_observed_drop
-from endpilot.block_data import _hashes_for_name
+from endpilot.block_data import _hashes_for_name, _SOURCE_WATER_HASH
 from endpilot.entities import Entities
 from endpilot.navigation import NavigationRules
 from native_ground import RegionNativeModel, put_block
@@ -47,6 +47,32 @@ class PickupVerticalBounds(IsolatedAsyncioTestCase):
             pos=b.Vec3(x=start[0], y=start[1], z=start[2]))))
         report(*start, ground=grounded)
         return movement, blocks, entities, report
+
+    async def test_dry_pursuit_can_park_when_a_falling_item_enters_water(self):
+        for swimming in (False, True):
+            with self.subTest(swimming=swimming):
+                movement, blocks, entities, report = self.slope((6.5, 64.5, .5), grounded=False)
+                put_block(blocks, (6, 61, 0, 0), _SOURCE_WATER_HASH)
+                rules = NavigationRules(max_digs=0, max_placements=0, allow_swimming=swimming)
+                action = asyncio.create_task(collect_observed_drop(
+                    entities, movement, 91, 1, blocks=blocks, rules=rules, timeout=3, park_timeout=.03))
+                try:
+                    await asyncio.sleep(.1)
+                    self.assertFalse(action.done())
+                    report(6.5, 61.6, .5, ground=False)
+                    if swimming:
+                        await asyncio.sleep(.1)
+                        self.assertFalse(action.done())
+                    else:
+                        with self.assertRaises(TimeoutError) as failure:
+                            await asyncio.wait_for(asyncio.shield(action), 1)
+                        self.assertTrue(action.done())
+                        progress = failure.exception.pickup_progress
+                        self.assertEqual(progress.charged_ticks, 0)
+                        self.assertEqual(progress.pickup_routes[-1].result.reason, "pickup_parked")
+                finally:
+                    action.cancel()
+                    await asyncio.gather(action, return_exceptions=True)
 
     def test_return_to_upper_support_needs_a_grounded_observation(self):
         _, blocks, entities, report = self.slope((6.5, 61.125, .5))

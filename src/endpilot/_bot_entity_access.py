@@ -522,9 +522,10 @@ class EntityAccess:
         When the follow's input release has already started, allow it to finish
         within timeout. On failure, PickupProgress.from_error(error) exposes
         the bound target, any matching Take, route reports and release state.
-        An optional park_timeout caps passive waiting after a proved no-input
-        approach cannot find a route to the same grounded drop. The original
-        timeout still bounds search, approached routes, and release.
+        Before any input, park_timeout can limit the wait for a Take after
+        a failed search for a grounded drop or, with swimming disabled, an
+        unsupported drop observed in still water below the starting feet.
+        The original timeout bounds search, active approaches and release.
         The synchronous guard receives a NavigationRouteView with empty nodes while tracking directly.
         """
         joined(self._live.entities, self._live.movement)
