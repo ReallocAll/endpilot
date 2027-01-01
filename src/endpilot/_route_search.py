@@ -234,11 +234,10 @@ class RouteSearch:
         clipped_unknown = None
         offer = accept_terrain
         rules = self.plan_rules
-        # A stalled search already tried the bounded proof. Leave all
-        # other policies and their original terrain callbacks unchanged.
+        # Keep the local fallback with its own proof and terrain offers.
         if (rules.prefer_feasible_ordinary and rules.max_digs == rules.max_placements == 0
                 and not (rules.allow_open_doors or rules.open_passages or rules.pressure_passages
-                         or ignore_permissions or can_edit or resume or history.probe_detour)
+                         or ignore_permissions or can_edit or resume)
                 and history.deferred_walk is None and _matches_by_cell(current_goal.goal)
                 and origins is not None and origins is self.world.window_origins):
             clipped_unknown = []
@@ -384,10 +383,11 @@ class RouteSearch:
                 plan = proof
         # Only a confirmed exit in this exact failed pass can justify
         # a probe. Preserve accepted requests and announcement waits.
-        uncertain = bool(clipped_unknown and plan is clipped_unknown[-1] and not any(
-            accepted or self.terrain_coverage(frontier, start_confirmed=True)[1] for accepted, frontier in offered))
+        clipped, turn = clipped_unknown[-1] if clipped_unknown else (None, None)
+        uncertain = plan is clipped and not any(
+            accepted or self.terrain_coverage(frontier, start_confirmed=True)[1] for accepted, frontier in offered)
         if (
-            (plan.status == "range_limited" or uncertain)
+            (plan.status == "range_limited" or uncertain and not history.probe_detour)
             and self.world.window_origins is not None and origins is self.world.window_origins
             and not ignore_permissions and self.budget.remaining > 0
             and self.budget.expanded < self.world.rules.max_expansions
@@ -403,6 +403,8 @@ class RouteSearch:
                 proof = yield from plan_from_current(handoffs=handoffs, require_edit=False, detour=True)
             if proof.status == "found" or proof.status == "budget" and (not uncertain or self.budget.expired()):
                 plan = proof
+        if uncertain and plan is clipped and turn is not None:
+            plan = turn
         full_detour = (plan if handoffs and handoffs[0].detour and plan.status == "found"
                        and handoffs[0].before_edit and not plan.passages and _matches_by_cell(plan.goal) else None)
         rejected = refusals if plan is refused_plan else ()

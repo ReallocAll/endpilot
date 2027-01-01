@@ -66,7 +66,7 @@ class SearchWindow:
     require_edit: bool = True
     accept_terrain: Callable[[_TerrainFrontier], bool] | None = None
     follow_partial: list[NavigationPlan] | None = None
-    clipped_unknown: list[NavigationPlan] | None = None
+    clipped_unknown: list[tuple[NavigationPlan, NavigationPlan | None]] | None = None
 
 
 class _OrdinaryPlanEdgeMemo:
@@ -468,12 +468,14 @@ class StandingSearch:
             self.read_face_targets(child, cell)
 
 
-    def finish_without_route(self, status):
+    def finish_without_route(self, status, *, approach=None):
         result = NavigationPlan(*self.args, status, expanded=self.expanded)
-        # A missing exit need not be the only one. Keep the unknown
-        # verdict unless a separate search proves an entire route.
+        # A complete detour or a pending terrain request takes priority
+        # over a shorter approach to a known side exit.
         if status == "unknown" and self.clipped and self.window.clipped_unknown is not None:
-            self.window.clipped_unknown.append(result)
+            self.window.clipped_unknown.append((result, approach))
+        elif approach is not None:
+            return approach
         if self.follow_search is None or self.partial is not None:
             return result
         start_feet = ((self.launch.start_eye[0], self.launch.start_eye[1] - 1.62, self.launch.start_eye[2]) if self.launch.start_eye is not None
@@ -670,6 +672,32 @@ class StandingSearch:
     def advancing_cell(self, cell):
         return cell not in self.window.window_origins and self.exit_metric(cell) < self.exit_limit
 
+    def opens_window(self, prefix):
+        """Prove a reversible approach and an advancing exit beyond this window."""
+        turn = prefix[-1]
+        shifted = self.graph._with_origin(turn)
+        for a, b in pairwise(reversed(prefix)):
+            yield from self.pause()
+            if self.timed_out() or (a, b) in self.launch.used_ascents or shifted.edge(a, b) is not True:
+                return False
+        # Use the ordinary dry proposal only. No speculative search or
+        # nested lookahead. Charge even a discarded proposal to this pass.
+        future = StandingSearch(
+            shifted, turn, self.goal,
+            SearchLaunch(placements=self.launch.placements, used_ascents=self.launch.used_ascents),
+            self.resources, SearchWindow(window_origins=self.window.window_origins | {turn}),
+            self.expanded + self.exit_credit(self.expanded), self.expired, self.should_pause)
+        if future.admit() is not None or future.select_passes() is not None:
+            return False
+        future.expanded = self.expanded
+        plan = yield from future.feasible_axial_window()
+        if plan is None:
+            plan = yield from future.feasible_ordinary()
+        self.expanded = future.expanded
+        return (plan is not None and plan.status in ("found", "partial")
+                and not self.graph._in_horizontal_bounds(plan.endpoint)
+                and set(prefix).isdisjoint(plan.nodes[1:]))
+
     def settled_exit(self, cell):
         """Verify an outward step after advancing on a target axis."""
         x, y, z = cell
@@ -733,12 +761,12 @@ class StandingSearch:
             return NavigationPlan(*self.args, "found", (self.start, bank), faces,
                                   span * self.moves.walk, self.expanded)
 
-    def exit_probe_done(self, fallback):
+    def exit_credit(self, expanded):
         # Reserve most of the remaining expansions for the next windows.
-        if fallback is None:
-            return False
-        credit = 384 if self.limit is None else min(384, (self.limit - fallback.expanded) // 8)
-        return self.expanded - fallback.expanded >= credit
+        return 384 if self.limit is None else min(384, (self.limit - expanded) // 8)
+
+    def exit_probe_done(self, fallback):
+        return fallback is not None and self.expanded - fallback.expanded >= self.exit_credit(fallback.expanded)
 
     def exit_result(self, fallback):
         """Keep a proved exit when only expansion credit has run out."""

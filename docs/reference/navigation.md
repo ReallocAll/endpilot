@@ -317,6 +317,13 @@ walk at a dry launch point inside the window. It verifies that the crossing
 and required stopping space fit a window centered on that launch point.
 The next search starts there and shares the remaining budget.
 
+For a distant `XZGoal` or `NearXZGoal` with an uncertain exit, a dry
+side corridor may lead closer before it bends away. The planner can stop
+at that turn if the approach is reversible and one lookahead finds a
+closer route beyond the old window without retracing the approach. This
+check spends at most one eighth of the remaining expansions, capped at 384.
+The turn is a partial result. Navigation checks the next leg again.
+
 When every possible target column lies beyond the window, a verified
 partial route takes precedence over searching unknown terrain for an
 in-window match. If the goal region touches the window, a missing block

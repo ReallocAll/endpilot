@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from ._water_terrain import BendBanks
 from .navigation import (
-    Cell, FootGoal, NavigationPlan, _ENTRY_STEPS, _PARKOUR_STRIDE,
+    Cell, FootGoal, NavigationPlan, NearXZGoal, XZGoal, _ENTRY_STEPS, _PARKOUR_STRIDE,
 )
 from ._navigation_edits import (
     _EditProposal, _EditState, _NO_EDITS, _RouteRank, _TerrainFrontier,
@@ -615,6 +615,29 @@ class SearchPass:
             state, self.previous, using_states=self.using_states, edits_by_arrival=self.edits_by_arrival)
         self.search.partial = nodes, cost, passages, turns
 
+    def approach_turn(self, state):
+        """Use one verified path to a known exit, never a closer dead end."""
+        search = self.search
+        path = []
+        while state is not None:
+            yield from search.pause()
+            if search.timed_out():
+                return search.budget_result()
+            path.append(state)
+            state = self.previous[state]
+        if len(path) < 3 or not search.graph.dry_steps(path, level=False):
+            return
+        path.reverse()
+        turn = min(path[1:-1], key=search.exit_metric)
+        if not search.advancing_cell(turn):
+            return
+        prefix = tuple(path[:path.index(turn) + 1])
+        if (yield from search.opens_window(prefix)):
+            return NavigationPlan(*search.args, "partial", prefix,
+                                  cost=self.ranks[turn].cost, expanded=search.expanded)
+        if search.timed_out():
+            return search.budget_result()
+
     def finish(self):
         # The first fully confirmed pass has every reachable no-edit state.
         # Keep its native predecessors for follow without probing all the
@@ -639,7 +662,7 @@ class SearchPass:
         progress_limit = min(self.search.distance_to_goal(self.search.graph.origin), self.search.distance_to_goal(self.search.start))
         # A bounded search may stop at an otherwise usable edge. Check its
         # observed geometry without adding the edge to the route.
-        best = best_state = None
+        best = best_state = side_exit = None
         unknown_exits = []
         side_clipped = []
         side_observation = (not self.optimistic and not self.allow_edits and self.search.stance is True
@@ -704,6 +727,13 @@ class SearchPass:
                                     side_clipped.append(candidate)
                     else:
                         self.search.clipped = True
+                        if (side_exit is None and ordered and self.search.exit_axes
+                                and not self.search.window.skip_jump_chains
+                                and self.search.start == graph.origin
+                                and isinstance(self.search.goal.goal, (NearXZGoal, XZGoal))
+                                and abs(dy) <= 1 and not graph._in_horizontal_bounds(neighbor)
+                                and abs(neighbor[0] - cell[0]) + abs(neighbor[2] - cell[2]) == 1):
+                            side_exit = state
                         # Mid-window replans must also pass the origin-only execution recheck.
                         if (distance < progress_limit and cell not in self.search.window.window_origins
                                 and (self.search.start == self.search.graph.origin or self.search.origin_distance(cell) < origin_limit)):
@@ -751,5 +781,13 @@ class SearchPass:
                                                     exit_to=neighbor, observation_only=True,
                                                     clipped_observation=True)):
                         return (yield from self.search.finish_without_route("unknown"))
+            # Only the best confirmed side exit competes with speculation.
+            # A real observation opportunity or an advancing exit wins first.
+            if side_exit is not None and self.search.unresolved_exit and self.search.uncertain:
+                approach = yield from self.approach_turn(side_exit)
+                if approach is not None:
+                    if approach.status == "budget":
+                        return approach
+                    return (yield from self.search.finish_without_route("unknown", approach=approach))
         if not self.optimistic:
             self.search.confirmed = ({cell for cell, edits, _ in self.ranks if edits == _NO_EDITS} if self.using_states else self.ranks.keys())
