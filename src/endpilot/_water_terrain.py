@@ -61,7 +61,13 @@ class _OpenWaterShore:
     shallow_entry: bool
 
 
-_WaterShore = _OpenWaterShore | _RoofedWaterShore | _WadingShore
+@dataclass(frozen=True, slots=True)
+class _SurfaceTurn:
+    bend: _WaterBend
+    span: int
+
+
+_WaterShore = _SurfaceTurn | _OpenWaterShore | _RoofedWaterShore | _WadingShore
 
 
 class BendBanks:
@@ -201,7 +207,38 @@ class WaterTerrain:
             if isinstance(shore, _WadingShore):
                 return shore
             unknown |= shore is None
+        if self.world._protocol == 2259 and self.world.hashed_runtime_ids and self.world._can_read_block_state():
+            for first, second, dist in ((ax, az, abs(a)), (az, ax, abs(b))):
+                corner = x + first[0] * dist, y, z + first[1] * dist
+                bend = _WaterBend(corner, first, second, dist)
+                span = abs(a) + abs(b)
+                if in_bounds is not None and not bend.fits(in_bounds, span):
+                    continue
+                if self.surface_turn(bend, span):
+                    return _SurfaceTurn(bend, span)
         return None if unknown else False
+
+    def surface_turn(self, bend, span):
+        """A clear waterline around a deep elbow with an unobstructed dry runout."""
+        y = bend.corner[1]
+        if (not self.still_water(bend.at(span - 1, y - 2))
+                or not self.still_water(bend.at(1, y - 1))):
+            return False
+        for n in (0, span, span + 1):
+            if not self.world._dry_full_support(bend.at(n, y - 1), excluded=_UNSTABLE_WATER_FOOTING,
+                                                ordinary_friction=True):
+                return False
+        for n in range(span + 2):
+            if not all(self.stance_clearance(bend.at(n, h)) for h in range(y, y + 3)):
+                return False
+            if 0 < n < span:
+                if not self.still_water(bend.at(n, y - 1)):
+                    return False
+                below = bend.at(n, y - 2)
+                if not self.still_water(below) and (n >= bend.offset - 2 or not self.world._dry_full_support(
+                        below, excluded=_UNSTABLE_WATER_FOOTING, ordinary_friction=True)):
+                    return False
+        return self.turn_clearance(bend.corner) is True
 
     def turn_clearance(self, corner):
         x, y, z = corner

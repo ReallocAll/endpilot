@@ -1364,7 +1364,14 @@ A swim can turn once at a right angle in deep still water. Both legs
 must currently span at least eight blocks, with enough deep water to
 enter the swim and align with the exit. The planner checks a five-by-five
 area around the turn for three blocks of water depth and overhead clearance.
-The far bank needs a shallow approach and a dry stopping area.
+The far bank needs a dry stopping area. A shallow approach lets the
+actor wade out. On protocol 2259 the actor can also turn at the surface
+and climb directly onto a level bank. This requires at least two blocks
+of still water depth on the outgoing leg beyond the turn, three clear
+blocks above the waterline and another dry block beyond the landing.
+A route can continue after an airborne correction against the bank only
+once the actor has released the controls and stopped fully on the bank.
+This local support expires with the route or a new position report.
 Allow room for the turn and runout inside the search window. For example,
 use `NavigationRules(search_radius=16, allow_swimming=True)` for a turn
 nine blocks out and a bank nine blocks to the side. The default radius

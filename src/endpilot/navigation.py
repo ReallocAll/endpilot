@@ -488,7 +488,7 @@ class NavigationRules:
     max_expansions also sets a separate limit on entity visibility ray cells.
     By default walking and crossing water have the same cost per column.
     Swimming supports straight crossings and one right-angle turn in
-    deep still water with supported banks and a shallow exit.
+    deep still water with supported banks and a shallow or level exit.
     By default an observed route without edits takes priority. The cost
     policy ranks walks and permitted local edits in one queue. The adjacent
     policy tries an explicitly requested local dig before general search.
