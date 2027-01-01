@@ -115,6 +115,45 @@ class WadingStart(IsolatedAsyncioTestCase):
 
 
 class CorrectedWadingShelf(IsolatedAsyncioTestCase):
+    async def test_deep_lane_reserves_air_at_planning_and_again_before_entry(self):
+        bot, actor, blocks, air, stone = self.channel(continuation=False)
+        lanes = ((0, 1, 2) + (3,) * 28 + (2, 1, 0, 0),
+                 (0, 1, 1, 2) + (3,) * 26 + (2, 1, 1, 0, 0))
+        for z, depths in enumerate(lanes):
+            for x, depth in enumerate(depths):
+                for y in range(62, 69):
+                    runtime = stone if y < 66 - depth else _SOURCE_WATER_HASH if y < 66 else air
+                    put_block(blocks, (x, y, z, 0), runtime)
+                    put_block(blocks, (x, y, z, 1), air)
+
+        landing = (33, 66, 0)
+        goal = FootGoal(landing)
+        rules = replace(RULES, search_radius=34, allow_swimming=True,
+                        costs=NavigationCosts(water_penalty=.125))
+        # Both channels fit the window. The direct one needs 304 air,
+        # while the neighboring route has two fewer deep columns.
+        self.assertIs(bot.observed_wading_crossing(SOURCE, landing), True)
+        detour = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual(detour.nodes, (SOURCE, (0, 66, 1), (33, 66, 1), landing))
+        self.assertEqual(detour.cost, 2 + 33 * 1.125)
+
+        supply = 304
+        actor._navigation_air_supply = lambda: supply
+        plans = []
+
+        def observe(plan):
+            nonlocal supply
+            plans.append(plan)
+            supply = 300
+
+        # The air observation changes after approval of the shorter lane.
+        # Stop at the replacement proposal before committing any input.
+        result = await bot.navigate(goal, rules=rules, ticks=420, timeout=30, on_plan=observe,
+                                    route_guard=lambda view: view.phase != "adopted" or len(plans) == 1)
+        self.assertEqual([plan.nodes for plan in plans], [(SOURCE, landing), detour.nodes])
+        self.assertFalse(result.movement_attempted)
+        self.assertEqual(result.status, "stopped")
+
     def test_water_penalty_prefers_the_longer_dry_route(self):
         bot, _, blocks, air, stone = self.channel(continuation=True)
         for x in range(LANDING[0] + 1):

@@ -42,6 +42,11 @@ class _WadingShore:
     length: int = 2
     bend: _WaterBend | None = None
 
+    def entry_air_fits(self, air: int | None) -> bool:
+        # The driver follows one continuous deep leg, including any turn.
+        # It has no confirmed breathing stop before the exit shelf.
+        return air is not None and air >= 80 + 8 * self.depths.count(3)
+
 
 @dataclass(frozen=True, slots=True)
 class _RoofedWaterShore:

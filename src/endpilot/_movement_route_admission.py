@@ -280,6 +280,7 @@ class RouteAdmission:
             pickup_descent=pickup is not None and pickup.descent,
             allow_door=calibrated,
             allow_water=calibrated and rules.allow_swimming and self._water_ready(),
+            air_supply=self._navigation_air_supply,
             grass_path_walking=partial(self._standard_ground_motion, blocks),
             carpet_walking=calibrated,
             ascent_jump_boost=self._navigation_ascent_boost(blocks),

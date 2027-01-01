@@ -551,7 +551,6 @@ class WadingCrossing:
         self.shelf_start = self.shore.depths.index(1, self.shore.shoal)
         self.deck = frozenset((lx + exit_dx * n, self.sy, lz + exit_dz * n) for n in range(self.shore.length))
         self.finish = lip + self.shore.length - _PLAYER_HALF_WIDTH
-        deep = self.shore.depths.count(3)
         air = self.owner.actor._navigation_air_supply()
         if not self.owner.planner.water_entry_fits(self.shore):
             return self.owner.outcome("budget")
@@ -564,8 +563,7 @@ class WadingCrossing:
             or self.owner.reports.teleport_pending is not None
             or self.owner.motion.jump_was_pressed
             or self.owner.surfaces.horizontal_speed() >= _REST_SPEED
-            or air is None
-            or air < 80 + 8 * deep
+            or not self.shore.entry_air_fits(air)
         ):
             return self.owner.abandon("unknown", "edge_unavailable")
         self.first_tick = self.owner.actor._tick

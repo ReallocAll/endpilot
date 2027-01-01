@@ -46,6 +46,7 @@ class _StandingGraph(GraphEdits):
     def __init__(self, blocks, start: Cell, rules: NavigationRules, *, allow_vertical: bool,
                  allow_gap: bool = False, allow_dry_ledge_drop: bool = False, allow_ladder: bool = False,
                  allow_water: bool = False, allow_lower_slab_lane: bool = False,
+                 air_supply: Callable[[], int | None] | None = None,
                   allow_short_descent: bool = False, allow_door: bool = False,
                  pickup_descent: bool = False,
                   grass_path_walking: Callable[[], bool] | None = None, carpet_walking: bool = False,
@@ -72,6 +73,7 @@ class _StandingGraph(GraphEdits):
         self.excluded_pressure_plates = frozenset(plate for plate, door in rules.pressure_passages
                                                    if door in rules.excluded_passages)
         self.allow_water = allow_water and not rules._ordinary_steps_only
+        self._air_supply = air_supply
         self._water_entry_filter = None
         self.allow_lower_slab_lane = allow_lower_slab_lane and not rules._ordinary_steps_only
         self.grass_path_walking = grass_path_walking
@@ -325,6 +327,13 @@ class _StandingGraph(GraphEdits):
         return (self.allow_water and cell == self.origin
                 and self.blocks.terrain.shallow_footing(cell) is True)
 
+    def _water_entry_allowed(self, shore: _WaterShore) -> bool:
+        # Keep admission separate from the geometry rechecked mid-swim.
+        if (isinstance(shore, _WadingShore) and self._air_supply is not None
+                and not shore.entry_air_fits(self._air_supply())):
+            return False
+        return self._water_entry_filter is None or self._water_entry_filter(shore)
+
     def _water_shore(self, source: Cell, landing: Cell, span: int, *, bounded: bool = True):
         if not self.allow_water:
             return False
@@ -562,7 +571,7 @@ class _StandingGraph(GraphEdits):
                 return False
             shore = self._water_shore(source, destination, dx + dz, bounded=bounded)
             if isinstance(shore, _WadingShore):
-                return self._water_entry_filter is None or self._water_entry_filter(shore)
+                return self._water_entry_allowed(shore)
             return shore
         platform = self.ladder_platform_edge(source, destination)
         if platform is not False:
@@ -626,7 +635,7 @@ class _StandingGraph(GraphEdits):
         if (span := _water_crossing_span(source, destination)) is not None:
             shore = self._water_shore(source, destination, span, bounded=bounded)
             if isinstance(shore, _WaterShore):
-                if self._water_entry_filter is None or self._water_entry_filter(shore):
+                if self._water_entry_allowed(shore):
                     return True
                 shore = False
             if not _is_lower_slab_lane(source, destination):
