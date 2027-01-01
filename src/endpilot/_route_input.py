@@ -821,17 +821,16 @@ class GroundRelease:
             await self.send(FrameIntent(override=MotionOverride(hold_position=True),
                                         steering=Steering(sneak_changed=self.sneak_changed and frame == 0)))
         elif self.active_sprint is not None and self.neutral is not None:
-            checked_follow_stop = (
-                self.follow_budget_exit
-
-                and frame == 0
-                and self.owner.actor._observed_sprint_speed_at is not None
-            )
+            stop = None
+            if frame == 0 and self.owner.actor._observed_sprint_speed_at is not None:
+                if self.follow_budget_exit:
+                    stop = self.owner.world.blocks, None
+                elif self.owner.goal_spec.follow_wake is None and self.owner.unassisted_route:
+                    stop = self.owner.world.blocks, self.checked_strip
             try:
-                checks = self.release_checks(self.check_sprint_coast, recheck=checked_follow_stop)
+                checks = self.release_checks(self.check_sprint_coast, recheck=stop is not None)
                 intent = FrameIntent(steering=Steering(move_vector=self.neutral), hooks=checks,
-                                     ground=GroundConstraints(follow_stop_blocks=self.owner.world.blocks
-                                                              if checked_follow_stop else None))
+                                     ground=GroundConstraints(sprint_stop=stop))
                 await submit_ground_input(self.owner, intent, cleanup=True)
             except _StraightWalkUnsafe:
                 self.neutral = None

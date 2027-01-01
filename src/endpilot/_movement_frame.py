@@ -625,8 +625,8 @@ def _reserve(self, intent: FrameIntent, captured: FrameOrigin, projected: FrameP
         moving = bool(projected.movement.x or projected.movement.y or projected.jump_down)
         frame.speed_input = (captured.tick, speed_pose, False, True, projected.next_pos, airborne_stop)
         if not moving and not airborne_stop and self._reports.observed_ground is True and captured.teleport_pending is None:
-            world = (None if intent.ground.follow_stop_blocks is None else
-                     (intent.ground.follow_stop_blocks, intent.ground.follow_stop_blocks.dimension_id, self._dimension_epoch))
+            stop = intent.ground.sprint_stop
+            world = None if stop is None else (stop[0], stop[0].dimension_id, self._dimension_epoch, stop[1])
             frame.ground_stop = frame.speed_input, self._positions.sequence, self._observed_sprint_speed_at, world
     elif (speed_pose is not None and captured.boat is None and intent.air.flight is None and not captured.sneaking and not projected.jump_down
           and projected.jump.floor is None and not self._vehicles.controls_horse and intent.manual.supplied is None
@@ -735,7 +735,7 @@ async def _transmit(self, intent: FrameIntent, captured: FrameOrigin, projected:
             self._idle_motion.discard_release()
         # An asynchronous transport may suspend before enqueueing the frame.
         if pending.speed_input is not None and (self._ground_speed_input_current(pending.speed_input)
-                or pending.ground_stop is not None and self._ground_speed_corrected_follow_stop(pending.ground_stop)):
+                or pending.ground_stop is not None and self._ground_speed_corrected_stop(pending.ground_stop)):
             self._record_speed_input(pending.speed_input, projected.sprinting)
             if pending.ground_stop is not None:
                 self._ground_stop_input = pending.ground_stop

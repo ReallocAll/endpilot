@@ -241,11 +241,11 @@ class PoseEvidence:
                 and self._ground_speed_stance_matches(submitted_pose[3], pose[3])
                 and math.dist(grounding[2], proposed) <= .001)
 
-    def _ground_speed_corrected_follow_stop(self, stop) -> bool:
+    def _ground_speed_corrected_stop(self, stop) -> bool:
         frame, sequence, boost, world = stop
         if world is None or boost is None or boost is not self._observed_sprint_speed_at:
             return False
-        blocks, dimension, epoch = world
+        blocks, dimension, epoch, strip = world
         tick, submitted_pose, _, _, proposed, _ = frame
         grounding = self._reports.server_grounding
         pose = self._ground_speed_pose()
@@ -276,10 +276,13 @@ class PoseEvidence:
         tail = (current[0] + vx / (1 - _GROUND_FRICTION), current[1], current[2] + vz / (1 - _GROUND_FRICTION))
         cell = self._foot_cell(proposed)
         points = (proposed, corrected, current, tail)
-        if not all(all(map(math.isfinite, point)) and self._foot_cell(point) == cell
-                   and abs(point[1] - (cell[1] + 1.62)) <= .001 for point in points):
+        if not all(all(map(math.isfinite, point)) and abs(point[1] - (cell[1] + 1.62)) <= .001 for point in points):
             return False
-        return all(blocks.terrain.cruise_stance(touched)
+        # Only the checked sprint strip can authorize a coast past the
+        # corrected cell. A follow stop still has to stay in that cell.
+        if any(self._foot_cell(point) != cell for point in (points if strip is None else (corrected,))):
+            return False
+        return all((strip is None or touched in strip) and blocks.terrain.cruise_stance(touched)
                    for a, b in zip(points, points[1:])
                    for touched in footprint_cells(a[0], cell[1], a[2], b[0] - a[0], b[2] - a[2]))
 
@@ -346,7 +349,7 @@ class PoseEvidence:
             if not released and stop is not None:
                 frame, sequence, sprint, _ = stop
                 corrected_stop = (frame[0] == tick and any(item is frame for item in self._ground_speed_inputs)
-                                  and self._ground_speed_corrected_follow_stop(stop))
+                                  and self._ground_speed_corrected_stop(stop))
                 owner = frame[1][0]
                 pose = self._ground_speed_pose()
                 # A completed action may receive its final speed reply after releasing the lock.
