@@ -513,6 +513,29 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     return True
 
 
+def _grounded_rise_suffix(owner, active, landing, completion):
+    """Keep the head for admission's grounded straight departure, never skip it."""
+    ground = owner.ascent_grounding
+    actor, cursor = owner.actor, owner.cursor
+    if (ground is None or owner.reports.server_grounding is not ground
+            or actor.input_position is not ground[2] or owner.reports.observed_ground is not True
+            or not cursor.partial or not owner.unassisted_route
+            or not cursor.current_goal.fixed_walk_goal() or cursor.preferred_goal is not None
+            or not _can_carry_transition(owner)
+            or owner.controls.release_input or owner.controls.release_sneak
+            or active.remaining_suffix(landing) is None or active.plan.goal != cursor.goal
+            or completion.changed_reason(transition_completion_stamp(owner)) is not None):
+        return False
+    x, y, z = ground[2]
+    return (abs(y - landing[1] - 1.62) < .001 and owner.surfaces.at_center(landing, x, z)
+            and _fresh_walk_correction(actor.position_observation, ground[2], owner.route_observation_sequence,
+                                       (), landing, remaining=owner.budget.remaining,
+                                       expired=owner.expired(), stopped=actor._stop_requested)
+            and owner.partial_advances(cursor.current_goal, active.plan.endpoint)
+            and owner.world.direct_corridor(active[:])
+            and owner.edges.walks(landing, active[1], live_departure=True) is True)
+
+
 def _current_flight_route(owner, active, source, landing, completion):
     pose = owner.actor.input_position
     if (pose is None or owner.actor._foot_cell(pose) != landing
@@ -656,6 +679,9 @@ async def cross(owner, mode, movement, *, prefix=None, compact_drop=False):
         return RECHECK
     if mode == "water" and await retain_ordinary_transition_arrival(
             owner, source, landing, completion_stamp=completion, water=True):
+        return RECHECK
+    if mode == "rise" and _grounded_rise_suffix(owner, active, landing, completion):
+        anchor_transition_suffix(owner, landing)
         return RECHECK
     if ordinary or (mode in ("rise", "drop") and owner.ascent_grounding is None
                     and (landing != active.plan.endpoint
