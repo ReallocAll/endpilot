@@ -128,13 +128,14 @@ def _recent_dry_approach(blocks, source, step, plan, pose, position) -> bool:
 
 def moving_step(run, route):
     """Try the next dry step from the actual approach before braking to rest."""
-    if (len(route) < 3 or route[1][1] == route[0][1]
+    if (len(route) < 2 or route[1][1] == route[0][1]
             or not run.travel.use_ground_velocity or not run.unassisted_route
             or run.travel.sprint_start is not None
             or run.reports.observed_ground is False
             or not run.surfaces.at_center(route[0], run.actor.input_position[0], run.actor.input_position[2])):
         return None
-    source, landing, exit_cell = route[0], route[1], route[2]
+    source, landing = route[0], route[1]
+    exit_cell = route[2] if len(route) > 2 else None
     x, y, z = source
     dx, dz = x - run.cursor.anchor[0], z - run.cursor.anchor[2]
     dy = landing[1] - y
@@ -144,17 +145,17 @@ def moving_step(run, route):
     if (approach not in (0, dy)
             or abs(dx) + abs(dz) != 1 or abs(dy) != 1
             or landing != (x + dx, y + dy, z + dz)
-            or (exit_cell[0], exit_cell[2]) != (x + 2 * dx, z + 2 * dz)
-            or (exit_cell[1] != landing[1] and not (dy == 1 and exit_cell[1] == y + 2))
             or vy or vx * dx + vz * dz < _REST_SPEED or abs(vx * dz - vz * dx) >= _REST_SPEED
-            or not graph.dry_steps((source, landing, exit_cell), level=False)
-            or graph.edge(source, landing, allow_ordinary=False) is not True
+            or not graph.dry_steps((source, landing), level=False)
             or not run.actor._standard_ground_motion(run.world.blocks)
             or run.actor._ordinary_prediction_pose() is None
             or run.actor._positions.sequence == run.reports.external_motion_position_sequence
             or run.motion.unconfirmed_ground_release_tick is not None):
         return None
-    if dy > 0 and run.actor._navigation_ascent_boost(run.world.blocks) != 0:
+    straight = (exit_cell is not None and (exit_cell[0], exit_cell[2]) == (x + 2 * dx, z + 2 * dz)
+                and (exit_cell[1] == landing[1] or dy == 1 and exit_cell[1] == y + 2)
+                and graph.blocks.terrain.cruise_stance(exit_cell))
+    if dy > 0 and (not straight or run.actor._navigation_ascent_boost(run.world.blocks) != 0):
         return None
     departure = None
     if run.reports.observed_ground is None:
@@ -169,14 +170,26 @@ def moving_step(run, route):
                                              run.cursor.plan, pose, origin)):
                 return (origin[0], origin[1] - 1.62, origin[2]), (vx, vz)
 
-    launch = _ordinary_launch_pose(run.world.blocks, source, departure or run.world.ordinary_departure)
-    if not isinstance(launch, PlayerSimulationState):
-        return None
-    if dy == 1:
-        edge = _ordinary_step_edge(run.world.blocks, landing, "jump", launch, contact_ascent=True,
-                                   immediate_jump=True)
+    start = departure or run.world.ordinary_departure
+    compact = dy < 0 and (not straight or graph.blocks.terrain.descent_landing(exit_cell, runout=True) is not True)
+    if compact:
+        # Keep the graph's permission and region checks. A short drop must
+        # also stop within the selected pair from every simulated input.
+        if (not graph.allow_short_descent or not graph.allow_vertical
+                or graph.edge(source, landing, ordinary_start=start) is not True):
+            return None
+        edge = graph.compact_drop(source, landing, start)
     else:
-        edge = _ordinary_step_edge(run.world.blocks, landing, "drop", launch, axial_source=source)
+        if graph.edge(source, landing, allow_ordinary=False) is not True:
+            return None
+        launch = _ordinary_launch_pose(run.world.blocks, source, start)
+        if not isinstance(launch, PlayerSimulationState):
+            return None
+        if dy == 1:
+            edge = _ordinary_step_edge(run.world.blocks, landing, "jump", launch, contact_ascent=True,
+                                       immediate_jump=True)
+        else:
+            edge = _ordinary_step_edge(run.world.blocks, landing, "drop", launch, axial_source=source)
     if isinstance(edge, _OrdinaryEdge) and run.budget.fits(edge.stop_frames + 2):
         return edge, departure
 

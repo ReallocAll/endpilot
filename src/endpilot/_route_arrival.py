@@ -460,8 +460,9 @@ async def cross(owner, mode, movement, *, prefix=None):
         if gap_stamp is not None:
             owner.flat_watch.update(active)
     completion = transition_completion_stamp(owner)
-    if owner.callbacks.emit_event is not None:
-        owner.callbacks.emit_event(NavigationEvent("transition_completed", owner.goal_spec.goal, plan=active.plan))
+    notify = owner.callbacks.emit_event
+    if notify is not None:
+        notify(NavigationEvent("transition_completed", owner.goal_spec.goal, plan=active.plan))
         await asyncio.sleep(0)
     if owner.cursor.route is not active:
         return owner.abandon("unknown", "position_changed")
@@ -472,7 +473,9 @@ async def cross(owner, mode, movement, *, prefix=None):
         return RECHECK
     if result is ROLLING_LANDING:
         changed = completion.changed_reason(transition_completion_stamp(owner))
-        if changed or not rolling_departure(owner, landing):
+        # The driver already checked the next trajectory. Only publishing
+        # completion yields before normal dispatch checks it again.
+        if changed or (notify is not None and not rolling_departure(owner, landing)):
             owner.invalidate(changed or "edge_unavailable")
         elif len(active) == 1:
             return await _continue_window(owner, landing)

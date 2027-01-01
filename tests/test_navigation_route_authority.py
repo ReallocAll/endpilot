@@ -149,6 +149,9 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                         for y in range(min(65, floor - 1), max(66, floor)):
                             region.put_block(blocks, (x, y, z, 0), stone if y < floor else air)
                             region.put_block(blocks, (x, y, z, 1), air)
+                if dy < 0 and ground is None:
+                    # Walkable after landing, too low to serve as a descent runout.
+                    region.put_block(blocks, (5, 66, 0, 0), stone)
                 packets, launches, landings = [], [], []
 
                 async def send(packet, before_send=None):

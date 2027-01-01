@@ -200,10 +200,14 @@ completion. After callbacks, normal dispatch rechecks the route and simulates
 the next crossing from the current velocity before consuming the landing.
 A veto here leaves the first crossing's stop available.
 
-A one-block drop onto a narrow shelf can supply this landing even when
-there is no level runout. Keep the original collision and coast simulation
-for that drop. The second drop must still prove its own runout. Ice and
-multi-block descents retain their separate braking rules.
+[Baritone checks the space beyond a descent before carrying speed](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementDescend.java#L274-L293).
+A one-block dry drop can use a level runout on the route. Without one,
+use the graph's short descent permission and simulate a compact drop
+from the actual approach velocity. The player's full body must stay
+within the two columns during the crossing and when braking from any
+prefix. Recheck the next step after touchdown. A walkable column beyond
+the landing may have too little overhead clearance for a falling player.
+Ice and multi-block descents retain their separate braking rules.
 
 For dry jumps and axial drops, compare the launch and live prediction
 poses using the same dry-motion rule as the corrected coast. The first

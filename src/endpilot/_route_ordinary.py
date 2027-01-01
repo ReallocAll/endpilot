@@ -650,7 +650,7 @@ class OrdinaryCrossing:
         supported = self.owner.reports.observed_ground is None
         if supported:
             carry = (self.launch == "supported_rise" and self.ground_hit is not None
-                     or self.launch == "supported_drop" and drop and not self.edge.compact_drop)
+                     or self.launch == "supported_drop" and drop)
         else:
             carry = self.launch == "contact_rise" or self.launch == "ordinary" and drop
         if (carry and self.contact is None and self.neutral_sent
