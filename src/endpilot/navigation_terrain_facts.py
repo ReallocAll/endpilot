@@ -101,3 +101,64 @@ def hit_within(hit, position, limit=None, *, face=None):
 
 def mining_face_hit(hit, position, limit=None):
     return hit.face in range(6) and hit_within(hit,position,limit)
+
+
+def enclosed_column(terrain, target, *, solid=dry_cube):
+    """Check for dry air above target and two solid levels on all four sides."""
+    x, y, z = target
+    if dry_air(terrain, (x, y + 1, z)) is not True:
+        return False
+    return all(
+        solid(terrain, (x + dx, y + dy, z + dz))
+        for dx, dz in ((-1, 0), (1, 0), (0, -1), (0, 1))
+        for dy in (0, 1)
+    )
+
+
+def blocked_diagonal_descent(terrain, target, side, *, solid=dry_cube):
+    """A diagonal step down needs an intermediate axial landing."""
+    x, y, z = target
+    a, h, b = side
+    if h != y + 1 or a == x or b == z:
+        return False
+    # A solid obstruction at foot height or a two-block void rules out
+    # that intermediate walk. Unknown terrain proves neither condition.
+    return all(solid(terrain, (i, h, j)) or (
+        dry_air(terrain, (i, y, j)) is True and dry_air(terrain, (i, y - 1, j)) is True
+    ) for i, j in ((a, z), (x, b)))
+
+
+def local_step_stands(terrain, start, *, max_steps, radius, cleared=(), can_stand=dry_stand):
+    """Shortlist stands via cardinal steps with at most one block of elevation change.
+
+    Assume the origin, exclude it from results and bound each horizontal axis.
+    Project cleared cells only for extra ascent/descent headroom. Every landing
+    still requires can_stand(terrain, cell). This does not prove a route.
+    """
+    x, _, z = start
+    def clear(cell):
+        return cell in cleared or dry_air(terrain, cell) is True
+    visited={start}
+    level=[start]
+    for _ in range(max_steps):
+        next_frontier=[]
+        for px,py,pz in level:
+            for dx,dz in ((-1,0),(1,0),(0,-1),(0,1)):
+                for dy in (0,1,-1):
+                    target=px+dx,py+dy,pz+dz
+                    if target in visited or abs(target[0]-x)>radius or abs(target[2]-z)>radius:
+                        continue
+                    if not can_stand(terrain, target):
+                        continue
+                    # Headroom above the source of a one-block ascent, and
+                    # above the destination of a descent, must also be known.
+                    if dy==1 and not clear((px,py+2,pz)):
+                        continue
+                    if dy==-1 and not clear((target[0],py+1,target[2])):
+                        continue
+                    visited.add(target)
+                    next_frontier.append(target)
+        level=next_frontier
+        if not level:
+            break
+    return visited - {start}

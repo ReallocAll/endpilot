@@ -143,3 +143,23 @@ class TerrainFactContracts(unittest.TestCase):
     def test_horizontal_footprint_keeps_original_inclusive_boundary(self):
         self.assertEqual(tuple(footprint_cells(-.3,65,.7)),
                          ((-1,65,0),(-1,65,1),(0,65,0),(0,65,1)))
+
+
+class LocalStepContracts(unittest.TestCase):
+    def test_projected_headroom_does_not_replace_stand_checks(self):
+        from endpilot.navigation_terrain_facts import local_step_stands
+
+        class Unknown:
+            def observed_block(self, cell, layer):
+                return None
+
+        start, step, end = (0, 0, 0), (1, 1, 0), (2, 1, 0)
+        def survey(cleared=(), radius=2, steps=2):
+            return local_step_stands(Unknown(), start, radius=radius, max_steps=steps,
+                                     cleared=cleared, can_stand=lambda _, p: p in (start, step, end))
+
+        self.assertEqual(survey(), set())
+        projected = {(0, 2, 0), (0, 0, 1)}
+        self.assertEqual(survey(projected), {step, end})
+        self.assertEqual(survey(projected, radius=1), {step})
+        self.assertEqual(survey(projected, steps=1), {step})

@@ -1370,3 +1370,13 @@ await main(bot, player="Runner")
 ```
 
 Read `python_status` or call `python_stop` with the returned run ID.
+
+### Shortlisting observed stands
+
+Use `endpilot.navigation_terrain_facts.local_step_stands(terrain, start, max_steps=5, radius=3)`
+for a synchronous shortlist of cardinal dry stands. The radius applies per
+horizontal axis. Supply `can_stand(terrain, cell)` to filter landings and
+`cleared` to project extra headroom only. The origin is assumed and excluded.
+`enclosed_column` and `blocked_diagonal_descent` check local obstructions.
+Missing observations cannot establish closure. Use navigation to verify a route
+before acting. These queries grant no permission to edit terrain.
