@@ -13,6 +13,7 @@ from ._route_state import CONTROL_RELEASE, WaterStart
 from ._route_water import SwimCrossing, WadingCrossing
 from ._water_terrain import _UNSTABLE_WATER_FOOTING, _WadingShore, _SurfaceTurn
 from .block_raycast import _float32
+from .navigation import NearXZGoal, XZGoal
 from .navigation_terrain_facts import is_dry_air
 from .simulation import _PLAYER_HALF_WIDTH, _PLAYER_HEIGHT, _REST_SPEED
 
@@ -363,6 +364,7 @@ class _SurfaceLane(NamedTuple):
     dz: int
     span: int
     wet: bool = False
+    horizon: int = 0
 
     def entry_height(self, top):
         # Clear the shallow floor before steering, including at dispatch.
@@ -391,14 +393,50 @@ def _exit(run):
         if banks:
             span, _, dx, dz = min(banks)
             return _SurfaceLane(dx, dz, 1 if wet else span, wet)
+    # With no visible bank, only an explicit column goal gives us
+    # a horizontal bearing. Never swim past its projection on this axis.
+    target = goal.goal
+    if not isinstance(target, (NearXZGoal, XZGoal)) or world.window_origins is None:
+        return None
+    top = world.water_start.level
+    if not goal.progress_distance((x, top, z)):
+        return None
+    gx, gz = target.position
+    delta, dx, dz = max((gx - x, 1, 0), (x - gx, -1, 0), (gz - z, 0, 1), (z - gz, 0, -1))
+    span, wet = _water_lane(world, dx, dz, 0, delta)
+    if span >= 3:
+        return _SurfaceLane(dx, dz, span, wet, delta)
     return None
+
+
+def _water_lane(world, dx, dz, offset, horizon):
+    """Check from the last corrected column through the local braking space."""
+    blocks = world.blocks
+    x, _, z = world.start
+    top = world.water_start.level
+    limit = min(horizon, offset + min(world.rules.search_radius, 12))
+    for n in range(max(0, offset - 1), limit + 1):
+        i, k = x + n * dx, z + n * dz
+        if not all(is_dry_air(blocks, (i, top + h, k)) for h in range(3)):
+            break
+        if blocks.terrain.still_water((i, top - 1, k)) is not True:
+            break
+        if blocks.terrain.still_water((i, top - 2, k)) is not True:
+            if blocks.terrain.shallow_footing((i, top - 1, k)) is True:
+                return n, True
+            break
+    else:
+        return limit, False
+    return n - 1, False
 
 
 async def _leave(run, world, lane: _SurfaceLane, generation, launch_tick):
     actor = run.actor
     top = world.water_start.level
     x, _, z = world.start
-    dx, dz, span, wet = lane
+    dx, dz, span, wet, horizon = lane
+    surface = bool(horizon)
+    offset = 0
     eye = top + 1.62
     floor_eye = eye - 1 if wet else eye
     heading = math.degrees(math.atan2(-dx, dz))
@@ -413,7 +451,11 @@ async def _leave(run, world, lane: _SurfaceLane, generation, launch_tick):
 
     def verify(tick):
         _check_motion(run, generation)
-        available = _wet_step(world, dx, dz) if wet else _span(world, dx, dz) == span
+        if surface:
+            length, shelf = _water_lane(world, dx, dz, offset, lane.horizon)
+            available = (length, shelf) == (span, wet)
+        else:
+            available = _wet_step(world, dx, dz) if wet else _span(world, dx, dz) == span
         if not available:
             raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
         for point in (actor.position, actor.input_position):
@@ -442,9 +484,21 @@ async def _leave(run, world, lane: _SurfaceLane, generation, launch_tick):
         return proposal[0] - dx * excess, proposal[2] - dz * excess
 
     def support(px, pz):
-        return floor_eye if landing in _walking_footprint(landing[1], px, pz) else None
+        return floor_eye if (not surface or wet) and landing in _walking_footprint(landing[1], px, pz) else None
 
-    while run.budget.loop.time() - start < 10:
+    # Two ten-second spans share one input stream. A correction on
+    # the surface must confirm progress before extending the horizon.
+    while run.budget.loop.time() - start < (20 if surface else 10):
+        if surface and not wet:
+            correction = run.reports.server_grounding
+            if (correction and correction[0] >= entry and correction[2] is actor.position
+                    and distance(actor.position) >= offset + 3 and actor.position[1] >= eye - 1):
+                offset = int(distance(actor.position))
+                span, wet = _water_lane(world, dx, dz, offset, lane.horizon)
+                floor_eye = eye - 1 if wet else eye
+                landing = (x + span * dx, top - 1 if wet else top, z + span * dz)
+            if not wet and distance(actor.input_position) >= span - 1:
+                break
         run._check_frame_allowance()
         verify(None)
         now = run.budget.loop.time()
@@ -455,7 +509,15 @@ async def _leave(run, world, lane: _SurfaceLane, generation, launch_tick):
             run.walk_recovery.announce_recovery()
             break
         current = actor.input_position
-        if distance(current) >= span - .15 and current[1] >= floor_eye - .001:
+        # On a long approach the released swimmer coasts about a third
+        # of a block. A later release can overshoot the shelf center.
+        brake = .15
+        if surface:
+            # Reserve three ticks for the release and the first coast
+            # correction. Never start braking outside the landing cell.
+            speed = max(0., dx * run.motion.velocity[0] + dz * run.motion.velocity[2])
+            brake = min(.5, max(brake, 3 * speed + .04))
+        if (not surface or wet) and distance(current) >= span - brake and current[1] >= floor_eye - .001:
             return await _settle(run, world, landing, generation, entry, wet=wet)
         # The server may ground the front of the body before the rear
         # clears the lip. Finish that stride without starting a dry jump.
@@ -489,8 +551,11 @@ async def _settle(run, world, landing, generation, entry, *, wet, bank=None):
                 and correction[2] is actor.position and actor.input_position == actor.position
                 and actor._foot_cell(actor.position) == landing
                 and run.surfaces.horizontal_speed() < _REST_SPEED):
-            graph = actor._navigation_graph(world.blocks, landing if wet else world.start, world.rules)
+            # Refresh air and movement capabilities after surfacing. Only
+            # the horizontal window moves with the new shallow stance.
+            graph = actor._navigation_graph(world.blocks, run.world.start, world.rules)
             if wet:
+                graph.origin = landing
                 # An observed wet landing returns control to the ordinary
                 # wading search. It never authorizes a dry step by itself.
                 if not actor._wading_origin(graph, landing):

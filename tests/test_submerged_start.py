@@ -175,6 +175,65 @@ class SubmergedStart(IsolatedAsyncioTestCase):
         self.actor._on_packet(protocol.encode(b.CorrectPlayerMovePredictionPacket(
             tick=tick, on_ground=grounded, pos=b.Vec3(x=x, y=y + 1.62, z=.5), pos_delta=b.Vec3())))
 
+    def surface_lane(self):
+        self.actor._navigation_air_supply = lambda: 300
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        self.stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for x in range(1, 11):
+            for y in range(66, 72):
+                cell = (self.stone if y == 66 and x >= 9 else _SOURCE_WATER_HASH) if y < 68 else air
+                put_block(self.blocks, (x, y, 0, 0), cell)
+                put_block(self.blocks, (x, y, 0, 1), air)
+
+    async def swim_to_shelf(self, *, until=50, obstacle=False):
+        self.surface_lane()
+        rules = replace(self.rules, search_radius=5, prefer_feasible_ordinary=True)
+        send = self.actor._send_typed_input
+
+        async def cross(packet, before_send=None):
+            await send(packet, before_send)
+            frame = len(self.frames)
+            if frame == 3 and obstacle:
+                put_block(self.blocks, (3, 69, 0, 0), self.stone)
+            if frame <= until:
+                x = min(9.5, .5 + .25 * (frame - 1))
+                asyncio.get_running_loop().call_soon(
+                    self.correct, int(packet.client_tick), x, 67.6 if x < 9.5 else 67., x >= 9.5)
+
+        self.actor._send_typed_input = cross
+        return await self.bot.navigate(NearXZGoal((9, 0), 0), rules=rules, ticks=90, timeout=7)
+
+    async def test_fresh_surface_reports_extend_the_lane_to_a_supported_shelf(self):
+        original = self.actor._wading_origin
+        checked = []
+
+        def check(graph, cell):
+            if cell == (9, 67, 0):
+                checked.append(graph.in_bounds((9, 66 + self.rules.vertical_radius + 1, 0)))
+            return original(graph, cell)
+
+        self.actor._wading_origin = check
+        result = await self.swim_to_shelf()
+        self.assertTrue(checked)
+        self.assertFalse(any(checked))
+        self.assertTrue(result.arrived, result)
+        self.assertFalse(result.release_failure)
+        self.assertEqual(result.stand_position, (9, 67, 0))
+
+    async def test_prediction_alone_cannot_extend_the_surface_window(self):
+        result = await self.swim_to_shelf(until=1)
+        self.assertFalse(result.arrived)
+        self.assertFalse(result.release_failure)
+        self.assertIn(self.flags.UP, self.frames[1])
+        self.assertLess(self.bot.feet_position[0], 5.5)
+
+    async def test_new_obstruction_cancels_surface_input_before_the_next_frame(self):
+        result = await self.swim_to_shelf(until=3, obstacle=True)
+        self.assertEqual(result.reason, "edge_unavailable")
+        self.assertFalse(result.release_failure)
+        self.assertIn(self.flags.UP, self.frames[1])
+        self.assertFalse(any(self.flags.UP in f for f in self.frames[3:]))
+
     def wet_step(self):
         self.bank()
         air, = _hashes_for_name("minecraft:air", protocol=2259)
