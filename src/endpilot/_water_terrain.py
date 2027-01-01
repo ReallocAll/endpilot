@@ -151,6 +151,11 @@ class WaterTerrain:
                                           stop_at_unknown_surface=True)
 
     def water_surface_extent(self, source, dx, dz, limit):
+        span, _ = self._water_surface_scan(source, dx, dz, limit)
+        return span
+
+    def _water_surface_scan(self, source, dx, dz, limit):
+        """Keep an unresolved extent (-1) distinct from its first missing column, if any."""
         x, y, z = source
         first = 1
         surface = self.still_water((x + dx, y - 1, z + dz))
@@ -158,12 +163,12 @@ class WaterTerrain:
             first = 2
             surface = self.still_water((x + 2 * dx, y - 1, z + 2 * dz))
         if surface is not True:
-            return None
+            return None, None
         for n in range(first + 1, limit + 1):
             surface = self.still_water((x + n * dx, y - 1, z + n * dz))
             if surface is not True:
-                return n if surface is False else -1
-        return -1
+                return (n, None) if surface is False else (-1, n)
+        return -1, None
 
     def bent_water_crossing(self, source, landing, *, in_bounds=None):
         x, y, z = source

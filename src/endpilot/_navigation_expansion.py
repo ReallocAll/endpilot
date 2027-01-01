@@ -539,9 +539,15 @@ class SearchPass:
         span = None
         if graph.allow_water:
             limit = extent(dx, dz)
-            span = graph.blocks.terrain.water_surface_extent(cell, dx, dz, limit + 1)
+            span, missing = graph.blocks.terrain._water_surface_scan(cell, dx, dz, limit + 1)
             if span == -1:
                 self.search.unresolved_exit = True
+                # Only a gap in the observations can suggest a missing bank.
+                # Leave room for braking and let the normal edge check find
+                # missing sections or reject a known obstruction.
+                if (missing is not None and missing < limit and self.search.accept_terrain is not None
+                        and not self.using_states):
+                    strides = prices.water_steps(strides, missing)
             if span is not None:
                 strides = prices.water_steps(strides, span)
         if (span is None and not self.using_states and not self.search.can_edit and graph.allow_gap

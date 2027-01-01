@@ -93,6 +93,55 @@ class UnknownWindowDetour(IsolatedAsyncioTestCase):
         put_block(blocks, (6, 67, 0, 0), air)
         self.assertEqual(bot.plan_navigation(goal, rules=rules).nodes, ((0, 66, 0), (6, 66, 0)))
 
+    async def test_distant_bank_requires_observed_support_before_adoption(self):
+        for protocol in (2225, 2259):
+            with self.subTest(protocol=protocol):
+                actor, blocks = RegionNativeModel().fixture(protocol)
+                actor._navigation_air_supply = lambda: 300
+                bot = Client("Walker", protocol=protocol)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                b = bot.protocol.binding
+                blocks._observe_column(b.LevelChunkPacket(pos=b.ChunkPos(x=0, z=0), sub_chunks_count=0,
+                                                          client_request_sub_chunk_limit=10))
+                stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+                for x, z in ((-1, 0), (0, -1), (0, 1)):
+                    for y in (66, 67):
+                        put_block(blocks, (x, y, z, 0), stone)
+                for x in range(1, 12):
+                    put_block(blocks, (x, 65, 0, 0), _SOURCE_WATER_HASH)
+                goal = NearXZGoal((9, 0), 0)
+                rules = replace(RULES, search_radius=10, allow_swimming=True,
+                                prefer_feasible_ordinary=True, max_expansions=8)
+                plans = []
+
+                async def observe(world, sections, current, **kwargs):
+                    self.assertEqual(sections, {(0, 4, 0)})
+                    self.assertTrue(current())
+                    self.assertFalse(plans)
+                    put_block(world, (9, 65, 0, 0), stone)
+                    return True
+
+                async def navigate(bounds):
+                    return await bot.navigate(goal, rules=bounds, ticks=150, timeout=12, on_plan=plans.append,
+                                              route_guard=lambda view: view.phase != "adopted")
+
+                with (patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send,
+                      patch.object(actor, "_observe_navigation_terrain", side_effect=observe) as request):
+                    self.assertEqual((await navigate(rules)).status, "unknown")
+                    request.assert_not_awaited()
+                    # Leave the braking cell solid and only the bank support missing.
+                    put_block(blocks, (10, 65, 0, 0), stone)
+                    forget_block(blocks, (9, 65, 0, 0))
+                    self.assertEqual(bot.plan_navigation(goal, rules=rules).status, "unknown")
+                    # The same gap cannot end a crossing without room to brake.
+                    self.assertEqual((await navigate(replace(rules, search_radius=9))).status, "unknown")
+                    request.assert_not_awaited()
+                    result = await navigate(rules)
+                    request.assert_awaited_once()
+                    self.assertEqual(result.status, "stopped")
+                    self.assertEqual([p.nodes for p in plans], [((0, 66, 0), (9, 66, 0))])
+                    send.assert_not_awaited()
+
     async def test_missing_side_exit_needs_a_complete_proof_within_its_allowance(self):
         for limit, closed in ((160, False), (60, False), (160, True)):
             with self.subTest(limit=limit, closed=closed):
