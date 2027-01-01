@@ -883,6 +883,13 @@ shallow bed can also release forward input after the same stall interval.
 The driver waits for shelf contact within the existing crossing budget.
 A stationary position alone cannot authorize a jump.
 
+The same stall check releases forward input at a submerged step on the
+way out of deep water. If the server has confirmed the end of swimming,
+the driver allows up to 12 neutral frames for shelf contact. A correction
+from before the first neutral frame cannot supply that contact. Missing
+swim or support evidence ends the crossing with `unknown` unless a caller
+limit or interruption ends it first.
+
 If a complete dry detour is already being searched, recovery preserves its
 open set and predecessors. Weighted search gives more priority to unseen
 cells. With a weight of 1 this preference only breaks ties. Recovery
