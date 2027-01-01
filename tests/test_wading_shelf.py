@@ -60,6 +60,35 @@ class WadingStart(IsolatedAsyncioTestCase):
                 jump, = [p for p in frames if flags.JUMP_PRESSED_RAW in p.input_data]
                 self.assertAlmostEqual(jump.pos_delta.y, .04, places=4)
 
+    async def test_grounded_correction_at_wet_bank_preserves_both_exits(self):
+        for target, x, z, allowed in ((1, .700003, .496, True), (-2, .700003, .496, True),
+                                      (1, .7001, .496, False), (1, .700003, .700003, False)):
+            with self.subTest(target=target, x=x, z=z):
+                bot, actor, blocks, rules = self.fixture()
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                for i in (1, 2, -2, -3):
+                    put_block(blocks, (i, 66, 0, 0), stone)
+                b = bot.protocol.binding
+                actor._tick = 10
+                actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                    tick=9, on_ground=True, pos=b.Vec3(x=x, y=67.62001, z=z),
+                    pos_delta=b.Vec3(y=-.005, z=-.00076866))))
+                frames = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    frames.append(packet.input_data)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((target, 67, 0)), rules=rules, ticks=70, timeout=5)
+                self.assertEqual(result.arrived, allowed, result)
+                self.assertFalse(result.release_failure)
+                flags = b.PlayerAuthInputPacket.InputData
+                self.assertEqual(sum(flags.JUMP_RELEASED_RAW in frame for frame in frames), int(allowed))
+                if not allowed:
+                    self.assertFalse(frames)
+
     async def test_respawn_against_a_bank_needs_the_whole_submerged_footprint(self):
         for protocol in (2225, 2259):
             for x, z, supported in ((.6998, .472, True), (.472, .6998, True),

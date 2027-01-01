@@ -15,7 +15,7 @@ from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steeri
 from ._route_motion import _WATER_PHASE_TICKS, _StraightWalkUnsafe, _WalkInterrupted, _walking_footprint
 from ._water_terrain import _TURN_RADIUS, _OpenWaterShore, _RoofedWaterShore, _WadingShore
 from .navigation import _WATER_SHORT_SPAN
-from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _REST_SPEED, _manual_acceleration
+from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED, _manual_acceleration
 
 
 def check_footing(owner, current_y):
@@ -567,13 +567,11 @@ class WadingCrossing:
             return self.owner.abandon("unknown", "edge_unavailable")
         self.first_tick = self.owner.actor._tick
         self.generation = self.owner.reports.pose_generation
-        self.source_air = None
-        self.swim_tick = self.swim_confirmed = self.jump_tick = None
-        self.jump_sequence = None
+        self.source_air = self.swim_tick = self.swim_confirmed = None
+        self.jump_tick = self.jump_sequence = self.wet_origin = None
         self.phase, self.held_sneak, self.held_sprint = "wade", False, False
         self.wet_ticks = self.settled = self.waiting_for_shelf = 0
         self.approach_jump = False
-        self.wet_origin = None
         if self.shore.depths[0] == 1:
             if not lift and not actor._wading_origin(self.owner.world.graph, self.source):
                 return self.owner.abandon("unknown", "edge_unavailable")
@@ -609,7 +607,12 @@ class WadingCrossing:
         return math.degrees(math.atan2(-(self.dx * forward + ax * side), self.dz * forward + az * side))
 
     def along(self, pos):
-        return self.offset + (pos[0] - self.sx - .5) * self.dx + (pos[2] - self.sz - .5) * self.dz
+        distance = self.offset + (pos[0] - self.sx - .5) * self.dx + (pos[2] - self.sz - .5) * self.dz
+        if (-.2 - _POSE_TOLERANCE <= distance < -.2 and self.shore.depths[0] == 1
+                and self.owner.actor._tick == self.first_tick and pos == self.owner.actor.position
+                and self.owner.actor._wading_origin(self.owner.world.graph, self.source)):
+            return -.2
+        return distance
 
     def clear_lane(self, pos):
         x, y, z = pos

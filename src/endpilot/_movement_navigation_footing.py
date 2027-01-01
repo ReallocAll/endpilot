@@ -157,11 +157,27 @@ class NavigationFooting:
                 and self._motion.pending_landing is None and not self._motion.jump_was_pressed
                 and self._motion.jump.floor is None and self._motion.fall_velocity is None
                 and self._motion.unconfirmed_ground_release_tick is None
-                and max(map(abs, self._motion.velocity)) < _REST_SPEED
                 and self._at_standing_height(cell[1], tolerance=.001)
-                # A bank can arrest a wading player ahead of center.
-                # The whole footprint must still fit over this bed.
-                and _walking_footprint(cell[1], x, z) == {cell})
+                and self._wet_bed_contact(graph, cell, x, z))
+
+    def _wet_bed_contact(self, graph, cell, x, z):
+        footprint = _walking_footprint(cell[1], x, z)
+        if footprint == {cell} and max(map(abs, self._motion.velocity)) < _REST_SPEED:
+            return True
+        # A grounded 2259 correction at the wall can retain the liquid
+        # gravity step and put the body a few microns into the solid face.
+        report = self._reports.server_grounding
+        if (graph.blocks._protocol != 2259 or report is None or not report[1]
+                or report[2] is not self.position or not -.005 <= report[3][1] <= 0
+                or max(map(abs, self._motion.velocity[::2])) >= _REST_SPEED):
+            return False
+        i, y, k = cell
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            distance = (x - i - .5) * dx + (z - k - .5) * dz
+            if (abs(distance - .2) <= _POSE_TOLERANCE and footprint <= {cell, (i + dx, y, k + dz)}
+                    and graph._water_shore(cell, (i + dx, y + 1, k + dz), 1)):
+                return True
+        return False
 
     def _navigation_start_status(self, graph: _StandingGraph, cell: Cell) -> Literal["unknown", "unreachable"] | None:
         if (self._motion.unconfirmed_ground_release_tick is not None
