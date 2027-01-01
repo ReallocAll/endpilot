@@ -1377,6 +1377,16 @@ input, the player needs a fresh grounded correction and a stopped stance
 on the shelf. Navigation then plans the wading exit with the remaining
 budget. Floating over the shelf alone cannot confirm a landing.
 
+If neither exit is visible, an XZ or near-XZ goal can guide an upright
+surface swim along the axis with the largest remaining distance. Each
+section needs two layers of still water and clear space above it. A fresh
+surface correction must show progress before navigation can extend the
+observed lane. The swimmer reserves space to stop before unknown water
+and checks for a supported shallow landing before resuming ordinary
+navigation. This attempt lasts at most 20 seconds within the original
+budget. Reaching the target column while afloat cannot satisfy the goal.
+The first foot level still determines the vertical search bounds.
+
 At a one-layer still-water shelf, the last correction can show the
 player descending even after it stops against a bank. On 2259 a player
 with no horizontal motion at the lip can jump directly from the water

@@ -303,8 +303,7 @@ async def choose(run: NavigationRun, step: RouteStep):
         return None
 
     contact = step.idle_contact
-    if (mode == "water" and (contact is not None or run.travel.water_footing is not None)
-            or mode == "shallow" and contact is not None):
+    if mode in ("water", "shallow") and (contact is not None or run.travel.water_footing is not None):
         if await run.travel.pacing.finish():
             return RECHECK
         if run.controls.release_input:
