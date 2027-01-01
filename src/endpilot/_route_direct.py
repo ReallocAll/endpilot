@@ -120,6 +120,16 @@ class WindowPreview:
     def same_approach(self, owner):
         return self.correction == approach_stamp(owner)
 
+    def rejoin(self, owner, *, endpoint):
+        """A verified stop on the active suffix starts a new approach."""
+        if not self.current(owner, for_stop=True):
+            return False
+        if not endpoint and self.job.done:
+            # Only the future stance is reused. DirectLeg still verifies the
+            # new line, crossing and braking strip before it can send input.
+            self.correction = approach_stamp(owner)
+        return True
+
     def current(self, owner, *, for_stop=False):
         if owner.walk_recovery.search_filter is not None or self.stamp != preview_stamp(owner):
             return False

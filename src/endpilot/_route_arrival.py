@@ -255,7 +255,7 @@ def rejoin_corrected_walk(owner):
         return False
     owner.route_observation_sequence = actor._positions.sequence
     preview = owner.cursor.preview
-    if preview is not None and not preview.current(owner, for_stop=True):
+    if preview is not None and not preview.rejoin(owner, endpoint=endpoint):
         owner.cursor.discard_preview()
     owner.cursor.continuation = None
     owner.launch.begin_approach()

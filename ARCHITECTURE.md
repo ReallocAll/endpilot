@@ -31,8 +31,10 @@ arrival checks, including release and window progress. A rewind requires a
 new plan so a guard never sees a previously consumed action come back.
 
 [Baritone checks the next segment for the actual player position](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L165-L181).
-A stopped correction on the approach can preserve a finished forecast
-for use at rest. If the correction crosses the window boundary, look for
+A stopped correction on the approach can preserve a finished forecast.
+Rejoining a verified walk before its endpoint starts a new approach.
+A rolling handoff still needs a clear crossing and room to brake from
+the actual position. If the correction crosses the window boundary, look for
 a unique matching stance on a completed dry route to a fixed goal.
 Recenter on the observed stance and release the previous input. Rebuild
 the remaining route against live bounds, terrain and costs before normal

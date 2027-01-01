@@ -240,6 +240,46 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertEqual(forecasts, [plans[1]])
         self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
 
+    async def test_rejoined_approach_can_roll_without_searching_again(self):
+        actor, blocks = RegionNativeModel().fixture()
+        bot = Client("Walker", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        binding = bot.protocol.binding
+        searches, plans, speeds, corrections = [], [], [], []
+        original = RouteSearch.live_steps
+
+        def record(search, *args, **kwargs):
+            candidate = yield from original(search, *args, **kwargs)
+            searches.append((kwargs.get("forecast") is not None, candidate.plan))
+            return candidate
+
+        def adopted(plan):
+            plans.append(plan)
+            speeds.append(actor.state.velocity[0])
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            if not corrections and searches[-1][0]:
+                x, y, z = plans[0].nodes[-2]
+                actor._on_packet(bot.protocol.encode(binding.CorrectPlayerMovePredictionPacket(
+                    tick=packet.client_tick, on_ground=True,
+                    pos=binding.Vec3(x=x + .5, y=y + 1.62, z=z + .5),
+                    pos_delta=binding.Vec3(x=0., y=0., z=0.))))
+                corrections.append(packet.client_tick)
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=4, prefer_feasible_ordinary=True, max_expansions=128)
+        goal = AnyGoal((FootGoal((8, 66, 0)), FootGoal((8, 66, 1))))
+        with patch.object(RouteSearch, "live_steps", record):
+            result = await bot.navigate(goal, rules=rules, ticks=160, timeout=15, on_plan=adopted)
+        self.assertTrue(corrections)
+        self.assertTrue(result.arrived, result)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertEqual(searches, [(False, plans[0]), (True, plans[1])])
+        self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
+        self.assertGreater(speeds[1], _REST_SPEED)
+
     async def test_ground_correction_rejoins_a_completed_forecast(self):
         for case in ("seam", "ahead", "rolling", "blocked", "outside", "veto"):
             with self.subTest(case=case):
