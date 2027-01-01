@@ -226,10 +226,10 @@ async def cross_water(run, source, landing):
     # Use a local datum for the column. Keep the route's original window
     # and require the same bank, even if another exit would be shorter.
     world = replace(run.world, start=start, water_start=WaterStart(top))
-    # On 2259 the first correction covering the push arrived up to
-    # twelve inputs after release. Keep the stream neutral while only
-    # that tick is missing. Every input uses the original route budget.
-    correction_window = 12
+    # On 2259 the first correction covering the push took 22 neutral
+    # inputs after release. Allow two more ticks for dispatch jitter.
+    # The route budget, air and original lane remain binding throughout.
+    correction_window = 24
     for waited in range(correction_window + 1):
         report = run.reports.server_grounding
         if (actor._swimming is not False or report is None or report[1] or report[2] is not actor.position

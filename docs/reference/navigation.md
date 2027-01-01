@@ -1359,6 +1359,9 @@ If the player stops at that face three blocks below the surface, the
 driver can release forward movement and rise in place. It checks both
 layers of the face, the water column and the original exit again before
 moving onto the shelf. A missing lower block prevents this recovery.
+After releasing forward input, the driver can spend up to 24 neutral
+ticks waiting for a correction covering the final push. It keeps checking
+the water column, air supply and original bank under the same budget.
 
 A swim can turn once at a right angle in deep still water. Both legs
 must currently span at least eight blocks, with enough deep water to
