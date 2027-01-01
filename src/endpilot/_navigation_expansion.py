@@ -726,6 +726,7 @@ class SearchPass:
                     return self.search.budget_result()
                 heappush(exits, (self.search.distance_to_goal(cell), rank.cost, rank.openings, cell))
             states = (heappop(exits)[-1] for _ in range(len(exits)))
+        fallback = None
         for state in states:
             rank = self.ranks[state]
             yield from self.search.pause()
@@ -738,6 +739,8 @@ class SearchPass:
                 continue
             y = cell[1]
             distance = self.search.distance_to_goal(cell)
+            if fallback is not None and distance >= progress_limit:
+                break
             graph = self.search_graph._with_edits(edits, self.search.support) if edits.opened else self.prefix_graph
             first = state == self.initial
             entering = self.search.launch.entry_edge is not None and first
@@ -778,12 +781,24 @@ class SearchPass:
                         if (distance < progress_limit and cell not in self.search.window.window_origins
                                 and (self.search.start == self.search.graph.origin or self.search.origin_distance(cell) < origin_limit)):
                             if ordered:
-                                return (yield from self.partial_route(state, rank.cost))
+                                yield from self.partial_route(state, rank.cost)
+                                if not self.search.exit_axes or self.search.confined_drop(self.search.partial[0]) is None:
+                                    return
+                                # Search only the remaining already-ranked exits.
+                                # Keep the first usable descent if none is safer.
+                                if fallback is None:
+                                    fallback = self.search.partial
+                                break
                             candidate = (distance, rank.cost, rank.openings, cell)
                             if best is None or candidate < best:
                                 best = candidate
                                 best_state = state
-        if best is not None:
+                else:
+                    continue
+                break
+        if fallback is not None:
+            self.search.partial = fallback
+        elif best is not None:
             yield from self.partial_route(best_state, best[1])
         else:
             for (state, neighbor), cell in self.unknown_steps.items():

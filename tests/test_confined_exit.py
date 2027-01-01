@@ -59,3 +59,55 @@ class ConfinedExit(TestCase):
             with self.subTest(goal=goal):
                 plan = corridor().plan_navigation(goal, rules=RULES)
                 self.assertEqual((plan.status, plan.nodes[-1]), ("found", (3, 65, 0)))
+
+    def test_open_sky_descent_prefers_an_observed_upper_exit(self):
+        rules = replace(RULES, search_radius=5, vertical_radius=12, max_expansions=800)
+        actor, blocks = RegionNativeModel().fixture()
+        bot = Client("Bend", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        # The lower corridor extends one step beyond the window, then ends.
+        # Neither of its two drops can be climbed in reverse.
+        for x in range(-6, 13):
+            for z in range(-6, 7):
+                if z == 0 and 0 <= x <= 6:
+                    floor = 66 - 2 * min(2, x // 2)
+                elif z == 3 and x >= 0 or x == 0 and 0 < z < 3:
+                    floor = 66
+                else:
+                    floor = 71
+                for y in range(61, 71):
+                    put_block(blocks, (x, y, z, 0), stone if y < floor else air)
+                    put_block(blocks, (x, y, z, 1), air)
+
+        goal = FootGoal((13, 62, 0))
+        escape = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((escape.status, escape.endpoint), ("partial", (5, 66, 3)))
+        # If both outside steps drop two blocks, neither exit is a level
+        # handoff. The full boundary scan must make the same comparison.
+        for z, upper in ((0, 62), (3, 66)):
+            for y in range(upper - 3, upper):
+                put_block(blocks, (6, y, z, 0), stone if y == upper - 3 else air)
+                put_block(blocks, (6, y, z, 1), air)
+        clipped = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((clipped.status, clipped.endpoint), ("partial", (5, 66, 3)))
+        # A complete path down to the requested destination is still valid.
+        down = bot.plan_navigation(FootGoal((5, 62, 0)), rules=rules)
+        self.assertEqual((down.status, down.endpoint), ("found", (5, 62, 0)))
+        for y in range(66, 71):
+            put_block(blocks, (0, y, 1, 0), stone)
+        # No known outlet from the lower pocket. Do not commit to both
+        # drops when the next window would already have to stop.
+        trapped = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual(trapped.status, "unknown")
+        self.assertFalse(trapped.nodes)
+        limited = bot.plan_navigation(goal, rules=replace(rules, max_expansions=trapped.expanded - 1))
+        self.assertEqual((limited.status, limited.endpoint), ("partial", (5, 62, 0)))
+        self.assertLess(limited.expanded, trapped.expanded)
+        # The same drops lead to a real outlet when the corridor continues.
+        for x in range(6, 13):
+            for y in range(61, 71):
+                put_block(blocks, (x, y, 0, 0), stone if y == 61 else air)
+        only = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((only.status, only.endpoint), ("partial", (5, 62, 0)))

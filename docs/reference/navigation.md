@@ -305,11 +305,22 @@ If a straight approach is blocked or needs a height change, A* can
 return a verified exit as soon as it reaches the boundary. This includes
 a one-block climb or descent into the next window, or a side exit around
 an obstacle. The approach can include a verified swim followed by a dry
-exit. If a route drops under a known low ceiling and the bot cannot
-step back up, the planner can look for another exit while the goal is
-still beyond the next window. It spends at most one eighth of the remaining
-expansions on this preference, capped at 384. It keeps the verified route
-if it finds no alternative or the next window overlaps the goal region.
+exit. If a route drops two or more blocks or descends under a known
+low ceiling and the reverse step is blocked, the planner can look for
+another exit while the goal is still beyond the next window. It spends at most one eighth of the remaining
+expansions on this preference, capped at 384. After exhausting the
+ordinary search it can also compare already reached boundary cells
+without expanding more nodes. If it finds no alternative, it normally
+keeps the verified route.
+
+For a distant foot or horizontal goal, a walk without parkour can also
+preview the first lower landing before committing to two or more
+one-way ledge drops. This separate check uses at most one eighth of
+the remaining expansions, capped at 384, within the same action budget.
+If the observed lower area has no exit or return, the bot can withhold
+that partial path and report missing terrain or a range limit. A preview
+that runs out of expansions keeps the original route. Complete paths
+and final approaches within one more window do not need this check.
 The bot still checks air supply and remaining movement time before
 entering the water and checks the next step again after landing.
 If a crossing extends past the current window, the planner can end the

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator
 from contextlib import nullcontext
+from dataclasses import replace
 from fractions import Fraction
 from itertools import pairwise
 import math
@@ -23,6 +24,7 @@ from ._water_terrain import _OpenWaterShore, _RoofedWaterShore, _WadingShore, _W
 from .passages import _direct_passage_target, _fence_gate, _read_passage
 
 from .navigation import (
+    FootGoal, XZGoal, NearXZGoal,
     AllGoal, BlockFaceMatch, Cell, EntityVisibilityGoal, NavigationPlan, NavigationRules, Point, _HORIZONTAL_FACES, _HORIZONTAL_STEPS,
     _LADDER_APPROACH, _LADDER_STRIDE, _PARKOUR_STRIDE, _WATER_SPANS, _finish_navigation_search,
 )
@@ -30,6 +32,7 @@ from ._navigation_edits import (
     GraphEdits, _EditedBlockView,
 )
 from ._route_contracts import _NavigationEditResources
+from ._navigation_expansion import SearchPass
 from ._navigation_search import (
     SearchLaunch, SearchWindow, StandingSearch,
 )
@@ -948,5 +951,36 @@ class _StandingGraph(GraphEdits):
         expired: Callable[[], bool] | None = None,
         should_pause: Callable[[], bool] | None = None,
     ) -> Generator[int, None, NavigationPlan]:
-        return StandingSearch(self, start, goal, launch, resources, window,
-                              limit, expired, should_pause).plans()
+        search = StandingSearch(self, start, goal, launch, resources, window, limit, expired, should_pause)
+        plan = yield from search.plans()
+        if (plan.status != "partial" or not search.exit_axes or self.allow_parkour
+                or not isinstance(goal.goal, (FootGoal, XZGoal, NearXZGoal))
+                or not search.goal_bounds.axial_exits(plan.endpoint, self.rules.search_radius)):
+            return plan
+        drops = [(a, b) for a, b in pairwise(plan.nodes)
+                 if _is_dry_ledge_drop(a, b) and self.edge(b, a) is False]
+        if len(drops) < 2 or not search.exit_credit(plan.expanded):
+            return plan
+
+        # Before a chain of one-way descents, check whether the lower
+        # component already runs out of observed ground. Use a single
+        # confirmed pass, never a recursive preview or an optimistic path.
+        source, landing = drops[0]
+        future = StandingSearch(
+            self._with_origin(landing), landing, goal,
+            SearchLaunch(placements=launch.placements, used_ascents=launch.used_ascents),
+            resources, SearchWindow(window_origins=window.window_origins | {landing}),
+            plan.expanded + search.exit_credit(plan.expanded), expired, should_pause)
+        if future.admit() is not None or future.select_passes() is not None:
+            return plan
+        future.expanded = plan.expanded
+        probe = SearchPass(future, False, False)
+        result = yield from probe.run()
+        search.expanded = future.expanded
+        if search.timed_out():
+            return search.budget_result()
+        if result is not None or future.partial or source in probe.ranks or future.clipped:
+            return replace(plan, expanded=search.expanded)
+        # A missing observation cannot establish unreachability. The caller
+        # can still search for a complete detour under the original budget.
+        return (yield from search.finish_without_route("unknown" if future.uncertain else "range_limited"))

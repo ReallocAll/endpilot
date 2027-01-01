@@ -783,14 +783,15 @@ class StandingSearch:
         return replace(fallback, expanded=self.expanded)
 
     def confined_drop(self, nodes):
-        """Prefer an exit without a one-way drop under a known low ceiling."""
+        """Prefer another exit over a one-way ledge or a low tunnel."""
         # A diversion on the last approach can take us past the entrance
         # of a short tunnel whose far end already contains the target.
         if not self.goal_bounds.axial_exits(nodes[-1], self.graph.rules.search_radius):
             return None
         for source, landing in pairwise(nodes):
             x, y, z = landing
-            if (source[1] > y and self.graph.blocks.terrain.stance_clearance((x, y + 3, z)) is False
+            if (source[1] > y and (source[1] - y > 1
+                                  or self.graph.blocks.terrain.stance_clearance((x, y + 3, z)) is False)
                     and self.graph.edge(landing, source) is False):
                 return source, landing
         return None
