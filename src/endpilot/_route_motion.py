@@ -141,7 +141,7 @@ def moving_step(run, route):
     vx, vy, vz = run.motion.velocity
     graph = run.world.graph
     approach = y - run.cursor.anchor[1]
-    if ((approach != 0 and not (approach == dy == 1))
+    if (approach not in (0, dy)
             or abs(dx) + abs(dz) != 1 or abs(dy) != 1
             or landing != (x + dx, y + dy, z + dz)
             or (exit_cell[0], exit_cell[2]) != (x + 2 * dx, z + 2 * dz)

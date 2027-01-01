@@ -136,7 +136,14 @@ class OrdinaryCrossing:
         self.drop_pose = self.owner.actor._unreported_ground_pose(self.owner.world.blocks) if self.launch == "supported_drop" else None
         if self.launch == "supported_drop" and (self.edge.kind != "drop" or self.departure is None or self.drop_pose is None):
             return "edge_unavailable"
-        self.witnessed = (self.edge.allow_ice or self.contact is not None or self.from_descent or self.axial_source is not None
+        # Ordinary one-cell drops can stop on a narrow shelf without the
+        # level runout required by an axial descent. Keep the actual source
+        # for momentum transfer without changing the edge's coast geometry.
+        source = self.owner.cursor.anchor
+        self.step_down = (edge.kind == "drop" and source[1] == landing[1] + 1
+                          and abs(source[0] - landing[0]) + abs(source[2] - landing[2]) == 1
+                          and not edge.allow_ice)
+        self.witnessed = (self.step_down or self.edge.allow_ice or self.contact is not None or self.from_descent or self.axial_source is not None
                           or self.contact_hop or self.launch == "supported_drop" or self.owner.goal_spec.pickup_descent)
         self.ground_hit = None
         self.predicted = None
@@ -476,7 +483,7 @@ class OrdinaryCrossing:
             self.indeterminate = True
             self.uncertain_jump = control.jump
             return False
-        if (self.launch == "supported_rise" and self.ground_hit is not None
+        if (self.launch in ("supported_rise", "supported_drop") and self.ground_hit is not None
                 and before.on_ground and state.on_ground and not moving and receipt.confirmed
                 and not self.observed_since_prediction()):
             pose = self.owner.actor._unreported_ground_pose(self.owner.world.blocks)
@@ -497,7 +504,7 @@ class OrdinaryCrossing:
                 return False
             self.corrected_release.advance(before, state, self.owner.actor.input_position, receipt)
         if (
-            (self.from_descent or self.axial_source is not None or self.launch == "supported_rise")
+            (self.from_descent or self.axial_source is not None or self.step_down or self.launch == "supported_rise")
             and transport_tick is not None
             and not self.observed_since_prediction()
             and _landed(before, state)
@@ -639,9 +646,7 @@ class OrdinaryCrossing:
             return "position_changed"
         # End only the neutral braking tail. The same navigation owner
         # remains responsible for stopping if the next walk is interrupted.
-        drop = (self.axial_source is not None and self.edge.kind == "drop"
-                and self.axial_source[1] == self.landing[1] + 1
-                and self.ground_hit is not None and not self.edge.allow_ice)
+        drop = self.step_down and self.ground_hit is not None
         supported = self.owner.reports.observed_ground is None
         if supported:
             carry = (self.launch == "supported_rise" and self.ground_hit is not None

@@ -109,7 +109,7 @@ def rolling_departure(owner, landing):
         or not owner.surfaces.cruise_has_footing(landing[1])
     ):
         return False
-    if len(route) > 1 and route[1][1] > landing[1] > owner.cursor.anchor[1]:
+    if len(route) > 1 and route[1][1] != landing[1]:
         return route.remaining_suffix(landing) is not None and moving_step(owner, route) is not None
     next_cell = _runout(owner.cursor.anchor, landing)
     vx, _, vz = owner.motion.velocity

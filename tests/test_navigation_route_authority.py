@@ -1,6 +1,6 @@
 """Typed route inputs, actual adopted plan ids and reentrant guard boundaries."""
 from dataclasses import replace
-from itertools import groupby
+from itertools import groupby, product
 import math
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
@@ -136,16 +136,19 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                 if not swimming:
                     self.assertFalse(result.input_release_unconfirmed)
 
-    async def test_consecutive_rises_keep_momentum_unless_the_guard_stops_at_landing(self):
-        for ground, veto in ((None, False), (True, False), (None, True), (True, True)):
-            with self.subTest(ground=ground, veto=veto):
+    async def test_consecutive_steps_keep_momentum_unless_the_guard_stops_at_landing(self):
+        for dy, ground, veto in product((1, -1), (None, True), (False, True)):
+            with self.subTest(dy=dy, ground=ground, veto=veto):
                 actor, blocks, bot, rules = self.fixture()
                 actor._reports.observed_ground = ground
                 stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
                 for x in range(3, 10):
                     for z in range(-5, 6):
-                        for y in range(66, 67 if x == 3 else 68):
-                            region.put_block(blocks, (x, y, z, 0), stone)
+                        floor = 66 + (dy if x == 3 else 2 * dy)
+                        for y in range(min(65, floor - 1), max(66, floor)):
+                            region.put_block(blocks, (x, y, z, 0), stone if y < floor else air)
+                            region.put_block(blocks, (x, y, z, 1), air)
                 packets, launches, landings = [], [], []
 
                 async def send(packet, before_send=None):
@@ -160,16 +163,17 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                         landings.append((len(packets), bot.movement_state.velocity[0]))
 
                 def guard(view):
-                    return not (veto and landings and view.nodes and view.nodes[0] == (4, 68, 0))
+                    return not (veto and landings and view.nodes and view.nodes[0] == (4, 66 + 2 * dy, 0))
 
                 actor._send_typed_input = send
-                result = await bot.navigate(FootGoal((6, 68, 0)), ticks=100, timeout=10,
+                result = await bot.navigate(FootGoal((6, 66 + 2 * dy, 0)), ticks=100, timeout=10,
                                             rules=replace(rules, vertical_radius=2, search_radius=7),
                                             route_guard=guard, on_event=observe)
                 self.assertFalse(result.input_release_unconfirmed)
-                self.assertEqual(len(launches), 1 if veto else 2)
-                self.assertGreater(min(launches), .01)
-                self.assertEqual(len(landings), len(launches))
+                self.assertEqual(len(landings), 1 if veto else 2)
+                if dy > 0:
+                    self.assertEqual(len(launches), len(landings))
+                    self.assertGreater(min(launches), .01)
                 frame, speed = landings[0]
                 self.assertGreater(speed, .01)
                 if veto:
@@ -179,7 +183,9 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                     self.assertAlmostEqual(bot.movement_state.velocity[0], 0., delta=.003)
                 else:
                     self.assertTrue(result.arrived, result)
-                    self.assertGreater(packets[frame].pos_delta.y, .4)
+                    self.assertTrue(directional(packets[frame]))
+                    if dy > 0:
+                        self.assertGreater(packets[frame].pos_delta.y, .4)
 
     async def test_airborne_boost_allows_only_the_predicted_neutral_landing(self):
         for ground, vanilla in ((True, True), (None, True), (True, False)):

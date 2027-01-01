@@ -192,13 +192,18 @@ requires the most recent dry step on the same plan and pose. Recheck that
 evidence at submission. Keep the walk and its release path until a full
 trajectory including its neutral stop fits the remaining budget.
 A moving ascent jumps on the first input without adding a run-up.
-Between consecutive rises, keep the landing at the head of the selected
-route while the next jump is feasible. With no ground report, a confirmed
+Between straight rises or straight drops, keep the landing at the head
+of the selected route while the next crossing is feasible. With no ground report, a confirmed
 level coast after touchdown supplies the same support evidence as a walk.
 The first crossing hands its stop to the navigation action before reporting
 completion. After callbacks, normal dispatch rechecks the route and simulates
-the next jump from the current velocity before consuming the landing.
+the next crossing from the current velocity before consuming the landing.
 A veto here leaves the first crossing's stop available.
+
+A one-block drop onto a narrow shelf can supply this landing even when
+there is no level runout. Keep the original collision and coast simulation
+for that drop. The second drop must still prove its own runout. Ice and
+multi-block descents retain their separate braking rules.
 
 For dry jumps and axial drops, compare the launch and live prediction
 poses using the same dry-motion rule as the corrected coast. The first
