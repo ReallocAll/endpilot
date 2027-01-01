@@ -100,6 +100,10 @@ class RouteRecovery:
                 or run.budget.expanded >= rules.max_expansions or run.budget.remaining <= 0):
             return False
         if approach:
+            # Before the first movement, the approach cannot have stalled
+            # in transit. Keep the expansions already spent on its exit.
+            if not run.budget.movement_frames_handed_off:
+                return False
             # Still short of the forecast origin. Retire only speculative
             # work, leaving the live approach to recheck its next edge.
             self._probed = True

@@ -890,7 +890,8 @@ It excludes editing, passage operations, pickup and follow. Pending
 window handoffs prevent a restart.
 The timing depends on callbacks, server delays and search slices.
 
-If the bot stops short of a window boundary while waiting for a forecast,
+Before the first movement input, a forecast keeps its paid search work.
+If the bot later stops short of a boundary while waiting for a forecast,
 it can abandon that forecast and recheck the remaining approach. The
 expansions already spent still count. The forecast cannot confirm arrival
 or authorize movement from a position the bot has yet to reach.
