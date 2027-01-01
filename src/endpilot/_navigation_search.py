@@ -238,7 +238,7 @@ class StandingSearch:
                     break
 
             if (progress := self.window.detour_progress) is not None:
-                progress.active = not self.can_edit
+                progress.active = self.window.detour and not self.can_edit
             try:
                 result = yield from SearchPass(self, optimistic, allow_edits).run()
             finally:

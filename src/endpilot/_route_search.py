@@ -384,8 +384,8 @@ class RouteSearch:
                         require_edit=require_edit,
                         detour=detour,
                         skip_jump_chains=probe,
-                        detour_progress=(history.detour if rules.prefer_feasible_ordinary and detour
-                                         and not (allow_edits or probe and history.probe_detour) else None),
+                        detour_progress=_walk_progress(history, graph, current_goal, clipped_unknown is not None,
+                                                        detour, probe, allow_edits),
                         clipped_unknown=clipped_unknown if out_handoffs is None and not probe else None,
                         accept_terrain=offer if out_handoffs is None and not probe else None,
                         section_coverage=self._section_coverage if clipped_unknown is not None else None,
@@ -832,3 +832,13 @@ class RouteSearch:
         # The attempt already charged every candidate, including this one.
         adopted = replace(plan, goal=goal.goal, rules=self.plan_rules, matches=faces, reused=True)
         return RouteCandidate(adopted, activation_reads=evidence.terrain)
+
+
+def _walk_progress(history, graph, target, local, detour, probe, allow_edits):
+    if detour:
+        if graph.rules.prefer_feasible_ordinary and not (allow_edits or probe and history.probe_detour):
+            return history.detour
+    elif (local and not probe and not graph.allow_parkour
+          and isinstance(target.goal, NearXZGoal)):
+        return history.detour
+    return None

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from ._water_terrain import BendBanks
 from ._navigation_shelf import shelf_exit
-from ._navigation_turn import DetourTurn
+from ._navigation_turn import DetourTurn, RecoveryExit
 from .navigation_terrain_facts import is_dry_air
 from .navigation import (
     Cell, FootGoal, NavigationPlan, NearXZGoal, XZGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _PARKOUR_STRIDE,
@@ -101,10 +101,9 @@ class SearchPass:
         # Freeze its full edit state so later paths cannot rewrite the cost
         # or actions of its already expanded descendants.
         self.closed = set() if weight != 1 else None
-        self.detour_costs = None
-        self.turn = None
+        self.detour_costs = self.turn = None
         progress = self.search.window.detour_progress
-        self.seen_cells = set() if progress is not None and not search.can_edit and weight == 1 else None
+        self.seen_cells = set() if progress and search.window.detour and not search.can_edit and weight == 1 else None
         if self.search.window.detour and not search.can_edit and weight > 1:
             self.detour_costs = {}
             self.extra_weight = weight - 1
@@ -150,12 +149,13 @@ class SearchPass:
         return (score, tie, next(self.sequence)), rank, state
 
     def run(self):
-        low = None
+        low, exit_plan = None, RecoveryExit.for_pass(self)
         while self.queue:
             if self.search.exit_probe_done(low):
                 break
-            # All per-node terrain collectors have exited at this boundary.
             yield from self.search.pause()
+            if exit_plan and exit_plan.ready():
+                return exit_plan.plan()
             priority, rank, state = heappop(self.queue)
             if isinstance(state, PendingParkour):
                 # A cheaper arrival supersedes all deferred work at this node.
@@ -282,8 +282,6 @@ class SearchPass:
                 nodes, _, _, turns = yield from self.search.route_to(state, self.previous)
                 if self.search.timed_out():
                     return self.search.budget_result()
-                # The confirmed pass checked the approach. It ends on
-                # dry ground, including when the next move is a swim.
                 candidate = NavigationPlan(*self.search.args, "partial", nodes, cost=rank.cost,
                                            expanded=self.search.expanded, water_turns=turns)
                 if self.search.confined_drop(nodes) is None:
@@ -291,6 +289,8 @@ class SearchPass:
                 if low is None:
                     low = candidate
 
+            if exit_plan is not None:
+                yield from exit_plan.consider(self, cell, rank)
             node = Expansion(state, rank, cell, edits, origin, window, graph, is_start, entering)
             self.expand(node)
             if not entering:

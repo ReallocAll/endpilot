@@ -902,6 +902,13 @@ from before the first neutral frame cannot supply that contact. Missing
 swim or support evidence ends the crossing with `unknown` unless a caller
 limit or interruption ends it first.
 
+For a distant `NearXZGoal` with ordinary movement preferred and parkour,
+edits and passage operations disabled, a stalled local search can use a
+side exit it has already verified. The exit must advance toward the goal,
+end on dry ground and have a clear step out of the window. The bot takes
+only the verified approach and replans from its landing. With no such
+exit, the usual recovery probe remains available.
+
 If a complete dry detour is already being searched, recovery preserves its
 open set and predecessors. Weighted search gives more priority to unseen
 cells. With a weight of 1 this preference only breaks ties. After moving

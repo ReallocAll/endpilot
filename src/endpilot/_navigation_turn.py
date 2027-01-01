@@ -207,3 +207,49 @@ class DetourTurn:
             if shifted.edge(a, b) is not True:
                 return False
         return False
+
+
+class RecoveryExit:
+    """Reserve a verified side exit for a stationary interruption only."""
+
+    @classmethod
+    def for_pass(cls, frontier):
+        search = frontier.search
+        if (frontier.optimistic or frontier.using_states or search.window.detour
+                or not search.outside_window or search.window.detour_progress is None
+                or any(region.extra_cost for region in search.graph.rules.step_regions)):
+            return None
+        metric = search.graph._window_metric(search.goal)
+        return cls(search, metric) if metric is not None else None
+
+    def __init__(self, search, metric):
+        self.search = search
+        self.progress = search.window.detour_progress
+        self.metric = metric
+        self.limit = min(metric(search.graph.origin), metric(search.start))
+        self.best = None
+
+    def consider(self, frontier, cell, rank):
+        graph = self.search.graph
+        x, _, z = graph.origin
+        if (max(abs(cell[0] - x), abs(cell[2] - z)) != graph.rules.search_radius
+                or cell in self.search.window.window_origins):
+            return
+        key = self.metric(cell), rank.cost, cell
+        if (key[0] >= self.limit or self.best is not None and key >= self.best
+                or not graph.blocks.terrain.cruise_stance(cell)
+                or not graph.dry_window_exit(cell, self.search.launch.used_ascents)):
+            return
+        nodes, _, _, turns = yield from self.search.route_to(cell, frontier.previous)
+        if self.search.confined_drop(nodes) is None:
+            self.best, self.nodes, self.turns = key, nodes, turns
+            self.progress.active = True
+
+    def ready(self):
+        return self.best is not None and self.progress.favor_unseen
+
+    def plan(self):
+        if self.search.timed_out():
+            return self.search.budget_result()
+        return NavigationPlan(*self.search.args, "partial", self.nodes, cost=self.best[1],
+                              expanded=self.search.expanded, water_turns=self.turns)
