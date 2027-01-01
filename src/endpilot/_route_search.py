@@ -274,18 +274,18 @@ class RouteSearch:
                         return extended
         return min(128, remaining // 2)
 
-    def side_exit(self, plan, graph, goal, origins, launch, should_pause):
+    def side_exit(self, start, graph, goal, origins, launch, should_pause, endpoint=None):
         """Try a verified turn when a side exit immediately doubles back."""
         previous = self.world.previous_origin if origins is self.world.window_origins else self.world.graph.origin
-        if previous is None or plan.start != graph.origin or not isinstance(plan.goal, NearXZGoal):
+        if previous is None or start != graph.origin or not isinstance(goal.goal, NearXZGoal):
             return
         # A regular forward exit already has the better local proof. Probe
         # on an unknown exit or a return to the preceding window's axis.
-        x, _, z = plan.start
+        x, _, z = start
         px, _, pz = previous
-        ex, _, ez = plan.endpoint or plan.start
+        ex, _, ez = endpoint or start
         radius = graph.rules.search_radius
-        if plan.endpoint and not ((abs(x - px) == radius and ex == px and ez == z)
+        if endpoint and not ((abs(x - px) == radius and ex == px and ez == z)
                 or (abs(z - pz) == radius and ez == pz and ex == x)):
             return
         base = self.budget.expanded
@@ -429,6 +429,15 @@ class RouteSearch:
         handoffs = []
         plan = None
         probe = history.probe_detour and not preferred and not can_edit and origins is self.world.window_origins
+        allow_side = origins and not (resume or can_edit or ignore_permissions or history.deferred_walk
+                                      or self.target.pickup or self.target.follow_wake)
+        if probe and allow_side:
+            # The first search already stalled. Try the bounded turn before
+            # paying for a second full search on the same terrain.
+            side = yield from self.side_exit(current, planning_graph, current_goal, origins, launch, should_pause)
+            if side is not None:
+                return self.select_exit(None, planning_graph, handoffs, start_eye,
+                                        before, used_deferrals, follow_partial, (), side)
         if probe and planning_graph._parkour_chains is not None:
             # Cheap straights, steps and swims can settle before another
             # expensive round of multi-jump trajectory simulations.
@@ -491,25 +500,22 @@ class RouteSearch:
                 plan = proof
         if uncertain and plan is clipped and turn is not None:
             plan = turn
-        return (yield from self.select_exit(
-            plan, current_goal, planning_graph, origins, launch, should_pause, handoffs, start_eye,
-            history, before, used_deferrals, follow_partial, refusals if plan is refused_plan else (),
-            allow_side=not (resume or can_edit or ignore_permissions),
-        ))
-
-    def select_exit(self, plan, current_goal, planning_graph, origins, launch, should_pause, handoffs,
-                    start_eye, history, before, used_deferrals, follow_partial, rejected, *, allow_side):
-        """Keep the original path and its evidence unless a verified exit replaces it."""
-        full_detour = (plan if handoffs and handoffs[0].detour and plan.status == "found"
-                       and handoffs[0].before_edit and not plan.passages and _matches_by_cell(plan.goal) else None)
         side = None
-        if (plan.status in ("partial", "unknown") and origins and allow_side and not (
-                handoffs or plan.passages or plan.edits or plan.water_turns or history.deferred_walk
-                or self.target.pickup or self.target.follow_wake)):
-            side = yield from self.side_exit(plan, planning_graph, current_goal, origins, launch, should_pause)
-            if side is not None:
-                plan = full_detour = side.plan
-                handoffs.extend(side.handoffs)
+        if (allow_side and not probe and plan.status in ("partial", "unknown")
+                and not (handoffs or plan.passages or plan.edits or plan.water_turns)):
+            side = yield from self.side_exit(plan.start, planning_graph, current_goal, origins, launch,
+                                             should_pause, plan.endpoint)
+        return self.select_exit(plan, planning_graph, handoffs, start_eye, before, used_deferrals,
+                                follow_partial, refusals if plan is refused_plan else (), side)
+
+    def select_exit(self, plan, planning_graph, handoffs, start_eye, before, used_deferrals,
+                    follow_partial, rejected, side):
+        """Keep the original path and its evidence unless a verified exit replaces it."""
+        if side is not None:
+            plan = side.plan
+            handoffs.extend(side.handoffs)
+        full_detour = (plan if side or (handoffs and handoffs[0].detour and plan.status == "found"
+                       and handoffs[0].before_edit and not plan.passages and _matches_by_cell(plan.goal)) else None)
         plan, expected_eye = self.window_prefix(plan, handoffs, plan.start, start_eye)
         # Publish the call's permissions, including other dimensions. Searches
         # account for spent edits separately, for the lifetime of this action.
