@@ -306,9 +306,10 @@ return a verified exit as soon as it reaches the boundary. This includes
 a one-block climb or descent into the next window, or a side exit around
 an obstacle. The approach can include a verified swim followed by a dry
 exit. If a route drops under a known low ceiling and the bot cannot
-step back up, the planner can spend part of the remaining search budget
-looking for another exit. It keeps the verified route if no alternative
-is found in that search. A goal inside the tunnel still allows entry.
+step back up, the planner can look for another exit while the goal is
+still beyond the next window. It spends at most one eighth of the remaining
+expansions on this preference, capped at 384. It keeps the verified route
+if it finds no alternative or the next window overlaps the goal region.
 The bot still checks air supply and remaining movement time before
 entering the water and checks the next step again after landing.
 If a crossing extends past the current window, the planner can end the

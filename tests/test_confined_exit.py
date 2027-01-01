@@ -18,7 +18,7 @@ def corridor(*, roof=True, side=True):
     bot._live.movement, bot._live.blocks = actor, blocks
     stone, = _hashes_for_name("minecraft:stone", protocol=2259)
     air, = _hashes_for_name("minecraft:air", protocol=2259)
-    for x in range(-6, 10):
+    for x in range(-6, 12):
         for z in range(-6, 7):
             if z == 0 and x >= 1:
                 put_block(blocks, (x, 65, z, 0), air)
@@ -32,7 +32,7 @@ def corridor(*, roof=True, side=True):
 
 class ConfinedExit(TestCase):
     def test_keep_the_drop_only_when_needed_for_progress(self):
-        for goal, limit in ((FootGoal((8, 65, 0)), 7), (NearXZGoal((8, 0), 0), 10)):
+        for goal, limit in ((FootGoal((9, 65, 0)), 7), (NearXZGoal((9, 0), 0), 10)):
             with self.subTest(goal=goal):
                 bot = corridor()
                 escape = bot.plan_navigation(goal, rules=RULES)
@@ -47,6 +47,12 @@ class ConfinedExit(TestCase):
                 spare = corridor(side=False).plan_navigation(goal, rules=replace(RULES, max_expansions=32))
                 self.assertEqual(spare.nodes, only.nodes)
                 self.assertLessEqual(spare.expanded, limit + (32 - limit) // 8)
+
+    def test_the_final_approach_keeps_a_direct_exit_into_the_tunnel(self):
+        for goal in (FootGoal((7, 65, 0)), NearXZGoal((7, 0), 0)):
+            with self.subTest(goal=goal):
+                plan = corridor().plan_navigation(goal, rules=RULES)
+                self.assertEqual((plan.status, plan.nodes[-1]), ("partial", (4, 65, 0)))
 
     def test_a_destination_in_the_tunnel_still_allows_entry(self):
         for goal in (FootGoal((3, 65, 0)), NearXZGoal((3, 0), 0)):
