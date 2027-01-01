@@ -34,7 +34,7 @@ def assess_water_start(actor, graph, start, status, missing):
     return status, None
 
 
-def _clipped_step(actor, blocks, start):
+def _clipped_step(actor, blocks, start, top):
     """Match the wading collision inset to the wire position on a single bed face."""
     report = actor._reports.server_grounding
     if (report is None or report[1] or actor.position is None or report[2] is not actor.position
@@ -49,12 +49,17 @@ def _clipped_step(actor, blocks, start):
     for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         if abs((px - x - .5) * dx + (pz - z - .5) * dz - (face - _WADING_FACE_INSET)) > 1e-8:
             continue
-        if actor.position[::2] != (_float32(x + .5 + dx * face) if dx else px,
-                                   _float32(z + .5 + dz * face) if dz else pz):
+        # Even the transverse coordinate is serialized as a float. A
+        # residual sideways velocity may change only its discarded bits.
+        if actor.position[::2] != (_float32(x + .5 + dx * face if dx else px),
+                                   _float32(z + .5 + dz * face if dz else pz)):
             continue
-        bed = x + dx, y, z + dz
-        if (blocks._dry_full_support(bed, excluded=_UNSTABLE_WATER_FOOTING) is True
-                and _open_column(blocks, (bed[0], y + 1, bed[2]), y + 2)):
+        # A direct rise from three source blocks has a two-block face.
+        # The shallow shelf above it must share this column's surface.
+        if (top - y in (2, 3)
+                and all(blocks._dry_full_support((x + dx, j, z + dz), excluded=_UNSTABLE_WATER_FOOTING)
+                        is True for j in range(y, top - 1))
+                and _open_column(blocks, (x + dx, top - 1, z + dz), top)):
             return True
     return False
 
@@ -77,8 +82,8 @@ def water_start(actor, graph, start):
     submerged = blocks.terrain.still_water(bed) is True
     if actor.input_position != actor.position:
         if (y != start[1] or actor.input_position is None or actor.input_position[1] != eye
-                or not _clipped_step(actor, blocks, start)
-                or not _open_column(blocks, start, y + 2)):
+                or not any(_open_column(blocks, start, top) and _clipped_step(actor, blocks, start, top)
+                           for top in (y + 2, y + 3))):
             return None
     elif _walking_footprint(y, cx, cz) != {(x, y, z)}:
         return None
@@ -159,7 +164,12 @@ async def cross_water(run, source, landing):
         return run.abandon("unknown", "edge_unavailable")
     span = abs(dx) + abs(dz)
     dx, dz = dx // span, dz // span
-    start = x - 2 * dx, top - 2, z - 2 * dz
+    if actor.input_position is None:
+        return run.abandon("unknown", "edge_unavailable")
+    level = actor._foot_cell(actor.input_position)[1]
+    if top - level not in (2, 3):
+        return run.abandon("unknown", "edge_unavailable")
+    start = x - 2 * dx, level, z - 2 * dz
     graph = run.world.graph
     # Use a local datum for the column. Keep the route's original window
     # and require the same bank, even if another exit would be shorter.
@@ -206,7 +216,7 @@ async def _rise(run, world, step=None):
 
     def verify(tick):
         _check_motion(run, generation)
-        on_face = clipped and _clipped_step(actor, world.blocks, start)
+        on_face = clipped and _clipped_step(actor, world.blocks, start, top)
         if clipped and not on_face and (actor.input_position is None or actor.position is None
                                         or actor.position[::2] != actor.input_position[::2]):
             raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
@@ -214,7 +224,8 @@ async def _rise(run, world, step=None):
             if (point is None or (not on_face and _walking_footprint(y, point[0], point[2]) != {start})
                     or not y - .01 <= point[1] - 1.62 < top + 1):
                 raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
-        if not _open_column(world.blocks, start, top):
+        if (not _open_column(world.blocks, start, top)
+                or step is not None and top - y == 3 and not _wet_step(world, step.dx, step.dz)):
             raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
 
     if step is None:
@@ -274,8 +285,11 @@ def _span(world, dx, dz):
 
 def _wet_step(world, dx, dz):
     """One submerged step with a known wading exit and its dry runout."""
-    x, _, z = world.start
+    x, y, z = world.start
     top = world.water_start.level
+    if (y == top - 3 and world.blocks._dry_full_support(
+            (x + dx, y, z + dz), excluded=_UNSTABLE_WATER_FOOTING) is not True):
+        return False
     if not world.graph.in_bounds((x + 3 * dx, top, z + 3 * dz)):
         return False
     if not _open_column(world.blocks, (x, top - 2, z), top):
