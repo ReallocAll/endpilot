@@ -507,6 +507,10 @@ for braking as well as forward movement. A release receipt describes
 input ownership. For a follow-up interaction, check the current position
 and velocity after any server correction.
 
+When centering on ice before a descent, the bot can face sideways to
+brake without tapping forward twice. An unexpected speed change can
+still invalidate the descent.
+
 On protocols 2225 and 2259 a one-block descent can leave or land on dry
 ice or packed ice. The two banks and the space beyond the landing can
 have different friction. The simulator uses the surface beneath the feet

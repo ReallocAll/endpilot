@@ -142,9 +142,14 @@ async def steer(run: NavigationRun, step: RouteStep):
     brake = None if step.extra is not None else "corridor" if run.travel.rolling else "active"
     # Braking into a pivot and pressing forward again on exit can trigger
     # BDS double-tap sprint. Keep the checked world-space turn at walk speed.
-    sideways = ((step.turning or run.travel.corner_corridor is not None)
+    # On ice, centering before a descent can also require a reverse
+    # input and a second forward tap to cancel the slide.
+    center_drop = (ice and len(run.cursor.route) > 1 and run.cursor.anchor == run.cursor.route[0]
+                   and run.cursor.route[1][1] < run.cursor.anchor[1])
+    pivot = not ice and (step.turning or run.travel.corner_corridor is not None)
+    sideways = ((center_drop or pivot)
                 and run.unassisted_route and not run.has_passage_permissions and step.sprint_strip is None
-                and not (ice or step.deck_walk or step.water_walk or step.descent_walk
+                and not (step.deck_walk or step.water_walk or step.descent_walk
                          or step.walk_input.ground.walk_height or run.launch.parkour_ground_cells))
     directions = run.surfaces.ground_directions(dx, dz, ice=ice, sideways=sideways, brake=brake)
     if directions is None:
@@ -228,7 +233,7 @@ async def steer(run: NavigationRun, step: RouteStep):
         except _StraightWalkUnsafe:
             # A correction and walk-speed reply can cover the same neutral
             # turn frame. They permit a new plan, never the old steering.
-            if (sideways and previous_walk is not None
+            if (sideways and pivot and previous_walk is not None
                     and run.actor._tick == release_tick + 1
                     and run.reports.ground_correction_tick == run.actor._movement_speed_tick == release_tick
                     and run.actor._standard_ground_motion(run.world.blocks)

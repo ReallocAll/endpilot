@@ -11,6 +11,42 @@ from test_navigation_route_authority import observe_speed
 
 
 class CorrectedTurn(IsolatedAsyncioTestCase):
+    async def test_braking_on_ice_before_a_drop_does_not_tap_forward_twice(self):
+        for boost in (False, True):
+            with self.subTest(boost=boost):
+                actor, blocks = RegionNativeModel().fixture()
+                bot = Client("Turn", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                actor._positions.observe((.5, 67.62, .3), "Respawn")
+                actor._positions.set_origin(actor.position)
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                ice, = _hashes_for_name("minecraft:ice", protocol=2259)
+                for z in range(8):
+                    for x in range(-2, 3):
+                        put_block(blocks, (x, 65, z, 0), air if z else ice)
+                        put_block(blocks, (x, 64, z, 0), ice)
+                moves = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    moves.append(packet.move.y)
+                    if boost and len(moves) in (6, 7):
+                        asyncio.get_running_loop().call_soon(
+                            observe_speed, bot, actor, packet.client_tick, len(moves) == 6)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((0, 65, 5)), ticks=120, timeout=12,
+                                            rules=replace(RULES, vertical_radius=3, search_radius=6))
+                self.assertEqual(result.arrived, not boost, result)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertGreaterEqual(len(moves), 6)
+                self.assertTrue(all(abs(v) < .1 for v in moves[:6]))
+                if boost:
+                    self.assertEqual(result.reason, "edge_unavailable")
+                else:
+                    self.assertGreater(moves[6], .9)
+
     async def test_turn_into_window_exit_does_not_tap_forward_again(self):
         for mode in ("turn", "straight", "boost"):
             with self.subTest(mode=mode):
