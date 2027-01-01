@@ -4,7 +4,7 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from endpilot import Client, FootGoal
+from endpilot import BoxGoal, Client, FootGoal, NearXZGoal
 from endpilot._route_action import NavigationRun
 from endpilot._route_recovery import RouteRecovery
 from endpilot._route_search import RouteSearch
@@ -89,6 +89,37 @@ class UnknownWindowDetour(IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(result.status, "stopped")
                     observe.assert_not_awaited()
+
+    async def test_distant_region_approaches_unannounced_column_before_speculating(self):
+        actor, blocks = RegionNativeModel().fixture()
+        bot = Client("Walker", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        actor._positions.observe((2.5, 67.62, 4.5), "Respawn")
+        actor._positions.set_origin(actor.position)
+        # A dry corridor ends at the last observed column. There is
+        # enough budget to check it, but not to flood the unseen area.
+        blocks._columns[0, 0].received[4] = None
+        del blocks._columns[-1, 0]
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for x in range(8):
+            for z in (3, 5):
+                for y in range(66, 70):
+                    put_block(blocks, (x, y, z, 0), stone)
+        rules = replace(RULES, search_radius=3, vertical_radius=2,
+                        prefer_feasible_ordinary=True, max_expansions=38)
+        for goal, status in ((NearXZGoal((-9, 4), 2), "partial"),
+                             (BoxGoal((-10, 64, 4), (-8, 70, 5)), "partial"),
+                             (NearXZGoal((-1, 4), 1), "found")):
+            with self.subTest(goal=goal):
+                plans = []
+                with patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send:
+                    result = await bot.navigate(goal, rules=rules, ticks=150, timeout=8,
+                                                on_plan=plans.append, route_guard=lambda v: v.phase != "adopted")
+                send.assert_not_awaited()
+                self.assertEqual(result.status, "stopped")
+                self.assertEqual(len(plans), 1)
+                self.assertEqual((plans[0].goal, plans[0].status), (goal, status))
+                self.assertEqual(plans[0].nodes, ((2, 66, 4), (1, 66, 4), (0, 66, 4)))
 
     async def test_other_policies_keep_the_unknown_exit_without_a_probe(self):
         for options in (dict(prefer_feasible_ordinary=False), dict(max_digs=1),

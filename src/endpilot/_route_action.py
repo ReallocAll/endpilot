@@ -52,7 +52,7 @@ from ._route_state import (
 from ._route_watch import _FlatRouteWatch
 
 from .client_clock import TICK_PERIOD_NS
-from .navigation import _EntityGoal, NavigationResult, NavigationRules
+from .navigation import _EntityGoal, NavigationResult, NavigationRules, _matches_by_cell
 from ._navigation_goals import _VisibilityBudgetExhausted, _VisibilityScanBudget
 from .simulation import _REST_SPEED
 
@@ -527,6 +527,17 @@ class NavigationRun:
                 return True
             if approach and waiting is None:
                 waiting = frontier
+                # A checked approach can reveal an unannounced column. For a
+                # distant walk prefer making progress over exploring every
+                # possible height in the unknown part of the window.
+                rules = self.world.rules
+                if (frontier.exit_to is not None and len(frontier.nodes) > 1
+                        and rules.prefer_feasible_ordinary and not self.has_passage_permissions
+                        and rules.max_digs == rules.max_placements == 0 and _matches_by_cell(goal.goal)
+                        and frontier.nodes[-1] not in self.world.window_origins):
+                    distance = self.world.graph._window_metric(goal, start=current)
+                    return distance is not None and distance(frontier.nodes[-1]) < min(
+                        distance(current), distance(self.world.graph.origin))
             return False
 
         enabled = self.world.window_origins is not None and blocks._has_navigation_terrain()

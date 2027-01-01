@@ -372,7 +372,7 @@ class SearchPass:
                 self.search.uncertain |= edge is None
                 if (edge is None and self.search.accept_terrain is not None and not self.optimistic
                         and self.collect_unedited and not (edits.dug or edits.placed)
-                        and (not self.search.goal_in_window or any(
+                        and (self.search.outside_window or any(
                             plate == neighbor for plate, _ in self.search.graph.rules.pressure_passages
                         ))):
                     self.unknown_steps[state, neighbor] = cell
@@ -726,7 +726,7 @@ class SearchPass:
                 if (yield from self.capture_frontier(state, self.previous, self.ranks, using_states=self.using_states,
                                                 exit_to=neighbor)):
                     accepted = True
-                    if not self.search.goal_in_window:
+                    if self.search.outside_window:
                         return (yield from self.search.finish_without_route("unknown"))
                     break
             # A usable detour can begin sideways or uphill. Only examine

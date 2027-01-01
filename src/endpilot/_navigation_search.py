@@ -229,9 +229,7 @@ class StandingSearch:
                     break
                 # A region outside this window cannot replace a verified
                 # exit with a final match, even on fully observed terrain.
-                if self.partial is not None and (not self.goal_in_window or (
-                        _matches_by_cell(self.goal.goal)
-                        and self.goal_bounds.axial_exits(self.graph.origin, self.graph.rules.search_radius))):
+                if self.partial is not None and self.outside_window:
                     break
 
             result = yield from SearchPass(self, optimistic, allow_edits).run()
@@ -326,6 +324,11 @@ class StandingSearch:
         )
         if self.window.window_origins is not None and self.follow_point is not None:
             self.goal_in_window = self.graph._sphere_intersects_window(self.follow_point, self.goal.goal.radius)
+        # Edit admission may use looser bounds. For choosing a verified
+        # approach, every matching column must be beyond a window edge.
+        self.outside_window = not self.goal_in_window or (
+            not self.prove_across_windows and _matches_by_cell(self.goal.goal)
+            and bool(self.goal_bounds.axial_exits(self.graph.origin, self.graph.rules.search_radius)))
         self.support = self.graph._supports_to_place(self.resources.placement_materials) if self.goal_in_window else ()
         self.place_count = sum(count for _, count in self.support)
         if self.graph.rules.max_placements is not None:
