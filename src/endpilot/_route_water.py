@@ -12,7 +12,7 @@ from ._route_direct import preview_window
 
 from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering, SubmissionChecks
 
-from ._route_motion import _WATER_PHASE_TICKS, _StraightWalkUnsafe, _WalkInterrupted, _walking_footprint
+from ._route_motion import _WADING_FACE_INSET, _WATER_PHASE_TICKS, _StraightWalkUnsafe, _WalkInterrupted, _walking_footprint
 from ._water_terrain import _TURN_RADIUS, _OpenWaterShore, _RoofedWaterShore, _WadingShore
 from .navigation import _WATER_SHORT_SPAN
 from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED, _manual_acceleration
@@ -659,7 +659,7 @@ class WadingCrossing:
             wall = self.bed_face(column)
             if start > wall + 0.001:
                 raise _StraightWalkUnsafe
-            offset = min(0.0, wall - 0.0001 - end)
+            offset = min(0.0, wall - _WADING_FACE_INSET - end)
             return proposal[0] + self.dx * offset, proposal[2] + self.dz * offset
         return proposal[0], proposal[2]
 

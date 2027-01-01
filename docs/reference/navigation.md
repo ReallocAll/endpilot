@@ -1285,6 +1285,11 @@ It requests missing sections above the water before rising and rechecks
 clearance on each input. A fresh surface correction with low air allows
 up to three additional seconds of upward input to recover breath within
 the original action budget.
+When wading stops against a submerged step, the input position can
+remain just inside the water column. A correction at the exact wire
+position of the step face can authorize rising if the measured inset
+matches and both columns have verified clearance. It does not establish
+a landing.
 A fresh position correction near the surface and sufficient air are
 required before moving horizontally. The direct surface exit covers
 up to 12 straight columns with at least two water layers, three clear

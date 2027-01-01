@@ -6,12 +6,13 @@ from typing import NamedTuple
 
 from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering, SubmissionChecks
 from ._route_input import release
-from ._route_motion import _WalkInterrupted, _walking_footprint
+from ._route_motion import _WADING_FACE_INSET, _WalkInterrupted, _walking_footprint
 from ._route_state import CONTROL_RELEASE, WaterStart
 from ._route_water import WadingCrossing
 from ._water_terrain import _UNSTABLE_WATER_FOOTING, _WadingShore
+from .block_raycast import _float32
 from .navigation_terrain_facts import is_dry_air
-from .simulation import _PLAYER_HEIGHT, _REST_SPEED
+from .simulation import _PLAYER_HALF_WIDTH, _PLAYER_HEIGHT, _REST_SPEED
 
 
 def _open_column(blocks, start, top):
@@ -32,13 +33,38 @@ def assess_water_start(actor, graph, start, status, missing):
     return status, None
 
 
+def _clipped_step(actor, blocks, start):
+    """Match the wading collision inset to the wire position on a single bed face."""
+    report = actor._reports.server_grounding
+    if (report is None or report[1] or actor.position is None or report[2] is not actor.position
+            or actor.input_position is None):
+        return False
+    x, y, z = start
+    px, _, pz = actor.input_position
+    if (_walking_footprint(y, px, pz) != {start}
+            or math.dist(actor.position[::2], (px, pz)) > .001):
+        return False
+    face = .5 - _PLAYER_HALF_WIDTH
+    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        if abs((px - x - .5) * dx + (pz - z - .5) * dz - (face - _WADING_FACE_INSET)) > 1e-8:
+            continue
+        if actor.position[::2] != (_float32(x + .5 + dx * face) if dx else px,
+                                   _float32(z + .5 + dz * face) if dz else pz):
+            continue
+        bed = x + dx, y, z + dz
+        if (blocks._dry_full_support(bed, excluded=_UNSTABLE_WATER_FOOTING) is True
+                and _open_column(blocks, (bed[0], y + 1, bed[2]), y + 2)):
+            return True
+    return False
+
+
 def water_start(actor, graph, start):
     """Qualify a stationary horizontal origin for a liquid ascent, never a standing start."""
     rules, blocks = graph.rules, graph.blocks
     motion, reports = actor._motion, actor._reports
     if (not rules.allow_swimming or rules._ordinary_steps_only or blocks._protocol != 2259
             or not graph.allow_gap or actor._navigation_air_supply is None
-            or actor.input_position != actor.position or reports.teleport_pending is not None
+            or reports.teleport_pending is not None
             or reports.unsettled_impulse_tick is not None or motion.pending_landing is not None
             or motion.jump_was_pressed or motion.jump.floor is not None
             or max(map(abs, motion.velocity[::2])) >= _REST_SPEED):
@@ -48,8 +74,14 @@ def water_start(actor, graph, start):
     y = math.floor(eye - 1.62 + .001)
     bed = (x, y - 1, z)
     submerged = blocks.terrain.still_water(bed) is True
-    if (_walking_footprint(y, cx, cz) != {(x, y, z)}
-            or blocks.terrain.still_water((x, y, z)) is not True
+    if actor.input_position != actor.position:
+        if (y != start[1] or actor.input_position is None or actor.input_position[1] != eye
+                or not _clipped_step(actor, blocks, start)
+                or not _open_column(blocks, start, y + 2)):
+            return None
+    elif _walking_footprint(y, cx, cz) != {(x, y, z)}:
+        return None
+    if (blocks.terrain.still_water((x, y, z)) is not True
             or not (submerged or blocks._dry_full_support(bed) is True)):
         return None
     if not submerged and y == start[1] and is_dry_air(blocks, (x, y + 1, z)):
@@ -117,11 +149,16 @@ async def _rise(run):
     start = (start[0], y, start[2])
     generation = run.reports.pose_generation
     launch_tick = actor._tick
+    clipped = actor.input_position != actor.position
 
     def verify(tick):
         _check_motion(run, generation)
+        on_face = clipped and _clipped_step(actor, world.blocks, start)
+        if clipped and not on_face and (actor.input_position is None or actor.position is None
+                                        or actor.position[::2] != actor.input_position[::2]):
+            raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
         for point in (actor.position, actor.input_position):
-            if (point is None or _walking_footprint(y, point[0], point[2]) != {start}
+            if (point is None or (not on_face and _walking_footprint(y, point[0], point[2]) != {start})
                     or not y - .01 <= point[1] - 1.62 < top + 1):
                 raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
         if not _open_column(world.blocks, start, top):

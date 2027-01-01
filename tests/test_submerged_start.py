@@ -34,6 +34,31 @@ class SubmergedStart(IsolatedAsyncioTestCase):
 
         self.actor._send_typed_input = send
 
+    async def test_submerged_step_clip_matches_only_the_reported_block_face(self):
+        from endpilot.block_raycast import _float32
+        actor = self.actor
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        # 1.7 rounds outward on the wire, so the reported footprint
+        # includes the step. The wading clip leaves input just inside.
+        for x in (1, 2):
+            for y in range(66, 72):
+                block = stone if x == 2 and y == 66 else _SOURCE_WATER_HASH if y < 68 else air
+                put_block(self.blocks, (x, y, 0, 0), block)
+                put_block(self.blocks, (x, y, 0, 1), air)
+        for observed, predicted, accepted in ((1.7002, 1.6999, False), (1.7, 1.69, False), (1.7, 1.6999, True)):
+            with self.subTest(observed=observed, predicted=predicted):
+                pos = (_float32(observed), 67.62, .5)
+                actor._positions.observe(pos, "CorrectPlayerMovePrediction")
+                actor._positions.set_origin((predicted, 67.62, .5))
+                actor._reports.observed_ground = False
+                actor._reports.server_grounding = (actor._tick, False, pos, (0., -.005, 0.))
+                result = await self.bot.navigate(self.goal, rules=self.rules, ticks=5, timeout=3)
+                self.assertFalse(result.arrived)
+                self.assertFalse(result.release_failure)
+                self.assertEqual(result.frames, 5 if accepted else 0)
+        self.assertTrue(all(self.flags.WANT_UP in f for f in self.frames[:5]))
+
     async def test_low_air_ascent_spends_ticks_and_releases_without_claiming_a_stance(self):
         events = []
         result = await self.bot.navigate(self.goal, rules=self.rules, ticks=5, timeout=3, on_event=events.append)
