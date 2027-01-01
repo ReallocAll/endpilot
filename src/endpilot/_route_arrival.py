@@ -651,6 +651,10 @@ async def cross(owner, mode, movement, *, prefix=None, compact_drop=False):
         if landing == active.plan.endpoint:
             owner.cursor.land(landing)
             return RECHECK
+    # The landing can invalidate a diagonal launch without invalidating
+    # the way around the obstacle. Prefer the same exits in a fresh search.
+    if owner.cursor.partial and (not ordinary or (
+            landing != active.plan.endpoint and active.candidate.current_detour_segment)):
         owner.edits.resume_handoffs = owner.cursor.handoffs
     owner.cursor.retire()
     if not owner.launch.parkour_ground_cells:

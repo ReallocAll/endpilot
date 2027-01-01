@@ -405,6 +405,10 @@ digs and placements. Both searches use `detour_heuristic_weight` and share
 the action's expansion budget. Neither uses swimming or door clicks.
 Configured pressure-plate passages exclude this fallback.
 
+If a landing prevents reuse of the next step on a verified walking
+detour, the planner can prefer the same window exits on a fresh search.
+It checks the new departure and remaining route within the original budget.
+
 With a weight above 1, the walk-only detour favors exploring new positions
 over revisiting the same position at equal or higher cost in an overlapping
 window. A different window can still provide room for a landing. This
