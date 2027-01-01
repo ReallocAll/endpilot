@@ -921,8 +921,11 @@ then a dry detour. The first probe spends up to 384 expansions and the dry
 probe normally spends up to 128. Both are capped at half the remaining
 allowance. For a nearby destination, the dry probe can use more when the
 target center projected onto the current window matches the goal on
-observed dry ground within one step of the current height. The larger
-allowance is capped at two horizontal window areas and one eighth of
+observed dry ground. If the goal specifies one foot level, the probe
+checks it directly. Otherwise it checks that column from the player's
+height outward, up to `min(search_radius, 16)` blocks above and below.
+Only stances inside the current window qualify. The larger allowance
+is capped at two horizontal window areas and one eighth of
 the remaining expansions. This leaves room to search an overlapping
 window around a wall while reserving work for the original route.
 The projected cell only affects the search allowance. Backtracking across windows

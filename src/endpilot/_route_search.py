@@ -255,8 +255,19 @@ class RouteSearch:
                 # corner by itself need not belong to a circular goal.
                 a = min(x + radius, max(x - radius, (left + right) // 2))
                 b = min(z + radius, max(z - radius, (near + far) // 2))
-                for dy in (0, 1, -1):
-                    cell = a, current[1] + dy, b
+                levels = goal.cell_heights()
+                if levels is not None and levels[0] == levels[1]:
+                    heights = [levels[0]]
+                else:
+                    # The observed surface can be above a tunnel. Check
+                    # nearby heights first and bound reads to one subchunk
+                    # in either direction even for very large windows.
+                    y = current[1]
+                    heights = [y]
+                    for dy in range(1, min(radius, 16) + 1):
+                        heights.extend((y + dy, y - dy))
+                for height in heights:
+                    cell = a, height, b
                     if (graph.in_bounds(cell) and goal.matches_cell(cell)
                             and graph.blocks.terrain.flat_stance(cell, allow_vegetation=True) is True):
                         return extended

@@ -8,7 +8,7 @@ from unittest.mock import patch
 from endpilot import Client, NearXZGoal
 from endpilot._navigation_search import StandingSearch
 from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
-from native_ground import RULES, RegionNativeModel, put_block
+from native_ground import RULES, RegionNativeModel, forget_block, put_block
 
 
 class StalledDetour(IsolatedAsyncioTestCase):
@@ -122,6 +122,41 @@ class StalledDetour(IsolatedAsyncioTestCase):
                 self.assertEqual(result.status, "budget" if blocked else "reached")
                 self.assertFalse(result.input_release_unconfirmed)
                 self.assertLessEqual(result.expanded, limit)
+
+    async def test_elevated_goal_needs_both_known_headroom_and_a_route_up(self):
+        for case in ("stairs", "missing", "isolated", "limited"):
+            with self.subTest(case=case):
+                client, actor, blocks, stone = self.wall(6)
+                for x in range(-8, 0):
+                    put_block(blocks, (x, 65, 0, 0), _SOURCE_WATER_HASH)
+                # Two levels above the launch. The dry path around the
+                # south end of the wall needs more than 128 expansions.
+                for y in (66, 67):
+                    put_block(blocks, (5, y, 0, 0), stone)
+                if case != "isolated":
+                    put_block(blocks, (4, 66, 0, 0), stone)
+                if case == "missing":
+                    forget_block(blocks, (5, 69, 0, 1))
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                actor._send_typed_input = send
+                rules = replace(RULES, search_radius=5, vertical_radius=3, allow_swimming=True,
+                                prefer_feasible_ordinary=True, detour_heuristic_weight=2.,
+                                max_expansions=800 if case == "limited" else 1300)
+                plans = []
+                result = await client.navigate(NearXZGoal((5, 0), 0), rules=rules, ticks=260,
+                                               timeout=18, on_plan=plans.append)
+                self.assertLessEqual(result.expanded, rules.max_expansions)
+                if case == "stairs":
+                    self.assertTrue(result.arrived, result)
+                    self.assertEqual(result.stand_position, (5, 68, 0))
+                    self.assertEqual(plans[0].endpoint, (0, 66, 5))
+                    self.assertFalse(result.release_failure)
+                else:
+                    self.assertEqual((result.status, result.frames, plans), ("unknown", 0, []))
 
     async def test_observed_goal_beyond_a_wall_can_use_two_windows_beside_open_water(self):
         for limit, delayed, succeeds in ((800, False, False), (1300, False, True), (1300, True, True)):
