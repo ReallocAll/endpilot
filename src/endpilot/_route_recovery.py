@@ -87,7 +87,7 @@ class RouteRecovery:
         self.announce_recovery()
         return True
 
-    def retire_stalled_search(self, detour: DetourProgress) -> bool:
+    def retire_stalled_search(self, detour: DetourProgress, *, approach=False) -> bool:
         """Redirect a running dry search in place, or retire it for a probe."""
         run = self.owner
         rules = run.world.rules
@@ -99,6 +99,12 @@ class RouteRecovery:
                 or run.controls.release_input or run.controls.release_sneak
                 or run.budget.expanded >= rules.max_expansions or run.budget.remaining <= 0):
             return False
+        if approach:
+            # Still short of the forecast origin. Retire only speculative
+            # work, leaving the live approach to recheck its next edge.
+            self._probed = True
+            self.announce_recovery()
+            return True
         # Pending exits preclude a restart. A running walk-only proof can
         # still prefer unseen ground without discarding its required exits.
         pending = run.edits.resume_handoffs

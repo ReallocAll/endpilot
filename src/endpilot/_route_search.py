@@ -65,6 +65,7 @@ class SearchJob:
     staged: bool
     detour: DetourProgress
     done: bool = False
+    deferred_approach: bool = False
     result: RouteCandidate | None = None
 
     def advance(self) -> bool:
