@@ -5,6 +5,50 @@ from itertools import pairwise
 from .navigation import NavigationPlan, NearXZGoal, XZGoal
 
 
+def advance_side_exit(search, plan):
+    """Continue a reversible walk along a side before shifting the window."""
+    graph = search.graph
+    if len(search.exit_axes) != 1 or not isinstance(plan.goal, (NearXZGoal, XZGoal)):
+        return plan
+    # Only one axis puts the entire target outside the window. Following
+    # that axis toward the corner strictly decreases the distance.
+    dx, dz = search.exit_axes[0]
+    ox, _, oz = graph.origin
+    x, _, z = plan.endpoint
+    radius = graph.rules.search_radius
+    used = search.launch.used_ascents
+    if (abs((x - ox) * dz - (z - oz) * dx) != radius
+            or search.water and not graph.dry_window_exit(plan.endpoint, used)):
+        return plan
+    remaining = radius - (x - ox) * dx - (z - oz) * dz
+    nodes, cost = list(plan.nodes), plan.cost
+    # Charge each column we probe, including a failed final step.
+    for _ in range(min(remaining, search.exit_credit(search.expanded))):
+        yield from search.pause()
+        if search.timed_out():
+            return search.budget_result()
+        search.expanded += 1
+        source = nodes[-1]
+        x, y, z = source
+        for dy in ((0, 1, -1) if graph.allow_vertical else (0,)):
+            step = x + dx, y + dy, z + dz
+            if (not graph.in_bounds(step) or step in plan.nodes or not search.advancing_cell(step)
+                    or (source, step) in used or (step, source) in used
+                    or not graph.blocks.terrain.cruise_stance(step)
+                    or search.walk_edge(graph, source, step, first=False) is not True
+                    or search.walk_edge(graph, step, source, first=False) is not True
+                    or not graph.dry_window_exit(step, used)):
+                continue
+            nodes.append(step)
+            cost += search.ordinary_cost(source, step)
+            break
+        else:
+            break
+    if search.timed_out():
+        return search.budget_result()
+    return NavigationPlan(*search.args, "partial", tuple(nodes), cost=cost, expanded=search.expanded)
+
+
 def clipped_goal_turn(search, previous, depths):
     """Verify one cheap prefix when only part of the goal lies in view."""
     graph = search.graph

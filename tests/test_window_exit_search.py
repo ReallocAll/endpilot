@@ -32,6 +32,39 @@ class WindowExitSearch(TestCase):
         put_block(self.blocks, (4, 66, 0, 0), stone)
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules), plan)
 
+    def test_side_exit_advances_on_the_same_face_while_reversible(self):
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        # The northbound walk first reaches an open east exit at z=-1.
+        # Climb one block around the wall and descend on the other side.
+        for x, z in [(-4, -1), *((x, -2) for x in range(-4, 4))]:
+            for y in range(66, 69):
+                put_block(self.blocks, (x, y, z, 0), stone)
+        put_block(self.blocks, (4, 66, -2, 0), stone)
+        goal = NearXZGoal((0, -20), 2)
+        rules = replace(RULES, search_radius=4, vertical_radius=4, prefer_feasible_ordinary=True,
+                        costs=replace(RULES.costs, walk=3, up=4, down=5))
+        first, crest, descent = (4, 66, -1), (4, 67, -2), (4, 66, -3)
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual(plan.status, "partial")
+        self.assertEqual(plan.nodes[-4:], (first, crest, descent, (4, 66, -4)))
+        self.assertEqual(plan.cost, 6 * 3 + 4 + 5)
+
+        # The original exit remains usable without spare probe credit.
+        tight = self.bot.plan_navigation(goal, rules=replace(rules, max_expansions=plan.expanded))
+        self.assertEqual((tight.status, tight.endpoint, tight.cost), ("partial", first, 15))
+        self.assertLess(tight.expanded, plan.expanded)
+
+        # The descent must still permit climbing back onto the crest.
+        actor = self.bot._live.movement
+        graph, start, target, _, _, options = actor._prepare_navigation_plan(self.blocks, goal, rules)
+        options["launch"] = replace(options["launch"], used_ascents={(descent, crest)})
+        self.assertEqual(graph.plan(start, target, **options).endpoint, crest)
+
+        # A visible forward step without a known outward edge is insufficient.
+        forget_block(self.blocks, (5, 65, -3, 0))
+        partial = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((partial.endpoint, partial.cost), (crest, 19))
+
     def test_dry_first_step_keeps_a_crossing_starting_at_the_second_column(self):
         for z in range(-8, 9):
             for x in (2, 3):

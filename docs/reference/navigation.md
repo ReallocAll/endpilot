@@ -314,6 +314,13 @@ without expanding more nodes. This can uncover a way across a gap
 that the initial check for an adjacent step missed. The verified
 descent remains available if no safer exit is found.
 
+For a distant `XZGoal` or `NearXZGoal` beyond one side of the window,
+a dry walk around an obstacle can continue along a side boundary before
+recentering. Each extra step must bring the player closer, work in both
+directions and preserve a verified dry exit. These checks use at most
+one eighth of the remaining expansions, capped at 384. The last verified
+exit stays available if the next step is unknown or the allowance runs out.
+
 For a distant foot or horizontal goal, a walk without parkour can also
 preview the landing of a single one-way drop or the first and last
 landings in a chain. The check applies even when the route continues

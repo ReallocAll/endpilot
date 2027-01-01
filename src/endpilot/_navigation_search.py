@@ -12,9 +12,7 @@ import math
 
 from .stair_motion import Surface
 from ._navigation_moves import MoveSet
-from .blocks import (
-    Blocks,
-)
+from .blocks import Blocks
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -24,7 +22,7 @@ from .navigation import (
     NavigationPassage, NavigationPlan, NearXZGoal, Point, XZGoal, _HORIZONTAL_STEPS, _matches_by_cell, _singleton_goal,
 )
 from ._navigation_expansion import SearchPass
-from ._navigation_turn import clipped_goal_turn
+from ._navigation_turn import advance_side_exit, clipped_goal_turn
 from ._navigation_edits import (
     _NO_EDITS, _TerrainFrontier, _WindowHandoff,
 )
@@ -954,6 +952,8 @@ class StandingSearch:
                         candidate = NavigationPlan(*self.args, "partial", tuple(nodes), cost=cost, expanded=self.expanded)
                         drop = self.confined_drop(nodes)
                         if drop is None:
+                            if allow_turn and low is None:
+                                return (yield from advance_side_exit(self, candidate))
                             return candidate
                         if low is None:
                             low = candidate
