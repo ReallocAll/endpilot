@@ -861,6 +861,13 @@ open set and predecessors. Weighted search gives more priority to unseen
 cells. With a weight of 1 this preference only breaks ties. Recovery
 keeps the original movement prices and expansion accounting.
 
+For a distant `XZGoal` or `NearXZGoal`, a recovered dry detour with
+weight above 1 can use already explored ground to verify one closer turn.
+The approach must be reversible. From that turn, a verified path must
+reach a closer exit beyond the old window without retracing the approach.
+Only the approach becomes a `partial` plan. The next search starts at the
+actual landing. If the check fails, the same detour search continues.
+
 Otherwise the next live search can try a route without momentum jump chains,
 then a dry detour. The first probe spends up to 384 expansions and the dry
 probe normally spends up to 128. Both are capped at half the remaining

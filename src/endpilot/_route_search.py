@@ -442,7 +442,7 @@ class RouteSearch:
                                                  detour=True, probe=uncertain)
             if can_edit and proof.status not in ("found", "budget"):
                 proof = yield from plan_from_current(handoffs=handoffs, require_edit=False, detour=True)
-            if proof.status == "found" or proof.status == "budget" and (not uncertain or self.budget.expired()):
+            if proof.status in ("found", "partial") or proof.status == "budget" and (not uncertain or self.budget.expired()):
                 plan = proof
         if uncertain and plan is clipped and turn is not None:
             plan = turn

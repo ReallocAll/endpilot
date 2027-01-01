@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from ._water_terrain import BendBanks
+from ._navigation_turn import DetourTurn
 from .navigation_terrain_facts import is_dry_air
 from .navigation import (
     Cell, FootGoal, NavigationPlan, NearXZGoal, XZGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _PARKOUR_STRIDE,
@@ -146,6 +147,7 @@ class SearchPass:
         # or actions of its already expanded descendants.
         self.closed = set() if weight != 1 else None
         self.detour_costs = None
+        self.turn = None
         self.seen_cells = None
         progress = self.search.window.detour_progress
         if progress is not None and not search.can_edit:
@@ -156,6 +158,8 @@ class SearchPass:
             self.detour_costs = {}
             self.extra_weight = weight - 1
             self.window_diameter_cost = 4 * search.graph.rules.search_radius * search.moves.walk
+            if progress is not None:
+                self.turn = DetourTurn.for_search(search)
         self.sequence = count()
         start_rank = _RouteRank(Fraction(0))
         self.initial = (self.search.start, _NO_EDITS, self.search.graph.origin) if self.using_states else self.search.start
@@ -315,6 +319,12 @@ class SearchPass:
                                                                 edits_by_arrival=self.edits_by_arrival, ranks=self.ranks)
                 return NavigationPlan(*self.search.args, "found", nodes, faces, rank.cost, self.search.expanded, actions, passages,
                                       water_turns=turns)
+
+            if self.turn is not None and self.turn.ready(state, rank):
+                turn, self.turn = self.turn, None
+                proposal = yield from turn.approach(self.previous, self.closed)
+                if proposal is not None:
+                    return proposal
 
             if (self.search.exit_axes and not self.optimistic and not self.using_states
                     and self.search.settled_exit(cell)):
