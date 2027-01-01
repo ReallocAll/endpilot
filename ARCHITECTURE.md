@@ -381,6 +381,11 @@ actual feet or the eye ray at arrival. A local crossing transfers control
 in the first cell outside the window. Its exit and next step must stay
 level. Later dry steps can climb or descend under their own movement
 drivers. A direct leg spanning windows needs the whole corridor level.
+[Baritone plans from the segment destination even during a long last movement](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/behavior/PathingBehavior.java#L217-L230).
+A segment may start with a jump. Advance the same forecast from the
+planned landing in spare time between confirmed ordinary inputs, including
+airborne frames. Do not use the airborne pose as the next graph origin.
+Release and interrupted frames never initiate this work.
 A grounded one-block rise or drop can carry speed into
 a completed forecast if its first step continues straight on dry ground.
 At a straight window boundary the player can arrive off center if the

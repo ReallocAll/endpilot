@@ -733,14 +733,15 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                     self.assertGreater(speed, _REST_SPEED)
 
     async def test_grounded_step_carries_speed_into_the_next_approved_window(self):
-        for step, veto in ((-1, False), (1, False), (-1, True), (1, True)):
-            with self.subTest(step=step, veto=veto):
+        # Radius one begins with a jump. No preceding walk can start the forecast.
+        for radius, step, veto in ((4, -1, False), (4, 1, False), (4, -1, True), (4, 1, True), (1, 1, False)):
+            with self.subTest(radius=radius, step=step, veto=veto):
                 actor, blocks = RegionNativeModel().fixture(2259)
                 bot = Client("Walker", protocol=2259)
                 bot._live.movement, bot._live.blocks = actor, blocks
                 material = "minecraft:air" if step < 0 else "minecraft:stone"
                 support, = _hashes_for_name(material, protocol=2259)
-                for x in range(4, 12):
+                for x in range(radius, 12):
                     for z in range(-8, 9):
                         put_block(blocks, (x, 65 if step < 0 else 66, z, 0), support)
                 frames, arrivals = [], []
@@ -751,15 +752,17 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
                     frames.append(bool(packet.move.x or packet.move.y))
 
                 def guard(view):
-                    if view.phase == "adopted" and view.plan.start == (4, 66 + step, 0):
+                    if view.phase == "adopted" and view.plan.start == (radius, 66 + step, 0):
                         arrivals.append((actor.state.velocity[0], len(frames)))
                         return not veto
                     return True
 
                 actor._send_typed_input = send
-                rules = replace(RULES, search_radius=4, vertical_radius=1, prefer_feasible_ordinary=True)
-                result = await bot.navigate(FootGoal((8, 66 + step, 0)), rules=rules,
-                                            ticks=120, timeout=10, route_guard=guard)
+                rules = replace(RULES, search_radius=radius, vertical_radius=1, prefer_feasible_ordinary=True)
+                plans = []
+                result = await bot.navigate(FootGoal((2 * radius, 66 + step, 0)), rules=rules,
+                                            ticks=120, timeout=10, route_guard=guard, on_plan=plans.append)
+                self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
                 (speed, first), = arrivals
                 self.assertGreaterEqual(speed, _REST_SPEED)
                 self.assertFalse(result.input_release_unconfirmed)

@@ -16,6 +16,7 @@ from ._route_clearance import PassageChecks
 
 
 
+from ._route_direct import preview_window
 from ._route_edges import RouteEdges
 from ._route_execution import _RouteActivationStamp
 from ._route_recovery import RouteRecovery, window_capabilities
@@ -331,13 +332,16 @@ class NavigationRun:
             if decision is not RECHECK:
                 return decision
 
-    async def finish_supported_frame(self, slot, receipt):
+    async def finish_supported_frame(self, slot, receipt, *, landing=None):
         # A transport reservation is not a physical transition. The next
         # geometry decision observes the actual post-submit pose.
         if not receipt.confirmed:
             raise _StraightWalkUnsafe
-        self.travel.pacing.book_next(slot)
-        await self.travel.pacing.await_next()
+        pacing = self.travel.pacing
+        pacing.book_next(slot)
+        if landing is not None and self.cursor.partial and pacing.has_slack(self.planner.slice_ns):
+            preview_window(self, landing=landing)
+        await pacing.await_next()
 
     async def supported_frame(self, directions, profile: FrameIntent, validate, geometry, *, bypass=False, track_walk=False):
         self._check_frame_allowance()

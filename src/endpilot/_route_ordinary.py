@@ -518,7 +518,8 @@ class OrdinaryCrossing:
         slot = self.owner.travel.pacing.slot()
         accepted = await self.submit(control,state,**options)
         if self.receipt.confirmed:
-            await self.owner.finish_supported_frame(slot,self.receipt)
+            landing = self.landing if accepted and not options.get("releasing") else None
+            await self.owner.finish_supported_frame(slot, self.receipt, landing=landing)
         return accepted
 
     def remember_corrected_contact(self, current):
