@@ -156,6 +156,7 @@ class PacketConnection:
         self._wbits = 15 if protocol.number < 407 else -15
         self._timeline = timeline
         self._clock = clock
+        self._latency = protocol.binding.NetworkStackLatencyPacket
         self._pending = deque()
         self._pending_tick: int | None = None
         self._ingress_epoch = 0
@@ -342,6 +343,12 @@ class PacketConnection:
         self._read_epoch = self._ingress_epoch
         if self._timeline is not None:
             self._timeline._record(self.protocol, raw, tick=self._pending_tick)
+        # Answer once on ingress, including during login, never on startup replay.
+        if raw.packet_id == self._latency.ID:
+            probe = self.protocol.decode(raw)
+            # Before protocol 332 the server probe carried only a timestamp.
+            if getattr(probe, "from_server", True):
+                await self.send(self._latency(create_time=probe.create_time))
         return raw
 
     def subscribe_raw(self, callback):

@@ -88,7 +88,10 @@ class LoginFamiliesTest(unittest.IsolatedAsyncioTestCase):
                     descriptor = type(entry_type().item_descriptor)
                     entry = entry_type(creative_item_net_id=1, item_descriptor=descriptor(id=5, stack_size=1))
                     registry = (binding.ItemRegistryPacket(items=items), binding.CreativeContentPacket(entries=[entry]))
+                latency = binding.NetworkStackLatencyPacket
+                request = {"from_server": True} if number >= 332 else {}
                 peer.emit(
+                    latency(create_time=101, **request),
                     binding.ResourcePacksInfoPacket(), binding.ResourcePackStackPacket(),
                     start, *registry,
                     *((binding.RespawnPacket(pos=binding.Vec3(x=2, y=70, z=3)),) if number < 388 else ()),
@@ -119,6 +122,16 @@ class LoginFamiliesTest(unittest.IsolatedAsyncioTestCase):
                         await client.send_chat("hello")
                         await client.send_command("/say hello")
                         self.assertEqual(getattr(peer.sent[-2], "body", peer.sent[-2]).message, "hello")
+                    observed = []
+                    client.packets.subscribe_raw(lambda raw: observed.append(raw.packet_id))
+                    if number >= 332:
+                        peer.emit(latency(create_time=102, from_server=False))
+                    peer.emit(latency(create_time=103, **request))
+                    await peer.writing(lambda p: isinstance(p, latency) and p.create_time == 103)
+                    replies = [p for p in peer.sent if isinstance(p, latency)]
+                    self.assertEqual([p.create_time for p in replies], [101, 103])
+                    self.assertFalse(any(getattr(p, "from_server", False) for p in replies))
+                    self.assertIn(latency.ID, observed)
                     login = peer.sent[int(number >= 554)]
                     self.assertEqual(login.client_network_version, number)
                     data = login.connection_request

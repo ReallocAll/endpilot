@@ -6,8 +6,10 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 import _endpilot_nethernet as nethernet
+import _endpilot_nethernet.identity as identity
 import raknet.asyncio
 from aiortc import RTCIceGatherer
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from endpilot import Bot, Client
@@ -16,6 +18,29 @@ from endpilot.protocol import Protocol, read_batch, write_batch
 
 
 class TransportSmoke(IsolatedAsyncioTestCase):
+    def test_operator_key_encodings_share_verification_and_pin(self):
+        key = ec.generate_private_key(ec.SECP384R1())
+        signer = identity.IdentitySigner(key)
+        sdp = "v=0\r\na=fingerprint:sha-256 AA:BB\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+        _, original = identity.verify_server_identity(signer.sign(sdp))
+        encoded = identity.encode_cpk(key.public_key())
+
+        def answer(claim):
+            with patch.object(identity, "encode_jwk", return_value=claim):
+                return signer.sign(sdp)
+
+        signed = answer(encoded)
+        _, verified = identity.verify_server_identity(signed)
+        self.assertEqual(verified.key_pin, original.key_pin)
+        with self.assertRaisesRegex(identity.InvalidIdentity, "fingerprint signature"):
+            identity.verify_server_identity(signed.replace("AA:BB", "AA:CC"))
+        other = ec.generate_private_key(ec.SECP384R1())
+        with self.assertRaisesRegex(identity.InvalidIdentity, "self-signature"):
+            identity.verify_server_identity(answer(identity.encode_cpk(other.public_key())))
+        for malformed in (encoded + "!", "invalid", {}, None):
+            with self.assertRaises(identity.InvalidIdentity):
+                identity.verify_server_identity(answer(malformed))
+
     async def peer(self, connection, *, closed, checked, disconnect, raknet_envelope=False, number=2225):
         protocol = Protocol(number)
         b = protocol.binding

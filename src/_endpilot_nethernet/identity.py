@@ -634,7 +634,13 @@ def _require_envelope(sdp: str) -> tuple[str, IdentityEnvelope]:
 
 def verify_server_identity(sdp: str) -> tuple[str, ServerIdentity]:
     stripped, envelope = _require_envelope(sdp)
-    public_key = decode_jwk(_decode_jwt(envelope.token).claims.get("cpk"))
+    cpk = _decode_jwt(envelope.token).claims.get("cpk")
+    if isinstance(cpk, str):
+        public_key = decode_cpk(cpk)
+        if encode_cpk(public_key) != cpk:
+            raise InvalidIdentity("malformed cpk claim")
+    else:
+        public_key = decode_jwk(cpk)
     claims = verify_jwt_signature(envelope.token, public_key)
     verify_fingerprints(sdp, envelope.fingerprints, public_key)
     return stripped, ServerIdentity(

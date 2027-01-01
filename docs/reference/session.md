@@ -231,6 +231,9 @@ digest through a trusted channel. Pass its 64 hex characters as
 For a bare address, pinning limits transport selection to NetherNet.
 
 EndPilot verifies the identity assertion in each NetherNet HTTP answer.
+The operator's `cpk` can be a JWK object or a Base64-encoded DER
+SubjectPublicKeyInfo string. Both use the same signature, fingerprint and
+optional public key pin checks.
 A pin additionally requires that the verified key match the expected digest.
 Both checks happen after the signaling offer is sent. On RakNet,
 the initial login precedes session encryption. Raw packet captures and login
@@ -641,6 +644,11 @@ without affecting the snapshot or the joined player. The server determines
 the outcome of an online jump.
 
 ## Extension packet I/O
+
+EndPilot answers incoming `NetworkStackLatencyPacket` requests automatically
+during login and play. It echoes the timestamp and leaves the response flag
+clear. Protocols 282, 291 and 313 carry only the timestamp. You can still
+observe the packets. Avoid sending a second reply from a subscriber.
 
 After joining, `bot.packets` supports typed and raw packet observation and
 sending non-player-input packets. To move or interact, call the corresponding
