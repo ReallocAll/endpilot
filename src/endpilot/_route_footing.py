@@ -571,7 +571,7 @@ class SurfaceChecks:
             raise _StraightWalkUnsafe
         self.check_cruise_coast(origin, proposal)
 
-    def check_level_coast(self, origin, proposal, *, stay_in=None):
+    def check_level_coast(self, origin, proposal, *, stay_in=None, check_regions=False):
         feet = (origin[0], origin[1] - 1.62, origin[2])
         if proposal[1] != origin[1]:
             raise _StraightWalkUnsafe
@@ -580,12 +580,39 @@ class SurfaceChecks:
             end = (feet[0] + dx, feet[1], feet[2] + dz)
             if stay_in is not None and any(math.floor(end[i]) != stay_in[i] for i in (0, 2)):
                 raise _StraightWalkUnsafe
+            if check_regions and self.world.rules._region_cost(feet, end) is None:
+                raise _StraightWalkUnsafe
             if self.world.blocks.terrain.level_walk_clearance(feet, end) is not True:
                 raise _StraightWalkUnsafe
             dx, dz = _horizontal_velocity(dx, dz, True)
             if not (dx or dz):
                 break
             feet = end
+
+    def dry_edge_center(self, cell):
+        """Return a straight, same-cell entry for a stopped player over a dry ledge."""
+        origin = self.actor.input_position
+        if (origin is None or self.actor._foot_cell(origin) != cell
+                or len(_walking_footprint(cell[1], origin[0], origin[2])) == 1):
+            return None
+        blocks = self.world.blocks
+        pose = self.actor._stopped_input_pose(blocks, owner="navigation")
+        if pose is None:
+            return None
+        # With no server ground bit, require a submitted, still-current
+        # ground frame from this action. Height alone cannot prove contact.
+        if self.reports.observed_ground is None:
+            prior = self.travel.dry_paced_step
+            if (prior is None or prior[-1] is not origin or prior[1] is None
+                    or prior[1] != self.actor._unreported_ground_pose(blocks)):
+                return None
+        feet = pose[2]
+        center = cell[0] + .5, feet[1], cell[2] + .5
+        if (blocks.terrain.cruise_stance(cell) and not blocks.terrain.dry_footprint(feet)
+                and self.world.rules._region_entry(feet, cell)
+                and blocks.terrain.level_walk_clearance(feet, center) is True):
+            return center
+        return None
 
     def check_entry_coast(self, origin, proposal, *, stay_in=None, shore=None):
         level = self.actor._foot_cell(origin)[1]
@@ -607,7 +634,7 @@ class SurfaceChecks:
             return
         if not self.actor._navigation_edge_pose(level, self.world.blocks):
             raise _StraightWalkUnsafe
-        self.check_level_coast(origin, proposal, stay_in=stay_in)
+        self.check_level_coast(origin, proposal, stay_in=stay_in, check_regions=bool(self.world.rules.step_regions))
 
     def stance_failure(self, clear: bool | None, target: bool | None = True):
         if target is False or clear is False:

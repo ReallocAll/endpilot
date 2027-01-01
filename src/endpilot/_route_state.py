@@ -128,7 +128,7 @@ class TravelState:
     water_runout: tuple | None = None
     water_footing: tuple | None = None
     water_window_approach: tuple | None = None
-    edge_entry: deque[Cell] | None = None
+    edge_entry: deque[Point] | None = None
     shore_entry: Any = None
     rolling: bool = False
     corner_corridor: Any = None

@@ -227,6 +227,14 @@ rise, the planner can start over on the intended upper cell when the
 stopped footprint independently proves support. Keep the original action
 and charge both searches.
 
+A dry ledge can support the player while the heel still overhangs the
+lower floor. After adoption, use the existing entry driver to center
+within the starting cell before cruising. With no ground report, require
+a current submitted ground frame from this action. Sweep each proposed
+step through its neutral stop for continuous support, clearance and
+forbidden regions. Preserve the route head for the normal arrival check.
+This gives no stationary interaction or mining proof.
+
 For a one-block dry rise or drop followed by a straight walk,
 the ordinary driver can end its neutral braking sequence after landing
 near the center. The simulation must still admit a safe stop. Transfer

@@ -444,8 +444,9 @@ async def cross(owner, mode, movement, *, prefix=None):
             if (interruption := owner.interrupted()) is not None:
                 return interruption
             if (result != "edge_unavailable" or not owner.unassisted_route
-                    or owner.actor._supported_stop_feet(owner.world.blocks, owner="navigation") is None
-                    or owner.actor._foot_cell(owner.actor.input_position) != landing):
+                    or owner.actor.input_position is None or owner.actor._foot_cell(owner.actor.input_position) != landing
+                    or (owner.actor._supported_stop_feet(owner.world.blocks, owner="navigation") is None
+                        and owner.surfaces.dry_edge_center(landing) is None)):
                 return owner.abandon("unknown", result)
         owner.invalidate(result)
         return RECHECK

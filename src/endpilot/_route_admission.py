@@ -715,6 +715,13 @@ async def start_plan(run: NavigationRun, step: RouteStep, start_eye, entry_edge)
         return RECHECK
     # An ascent starts from rest, including after a flat approach to the ledge.
     run.travel.use_ground_velocity |= any(cell[1] > step.current_y for cell in prefix)
+    # A dry upper cell may be usable while the heel still overhangs
+    # its edge. Keep the adopted head until a same-cell entry settles.
+    if (entry_edge is None and run.unassisted_route and run.cursor.route[0] == step.current
+            and (center := run.surfaces.dry_edge_center(step.current)) is not None):
+        run.travel.use_ground_velocity = True
+        run.travel.edge_entry = deque((center,))
+        return RECHECK
     if entry_edge is not None and (step.offset_tread or len(run.cursor.route) == 1
                           or not (run.world.graph.uses_tread(step.current, run.cursor.route[1])
                                   or run.edges.traverses(step.current, run.cursor.route[1]))):

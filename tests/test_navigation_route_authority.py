@@ -225,15 +225,20 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                                          for p in coast))
 
     async def test_neutral_coast_speed_reply_allows_a_new_route_from_the_upper_floor(self):
-        for ground, reset in ((None, True), (True, True), (None, False)):
-            with self.subTest(ground=ground, reset=reset):
+        # An earlier boost cuts one powered frame and leaves the heel
+        # over the lower block. The upper cell may itself be the goal.
+        for ground, reset, early, target, veto in (
+            (None, True, False, 6, False), (True, True, False, 6, False), (None, False, False, 6, False),
+            (None, True, True, 6, False), (True, True, True, 3, False), (None, True, True, 6, True),
+        ):
+            with self.subTest(ground=ground, reset=reset, early=early, target=target, veto=veto):
                 actor, blocks, bot, rules = self.fixture()
                 actor._reports.observed_ground = ground
                 stone, = _hashes_for_name("minecraft:stone", protocol=2259)
                 for x in range(3, 10):
                     for z in range(-5, 6):
                         region.put_block(blocks, (x, 66, z, 0), stone)
-                plans, coast = [], []
+                plans, coast, resumed = [], [], []
                 boosted = False
 
                 async def send(packet, before_send=None):
@@ -244,17 +249,27 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                         coast.append(packet)
                         if reset and len(coast) == 2:
                             observe_speed(bot, actor, coast[0].client_tick, False)
-                    elif not boosted and .24 < packet.pos_delta.y < .26:
+                    elif boosted:
+                        resumed.append(packet)
+                    elif abs(packet.pos_delta.y - (.33 if early else .25)) < .01:
                         boosted = True
                         observe_speed(bot, actor, packet.client_tick - 1, True)
 
                 actor._send_typed_input = send
-                result = await bot.navigate(FootGoal((6, 67, 0)), ticks=100, timeout=10, on_plan=plans.append,
+                result = await bot.navigate(FootGoal((target, 67, 0)), ticks=100, timeout=10, on_plan=plans.append,
+                                            route_guard=lambda view: not (veto and len(plans) > 1 and view.phase == "executing"),
                                             rules=replace(rules, vertical_radius=1, search_radius=7))
                 self.assertGreater(len(coast), 2)
                 self.assertFalse(any(directional(packet) for packet in coast))
                 self.assertFalse(result.input_release_unconfirmed)
-                self.assertEqual(result.arrived, reset, result)
+                self.assertEqual(result.arrived, reset and not veto, result)
+                if veto:
+                    self.assertEqual(result.status, "stopped")
+                    self.assertFalse(any(map(directional, resumed)))
+                if early:
+                    self.assertLess(coast[-1].pos.x, 3.3)
+                    if result.arrived:
+                        self.assertAlmostEqual(bot.feet_position[0], target + .5, delta=.12)
                 if reset:
                     self.assertEqual([plan.nodes[0] for plan in plans], [(0, 66, 0), (3, 67, 0)])
                     self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))

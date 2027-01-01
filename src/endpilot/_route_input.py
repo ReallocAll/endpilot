@@ -286,7 +286,9 @@ async def advance_edge_entry(owner, current, position) -> NavigationResult | boo
             return owner.abandon("unreachable", "edge_unavailable")
         if shore and directions[1] >= _SPRINT_FORWARD_THRESHOLD:
             return owner.abandon("unknown", "edge_unavailable")
-        stay_in = (cursor.anchor if intermediate and owner.actor._foot_cell((tx, y, tz)) == cursor.anchor else None)
+        centering = cursor.anchor == destination
+        align = intermediate and owner.actor._foot_cell((tx, y, tz)) == cursor.anchor
+        stay_in = cursor.anchor if centering or align else None
         coast = GroundSweep("entry",partial(owner.surfaces.check_entry_coast, shore=owner.travel.shore_entry) if shore else owner.surfaces.check_entry_coast)
         try:
             await send_ground_frame(owner,directions, FrameIntent(ground=GroundConstraints(ice_cruise=ice)),
