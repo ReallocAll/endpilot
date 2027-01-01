@@ -883,7 +883,7 @@ class BlockActions:
         selection to tools supported for that drop from the observed block and
         requires require_harvest=True and prefer_held_on_tie=False.
         Bare hands have item_name=None. An absent candidate, unknown block or
-        drop combination, or protocol other than 2225 returns None.
+        drop combination, or unsupported protocol returns None.
         """
         self._require_inventory_enabled()
         if requested_drop_id is not None and not require_harvest:
