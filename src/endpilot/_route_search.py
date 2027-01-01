@@ -24,7 +24,7 @@ from ._route_state import (
 )
 from ._water_terrain import _WadingShore, _WaterShore
 from .navigation import Cell, NavigationRules, _matches_by_cell
-from ._navigation_goals import PlacementProbe, _VisibilityScanBudget, _is_gap_jump, _water_crossing_span
+from ._navigation_goals import _GoalBounds, PlacementProbe, _VisibilityScanBudget, _is_gap_jump, _water_crossing_span
 from ._navigation_edits import _TerrainFrontier
 
 
@@ -221,6 +221,29 @@ class RouteSearch:
             expected_eye = start_eye if stance == current and start_eye is not None else (x + 0.5, y + 1.62, z + 0.5)
         return plan, expected_eye
 
+    @staticmethod
+    def dry_probe_limit(graph, current, goal, remaining):
+        """Give a nearby, observed destination room for a cross-window detour."""
+        radius = graph.rules.search_radius
+        # Two window footprints cover a first sweep and an overlapping
+        # origin. Reserve the rest for the normal search and later windows.
+        extended = min(2 * (2 * radius + 1) ** 2, remaining // 8)
+        if extended > 128:
+            bounds = _GoalBounds.resolve(graph, goal)._horizontal_extent()
+            if bounds is not None:
+                x, _, z = graph.origin
+                left, right, near, far = bounds
+                # Project the center onto this window. A bounding square
+                # corner by itself need not belong to a circular goal.
+                a = min(x + radius, max(x - radius, (left + right) // 2))
+                b = min(z + radius, max(z - radius, (near + far) // 2))
+                for dy in (0, 1, -1):
+                    cell = a, current[1] + dy, b
+                    if (graph.in_bounds(cell) and goal.matches_cell(cell)
+                            and graph.blocks.terrain.flat_stance(cell, allow_vegetation=True) is True):
+                        return extended
+        return min(128, remaining // 2)
+
     def search_steps(
         self, current, current_goal, start_eye, planning_graph, resources, launch, history,
         *, origins=None, ignore_permissions=False, resume=(), accept_terrain=None, should_pause=None,
@@ -279,7 +302,7 @@ class RouteSearch:
                 limit = self.world.rules.max_expansions - self.budget.expanded
                 if probe:
                     # Keep work for the full solver even if both probes fail.
-                    limit = min(128 if detour else 384, limit // 2)
+                    limit = self.dry_probe_limit(graph, current, current_goal, limit) if detour else min(384, limit // 2)
                 steps = graph._plan_steps(
                     current,
                     current_goal,
@@ -297,7 +320,7 @@ class RouteSearch:
                         detour=detour,
                         skip_jump_chains=probe,
                         detour_progress=(history.detour if rules.prefer_feasible_ordinary and detour
-                                         and not (probe or allow_edits) else None),
+                                         and not (allow_edits or probe and history.probe_detour) else None),
                         clipped_unknown=clipped_unknown if out_handoffs is None and not probe else None,
                         accept_terrain=offer if out_handoffs is None and not probe else None,
                         follow_partial=follow_partial if out_handoffs is None else None,

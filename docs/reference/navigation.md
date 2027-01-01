@@ -851,8 +851,15 @@ cells. With a weight of 1 this preference only breaks ties. Recovery
 keeps the original movement prices and expansion accounting.
 
 Otherwise the next live search can try a route without momentum jump chains,
-then a dry detour. The respective probes spend up to 384 and 128 expansions,
-each capped at half the remaining allowance. Backtracking across windows
+then a dry detour. The first probe spends up to 384 expansions and the dry
+probe normally spends up to 128. Both are capped at half the remaining
+allowance. For a nearby destination, the dry probe can use more when the
+target center projected onto the current window matches the goal on
+observed dry ground within one step of the current height. The larger
+allowance is capped at two horizontal window areas and one eighth of
+the remaining expansions. This leaves room to search an overlapping
+window around a wall while reserving work for the original route.
+The projected cell only affects the search allowance. Backtracking across windows
 requires a complete verified detour. Probes run at most once until the
 player moves again. If an unknown edge masks an observed exit, a no-edit
 search can also try the bounded dry detour before reporting `unknown`.

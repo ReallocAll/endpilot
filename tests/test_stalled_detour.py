@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from endpilot import Client, NearXZGoal
 from endpilot._navigation_search import StandingSearch
-from endpilot.block_data import _hashes_for_name
+from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
 from native_ground import RULES, RegionNativeModel, put_block
 
 
@@ -65,3 +65,58 @@ class StalledDetour(IsolatedAsyncioTestCase):
         self.assertLessEqual(result.expanded, rules.max_expansions)
         self.assertEqual((plans[0].status, plans[0].endpoint), ("partial", (0, 66, 2)))
         self.assertEqual(plans[0].expanded, result.expanded)
+
+    async def test_observed_goal_beyond_a_wall_can_use_two_windows_beside_open_water(self):
+        for limit, delayed, succeeds in ((800, False, False), (1300, False, True), (1300, True, True)):
+            with self.subTest(limit=limit, delayed=delayed):
+                actor, blocks = RegionNativeModel().fixture()
+                client = Client("Walker", protocol=2259)
+                client._live.movement, client._live.blocks = actor, blocks
+                actor._navigation_air_supply = lambda: 300
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                # The wall spans the original window. Open water to the
+                # west leaves the local search unresolved even though the
+                # target and a route around the south end are observed.
+                for z in range(-8, 6):
+                    for y in (66, 67, 68):
+                        put_block(blocks, (1, y, z, 0), stone)
+                for x in range(-8, 0):
+                    put_block(blocks, (x, 65, 0, 0), _SOURCE_WATER_HASH)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                actor._send_typed_input = send
+                rules = replace(RULES, search_radius=5, allow_swimming=True, prefer_feasible_ordinary=True,
+                                detour_heuristic_weight=1., max_expansions=limit)
+                loop = asyncio.get_running_loop()
+                now, offset = loop.time, 0
+                pause = StandingSearch.pause
+
+                def slow_probe(search):
+                    nonlocal offset
+                    if (delayed and not offset and search.window.detour and search.window.skip_jump_chains
+                            and search.expanded >= 130):
+                        offset = 3.
+                        yield search.expanded
+                    yield from pause(search)
+
+                events, plans = [], []
+                goal = NearXZGoal((5, 0), 0)
+                with (patch.object(loop, "time", lambda: now() + offset),
+                      patch.object(StandingSearch, "pause", slow_probe)):
+                    result = await client.navigate(goal, rules=rules, ticks=260, timeout=18,
+                                                   on_event=events.append, on_plan=plans.append)
+                self.assertEqual([e.goal for e in events if e.kind == "recovery"], [goal] if delayed else [])
+                self.assertLessEqual(result.expanded, limit)
+                self.assertFalse(result.release_failure)
+                if succeeds:
+                    self.assertTrue(result.arrived, result)
+                    self.assertEqual(result.stand_position, (5, 66, 0))
+                    self.assertGreater(len(plans), 1)
+                    self.assertEqual(plans[0].expanded, result.expanded)
+                else:
+                    self.assertEqual(result.status, "unknown")
+                    self.assertEqual(result.frames, 0)
+                    self.assertFalse(plans)
