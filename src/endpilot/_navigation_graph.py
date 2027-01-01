@@ -972,18 +972,19 @@ class _StandingGraph(GraphEdits):
             return plan
         drops = [(a, b) for a, b in pairwise(plan.nodes)
                  if _is_dry_ledge_drop(a, b) and self.edge(b, a) is False]
-        if len(drops) < 2 or not search.exit_credit(plan.expanded):
+        credit = search.exit_credit(plan.expanded)
+        if not credit or not drops or (len(drops) == 1 and drops[0] != plan.nodes[-2:]):
             return plan
 
-        # Before a chain of one-way descents, check whether the lower
-        # component already runs out of observed ground. Use a single
-        # confirmed pass, never a recursive preview or an optimistic path.
+        # A single drop at the handoff can strand us just like a chain.
+        # The step beyond the window may be the last available step.
+        # Check the lower component once, using only confirmed movement.
         source, landing = drops[0]
         future = StandingSearch(
             self._with_origin(landing), landing, goal,
             SearchLaunch(placements=launch.placements, used_ascents=launch.used_ascents),
             resources, SearchWindow(window_origins=window.window_origins | {landing}),
-            plan.expanded + search.exit_credit(plan.expanded), expired, should_pause)
+            plan.expanded + credit, expired, should_pause)
         if future.admit() is not None or future.select_passes() is not None:
             return plan
         future.expanded = plan.expanded
