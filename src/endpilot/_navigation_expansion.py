@@ -746,6 +746,10 @@ class SearchPass:
             return False
         if search.unresolved_exit:
             return True
+        return self.outside_publication()
+
+    def outside_publication(self):
+        search = self.search
         # Only a disjoint rectangle rules out every possible match.
         # Publication bounds use chunk coordinates, including both ends.
         bounds = search.graph.blocks.published_bounds
@@ -773,8 +777,19 @@ class SearchPass:
             # first missing section on the way to a new exit. Include it too.
             with self.prefix_graph.blocks._track_missing_sections() as missing:
                 edge = search.walk_edge(self.prefix_graph, source, neighbor, first=state == self.initial)
-            if edge is not None or missing and any(coverage(source, missing)):
+            if edge is not None:
                 return True
+            if missing:
+                announced, approach = coverage(source, missing)
+                if announced and self.outside_publication():
+                    # Only observe the first missing section. Its route
+                    # can lead away from the goal and cannot authorize input.
+                    if (yield from self.capture_frontier(
+                            state, self.previous, self.ranks, using_states=self.using_states,
+                            exit_to=neighbor, observation_only=True)):
+                        return False
+                if announced or approach:
+                    return True
         return False
 
     def finish(self, low=None):

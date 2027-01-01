@@ -317,8 +317,8 @@ class UnknownWindowDetour(IsolatedAsyncioTestCase):
         self.assertEqual(*counts)
 
     async def test_distant_unpublished_goal_keeps_a_detour_to_the_near_edge(self):
-        for center in (21, 16):
-            with self.subTest(center=center):
+        for center, ready in ((21, False), (21, True), (16, True)):
+            with self.subTest(center=center, requestable=ready):
                 bot, actor, blocks, rules = self.side_gap()
                 stone, = _hashes_for_name("minecraft:stone", protocol=2259)
                 # Leave a dry side exit and a missing, unrequestable step.
@@ -329,6 +329,11 @@ class UnknownWindowDetour(IsolatedAsyncioTestCase):
                     for y in (66, 67, 68):
                         put_block(blocks, (1, y, z, 0), stone)
                 blocks._published_bounds = (-1, 0, -1, 0)
+                if ready:
+                    b = bot.protocol.binding
+                    blocks._observe_column(b.LevelChunkPacket(
+                        pos=b.ChunkPos(x=0, z=-1), sub_chunks_count=0, client_request_sub_chunk_limit=10))
+                actor._observe_navigation_terrain = request = AsyncMock(return_value=False)
                 plans = []
                 with patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send:
                     result = await bot.navigate(
@@ -336,6 +341,11 @@ class UnknownWindowDetour(IsolatedAsyncioTestCase):
                         ticks=200, timeout=10, route_guard=lambda view: view.phase != "adopted",
                         on_plan=plans.append)
                 send.assert_not_awaited()
+                if ready and center == 21:
+                    request.assert_awaited_once()
+                    self.assertEqual(request.await_args.args[1], {(0, 4, -1)})
+                else:
+                    request.assert_not_awaited()
                 if center == 21:
                     self.assertEqual((result.status, plans), ("unknown", []))
                     self.assertLess(result.expanded, 520)
