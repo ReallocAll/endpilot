@@ -7,9 +7,9 @@ ordinary connections. To repeat a test on a specific release, pin the
 announces 2169 on the network.
 
 These are individual observations from isolated Linux BDS sessions during
-development. All network tests used offline login and a stable player
-identity. The listed builds do not establish coverage of every hotfix,
-Xbox authentication, proxy, pack or gameplay operation. A dash means no
+development. L1–L4 use offline identities. [Xbox login](#xbox-login) was checked
+separately. Individual results do not establish coverage of every hotfix,
+proxy, pack or gameplay operation. A dash means no
 passing test is claimed for that cell.
 
 - **L1** covers 11,108 release and packet combinations. Each registered
@@ -101,6 +101,36 @@ passing test is claimed for that cell.
 | 419 | 1.16.100 | 419 / 157 | — | — | — | — |
 | 408 | 1.16.20 | 408 / 153 | — | — | — | — |
 | 407 | 1.16.0 | 407 / 153 | — | — | — | — |
+
+## Xbox login
+
+With `online-mode=true`, each build below accepted a fresh session for the
+same Xbox account. After spawn, the server log contained the expected XUID,
+the player list matched the session UUID and XUID and included skin data,
+and the client observed two cobblestone given from the console. Tests used
+local RakNet except for 2259, which used NetherNet. A second login after
+restarting the worlds for 589, 800 and 2193 recovered the two items without
+another give command.
+
+| Protocol | BDS | Protocol | BDS | Protocol | BDS |
+|---:|---|---:|---|---:|---|
+| 589 | 1.20.0.01 | 729 | 1.21.30.03 | 860 | 1.21.124.2 |
+| 594 | 1.20.10.01 | 748 | 1.21.40.03 | 898 | 1.21.130.4 |
+| 618 | 1.20.30.02 | 766 | 1.21.51.02 | 924 | 1.26.0.2 |
+| 622 | 1.20.40.01 | 776 | 1.21.62.01 | 944 | 1.26.14.1 |
+| 630 | 1.20.51.01 | 786 | 1.21.70.03 | 975 | 1.26.20.4 |
+| 649 | 1.20.61.01 | 800 | 1.21.80.3 | 1001 | 1.26.36.1 |
+| 662 | 1.20.71.01 | 818 | 1.21.90.3 | 2168 | 1.26.43.1 |
+| 671 | 1.20.81.01 | 819 | 1.21.95.1 | 2169 | 1.26.45.1 |
+| 685 | 1.21.0.03 | 827 | 1.21.100.6 | 2193 | 1.26.51.1 |
+| 686 | 1.21.2.02 | 844 | 1.21.111.1 | 2225 | 1.26.66.1 |
+| 712 | 1.21.20.03 | 859 | 1.21.120.4 | 2259 | 1.26.71.1 |
+
+Earlier stock servers returned `disconnectionScreen.notAuthenticated`
+with current credentials in trials on 1.16.0.2, 1.16.200.02, 1.16.221.01,
+1.18.12.01, 1.19.30.04 and 1.19.83.01. The SDK declines Xbox login
+below protocol 589. See [login formats](../tutorials/login.md#sign-in-to-xbox-with-the-cli)
+and [offline checks](../../tests/test_xbox_protocols.py).
 
 ## Feedback across protocol families
 

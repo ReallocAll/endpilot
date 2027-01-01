@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from bedrock_protocol import InputMode, ProtocolVersion
 
-from .protocol import _supports_feature
+from .protocol import _XBOX_PROTOCOL_HELP, _supports_feature
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -236,7 +236,8 @@ class OfflineIdentity(_ClientIdentity):
 class _OnlineIdentity(_ClientIdentity):
     def __init__(
         self, name: str, player_uuid: uuid.UUID, key: ec.EllipticCurvePrivateKey,
-        credentials: BedrockCredentials, issuer: str, first_signer: str, expires_at: int | float, *, xuid: str,
+        credentials: BedrockCredentials, issuer: str, first_signer: str, expires_at: int | float, *,
+        xuid: str, certificate_uuid: uuid.UUID,
     ):
         super().__init__(name, player_uuid, key)
         self.multiplayer_token = credentials.multiplayer_token
@@ -245,6 +246,16 @@ class _OnlineIdentity(_ClientIdentity):
         self._first_signer = first_signer
         self._expires_at = expires_at
         self.__xuid = xuid
+        self._certificate_uuid = certificate_uuid
+
+    def _for_protocol(self, protocol: int) -> Self:
+        # A chain-only server sees the leaf UUID, even when the token omits
+        # leguuid and the modern identity is derived from XUID.
+        if protocol >= 818 or self.uuid == self._certificate_uuid:
+            return self
+        identity = copy(self)
+        identity.uuid = self._certificate_uuid
+        return identity
 
     @property
     def _xuid(self) -> str:
@@ -254,7 +265,7 @@ class _OnlineIdentity(_ClientIdentity):
         self, address: str, *, protocol: int = 2225, chunk_radius: int = 8, locale: str = DEFAULT_LOCALE,
     ) -> bytes:
         if not _supports_feature(protocol, "xbox_login"):
-            raise ValueError("online login requires protocol 2225 or 2259")
+            raise ValueError(_XBOX_PROTOCOL_HELP)
         _validate_locale(locale)
         now = time.time()
         if now >= self._expires_at:
@@ -264,8 +275,10 @@ class _OnlineIdentity(_ClientIdentity):
             "identityPublicKey": self._first_signer, "certificateAuthority": True,
             "nbf": int(now) - 21600, "exp": int(now) + 21600,
         }, self.key)
-        auth = {
-            "Certificate": json.dumps({"chain": (delegation, *self._certificate_chain)}, separators=(",", ":")),
+        chain = {"chain": (delegation, *self._certificate_chain)}
+        # Bedrock 1.21.90 introduced the wrapper around the signed chain.
+        auth = chain if protocol < 818 else {
+            "Certificate": json.dumps(chain, separators=(",", ":")),
             "AuthenticationType": 0,
             "Token": self.multiplayer_token,
         }
@@ -480,4 +493,5 @@ async def acquire_online_identity(provider: BedrockCredentialProvider) -> _Onlin
             raise ValueError("multiplayer token UUID does not match the leaf certificate")
     return _OnlineIdentity(
         name, player_uuid, key, credentials, issuer, first_signer, min(token_expiry, chain_expiry), xuid=xuid,
+        certificate_uuid=legacy_uuid,
     )

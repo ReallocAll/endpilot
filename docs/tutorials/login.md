@@ -97,7 +97,21 @@ performs Bedrock login on that connection.
 
 ## Sign in to Xbox with the CLI
 
-EndPilot accepts Xbox login on protocols 2259 and 2225.
+Xbox login supports the 33 registered protocols from 589 (Bedrock 1.20.0)
+through 2259 (1.26.70). Use the same account and provider across versions.
+The SDK selects the format after protocol negotiation.
+
+- Protocols 589–800 send the signed certificate chain. The session uses the
+  player UUID in the leaf certificate for the roster, skin and commands.
+- Protocols 818 and later send the chain in `Certificate` with
+  `AuthenticationType=0` and the multiplayer `Token`.
+
+The built-in provider verifies both credentials against the session key
+before either format is sent. No account migration is required. Stock BDS
+through 1.19.83 uses an older trust root. Those versions can reject current
+Xbox credentials even with the expected packet layout. EP leaves Xbox login
+disabled before 589. Offline login remains available for servers that allow it.
+A server can still require a particular transport, allowlist or resource pack.
 
 The CLI uses the Microsoft Authentication Library (MSAL) and EndPilot's
 registered Microsoft application (`e7cfcfa2-c0bb-419c-bf4a-fd966b7fe716`).

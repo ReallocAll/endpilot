@@ -9,6 +9,7 @@ from bedrock_protocol import v407, v568, v898, v924, v2168
 
 
 DEFAULT_PROTOCOL = 2259
+_XBOX_PROTOCOL_HELP = "Xbox login requires a supported protocol from Bedrock 1.20.0 (589) onward."
 
 # bedrock-protocol 0.5.2 lists these releases but emits modules only at schema
 # boundaries. These releases share the preceding modelled codec.
@@ -18,7 +19,9 @@ _FEATURE_PROTOCOLS = {
     "preview_anvil": (2225,),
     "virtual_containers": (2259,),
     "armor_visibility_request": (2259,),
-    "xbox_login": (2225, 2259),
+    # Stock BDS 1.20.0 first accepts the current retail certificate authority.
+    "xbox_login": tuple(v.protocol for v in bedrock_protocol.ProtocolVersion.SUPPORTED_VERSIONS
+                        if 589 <= v.protocol <= 2259),
     "ordinary_survival_actions": (776, 786, 800, 818, 819, 827, 844, 859, 860, 898, 924, 944, 975, 1001, 2168, 2169, 2193, 2225, 2259),
 }
 

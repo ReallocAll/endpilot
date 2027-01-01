@@ -66,16 +66,18 @@ Automatic selection works with `join_address`, `join_raknet`, and
 `join_nethernet`. RakNet uses part of the candidate's timeout to check for a
 pong. NetherNet reads the optional `protocol` field from its existing signaling
 response. When there is no usable advertisement, negotiation starts at 2259.
-For offline connections only, a version rejection during network settings
-narrows the remaining protocol numbers. Each new attempt closes the rejected
-link first and uses the original deadline. EndPilot never repeats a player
-login as part of version discovery. A refusal after login, an unknown numeric
+For RakNet and offline NetherNet, a directional version rejection during
+network settings narrows the remaining protocol numbers. Each new attempt
+closes the rejected link first and uses the original deadline. Xbox joins
+over RakNet try only Xbox-capable protocols. Online NetherNet already uses
+the multiplayer token during signaling, so it skips this search. EndPilot
+never repeats a player login as part of version discovery. A refusal after login, an unknown numeric
 advertisement, or a pinned protocol ends that search.
 
 Use `Client("Knight", protocol=2225)` to skip discovery. Servers before
 1.19.30 need a usable advertisement or an explicit protocol because they use
 RakNet revision 10 and start directly with login. Supplied transports use
-the caller's protocol or 2259. Xbox login remains limited to 2225 and 2259.
+the caller's protocol or 2259. See [Xbox version support](../tutorials/login.md#sign-in-to-xbox-with-the-cli).
 
 Omit `chunk_radius` or pass `None` to request four chunks on protocols
 below 431 and eight on newer releases. An explicit integer overrides both
@@ -289,7 +291,7 @@ protocol. It is available before joining and sends no packets. Unknown names rai
 | Feature | Protocols |
 | --- | --- |
 | `preview_anvil` | 2225 |
-| `xbox_login` | 2225, 2259 |
+| `xbox_login` | All registered protocols from 589 (1.20.0) through 2259 (1.26.70) |
 | `virtual_containers`, `armor_visibility_request` | 2259 |
 | `ordinary_survival_actions` | [Versions with ordinary action packets](compatibility.md) |
 

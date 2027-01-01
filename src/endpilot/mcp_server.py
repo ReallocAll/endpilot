@@ -23,7 +23,7 @@ from .authentication import DEFAULT_LOCALE, _identity_uuid, _validate_locale
 from .chat import ManagedChatSigner, ManagedChatVerifier
 from .client import Client
 from .login import LoginRefused, SessionEnd, _AdvertisedProtocolError
-from .protocol import _supports_feature
+from .protocol import _XBOX_PROTOCOL_HELP, _supports_feature
 from .resource_packs import ResourcePackDecision, ResourcePackError
 from .skin import Skin
 
@@ -47,7 +47,6 @@ _XBOX_JOIN_HELP = (
     "status(accounts=True) to find a remembered Xbox XUID, then disconnect "
     "and connect(address=..., account=...)."
 )
-_XBOX_PROTOCOL_HELP = "Xbox login requires Bedrock protocol 2225 or 2259."
 
 
 def _validate_offline_identity_fields(

@@ -20,7 +20,7 @@ class Protocol2259Tests(TestCase):
         self.assertEqual(Client().protocol.number, 2259)
         self.assertEqual(Client(protocol=2225).protocol.number, 2225)
         self.assertEqual(Client(protocol=None).protocol.number, 2259)
-        self.assertFalse(Protocol(2193).supports_feature("xbox_login"))
+        self.assertTrue(Protocol(2193).supports_feature("xbox_login"))
         for number in (2193, 2225, 2259):
             with self.subTest(number=number):
                 protocol = Protocol(number)
@@ -70,7 +70,7 @@ class NetworkSettings2259Tests(IsolatedAsyncioTestCase):
         for number in (2193,2225,2259):
             protocol=Protocol(number)
             b=protocol.binding
-            _validate_join(protocol,8,"en_US",5,online=number!=2193)
+            _validate_join(protocol,8,"en_US",5,online=True)
             extra={"sctp_recovery_profile":b.SctpRecoveryProfile.FAST} if number==2259 else {}
             response=b.NetworkSettingsPacket(compression_threshold=256,**extra)
             sent=[]

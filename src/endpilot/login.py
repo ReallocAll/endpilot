@@ -33,7 +33,7 @@ from .entity_registry import EntityRegistrySnapshot, _read_entity_registry
 from .forms import FORM_PACKET_IDS
 from .item_registry import ItemRegistrySnapshot
 from .player_state import VITAL_ATTRIBUTES, air_metadata, movement_speed_attribute, swimming_metadata
-from .protocol import DEFAULT_PROTOCOL, Protocol, RawPacket, _supports_feature
+from .protocol import DEFAULT_PROTOCOL, Protocol, RawPacket, _XBOX_PROTOCOL_HELP, _supports_feature
 from .qa import PacketTimeline
 from .resource_packs import PackDecisionHandler, ResourcePackExchange, ResourcePackIndex
 from .scoreboard import SCOREBOARD_PACKET_IDS
@@ -141,7 +141,7 @@ def _validate_chunk_radius(radius: int) -> None:
 
 def _validate_join(protocol: Protocol | None, chunk_radius: int | None, locale: str, timeout: float, *, online: bool) -> None:
     if online and protocol is not None and not _supports_feature(protocol.number, "xbox_login"):
-        raise ValueError("online login requires protocol 2225 or 2259")
+        raise ValueError(_XBOX_PROTOCOL_HELP)
     if chunk_radius is not None:
         _validate_chunk_radius(chunk_radius)
     _validate_locale(locale)
@@ -176,7 +176,8 @@ class JoinSession:
     def __init__(self, packets: PacketConnection, identity, address: str, *, clock: ClientClock | None = None):
         self.packets = packets
         self.clock = ClientClock() if clock is None else clock
-        self.identity = identity
+        self.identity = (identity._for_protocol(packets.protocol.number)
+                         if isinstance(identity, _OnlineIdentity) else identity)
         self.address = address
         self._transport_name: str | None = None
         self.player_id = None
@@ -398,8 +399,13 @@ class JoinSession:
 
         async def select_protocol(number: int | None) -> None:
             nonlocal protocol, candidates
-            if number is None and _supplied is None and not isinstance(identity, _OnlineIdentity):
-                candidates = _NEGOTIABLE
+            # RakNet negotiates settings before sending any identity. NetherNet
+            # already uses the multiplayer token during online signaling.
+            if number is None and _supplied is None:
+                if not isinstance(identity, _OnlineIdentity):
+                    candidates = _NEGOTIABLE
+                elif _candidate_transport == "raknet":
+                    candidates = tuple(n for n in _NEGOTIABLE if _supports_feature(n, "xbox_login"))
             _set_join_stage("protocol_selection")
             number = DEFAULT_PROTOCOL if number is None else number
             try:
@@ -409,7 +415,7 @@ class JoinSession:
                     raise
                 raise _AdvertisedProtocolError(f"server advertised unsupported Bedrock protocol {number}") from error
             if isinstance(identity, _OnlineIdentity) and not _supports_feature(number, "xbox_login"):
-                raise _AdvertisedProtocolError(f"online login requires protocol 2225 or 2259, server advertised {number}")
+                raise _AdvertisedProtocolError(f"{_XBOX_PROTOCOL_HELP} Server advertised {number}.")
             await _prepare_block_palette(protocol=number)
 
         async def negotiate(active_clock):
@@ -425,12 +431,16 @@ class JoinSession:
                         raise
                     previous, transport = transport, None
                     progress.transport = None
+                    if _online_join is not None:
+                        _online_join.take_transport()
                     await previous.close()
                 # Prefer the recent releases, then bisect the older schema range.
                 number = candidates[-1] if candidates[-1] >= 2168 else candidates[len(candidates) // 2]
                 await select_protocol(number)
                 _set_join_stage("transport_connect")
                 transport = await dial()
+                if _online_join is not None:
+                    _online_join.transport = transport
                 progress.transport = transport
 
         progress = _JoinProgress()
