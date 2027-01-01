@@ -317,6 +317,11 @@ walk at a dry launch point inside the window. It verifies that the crossing
 and required stopping space fit a window centered on that launch point.
 The next search starts there and shares the remaining budget.
 
+When every possible target column lies beyond the window, a verified
+partial route takes precedence over searching unknown terrain for an
+in-window match. If the goal region touches the window, a missing block
+can still affect the final approach.
+
 The endpoint must advance along a target axis and be closer
 to the goal than both the current position and the window origin. The exit must remain walkable after recentering. This
 can save search work, but a later window may still reveal a dead end.

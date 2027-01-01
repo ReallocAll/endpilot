@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from .navigation import (
     AnyGoal, BlockFaceGoal, BoxGoal, Cell, EntityNearGoal, FootGoal, NavigationEdit,
-    NavigationPassage, NavigationPlan, NearXZGoal, Point, XZGoal, _HORIZONTAL_STEPS, _singleton_goal,
+    NavigationPassage, NavigationPlan, NearXZGoal, Point, XZGoal, _HORIZONTAL_STEPS, _matches_by_cell, _singleton_goal,
 )
 from ._navigation_expansion import (
     SearchPass,
@@ -224,8 +224,15 @@ class StandingSearch:
         for optimistic, allow_edits in self.searches:
             if not optimistic and self.stance is None:
                 continue
-            if optimistic and (not self.uncertain or (self.partial is not None and not self.goal_in_window)):
-                break
+            if optimistic:
+                if not self.uncertain:
+                    break
+                # A region outside this window cannot replace a verified
+                # exit with a final match, even on fully observed terrain.
+                if self.partial is not None and (not self.goal_in_window or (
+                        _matches_by_cell(self.goal.goal)
+                        and self.goal_bounds.axial_exits(self.graph.origin, self.graph.rules.search_radius))):
+                    break
 
             result = yield from SearchPass(self, optimistic, allow_edits).run()
             if result is not None:
