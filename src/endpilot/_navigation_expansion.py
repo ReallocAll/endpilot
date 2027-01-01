@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from ._water_terrain import BendBanks
 from .navigation import (
-    Cell, FootGoal, NavigationPlan, _ENTRY_STEPS,
+    Cell, FootGoal, NavigationPlan, _ENTRY_STEPS, _PARKOUR_STRIDE,
 )
 from ._navigation_edits import (
     _EditProposal, _EditState, _NO_EDITS, _RouteRank, _TerrainFrontier,
@@ -68,6 +68,9 @@ class SearchPass:
         self.prefix_graph = (search.graph if allow_edits and search.graph.allow_parkour
                              and not optimistic and not search.prove_across_windows else self.search_graph)
         self.strides = search.moves.for_pass(self.prefix_graph)
+        self.plain_strides = tuple(step for step in self.strides
+                                   if (step[1] == 1 and abs(step[0]) <= 1
+                                       or self.prefix_graph.allow_parkour and step[:2] == (0, _PARKOUR_STRIDE)))
         self.banks = BendBanks(search.graph.blocks) if search.water else None
         self.search_goal = self.search.terrain_goal if self.optimistic and self.search.terrain_goal is not None else self.search.goal
         bounds = search.goal_bounds if allow_edits else search.unedited_bounds
@@ -505,6 +508,9 @@ class SearchPass:
                 self.search.unresolved_exit = True
             if span is not None:
                 strides = prices.water_steps(strides, span)
+        if (span is None and not self.using_states and not self.search.can_edit and graph.allow_gap
+                and not graph.rules.pressure_passages and graph.plain_approach(cell, dx, dz)):
+            strides = self.plain_strides
         yield from graph._moves_toward(cell, dx, dz, strides, prices.up, prices.down, prices.walk)
         if span is not None:
             end = limit if span == -1 else min(span - 1, limit)
@@ -578,6 +584,11 @@ class SearchPass:
             _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(goal_missing))))
 
 
+    def partial_route(self, state, cost):
+        nodes, _, passages, turns = yield from self.search.route_to(
+            state, self.previous, using_states=self.using_states, edits_by_arrival=self.edits_by_arrival)
+        self.search.partial = nodes, cost, passages, turns
+
     def finish(self):
         # The first fully confirmed pass has every reachable no-edit state.
         # Keep its native predecessors for follow without probing all the
@@ -611,7 +622,23 @@ class SearchPass:
                             and not (self.search.graph.rules.allow_open_doors or self.search.graph.rules.open_passages
                                      or self.search.graph.rules.pressure_passages or self.search.graph.rules.allow_swimming
                                      or self.search.graph.rules.max_digs or self.search.graph.rules.max_placements))
-        for state, rank in self.ranks.items():
+        # A plain walk has one settled arrival per cell. Probe exits in
+        # the same order used to select the winner, so a proved exit can
+        # finish immediately. Without one, keep every missing-terrain and
+        # side-exit candidate for the usual frontier selection below.
+        ordered = (not self.optimistic and not self.using_states and not self.search.can_edit
+                   and self.search.launch.defer_walk_edge is None)
+        states = self.ranks
+        if ordered:
+            exits = []
+            for cell, rank in self.ranks.items():
+                yield from self.search.pause()
+                if self.search.timed_out():
+                    return self.search.budget_result()
+                heappush(exits, (self.search.distance_to_goal(cell), rank.cost, rank.openings, cell))
+            states = (heappop(exits)[-1] for _ in range(len(exits)))
+        for state in states:
+            rank = self.ranks[state]
             yield from self.search.pause()
             if self.search.timed_out():
                 return self.search.budget_result()
@@ -654,15 +681,14 @@ class SearchPass:
                         # Mid-window replans must also pass the origin-only execution recheck.
                         if (distance < progress_limit and cell not in self.search.window.window_origins
                                 and (self.search.start == self.search.graph.origin or self.search.origin_distance(cell) < origin_limit)):
+                            if ordered:
+                                return (yield from self.partial_route(state, rank.cost))
                             candidate = (distance, rank.cost, rank.openings, cell)
                             if best is None or candidate < best:
                                 best = candidate
                                 best_state = state
         if best is not None:
-            _, cost, _, _ = best
-            nodes, _, passages, turns = yield from self.search.route_to(best_state, self.previous, using_states=self.using_states,
-                                                      edits_by_arrival=self.edits_by_arrival)
-            self.search.partial = nodes, cost, passages, turns
+            yield from self.partial_route(best_state, best[1])
         else:
             for (state, neighbor), cell in self.unknown_steps.items():
                 yield from self.search.pause()

@@ -823,6 +823,27 @@ class _StandingGraph(GraphEdits):
         model = PlayerSimulationState(feet, (0., 0., 0.), True, platform.exit_yaw, terrain)
         return _ladder_platform_jump(model, platform.upper, launch=True)
 
+    def plain_approach(self, source: Cell, dx: int, dz: int) -> bool:
+        """Rule out compound strides on a known full floor, without admitting a walk."""
+        x, y, z = source
+        first = x + dx, y, z + dz
+        second = x + 2 * dx, y, z + 2 * dz
+        if not self._in_horizontal_bounds(second):
+            return False
+        # Neither an ascending stair nor the first rung of a ladder can
+        # occupy the air ahead. Keep separate ladder/platform generation.
+        if self.blocks.air(first) is not True or self.blocks.air(second) is not True:
+            return False
+        floor = first[0], y - 1, first[2]
+        # A full support rules out a level gap, a slab lane and descending
+        # stairs. A ledge drop would have to clear the same solid cell.
+        if (not self.blocks._has_full_collision(floor) or self.blocks._stance_support(floor) is not True
+                or self.blocks.terrain.stance_clearance(floor) is not False):
+            return False
+        # A straight or turning swim can enter on the second column.
+        return (not self.allow_water or self.blocks.terrain.still_water(floor) is False
+                and self.blocks.terrain.still_water((second[0], y - 1, second[2])) is False)
+
     def _moves_toward(self, source: Cell, dx: int, dz: int, moves, up: Fraction, down: Fraction, walk: Fraction):
         x, y, z = source
         # A ladder includes support, ascent/descent and settling through its horizontal approach.
