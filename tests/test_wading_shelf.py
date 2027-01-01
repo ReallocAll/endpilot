@@ -74,9 +74,14 @@ class WadingStart(IsolatedAsyncioTestCase):
                 self.assertEqual((result.arrived, result.frames), (expected, 0))
 
     async def test_grounded_correction_at_wet_bank_preserves_both_exits(self):
-        for target, x, z, allowed in ((1, .700003, .496, True), (-2, .700003, .496, True),
-                                      (1, .7001, .496, False), (1, .700003, .700003, False)):
-            with self.subTest(target=target, x=x, z=z):
+        for target, x, z, vx, allowed in (
+            (1, .700003, .496, 0., True), (-2, .700003, .496, 0., True),
+            (1, .7001, .496, 0., False), (1, .700003, .700003, 0., False),
+            (1, .69757, .69988, -.001953125, True),  # neutral drift on the shelf
+            (1, .69757, .69988, -.0031, False),     # still moving
+            (1, .69757, .30012, -.001953125, False),  # leaves the lane
+        ):
+            with self.subTest(target=target, x=x, z=z, vx=vx):
                 bot, actor, blocks, rules = self.fixture()
                 stone, = _hashes_for_name("minecraft:stone", protocol=2259)
                 for i in (1, 2, -2, -3):
@@ -85,20 +90,23 @@ class WadingStart(IsolatedAsyncioTestCase):
                 actor._tick = 10
                 actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
                     tick=9, on_ground=True, pos=b.Vec3(x=x, y=67.62001, z=z),
-                    pos_delta=b.Vec3(y=-.005, z=-.00076866))))
+                    pos_delta=b.Vec3(x=vx, y=-.005, z=-.00076866))))
                 frames = []
 
                 async def send(packet, before_send=None):
                     if before_send:
                         before_send()
-                    frames.append(packet.input_data)
+                    frames.append(packet)
 
                 actor._send_typed_input = send
                 result = await bot.navigate(FootGoal((target, 67, 0)), rules=rules, ticks=70, timeout=5)
                 self.assertEqual(result.arrived, allowed, result)
                 self.assertFalse(result.release_failure)
                 flags = b.PlayerAuthInputPacket.InputData
-                self.assertEqual(sum(flags.JUMP_RELEASED_RAW in frame for frame in frames), int(allowed))
+                self.assertEqual(sum(flags.JUMP_RELEASED_RAW in frame.input_data for frame in frames), int(allowed))
+                if allowed and vx:
+                    self.assertFalse(frames[0].move.x or frames[0].move.y)
+                    self.assertAlmostEqual(frames[0].pos_delta.x, vx, places=6)
                 if not allowed:
                     self.assertFalse(frames)
 

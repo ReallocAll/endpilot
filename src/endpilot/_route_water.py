@@ -647,7 +647,11 @@ class WadingCrossing:
         if not self.clear_lane(origin) or not self.clear_lane(proposal):
             raise _StraightWalkUnsafe
         start, end = self.along(origin), self.along(proposal)
-        if end < start - 0.001:
+        # The first neutral frame can shed residual motion away from the bank.
+        if end < start - 0.001 and not (
+            self.phase == "shelf" and self.owner.actor._tick == self.first_tick
+            and self.owner.reports.observed_ground is True and self.wet_origin == self.jump_sequence
+            and start - end < _REST_SPEED and self.on_wet_shelf(proposal)):
             raise _StraightWalkUnsafe
         # The known bed tops can clip motion into either a submerged
         # ledge or the last dry rise. Vertical proposal comes first.
