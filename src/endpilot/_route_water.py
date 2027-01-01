@@ -839,6 +839,7 @@ class WadingCrossing:
 
     async def drive(self):
         reads = None
+        shelf = None
         self.owner.travel.use_ground_velocity = True
         try:
             while True:
@@ -906,6 +907,11 @@ class WadingCrossing:
                 failure = self.advance_exit(ground if confirmed else None)
                 if failure is not None:
                     return failure
+                # A descending shelf correction may be the last report
+                # before the liquid jump. Keep its proof through braking.
+                if (self.phase == "jump" and confirmed and not ground[1] and self.swim_confirmed is not None
+                        and self.owner.world.blocks._protocol == 2259 and self.supported_at_lip(ground)):
+                    shelf = ground, reads, self.owner.actor._ordinary_prediction_pose()
                 if self.phase == "stop":
                     contact = self.upper_footing(self.owner.actor.input_position)
                     if self.owner.actor._positions.sequence != self.jump_sequence or not contact:
@@ -917,7 +923,12 @@ class WadingCrossing:
                             # checks its own clearance even if the runout changes.
                             self.owner.travel.water_footing = self.generation, self.jump_sequence, contact
                         self.owner.travel.land(self.sy)
-                        self.owner.settled_controls()
+                        if self.owner.settled_controls() and shelf is not None:
+                            report, terrain, pose = shelf
+                            actor = self.owner.actor
+                            actor._idle_motion.commit_landing_contact(
+                                self.owner.world.blocks, actor.input_position, pose, grounding=report,
+                                terrain=terrain, generation=self.generation, full_footprint=True, navigation_only=True)
                         return None
                 if self.owner.budget.remaining <= 2:
                     return self.owner.outcome("budget")

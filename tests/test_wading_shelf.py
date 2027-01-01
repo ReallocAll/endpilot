@@ -6,6 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from endpilot import Client, FootGoal, NavigationCosts, NearXZGoal
+from endpilot._movement_intent import ControlIntent, FrameIntent
 from endpilot._route_water import WadingCrossing
 from endpilot._route_search import RouteSearch
 from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
@@ -607,6 +608,77 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
 
     async def test_settled_shore_keeps_dry_suffix_without_a_final_correction(self):
         await self.cross("grounded_shelf", continuation=True, observed_exit=False)
+
+    async def test_next_walk_after_a_submerged_correction_needs_the_same_settled_bank(self):
+        for change in (None, "in_flight", "replaced", "corrected", "uncertain"):
+            with self.subTest(change=change):
+                await self.next_bank_walk(change)
+
+    async def next_bank_walk(self, change):
+        bot, actor, blocks, air, stone = self.channel(continuation=True)
+        put_block(blocks, (11, 63, 0, 0), _SOURCE_WATER_HASH)
+        put_block(blocks, (14, 66, 0, 0), stone)
+        protocol, b = bot.protocol, bot.protocol.binding
+        drive = WadingCrossing.drive
+        packets = []
+
+        def replace_deck():
+            for runtime in (air, stone):
+                put_block(blocks, (13, 65, 0, 0), runtime)
+
+        async def against_bank(crossing):
+            # The server reports descent onto the submerged floor, then
+            # accepts the whole exit and stop without a ground report.
+            crossing.phase = "rise"
+            crossing.swim_tick, crossing.swim_confirmed = 157, 158
+            actor._swim_metadata_tick, actor._swimming = 170, False
+            actor._tick += 2
+            actor._on_packet(protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                tick=actor._tick - 1, on_ground=False, pos=b.Vec3(x=12.699997, y=66.62004, z=.49635),
+                pos_delta=b.Vec3(y=-.005))))
+            return await drive(crossing)
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            packets.append(packet)
+            if change == "in_flight" and b.PlayerAuthInputPacket.InputData.JUMP_PRESSED_RAW in packet.input_data:
+                replace_deck()
+            if change == "uncertain" and packet.pos.x > 13.3 and not packet.move.y and abs(packet.pos_delta.x) < .005:
+                raise RuntimeError("unconfirmed neutral")
+
+        rules = replace(RULES, search_radius=14, allow_swimming=True, prefer_feasible_ordinary=True)
+        side = FootGoal((13, 66, 1))
+        with patch.object(WadingCrossing, "drive", against_bank), patch.object(actor, "_send_typed_input", send):
+            crossing = bot.navigate(FootGoal(LANDING), rules=rules, ticks=220, timeout=15)
+            if change == "uncertain":
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed neutral"):
+                    await crossing
+                self.assertFalse(bot.plan_navigation(side, rules=rules).nodes)
+                return
+            result = await crossing
+            self.assertTrue(result.arrived, result)
+            self.assertFalse(result.input_release_unconfirmed)
+            report = bot.position_observation
+            for _ in range(3):
+                await actor._send_input(FrameIntent(manual=ControlIntent(manual_input=True, idle_fall=True)))
+            self.assertIs(bot.movement_state.on_ground, False)
+            self.assertIsNone(bot.stationary_supported_feet())
+            if change == "replaced":
+                replace_deck()
+            if change == "corrected":
+                actor._on_packet(protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                    tick=actor._tick - 1, pos=packets[-1].pos, on_ground=False)))
+            self.assertEqual(bot.plan_navigation(side, rules=rules).status == "found", change is None)
+            count = len(packets)
+            walk = await bot.navigate(side, rules=rules, ticks=60, timeout=5)
+            self.assertEqual(walk.arrived, change is None, walk)
+            self.assertEqual(len(packets) > count, change is None)
+            self.assertFalse(walk.input_release_unconfirmed)
+            if change is None:
+                self.assertIs(bot.position_observation, report)
+                self.assertIs(bot.movement_state.on_ground, False)
+                self.assertIsNone(bot.stationary_supported_feet())
 
     async def test_changed_shore_suffix_replans(self):
         for observed in (True, False):

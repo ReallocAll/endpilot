@@ -55,6 +55,7 @@ class IdleFallContact:
     position: Point
     terrain: "TerrainProof | None" = None
     owner_epoch: tuple[int, int] | None = None
+    navigation_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -701,7 +702,7 @@ class IdleMotion:
 
     def contact_proven(self, contact: IdleFallContact) -> bool:
         actor = self._actor
-        if not self.contact_current(contact, read_only=True):
+        if contact.navigation_only or not self.contact_current(contact, read_only=True):
             return False
         position = actor._positions.input_origin
         if position is not contact.position:
@@ -722,7 +723,7 @@ class IdleMotion:
             and self.contact_proven(contact)
         )
 
-    def remember_contact(self, blocks, position, pose, *, full_footprint=False) -> IdleFallContact | None:
+    def remember_contact(self, blocks, position, pose, *, full_footprint=False, navigation_only=False) -> IdleFallContact | None:
         actor = self._actor
         if (
             not self.fall_allowed(blocks, walking=True)
@@ -749,11 +750,12 @@ class IdleMotion:
             position,
             terrain,
             (actor._dimension_epoch, actor._reports.pose_generation),
+            navigation_only=navigation_only,
         )
         return self.contact
 
     def commit_landing_contact(self, blocks, position, pose, *, grounding, terrain, generation,
-                               full_footprint=False) -> bool:
+                               full_footprint=False, navigation_only=False) -> bool:
         """Publish a settled, already-submitted local contact, not a goal receipt.
 
         The collision producer retains its actual terrain and correction proof
@@ -771,7 +773,8 @@ class IdleMotion:
             or not terrain.current
         ):
             return False
-        contact = self.remember_contact(blocks, position, pose, full_footprint=full_footprint)
+        contact = self.remember_contact(blocks, position, pose, full_footprint=full_footprint,
+                                        navigation_only=navigation_only)
         return contact is not None and self.contact_at(blocks) is contact
 
     def discard_contact(self, expected=None):

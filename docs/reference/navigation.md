@@ -801,21 +801,6 @@ again before entering. A permitted swim remains available to the complete
 planner. A target over deep water
 can still lack any admissible standing endpoint.
 
-On stock protocol 2259 an upright player can start submerged. For a
-fixed cell or column goal, live navigation with swimming enabled can
-recover from an observed still-water column before the first walk plan.
-It reports a `recovery` event and spends the same input and time budgets.
-It can hold jump for up to four seconds through at most six water layers.
-A fresh position correction near the surface and sufficient air are
-required before moving horizontally. The current surface exit covers
-up to 12 straight columns with at least two water layers, a dry landing
-and a full step behind it. The backstop must fit the search window.
-The player has up to ten seconds to reach the bank and stops pushing
-after 2.5 seconds without measured progress. A grounded correction on
-the dry landing allows ordinary navigation to resume toward the original
-goal. Missing landing evidence can leave the player afloat or ashore
-with an `unknown` result. Planning alone never performs this recovery.
-
 Both proposals can choose a more expensive route. Leave
 `NavigationRules.prefer_feasible_ordinary` at its default of `False` to
 use the complete planner.
@@ -1210,6 +1195,27 @@ an unsupported palette, and `None` when the terrain or shelf evidence is
 insufficient. It sends no packets. Navigation separately checks the current
 pose, air supply, search bounds and action budget.
 
+On stock protocol 2259 an upright player can start submerged. For a
+fixed cell or column goal, live navigation with swimming enabled can
+recover from an observed still-water column before the first walk plan.
+It reports a `recovery` event and spends the same input and time budgets.
+It can hold jump for up to four seconds through at most six water layers.
+A fresh position correction near the surface and sufficient air are
+required before moving horizontally. The current surface exit covers
+up to 12 straight columns with at least two water layers, a dry landing
+and a full step behind it. The backstop must fit the search window.
+The player has up to ten seconds to reach the bank and stops pushing
+after 2.5 seconds without measured progress. A grounded correction on
+the dry landing allows ordinary navigation to resume toward the original
+goal. Missing landing evidence can leave the player afloat or ashore
+with an `unknown` result. Planning alone never performs this recovery.
+
+On 2259 a straight swim from dry ground can meet a two-block vertical
+face at the shallow shelf if both layers of the face are confirmed
+solid. One dry landing cell can suffice when a full step behind it
+stops forward movement. The landing, step and their supports must all
+remain observed through braking.
+
 A swim can turn once at a right angle in deep still water. Both legs
 must currently span at least eight blocks, with enough deep water to
 enter the swim and align with the exit. The planner checks a five-by-five
@@ -1244,6 +1250,12 @@ After stopping on the bank, the bot can keep a planned level walk
 without another position report if the landing footprint still has dry
 support. It rechecks the next step separately. A blocked step can trigger
 a detour, while missing support prevents departure.
+The next navigation call can reuse a dry landing after the last server
+correction at the submerged shelf if the release completed, the player
+is at rest and the pose and supporting terrain still match. This local
+contact provides no new ground report or stationary interaction rights.
+A released, settled walk on a lowered grass path can also transfer
+its dry support across calls under the same checks.
 
 Swimming can use a sprint input to enter the swim even when straight
 dry sprinting is disabled. Disable swimming to exclude these routes.
