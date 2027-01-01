@@ -379,6 +379,7 @@ class RouteSearch:
                     resources=resources if allow_edits else _NO_EDIT_RESOURCES,
                     window=SearchWindow(
                         window_origins=origins,
+                        missed_exit=self.world.missed_exit if origins is self.world.window_origins else None,
                         handoffs=out_handoffs,
                         preferred_handoffs=preferred_handoffs,
                         require_edit=require_edit,

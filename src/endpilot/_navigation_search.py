@@ -57,6 +57,7 @@ class SearchWindow:
     window_origins: set[Cell] | frozenset[Cell] | None = None
     handoffs: list[_WindowHandoff] | None = None
     preferred_handoffs: tuple[Cell, ...] = ()
+    missed_exit: tuple[Cell, Cell] | None = None
     detour: bool = False
     skip_jump_chains: bool = False
     detour_progress: DetourProgress | None = None
@@ -794,9 +795,9 @@ class StandingSearch:
         return replace(fallback, expanded=self.expanded)
 
     def confined_drop(self, nodes):
-        """Prefer another exit over a one-way ledge or a low tunnel."""
-        # A diversion on the last approach can take us past the entrance
-        # of a short tunnel whose far end already contains the target.
+        """Rank awkward exits last, retaining the first as a fallback."""
+        if self.window.missed_exit and tuple(nodes[-2:]) == self.window.missed_exit:
+            return self.window.missed_exit
         if not self.goal_bounds.axial_exits(nodes[-1], self.graph.rules.search_radius):
             return None
         for source, landing in pairwise(nodes):
@@ -808,8 +809,7 @@ class StandingSearch:
         return None
 
     def feasible_ordinary(self, *, allow_turn=True):
-        # Explicit feasible-first opt-in. A cheap column is only a proposal:
-        # the existing complete edge and final goal checks must still accept it.
+        # A cheap proposal still needs full edge and goal checks.
         rules = self.graph.rules
         goals = self.destination.goals if isinstance(self.destination, AnyGoal) else (self.destination,)
         # Retain the original local solver for short wet searches. After a
