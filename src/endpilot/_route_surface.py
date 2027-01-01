@@ -115,9 +115,9 @@ def water_start(actor, graph, start):
         return None
     if actor.input_position == actor.position and footprint != {(x, y, z)}:
         return None
-    # The four-second ascent window covers seven full blocks of source water
-    # on stock 2259. Longer ascents need their own correction and air traces.
-    for top in range(y + (1 if submerged else 2), y + 8):
+    # In fourteen layers on stock 2259 the first correction can arrive
+    # at the surface after 4.56 s, even with uninterrupted vertical motion.
+    for top in range(y + (1 if submerged else 2), y + 15):
         if not graph.in_bounds((x, top, z)):
             break
         if _open_column(blocks, (x, y, z), top):
@@ -289,15 +289,16 @@ async def _rise(run, world, step=None):
 
     if step is None:
         run.walk_recovery.announce_recovery()
-    until = run.budget.loop.time() + 4
+    ascent_ticks = 96 if top - y > 7 else 80
+    until = run.budget.loop.time() + ascent_ticks / 20
     # A depleted launch can take about 2.5 seconds of breathing at
     # four air units per tick to regain the crossing reserve. Allow
     # that time once, only after a new correction at the surface.
     breathing = False
-    for index in range(140):
+    for index in range(ascent_ticks + 60):
         run._check_frame_allowance()
         verify(None)
-        if run.budget.loop.time() >= until or (not breathing and index >= 80):
+        if run.budget.loop.time() >= until or (not breathing and index >= ascent_ticks):
             break
         await run.send_input(FrameIntent(
             jump=JumpIntent(jump_pressed=True, jump_edge=index == 0, water_exit_height=top + 1.62),
