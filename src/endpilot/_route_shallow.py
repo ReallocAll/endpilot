@@ -9,12 +9,13 @@ from ._route_state import CONTROL_RELEASE
 from .simulation import _GROUND_FRICTION, _REST_SPEED
 
 
-async def enter_shallows(run, source, landing):
+async def enter_shallows(run, source, landing, *, bank=None):
     actor, world, reports = run.actor, run.world, run.reports
     sx, sy, sz = source
     x, _, z = actor.input_position
-    if (not run.surfaces.at_center(source, x, z) or not actor._at_standing_height(sy)
-            or reports.observed_ground is False or run.surfaces.horizontal_speed() >= _REST_SPEED
+    grounded = actor._at_standing_height(sy) and reports.observed_ground is not False
+    if (not run.surfaces.at_center(source, x, z) or (bank is None and not grounded)
+            or run.surfaces.horizontal_speed() >= _REST_SPEED
             or run.motion.jump_was_pressed or run.motion.jump.floor is not None):
         return run.abandon("unknown", "edge_unavailable")
 
@@ -47,6 +48,7 @@ async def enter_shallows(run, source, landing):
         return proposal[0], proposal[2]
 
     def check(tick):
+        nonlocal bank
         if (reports.pose_generation != generation or reports.teleport_pending is not None
                 or actor._positions.sequence != sequence or actor.input_position is not origin
                 or sequence == reports.external_motion_position_sequence or not in_lane(origin)):
@@ -56,6 +58,10 @@ async def enter_shallows(run, source, landing):
                 or air is None or air < 80 or world.blocks.terrain.shallow_arrival(
                     source, target, in_bounds=world.graph.in_bounds) != lane):
             raise _WalkInterrupted(run.abandon("unknown", "edge_unavailable"))
+
+        if tick is not None and bank is not None:
+            bank()
+            bank = None
 
     run.travel.use_ground_velocity = True
     rest = LandingRest()

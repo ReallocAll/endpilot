@@ -1,5 +1,6 @@
 """Transfer a wading exit to ordinary movement on dry ground."""
 
+import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -200,7 +201,12 @@ class ShoreTurn(IsolatedAsyncioTestCase):
             with self.subTest(changed=changed):
                 await self.walk_again(changed)
 
-    async def walk_again(self, changed):
+    async def test_shallow_arrival_rechecks_carried_bank_at_departure(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                await self.walk_again(changed, shallow=True)
+
+    async def walk_again(self, changed, *, shallow=False):
         bot, actor, blocks, air, _ = test_wading_shelf.CorrectedWadingShelf().channel(continuation=True)
         put_block(blocks, (11, 63, 0, 0), _SOURCE_WATER_HASH)
         drive, step = WadingCrossing.drive, NavigationRun._step
@@ -229,9 +235,41 @@ class ShoreTurn(IsolatedAsyncioTestCase):
         self.assertFalse(first.release_failure)
         self.assertIsNone(bot.stationary_supported_feet())
         self.assertIs(bot.movement_state.on_ground, False)
+        if shallow:
+            return await self.enter_water(bot, actor, blocks, rules, air, changed)
         if changed:
             put_block(blocks, (13, 65, 0, 0), air)
         second = await bot.navigate(FootGoal((15, 66, 0)), rules=rules, ticks=70, timeout=5)
         self.assertEqual(second.arrived, not changed, second)
         if changed:
             self.assertEqual(second.frames, 0)
+
+    async def enter_water(self, bot, actor, blocks, rules, air, changed):
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for z in range(1, 6):
+            for y in range(64, 70):
+                value = stone if y == 64 else _SOURCE_WATER_HASH if y == 65 else air
+                put_block(blocks, (15, y, z, 0), value)
+                put_block(blocks, (15, y, z, 1), air)
+        b = bot.protocol.binding
+        attempts, sent = [], []
+
+        async def send(packet, before_send=None):
+            if packet.pos.z > .51:
+                attempts.append(packet.client_tick)
+                if changed:
+                    put_block(blocks, (15, 65, 0, 0), air)
+            if before_send:
+                before_send()
+            sent.append(packet)
+            if packet.pos.z >= 3.4 and actor._reports.observed_ground is False:
+                correction = b.CorrectPlayerMovePredictionPacket(
+                    tick=packet.client_tick, on_ground=True, pos=b.Vec3(x=15.5, y=66.62, z=3.5),
+                    pos_delta=b.Vec3(y=-.005))
+                asyncio.get_running_loop().call_soon(actor._on_packet, bot.protocol.encode(correction))
+
+        actor._send_typed_input = send
+        result = await bot.navigate(FootGoal((15, 65, 3)), rules=replace(rules, search_radius=5), ticks=120, timeout=8)
+        self.assertEqual(result.arrived, not changed, result)
+        self.assertTrue(attempts, result)
+        self.assertEqual(any(p.pos.z > .51 for p in sent), not changed)

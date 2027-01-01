@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering, SubmissionChecks
 from ._route_input import release
+from ._route_shallow import enter_shallows
 from ._route_motion import _WADING_FACE_INSET, _WalkInterrupted, _walking_footprint
 from ._route_state import CONTROL_RELEASE, WaterStart
 from ._route_water import SwimCrossing, WadingCrossing
@@ -155,14 +156,16 @@ async def recover_water_start(run):
     return result
 
 
-async def wade_from_bank(run, step, source, landing):
+async def wade_from_bank(run, step, source, landing, *, shallow=False):
     """Exchange the preceding dry support for one checked entry into a new lane."""
     actor, blocks = run.actor, run.world.blocks
     position = actor.input_position
     contact, footing = step.idle_contact, run.travel.water_footing
     span = abs(landing[0] - source[0]) + abs(landing[2] - source[2])
-    shore = run.world.graph._water_shore(source, landing, span)
-    if (not isinstance(shore, _WadingShore) or shore.bend is not None or shore.depths[0] != 0
+    shore = (blocks.terrain.shallow_arrival(source, landing, in_bounds=run.world.graph.in_bounds)
+             if shallow else run.world.graph._water_shore(source, landing, span))
+    if (not isinstance(shore, _WadingShore)
+            or not shallow and (shore.bend is not None or shore.depths[0] != 0)
             or step.deck_walk or step.descent_walk or not run.unassisted_route
             or not run.cursor.current_goal.fixed_walk_goal() or run.has_passage_permissions
             or run.goal_spec.pickup or run.goal_spec.follow_wake):
@@ -191,6 +194,10 @@ async def wade_from_bank(run, step, source, landing):
 
     if not supported():
         return run.abandon("unknown", "landing_unconfirmed")
+    if shallow:
+        if not run.planner.water_entry_fits(shore):
+            return run.outcome("budget")
+        return await enter_shallows(run, source, landing, bank=transfer)
     return await WadingCrossing(run, bank=transfer).run(source, landing, shore)
 
 
