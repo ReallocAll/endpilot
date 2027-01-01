@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from ._movement_intent import FrameIntent, GroundConstraints, MotionOverride, SubmissionChecks
 from ._route_state import RouteTarget, RouteWorld
+from ._route_surface import surface_level
 from ._navigation_attempt import NavigationBudget, NavigationProposal, _RouteEvidence
 from ._route_contracts import _NO_EDIT_RESOURCES, _EditResources
 from ._route_motion import (
@@ -791,8 +792,7 @@ class RouteAdmission:
         return None
 
     async def _navigate_goal(self, blocks, goal, rules, budget: NavigationBudget, *, preferred_goal=None,
-                             route_guard=None,
-                             follow: bool = False, local_windows: bool = False,
+                             route_guard=None, follow: bool = False, local_windows: bool = False,
                              on_plan: Callable[[NavigationPlan], None] | None = None,
                              emit_event: Callable[[NavigationEvent], None] | None = None,
                              pickup: PickupTarget | None = None,
@@ -816,15 +816,13 @@ class RouteAdmission:
                 self._require_follow_reader()
             self._require_ground_input()
             self._require_prediction()
-            if self._changing_dimension:
-                return NavigationResult("unknown", 0)
-            if start_world is not None and start_world != (blocks.dimension_id, self._dimension_epoch):
+            dimension, epoch = blocks.dimension_id, self._dimension_epoch
+            if self._changing_dimension or (start_world is not None and start_world != (dimension, epoch)):
                 return NavigationResult("unknown", 0)
             if deadline is not None and loop.time() >= deadline:
                 return NavigationResult("budget", 0)
             if follow and instances.get(goal.entity_id) is None:
                 return NavigationResult("unknown", 0)
-            dimension, epoch = blocks.dimension_id, self._dimension_epoch
             if prepared is not None and prepared._proof.invalidated_by(
                     self, blocks, rules, phase="claim", plan=prepared.plan) is not None:
                 return NavigationResult("unknown", 0, expanded=budget.expanded, reason="prepared_route_invalid",
@@ -872,9 +870,8 @@ class RouteAdmission:
                             pose.cancel()
                         await asyncio.gather(pose, return_exceptions=True)
                     self._require_ground_input()
-                if follow and instances[goal.entity_id] is None:
-                    return refusal("unknown")
-                if self._changing_dimension or blocks.dimension_id != dimension or self._dimension_epoch != epoch:
+                if (self._changing_dimension or (blocks.dimension_id, self._dimension_epoch) != (dimension, epoch)
+                        or (follow and instances[goal.entity_id] is None)):
                     return refusal("unknown")
 
                 def speed_start_current():
@@ -889,6 +886,7 @@ class RouteAdmission:
                 if not self._ray_pose_current:
                     return refusal("unknown")
 
+                surface = None
                 while True:
                     if not self._confirm_ground_release_from_grounding():
                         return refusal("unknown", reason="input_release_unconfirmed",
@@ -915,7 +913,10 @@ class RouteAdmission:
                         continue
                     if inherited_speed and start_status == "unreachable":
                         start_status = "unknown"
-                    if start_status is None:
+                    if start_status is None or (
+                        local_windows and prepared is None and wake is None and budget.remaining > 0
+                        and _matches_by_cell(goal) and (surface := surface_level(self, graph, start)) is not None
+                    ):
                         break
                     if start_status != "unknown" or not missing:
                         return refusal(start_status)
@@ -950,7 +951,7 @@ class RouteAdmission:
                 result = await NavigationRun(
                     self,
                     RouteWorld(
-                        blocks=blocks, graph=graph, start=start, dimension=dimension, epoch=epoch, rules=rules,
+                        blocks=blocks, graph=graph, start=start, dimension=dimension, epoch=epoch, rules=rules, surface=surface,
                         window_origins={start} if local_windows else None,
                         ordinary_departure=partial(self._navigation_ordinary_start, blocks),
                     ),

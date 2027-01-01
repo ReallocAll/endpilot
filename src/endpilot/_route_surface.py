@@ -1,0 +1,226 @@
+"""Recover an upright player already submerged in a known vertical water column."""
+
+import asyncio
+import math
+
+from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering, SubmissionChecks
+from ._route_input import release
+from ._route_motion import _WalkInterrupted, _walking_footprint
+from ._route_state import CONTROL_RELEASE
+from ._water_terrain import _UNSTABLE_WATER_FOOTING
+from .navigation_terrain_facts import is_dry_air
+from .simulation import _REST_SPEED
+
+
+def _open_column(blocks, start, top):
+    x, y, z = start
+    return (all(blocks.terrain.still_water((x, j, z)) is True for j in range(y, top))
+            and all(is_dry_air(blocks, (x, j, z)) for j in range(top, top + 4)))
+
+
+def surface_level(actor, graph, start):
+    """Only recover from a reported underwater launch without horizontal drift. Keep shallow wading separate."""
+    rules, blocks = graph.rules, graph.blocks
+    motion, reports = actor._motion, actor._reports
+    if (not rules.allow_swimming or rules._ordinary_steps_only or blocks._protocol != 2259
+            or not graph.allow_gap or actor._navigation_air_supply is None
+            or actor.input_position != actor.position or reports.teleport_pending is not None
+            or reports.unsettled_impulse_tick is not None or motion.pending_landing is not None
+            or motion.jump_was_pressed or motion.jump.floor is not None
+            or max(map(abs, motion.velocity[::2])) >= _REST_SPEED):
+        return None
+    x, _, z = start
+    cx, eye, cz = actor.position
+    y = math.floor(eye - 1.62 + .001)
+    bed = (x, y - 1, z)
+    submerged = blocks.terrain.still_water(bed) is True
+    if (_walking_footprint(y, cx, cz) != {(x, y, z)}
+            or blocks.terrain.still_water((x, y, z)) is not True
+            or not (submerged or blocks._dry_full_support(bed) is True)):
+        return None
+    # The four-second ascent window covers six full blocks of source water
+    # on stock 2259. Longer ascents need their own correction and air traces.
+    for top in range(y + (1 if submerged else 2), y + 7):
+        if not graph.in_bounds((x, top, z)):
+            break
+        if _open_column(blocks, (x, y, z), top):
+            return top
+    return None
+
+
+def _check_motion(run, generation):
+    run.check_active()
+    if (run.reports.pose_generation != generation or run.reports.teleport_pending is not None
+            or run.reports.unsettled_impulse_tick is not None
+            or not run.actor._standard_ground_motion(run.world.blocks)):
+        raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
+
+
+async def rise(run):
+    """Hold WANT_UP in the existing stream. Never turn a prediction into a stance."""
+    actor, world = run.actor, run.world
+    start, top = world.start, world.surface
+    y = math.floor(actor.position[1] - 1.62 + .001)
+    start = (start[0], y, start[2])
+    generation = run.reports.pose_generation
+    launch_tick = actor._tick
+
+    def verify(tick):
+        _check_motion(run, generation)
+        for point in (actor.position, actor.input_position):
+            if (point is None or _walking_footprint(y, point[0], point[2]) != {start}
+                    or not y - .01 <= point[1] - 1.62 < top + 1):
+                raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
+        if not _open_column(world.blocks, start, top):
+            raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
+
+    run.walk_recovery.announce_recovery()
+    until = run.budget.loop.time() + 4
+    for index in range(80):
+        run._check_frame_allowance()
+        verify(None)
+        if run.budget.loop.time() >= until:
+            break
+        await run.send_input(FrameIntent(
+            jump=JumpIntent(jump_pressed=True, jump_edge=index == 0, water_exit_height=top + 1.62),
+            hooks=SubmissionChecks(on_transport_send=verify),
+        ), count_motion=True, ground_release=CONTROL_RELEASE)
+        await asyncio.sleep(.05)
+        correction = run.reports.server_grounding
+        if (correction is not None and correction[0] >= launch_tick and correction[2] is actor.position
+                and actor.position[1] - 1.62 >= top - 1 and actor._water_ready()):
+            verify(None)
+            lane = _exit(run)
+            if lane is None:
+                break
+            if actor.input_position[1] >= top + .1:
+                return await _leave(run, lane, generation)
+    return run.outcome("unknown", reason="stance_unavailable")
+
+
+def _span(world, dx, dz):
+    """A straight two-deep surface lane ending in a dry cell against a solid step."""
+    blocks, top = world.blocks, world.surface
+    x, _, z = world.start
+
+    def solid(cell):
+        return blocks._dry_full_support(cell, excluded=_UNSTABLE_WATER_FOOTING, ordinary_friction=True) is True
+
+    # Stay within the measured ten-second swim and include the backstop
+    # in the current window. Do not infer a bank at an observation edge.
+    for distance in range(min(13, world.rules.search_radius)):
+        i, k = x + dx * distance, z + dz * distance
+        if not all(is_dry_air(blocks, (i, top + j, k)) for j in range(4)):
+            break
+        if all(blocks.terrain.still_water((i, top - h, k)) is True for h in (1, 2)):
+            continue
+        if (distance and solid((i, top - 1, k)) and solid((i, top - 2, k))
+                and all(solid((i + dx, top + j, k + dz)) for j in (-1, 0))):
+            return distance
+        break
+    return None
+
+
+def _exit(run):
+    world = run.world
+    x, _, z = world.start
+    goal = run.planner.resolve_search_goal(run.goal_spec.goal)
+    banks = []
+    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        span = _span(world, dx, dz)
+        if span is not None:
+            distance = goal.progress_distance((x + span * dx, world.surface, z + span * dz))
+            banks.append((span, distance or 0, dx, dz))
+    if banks:
+        span, _, dx, dz = min(banks)
+        return dx, dz, span
+    return None
+
+
+async def _leave(run, lane, generation):
+    actor, world = run.actor, run.world
+    top = world.surface
+    x, _, z = world.start
+    dx, dz, span = lane
+    eye = top + 1.62
+    heading = math.degrees(math.atan2(-dx, dz))
+    landing = (x + span * dx, top, z + span * dz)
+    entry = actor._tick
+    start = run.budget.loop.time()
+    last_progress = start
+    best = 0
+
+    def distance(p):
+        return dx * (p[0] - x - .5) + dz * (p[2] - z - .5)
+
+    def verify(tick):
+        _check_motion(run, generation)
+        if _span(world, dx, dz) != span:
+            raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
+        for point in (actor.position, actor.input_position):
+            if (point is None or abs(dz * (point[0] - x - .5) - dx * (point[2] - z - .5)) > .2
+                    or not -.2 <= distance(point) <= span + .201 or not eye - 2 <= point[1] <= eye + 1.3):
+                raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
+
+    def constrain(origin, proposal):
+        limit = span + .2 if proposal[1] >= eye - .001 else span - .8
+        excess = max(0, distance(proposal) - max(distance(origin), limit))
+        return proposal[0] - dx * excess, proposal[2] - dz * excess
+
+    def support(px, pz):
+        return eye if landing in _walking_footprint(top, px, pz) else None
+
+    while run.budget.loop.time() - start < 10:
+        run._check_frame_allowance()
+        verify(None)
+        now = run.budget.loop.time()
+        if distance(actor.position) > best + .35:
+            last_progress, best = now, distance(actor.position)
+        elif now - last_progress >= 2.5:
+            # Abandon thrust into a blocked lip and drain held input.
+            run.walk_recovery.announce_recovery()
+            break
+        current = actor.input_position
+        if distance(current) >= span - .15 and current[1] >= eye - .001:
+            return await _settle(run, landing, generation, entry)
+        # The server may ground the front of the body before the rear
+        # clears the lip. Finish that stride without starting a dry jump.
+        ground = run.reports.server_grounding
+        grounded = (ground is not None and ground[0] >= entry and ground[1]
+                    and ground[2] is actor.position and abs(actor.position[1] - eye) < .001)
+        actor._set_facing(0., heading)
+        await run.send_input(FrameIntent(
+            jump=JumpIntent(jump_pressed=not grounded, jump_edge=False, jump_surface=support,
+                            water_exit_height=eye),
+            steering=Steering(move_vector=(0., 1.)),
+            ground=GroundConstraints(constrain_horizontal=constrain),
+            hooks=SubmissionChecks(on_transport_send=verify),
+        ), count_motion=True, ground_release=CONTROL_RELEASE)
+        await asyncio.sleep(.05)
+    return run.outcome("unknown", reason="stance_unavailable")
+
+
+async def _settle(run, landing, generation, entry):
+    # A held jump can cross the lip before the server reports the last
+    # airborne arc. Release both keys and allow one arc to finish.
+    if not await release(run, budgeted=True):
+        return run.outcome("budget")
+    actor, world = run.actor, run.world
+    for _ in range(20):
+        _check_motion(run, generation)
+        correction = run.reports.server_grounding
+        if (correction is not None and correction[0] >= entry and correction[1]
+                and correction[2] is actor.position and actor.input_position == actor.position
+                and actor._foot_cell(actor.position) == landing
+                and run.surfaces.horizontal_speed() < _REST_SPEED):
+            graph = actor._navigation_graph(world.blocks, world.start, world.rules)
+            if (world.blocks.terrain.flat_stance(landing) is not True
+                    or actor._navigation_start_status(graph, landing) is not None):
+                return run.outcome("unknown", reason="stance_unavailable")
+            world.install(graph)
+            world.restart_window(landing)
+            run.travel.land(landing[1])
+            return None
+        await run.send_input()
+        await asyncio.sleep(.05)
+    return run.outcome("unknown", reason="stance_unavailable")

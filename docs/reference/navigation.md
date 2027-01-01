@@ -801,6 +801,21 @@ again before entering. A permitted swim remains available to the complete
 planner. A target over deep water
 can still lack any admissible standing endpoint.
 
+On stock protocol 2259 an upright player can start submerged. For a
+fixed cell or column goal, live navigation with swimming enabled can
+recover from an observed still-water column before the first walk plan.
+It reports a `recovery` event and spends the same input and time budgets.
+It can hold jump for up to four seconds through at most six water layers.
+A fresh position correction near the surface and sufficient air are
+required before moving horizontally. The current surface exit covers
+up to 12 straight columns with at least two water layers, a dry landing
+and a full step behind it. The backstop must fit the search window.
+The player has up to ten seconds to reach the bank and stops pushing
+after 2.5 seconds without measured progress. A grounded correction on
+the dry landing allows ordinary navigation to resume toward the original
+goal. Missing landing evidence can leave the player afloat or ashore
+with an `unknown` result. Planning alone never performs this recovery.
+
 Both proposals can choose a more expensive route. Leave
 `NavigationRules.prefer_feasible_ordinary` at its default of `False` to
 use the complete planner.

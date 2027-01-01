@@ -383,6 +383,7 @@ class RouteWorld:
     start: Cell
     window_origins: set[Cell] | None
     ordinary_departure: Callable
+    surface: int | None = None
 
     @property
     def grass_path_walking(self):

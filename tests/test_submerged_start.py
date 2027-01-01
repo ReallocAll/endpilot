@@ -1,0 +1,131 @@
+"""Bounded upward input at a submerged launch does not establish arrival."""
+
+import asyncio
+from dataclasses import replace
+from unittest import IsolatedAsyncioTestCase
+
+from endpilot import Client, NearXZGoal
+from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
+from native_ground import RULES, RegionNativeModel, forget_block, put_block
+
+
+class SubmergedStart(IsolatedAsyncioTestCase):
+    goal = NearXZGoal((0, 0), 2)
+    rules = replace(RULES, allow_swimming=True, vertical_radius=4)
+
+    def setUp(self):
+        self.actor, self.blocks = RegionNativeModel().fixture()
+        self.bot = Client("Diver", protocol=2259)
+        self.bot._live.movement, self.bot._live.blocks = self.actor, self.blocks
+        self.actor._reports.observed_ground = None
+        self.actor._navigation_air_supply = lambda: 41
+        for y in (66, 67):
+            put_block(self.blocks, (0, y, 0, 0), _SOURCE_WATER_HASH)
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        for layer in (0, 1):
+            put_block(self.blocks, (0, 71, 0, layer), air)
+        self.flags = self.bot.protocol.binding.PlayerAuthInputPacket.InputData
+        self.frames = []
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            self.frames.append(packet.input_data)
+
+        self.actor._send_typed_input = send
+
+    async def test_low_air_ascent_spends_ticks_and_releases_without_claiming_a_stance(self):
+        events = []
+        result = await self.bot.navigate(self.goal, rules=self.rules, ticks=5, timeout=3, on_event=events.append)
+        self.assertEqual([e.kind for e in events], ["started", "recovery", "finished"])
+        self.assertEqual((result.status, result.frames, result.budget_ticks_charged), ("budget", 5, 5))
+        self.assertEqual(result.cleanup_ticks_charged, 2)
+        self.assertFalse(result.release_failure)
+        self.assertTrue(result.movement_attempted)
+        self.assertTrue(all(self.flags.WANT_UP in f for f in self.frames[:5]))
+        self.assertEqual(sum(self.flags.JUMP_PRESSED_RAW in f for f in self.frames), 1)
+        self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[5])
+        self.assertFalse(any(self.flags.UP in f or self.flags.START_SWIMMING in f for f in self.frames))
+
+    async def test_no_ascent_without_permission_or_known_headroom(self):
+        for rules in (replace(self.rules, allow_swimming=False), replace(self.rules, vertical_radius=1), self.rules):
+            if rules == self.rules:
+                forget_block(self.blocks, (0, 69, 0, 1))
+            result = await self.bot.navigate(self.goal, rules=rules, ticks=5, timeout=3)
+            self.assertFalse(result.arrived)
+            self.assertFalse(self.frames)
+
+    async def test_observer_cannot_authorize_a_stale_ascent(self):
+        def block_ascent(event):
+            if event.kind == "recovery":
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                put_block(self.blocks, (0, 68, 0, 0), stone)
+
+        result = await self.bot.navigate(self.goal, rules=self.rules, ticks=5, timeout=3, on_event=block_ascent)
+        self.assertEqual((result.status, result.reason), ("unknown", "edge_unavailable"))
+        self.assertFalse(self.frames)
+
+    async def test_cancellation_still_releases_jump(self):
+        task = asyncio.create_task(self.bot.navigate(self.goal, rules=self.rules, ticks=40, timeout=3))
+        async with asyncio.timeout(1):
+            while not self.frames:
+                await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertIn(self.flags.WANT_UP, self.frames[0])
+        self.assertEqual(sum(self.flags.JUMP_RELEASED_RAW in f for f in self.frames), 1)
+        self.assertFalse(self.actor._motion.jump_was_pressed)
+
+    def bank(self):
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for x in (1, 2, 3):
+            for y in (66, 67):
+                put_block(self.blocks, (x, y, 0, 0), _SOURCE_WATER_HASH if x == 1 else stone)
+            for layer in (0, 1):
+                put_block(self.blocks, (x, 71, 0, layer), air)
+        put_block(self.blocks, (3, 68, 0, 0), stone)
+        self.actor._navigation_air_supply = lambda: 300
+
+    def correct(self, tick, x, y, grounded):
+        protocol = self.bot.protocol
+        b = protocol.binding
+        self.actor._on_packet(protocol.encode(b.CorrectPlayerMovePredictionPacket(
+            tick=tick, on_ground=grounded, pos=b.Vec3(x=x, y=y + 1.62, z=.5), pos_delta=b.Vec3())))
+
+    async def test_new_grounding_on_bank_restores_the_original_goal(self):
+        self.bank()
+        send = self.actor._send_typed_input
+
+        async def cross(packet, before_send=None):
+            await send(packet, before_send)
+            frame = len(self.frames)
+            if frame <= 11:
+                asyncio.get_running_loop().call_soon(
+                    self.correct, int(packet.client_tick), .5 + .2 * (frame - 1), 67.6 if frame < 10 else 68., frame >= 10)
+
+        self.actor._send_typed_input = cross
+        result = await self.bot.navigate(NearXZGoal((2, 0), 0), rules=self.rules, ticks=60, timeout=4)
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(result.stand_position, (2, 68, 0))
+        self.assertFalse(result.release_failure)
+        self.assertIn(self.flags.UP, self.frames[1])
+        self.assertNotIn(self.flags.WANT_UP, self.frames[10])
+
+    async def test_removed_backstop_releases_before_another_direction_frame(self):
+        self.bank()
+        send = self.actor._send_typed_input
+
+        async def remove(packet, before_send=None):
+            await send(packet, before_send)
+            if len(self.frames) == 1:
+                asyncio.get_running_loop().call_soon(self.correct, int(packet.client_tick), .5, 67.6, False)
+            if len(self.frames) == 2:
+                forget_block(self.blocks, (3, 68, 0, 0))
+
+        self.actor._send_typed_input = remove
+        result = await self.bot.navigate(NearXZGoal((2, 0), 0), rules=self.rules, ticks=10, timeout=3)
+        self.assertEqual((result.status, result.reason), ("unknown", "edge_unavailable"))
+        self.assertEqual(sum(self.flags.UP in f for f in self.frames), 1)
+        self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[2])
