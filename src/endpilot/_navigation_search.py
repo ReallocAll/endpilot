@@ -434,7 +434,6 @@ class StandingSearch:
             return None
         return result
 
-
     def route_to(self, state, previous, *, using_states=False, edits_by_arrival=None, ranks=None):
         path = []
         actions = []
@@ -446,14 +445,15 @@ class StandingSearch:
                 actions.extend(reversed(edits_by_arrival[state]))
             predecessor = previous[state]
             if self.water and predecessor is not None:
-                a = predecessor[0] if using_states else predecessor
-                b = path[-1]
-                if a[0] != b[0] and a[2] != b[2] and _water_crossing_span(a, b) is not None:
+                a, b = (predecessor[0] if using_states else predecessor), path[-1]
+                shallow = len(path) == 1 and a[1] == b[1] + 1
+                if a[0] != b[0] and a[2] != b[2] and (shallow or _water_crossing_span(a, b) is not None):
                     graph = self.graph._with_edits(predecessor[1], self.support) if using_states else self.graph
                     if using_states and state[2] != graph.origin:
                         graph = graph._with_origin(state[2])
-                    shore = graph.blocks.terrain.bent_water_crossing(a, b, in_bounds=graph.in_bounds)
-                    if shore is not None and shore is not False:
+                    check = graph.blocks.terrain.shallow_arrival if shallow else graph.blocks.terrain.bent_water_crossing
+                    shore = check(a, b, in_bounds=graph.in_bounds)
+                    if shore and shore.bend is not None:
                         turns.append((a, shore.bend.corner, b))
             if self.window.handoffs is not None and predecessor is not None and state[2] != predecessor[2]:
                 self.window.handoffs.append(_WindowHandoff(predecessor[0], state[0], len(path), ranks[predecessor].cost,

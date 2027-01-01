@@ -346,30 +346,23 @@ class SearchPass:
     def shallow_arrivals(self, node):
         # Only an exact match can enter the queue. It will finish at the
         # normal goal check, never become a stand for another step or exit.
-        left, right, near, far = self.shallow_bounds
-        x, y, z = node.cell
         prices = self.search.moves
         defer = self.search.launch.defer_walk_edge
-        for dx, dz in _HORIZONTAL_STEPS:
-            if not (near <= z <= far if dx else left <= x <= right):
+        terrain = node.graph.blocks.terrain
+        for landing, span in terrain.shallow_targets(node.cell, self.shallow_bounds, _HORIZONTAL_STEPS):
+            if not self.search_goal.matches_cell(landing):
                 continue
-            if node.graph.blocks.terrain.still_water((x + dx, y - 1, z + dz)) is not True:
+            cost = prices.down + (span - 1) * prices.walk + span * prices.water_penalty
+            rank = _RouteRank(node.rank.cost + cost)
+            if landing in self.ranks and self.ranks[landing] <= rank:
                 continue
-            for span in range(2, 9):
-                landing = x + span * dx, y - 1, z + span * dz
-                if not self.search_goal.matches_cell(landing):
-                    continue
-                cost = prices.down + (span - 1) * prices.walk + span * prices.water_penalty
-                rank = _RouteRank(node.rank.cost + cost)
-                if landing in self.ranks and self.ranks[landing] <= rank:
-                    continue
-                edge = node.graph.edge(node.cell, landing, shallow_arrival=True)
-                if edge is None:
-                    self.search.optimistic_match = True
-                    if self.search.accept_terrain is not None:
-                        self.missing_arrivals.append((node.cell, landing))
-                elif edge and not (defer and defer(node.graph, node.cell, landing)):
-                    self.relax(node.state, landing, landing, rank, ())
+            edge = node.graph.edge(node.cell, landing, shallow_arrival=True)
+            if edge is None:
+                self.search.optimistic_match = True
+                if self.search.accept_terrain is not None:
+                    self.missing_arrivals.append((node.cell, landing))
+            elif edge and not (defer and defer(node.graph, node.cell, landing)):
+                self.relax(node.state, landing, landing, rank, ())
 
     def expand(self, node: Expansion):
         state, rank, cell, edits, origin = node.state, node.rank, node.cell, node.edits, node.origin

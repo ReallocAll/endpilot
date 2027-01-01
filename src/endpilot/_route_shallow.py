@@ -19,6 +19,15 @@ async def enter_shallows(run, source, landing):
         return run.abandon("unknown", "edge_unavailable")
 
     generation = reports.pose_generation
+    target = landing
+    lane = world.blocks.terrain.shallow_arrival(source, target, in_bounds=world.graph.in_bounds)
+    if not lane:
+        return run.abandon("unknown", "edge_unavailable")
+    turn = lane.bend
+    if turn:
+        if (source, turn.corner, target) not in run.cursor.plan.water_turns:
+            return run.abandon("unknown", "edge_unavailable")
+        landing = turn.corner
     lx, ly, lz = landing
     span = abs(lx - sx) + abs(lz - sz)
     dx, dz = (lx - sx) // span, (lz - sz) // span
@@ -44,7 +53,8 @@ async def enter_shallows(run, source, landing):
             raise _WalkInterrupted(run.abandon("unknown", "position_changed"))
         air = actor._navigation_air_supply() if actor._navigation_air_supply is not None else None
         if (not actor._standard_ground_motion(world.blocks) or actor._swimming is not False
-                or air is None or air < 80 or world.graph.shallow_arrival(source, landing) is not True):
+                or air is None or air < 80 or world.blocks.terrain.shallow_arrival(
+                    source, target, in_bounds=world.graph.in_bounds) != lane):
             raise _WalkInterrupted(run.abandon("unknown", "edge_unavailable"))
 
     run.travel.use_ground_velocity = True
@@ -76,13 +86,33 @@ async def enter_shallows(run, source, landing):
             if approach is not None and (report is not approach or actor._foot_cell(origin) != landing):
                 approach = None
             centered = run.surfaces.reached_cell(landing, x, z)
+            # Offset along the entry becomes permanent cross-track error
+            # after the turn. Reserve half the centering tolerance for it.
+            if landing != target:
+                centered = centered and abs(span - along(origin)) <= .06
+            if landing != target and centered and rest.frames >= 2 and current and run.settled_controls():
+                # A turn spends the same movement budget. Require a grounded
+                # correction on the approach and a fully stopped corner.
+                if (abs(origin[1] - ly - 1.62) <= .001 and actor._tick - report[0] <= 32
+                        and abs(report[2][1] - ly - 1.62) <= .001
+                        and span - 1.5 <= along(report[2]) <= span + .2
+                        and run.motion.velocity == (0., 0., 0.)):
+                    sx, sy, sz = landing
+                    landing = target
+                    dx, dz = turn.outgoing
+                    span = abs(target[0] - sx) + abs(target[2] - sz)
+                    yaw = math.degrees(math.atan2(-dx, dz))
+                    started = last_drive = actor._tick
+                    neutral, approach, rest = 0, None, LandingRest()
+                    best, progress_time = span, run.budget.loop.time()
+                    continue
             # BDS can correct on the leading half of the target and never
             # send another packet during braking. Bind the settled prediction
             # to this one correction and this exact local origin revision.
-            if (current and report is approach and centered and rest.frames >= 6
+            if (landing == target and current and report is approach and centered and rest.frames >= 6
                     and 0 <= actor._tick - report[0] <= 32 and run.settled_controls()):
                 run.motion.shallow_rest = (sequence, actor._positions.origin_revision, generation)
-            if (rest.frames >= 2 and current and centered
+            if (landing == target and rest.frames >= 2 and current and centered
                     and (report is approach or (report[0] >= last_drive
                          and max(map(abs, report[3][::2])) < _REST_SPEED))
                     and actor._wading_origin(world.graph._with_origin(landing), landing)
@@ -112,8 +142,9 @@ async def enter_shallows(run, source, landing):
             vx, _, vz = run.motion.velocity
             coast = (vx * dx + vz * dz) / (1 - _GROUND_FRICTION)
             remaining = span - along(origin) - coast
-            power = (0. if run.surfaces.reached_cell(landing, x, z) or abs(remaining) < .04
-                     else max(-.35, min(.65, 3 * remaining)))
+            limit = 1. if turn and landing == target and remaining > 1. else .65
+            power = (0. if centered or abs(remaining) < .04
+                     else max(-.35, min(limit, 3 * remaining)))
             actor._set_facing(0., yaw)
             tick = await run.send_input(FrameIntent(
                 steering=Steering(move_vector=(0., power)),

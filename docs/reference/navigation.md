@@ -1285,8 +1285,13 @@ walking, so short grass can cover the approach, landing or braking cell.
 On protocol 2259, a fixed foot or nearby horizontal goal can end in
 one layer of still water. With swimming enabled and no edits or passage
 operations, the player can enter straight from a dry bank two to eight
-blocks away. The full bed must support a return to the bank. Two more
-shallow cells beyond the goal leave room to brake. The endpoint needs
+blocks away. The entry lane must support a return to the bank. For
+goals spanning at most five columns on each axis, the player can also
+stop on the shallow bed and turn once by 90 degrees, then wade two
+to twelve blocks on continuous support. Both legs require two extra
+shallow cells for braking. A recent grounded approach report and a
+centered stop are required to turn. The turn cannot confirm arrival
+or start a new search window. The endpoint needs
 a fresh grounded correction after moving and a stopped, centered pose.
 If the server last corrected the advancing player inside the destination
 cell, the player can finish braking there within 32 ticks of that correction.
@@ -1380,7 +1385,7 @@ use `NavigationRules(search_radius=16, allow_swimming=True)` for a turn
 nine blocks out and a bank nine blocks to the side. The default radius
 of eight cannot fit that turn from the starting bank.
 
-`plan.nodes` contains the two banks. Each entry in `plan.water_turns`
+For a deep swim, `plan.nodes` contains both banks. The corresponding entry in `plan.water_turns`
 gives the start bank, turn column and landing bank at the banks’ feet
 height. Use these triples to draw the route or inspect it in a guard.
 The turn column guides steering while swimming. It cannot serve as a
