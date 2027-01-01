@@ -379,18 +379,28 @@ class NavigationRun:
             segment = path.after(candidate.handoffs, self.world.graph)
             self.cursor.continuation = (segment, path.capabilities) if segment is not None else None
 
-    def take_window(self, current, goal, *, resources=None, crossed_plan=None) -> RouteCandidate | None:
+    def take_window(self, current, goal, *, resources=None, crossed_plan=None, bounds=None, start_eye=None) -> RouteCandidate | None:
         saved, self.cursor.continuation = self.cursor.continuation, None
         if saved is None:
             return None
         candidate, capabilities = saved
         plan = candidate.plan
         if (candidate.handoffs != self.edits.resume_handoffs or len(plan.nodes) < 2
-                or plan.start != current or plan.nodes[0] != current or plan.goal != goal.goal
+                or plan.start != plan.nodes[0] or plan.goal != goal.goal
                 or self.world.graph.origin != current or plan.dimension_id != self.world.dimension
                 or not candidate.activation_reads.current
                 or capabilities != window_capabilities(self.actor, self.world)):
             return None
+        if plan.start != current:
+            # A correction can skip the old seam. The paid forecast supplies
+            # geometry only. Price the suffix in the new live window.
+            if (bounds is None or start_eye is None or candidate.detour is not None
+                    or plan.status != "found" or plan.edits or plan.passages or plan.water_turns
+                    or not goal.fixed_walk_goal() or self.walk_recovery.search_filter is not None
+                    or plan.nodes.count(current) != 1 or current == plan.endpoint):
+                return None
+            suffix = replace(plan, start=current, nodes=plan.nodes[plan.nodes.index(current):])
+            return self.planner.replay_route(suffix, goal, bounds, start_eye, self._used_ascents, resources)
         if not self.detour_current(candidate.detour, resources):
             return None
         # DirectLeg checked this corridor in the recentered graph and
@@ -505,7 +515,7 @@ class NavigationRun:
                                                     entry_edge=entry_edge, offset_tread=offset_tread)
         hint, self.edits.route_hint = self.edits.route_hint, None
         if proof is None and start_confirmed and entry_edge is None and not offset_tread:
-            proof = self.take_window(current, goal, resources=resources)
+            proof = self.take_window(current, goal, resources=resources, bounds=bounds, start_eye=start_eye)
             if (proof is None and hint is not None and start_eye is not None
                     and self.walk_recovery.search_filter is None and not self.has_passage_permissions):
                 proof = self.planner.route_after_edit(hint, current, goal, bounds, start_eye, self._used_ascents, resources)

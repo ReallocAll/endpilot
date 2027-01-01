@@ -624,7 +624,7 @@ class RouteSearch:
         return self.replay_route(suffix, goal, bounds, start_eye, used_ascents, resources, after_edit=True)
 
     def replay_route(self, plan, goal, bounds, start_eye, used_ascents, resources, *, after_edit=False):
-        """Rebuild either an entire prepared edit route or a confirmed edit's suffix."""
+        """Reprice a prepared route or the remaining suffix after an edit or correction."""
         world = self.world
         current, nodes, remaining = plan.start, plan.nodes, plan.edits
         reads = world.blocks.terrain_proof()

@@ -240,6 +240,72 @@ class AxialWindowProposal(IsolatedAsyncioTestCase):
         self.assertEqual(forecasts, [plans[1]])
         self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
 
+    async def test_ground_correction_rejoins_a_completed_forecast(self):
+        for case in ("seam", "ahead", "rolling", "blocked", "outside", "veto"):
+            with self.subTest(case=case):
+                await self.check_forecast_correction(case)
+
+    async def check_forecast_correction(self, case):
+        actor, bot, blocks = self.bent_window_fixture()
+        binding = bot.protocol.binding
+        original = RouteSearch.live_steps
+        forecasts, plans, corrections, movement, guards = [], [], [], [], []
+
+        def record(search, *args, **kwargs):
+            candidate = yield from original(search, *args, **kwargs)
+            if kwargs.get("forecast") is not None:
+                forecasts.append(candidate.plan)
+            return candidate
+
+        def guard(view):
+            if view.phase == "adopted":
+                guards.append(view.nodes)
+                return case != "veto" or len(guards) == 1
+            return True
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            if corrections and (packet.move.x or packet.move.y):
+                movement.append(packet.client_tick)
+            if not forecasts or corrections or (case == "rolling" and packet.pos.x < 4.4):
+                return
+            x, y, z = forecasts[0].nodes[0 if case == "seam" else 1]
+            if case == "outside":
+                z -= 1
+            if case == "blocked":
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                put_block(blocks, (*forecasts[0].nodes[2], 0), stone)
+            actor._on_packet(bot.protocol.encode(binding.CorrectPlayerMovePredictionPacket(
+                tick=packet.client_tick, on_ground=True,
+                pos=binding.Vec3(x=x + .5, y=y + 1.62, z=z + .5),
+                pos_delta=binding.Vec3(x=0., y=0., z=0.))))
+            corrections.append((x, y, z))
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=4, max_expansions=128, prefer_feasible_ordinary=True)
+        goal = NearGoal((8.5, 66.1, .5), radius=.3) if case == "rolling" else FootGoal((8, 66, 0))
+        with patch.object(RouteSearch, "live_steps", record):
+            result = await bot.navigate(goal, rules=rules, ticks=180, timeout=15,
+                                        on_plan=plans.append, route_guard=guard)
+        self.assertEqual(len(corrections), 1)
+        self.assertEqual(result.expanded, plans[0].expanded + forecasts[0].expanded)
+        if case in ("outside", "blocked", "veto"):
+            self.assertFalse(result.arrived)
+            self.assertFalse(movement)
+            self.assertEqual(len(guards), 2 if case == "veto" else 1)
+            return
+        self.assertTrue(result.arrived, result)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertEqual(len(plans), 2)
+        self.assertEqual(plans[1].start, corrections[0])
+        if case == "seam":
+            self.assertEqual(plans[1], forecasts[0])
+        else:
+            self.assertTrue(plans[1].reused)
+            self.assertEqual(plans[1].nodes, forecasts[0].nodes[1:])
+            self.assertLess(plans[1].cost, forecasts[0].cost)
+
     async def test_changed_preview_is_discarded_without_refunding_its_search(self):
         for goal in (FootGoal((8, 66, 0)), NearGoal((8.5, 66.1, .5), radius=.3)):
             with self.subTest(goal=goal):

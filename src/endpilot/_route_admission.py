@@ -2,7 +2,7 @@
 from __future__ import annotations
 from ._movement_intent import FrameIntent
 from ._route_approach import can_start as can_start_approach, prepare_gap, verified_prefix
-from ._route_arrival import cross, rejoin_corrected_walk
+from ._route_arrival import corrected_window, cross, rejoin_corrected_walk
 from ._route_direct import settle_preview, walk_direct
 from ._route_edits import EditAttempt
 from ._route_follow import park_outside, resume as resume_follow, wait_for_target_contact
@@ -277,6 +277,20 @@ async def recover(run: NavigationRun, step: RouteStep):
             run.controls.bind_contact(None)
             run.invalidate("position_changed")
             return RECHECK
+    if step.standing and not step.in_bounds and (candidate := corrected_window(run, step.current)):
+        if await run.travel.pacing.finish():
+            return RECHECK
+        # The correction establishes the new window, not a new right to move.
+        # Release inside its verified bounds before ordinary route selection.
+        run.remember_window(candidate)
+        run.world.advance_window(step.current)
+        run.cursor.retire(keep_continuation=True)
+        if run.controls.release_input:
+            run.controls.select_release_geometry(ReleaseGeometry(
+                sweep=GroundSweep("planning", run.surfaces.check_dry_planning_coast), direct=True))
+            if not await release(run, budgeted=True, planning=True):
+                return run.outcome("budget")
+        return RECHECK
     if not step.standing or not step.in_bounds:
         uncertain = run.travel.ladder_deck is not None or (run.goal_spec.follow_wake is not None and not step.in_bounds)
         return run.abandon("unknown" if uncertain else "unreachable", "position_changed")

@@ -7,6 +7,7 @@ from itertools import pairwise
 
 from ._movement_types import _fresh_walk_correction
 
+from ._route_recovery import window_capabilities
 from ._route_execution import _RouteActivationStamp
 from ._route_state import GroundSweep, ReleaseGeometry, RECHECK
 from ._route_motion import _OrdinaryAscentLanding, moving_step
@@ -167,28 +168,62 @@ def transition_completion_stamp(owner):
     return _RouteActivationStamp.capture(owner.actor, owner.world.blocks)
 
 
+def _stopped_walk_correction(owner, landing):
+    actor = owner.actor
+    return (owner.unassisted_route and not owner.has_passage_permissions
+            and owner.goal_spec.pickup is None and owner.goal_spec.follow_wake is None
+            and not owner.cursor.passage_pause and not owner.launch.parkour_ground_cells
+            and owner.travel.sprint_start is None
+            and owner.controls.geometry.height is None and not owner.controls.geometry.ice
+            and owner.reports.observed_ground is True and owner.motion.fall_velocity is None
+            and _fresh_walk_correction(actor.position_observation, actor.input_position,
+                                       owner.route_observation_sequence, (), landing,
+                                       remaining=owner.budget.remaining, expired=owner.expired(),
+                                       stopped=actor._stop_requested)
+            and owner.surfaces.horizontal_speed() < _REST_SPEED
+            and ordinary_transition_arrival_proven(owner, landing, settling=True))
+
+
+def corrected_window(owner, landing):
+    """Recognize a stopped correction beyond the old window on a completed forecast."""
+    cursor = owner.cursor
+    preview = cursor.preview
+    actor = owner.actor
+    if (not cursor.partial or not cursor.current_goal.fixed_walk_goal()
+            or owner.walk_recovery.search_filter is not None
+            or owner.world.window_origins is None or landing in owner.world.window_origins
+            or owner.controls.release_sneak or not _stopped_walk_correction(owner, landing)):
+        return None
+    if preview is not None and preview.job.done and preview.current(owner, for_stop=True):
+        candidate = preview.job.result
+    elif cursor.continuation is not None:
+        candidate, capabilities = cursor.continuation
+        if capabilities != window_capabilities(actor, owner.world):
+            return None
+    else:
+        return None
+    if not owner.window_ready(candidate) or candidate.detour is not None:
+        return None
+    plan = candidate.plan
+    if (plan.status != "found" or plan.edits or plan.passages or plan.water_turns
+            or plan.start != cursor.plan.endpoint or plan.nodes.count(landing) != 1
+            or landing == plan.endpoint or landing[1] != owner.travel.accepted_level
+            or not owner.partial_advances(cursor.current_goal, landing)
+            or not all(map(owner.world.blocks.terrain.cruise_stance, plan.nodes))):
+        return None
+    return candidate
+
+
 def rejoin_corrected_walk(owner):
     """Advance an existing dry walk to an authoritative stop on its suffix."""
     active = owner.cursor.route
     actor = owner.actor
     if (not active or len(active) < 2 or actor.input_position is None
-            or not owner.unassisted_route or owner.has_passage_permissions
             or not _matches_by_cell(owner.cursor.goal) or active.plan.goal != owner.cursor.goal
-            or owner.goal_spec.pickup is not None or owner.goal_spec.follow_wake is not None
-            or owner.cursor.passage_pause
-            or active.movement_frames_at_adoption == owner.budget.movement_frames_handed_off
-            or owner.travel.sprint_start is not None or owner.launch.parkour_ground_cells
-            or owner.controls.geometry.height is not None or owner.controls.geometry.ice
-            or owner.reports.observed_ground is not True or owner.motion.fall_velocity is not None):
+            or active.movement_frames_at_adoption == owner.budget.movement_frames_handed_off):
         return False
     landing = actor._foot_cell(actor.input_position)
-    if (landing in (active.anchor, active[0])
-            or not _fresh_walk_correction(actor.position_observation, actor.input_position,
-                                         owner.route_observation_sequence, (), landing,
-                                         remaining=owner.budget.remaining, expired=owner.expired(),
-                                         stopped=actor._stop_requested)
-            or owner.surfaces.horizontal_speed() >= _REST_SPEED
-            or not ordinary_transition_arrival_proven(owner, landing, settling=True)):
+    if landing in (active.anchor, active[0]) or not _stopped_walk_correction(owner, landing):
         return False
     index = active.forward_walk_index(landing)
     if index is None:
@@ -206,7 +241,9 @@ def rejoin_corrected_walk(owner):
     if not owner.cursor.consume(active, landing, retain=endpoint):
         return False
     owner.route_observation_sequence = actor._positions.sequence
-    owner.cursor.discard_preview()
+    preview = owner.cursor.preview
+    if preview is not None and not preview.current(owner, for_stop=True):
+        owner.cursor.discard_preview()
     owner.cursor.continuation = None
     owner.launch.begin_approach()
     owner.travel.dry_paced_step = None

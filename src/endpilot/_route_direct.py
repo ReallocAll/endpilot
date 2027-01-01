@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 from ._movement_intent import FrameIntent, GroundConstraints
+from ._route_arrival import corrected_window
 from ._route_contracts import _NO_EDIT_RESOURCES
 from ._route_motion import _direct_window_exit, _DirectWindowHandoff, _PassageRunoutBlocked, _StraightWalkUnsafe
 from ._route_passages import passage_motion_released, wait_passage_frame
@@ -376,6 +377,10 @@ class DirectLeg:
         if not self.sent and reason != "goal_unmatched":
             return False
         core = self.owner
+        if reason == "position_changed" and self.handoff is not None and core.actor.input_position is not None:
+            landing = core.actor._foot_cell(core.actor.input_position)
+            if not core.world.graph.in_bounds(landing) and corrected_window(core, landing) is not None:
+                return True
         core.invalidate(reason)
         if not self.sent:
             return True
