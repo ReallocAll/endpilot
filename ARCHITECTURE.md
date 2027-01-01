@@ -223,7 +223,9 @@ explicit non-swimming flag can arrive in flight. It does not change a
 dry trajectory. Swimming, crawling, mounting and external motion still
 invalidate the launch. Keep the actual observed pose in descent receipts.
 
-A delayed vanilla sprint modifier can arrive after a walking jump.
+A delayed vanilla sprint modifier can arrive during a walking jump or
+a one-block dry descent. Both moves can have confirmed input and a
+valid predicted stop. Only a jump needs a prior jump press.
 Speed changes input acceleration. With both sprint states clear and the
 submitted trajectory intact, the driver can still simulate and send
 zero-input frames through landing and braking. Recheck the prediction

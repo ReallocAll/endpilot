@@ -190,6 +190,42 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                     if dy > 0:
                         self.assertGreater(packets[frame].pos_delta.y, .4)
 
+    async def test_drop_can_coast_after_a_late_vanilla_boost(self):
+        for ground, vanilla, reset in ((True, True, True), (None, True, False), (True, False, False)):
+            with self.subTest(ground=ground, vanilla=vanilla, reset=reset):
+                actor, blocks, bot, rules = self.fixture()
+                actor._reports.observed_ground = ground
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                for x in range(3, 10):
+                    for z in range(-5, 6):
+                        region.put_block(blocks, (x, 65, z, 0), air)
+                boosted = False
+                coast, plans = [], []
+
+                async def send(packet, before_send=None):
+                    nonlocal boosted
+                    if before_send:
+                        before_send()
+                    if boosted and len(plans) == 1:
+                        coast.append(packet)
+                        if reset and len(coast) == 2:
+                            observe_speed(bot, actor, coast[0].client_tick, False)
+                    elif not boosted and packet.pos.x > 2.5 and directional(packet):
+                        boosted = True
+                        observe_speed(bot, actor, packet.client_tick - 1, True, vanilla=vanilla)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((6, 65, 0)), ticks=100, timeout=10, on_plan=plans.append,
+                                            rules=replace(rules, vertical_radius=1, search_radius=7))
+                self.assertTrue(boosted)
+                self.assertTrue(coast)
+                self.assertFalse(any(directional(p) or any("JUMP" in f.name for f in p.input_data)
+                                     for p in coast))
+                self.assertEqual(result.input_release_unconfirmed, not vanilla)
+                self.assertEqual(result.arrived, reset, result)
+                if vanilla:
+                    self.assertEqual(actor.state.velocity, (0, 0, 0))
+
     async def test_airborne_boost_allows_only_the_predicted_neutral_landing(self):
         for ground, vanilla in ((True, True), (None, True), (True, False)):
             with self.subTest(ground=ground, vanilla=vanilla):

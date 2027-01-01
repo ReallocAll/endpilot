@@ -376,7 +376,7 @@ class OrdinaryCrossing:
         # A late vanilla speed change affects acceleration, not a simulated
         # zero-input coast. It grants neither sprint ownership nor a new jump.
         boost = actor._observed_sprint_speed_at
-        return (neutral_release and self.witnessed and self.jump_submitted
+        return (neutral_release and self.witnessed and (self.jump_submitted or self.step_down)
                 and boost is not None and boost[1] == self.generation
                 and self.owner.surfaces.neutral_sprint_motion()
                 and self.last_wire is not None and self.last_wire[0].confirmed
