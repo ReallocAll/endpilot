@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from ._navigation_goals import _is_gap_jump
 from .navigation_terrain_facts import footprint_cells
 from .block_raycast import _UNIT_BOX
 from .blocks import Blocks
@@ -134,7 +135,7 @@ def dry_turn(graph, landing, target, dx, dz):
 
 def moving_step(run, route):
     """Try the next dry step from the actual approach before braking to rest."""
-    if (len(route) < 2 or route[1][1] == route[0][1]
+    if (len(route) < 2 or (route[1][1] == route[0][1] and not _is_gap_jump(route[0], route[1]))
             or not run.travel.use_ground_velocity or not run.unassisted_route
             or run.travel.sprint_start is not None
             or run.reports.observed_ground is False
@@ -148,11 +149,12 @@ def moving_step(run, route):
     vx, vy, vz = run.motion.velocity
     graph = run.world.graph
     approach = y - run.cursor.anchor[1]
-    if (abs(approach) > 1
-            or abs(dx) + abs(dz) != 1 or abs(dy) != 1
-            or landing != (x + dx, y + dy, z + dz)
+    gap = dy == 0
+    span = 2 if gap else 1
+    if (abs(approach) > 1 or abs(dy) > 1 or abs(dx) + abs(dz) != 1
+            or landing != (x + span * dx, y + dy, z + span * dz)
             or vy or vx * dx + vz * dz < _REST_SPEED or abs(vx * dz - vz * dx) >= _REST_SPEED
-            or not graph.dry_steps((source, landing), level=False)
+            or not all(map(graph.blocks.terrain.cruise_stance, (source, landing)))
             or not run.actor._standard_ground_motion(run.world.blocks)
             or run.actor._ordinary_prediction_pose() is None
             or run.actor._positions.sequence == run.reports.external_motion_position_sequence
@@ -160,7 +162,7 @@ def moving_step(run, route):
         return None
     # The simulated ascent includes a complete stop on its landing.
     # Only a descent needs to price a potential runout beyond that cell.
-    if dy > 0 and run.actor._navigation_ascent_boost(run.world.blocks) != 0:
+    if dy >= 0 and run.actor._navigation_ascent_boost(run.world.blocks) != 0:
         return None
     departure = None
     if run.reports.observed_ground is None:
@@ -179,7 +181,10 @@ def moving_step(run, route):
     compact = dy < 0 and (exit_cell != (x + 2 * dx, landing[1], z + 2 * dz)
                           or not graph.blocks.terrain.cruise_stance(exit_cell)
                           or graph.blocks.terrain.descent_landing(exit_cell, runout=True) is not True)
-    if compact:
+    if gap:
+        # Simulate the run-up, takeoff and every neutral stop from live momentum.
+        edge = graph.ordinary_edge(source, landing, start=start)
+    elif compact:
         # Keep the graph's permission and region checks. A short drop must
         # also stop within the selected pair from every simulated input.
         if (not graph.allow_short_descent or not graph.allow_vertical

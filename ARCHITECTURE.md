@@ -297,6 +297,15 @@ the new support and actual contact.
 
 ## Planning across bends and steps
 
+A straight dry walk can enter a level one-cell gap jump with speed.
+[Baritone distinguishes the takeoff from the committed flight](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementParkour.java#L244-L280).
+Simulate from the current velocity through the run-up, flight and stop.
+Check the route guard before the run-up and at takeoff. A filled gap
+invalidates the planned jump. After landing, the next walking cell is
+one step from the bank even though the jump covered two steps.
+Carry speed only if the predicted contact and the exit still match.
+Keep the stationary launch available when the moving approach fails.
+
 A missing ground report can leave the last server pose behind a flat
 approach. Search and execution use the same stationary dry support
 check for ordinary drops and level gaps. Release prior input and rebuild

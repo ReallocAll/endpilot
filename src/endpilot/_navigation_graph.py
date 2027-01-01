@@ -475,6 +475,25 @@ class _StandingGraph(GraphEdits):
             return launch
         return _ordinary_step_edge(self.blocks, destination, "drop", launch, axial_source=source, compact_drop=True)
 
+    def gap_open(self, source: Cell, destination: Cell) -> bool | None:
+        """Check the middle support before committing a level gap jump."""
+        middle = tuple((a + b) // 2 for a, b in zip(source, destination, strict=True))
+        x, y, z = middle
+        # A supported column between the banks is not a gap. Its closed
+        # passage or other obstacle retains its own crossing contract.
+        floor = (x, y - 1, z)
+        support = self.blocks._stance_support(floor)
+        if support is True:
+            return False
+        boxes = self.blocks.observed_block_collision_boxes(floor)
+        low, high = .5 - _PLAYER_HALF_WIDTH, .5 + _PLAYER_HALF_WIDTH
+        if boxes is not None and any(
+            15 / 16 <= box[4] <= 1.0 and box[0] < high and box[3] > low
+            and box[2] < high and box[5] > low for box in boxes
+        ):
+            return False
+        return None if support is None or boxes is None else True
+
     def ordinary_edge(self, source: Cell, destination: Cell, *, start=None, supported_launch=False):
         dx = abs(destination[0] - source[0])
         dz = abs(destination[2] - source[2])
@@ -493,24 +512,9 @@ class _StandingGraph(GraphEdits):
             kind = "drop"
         else:
             return False
-        unknown_gap = False
-        if kind == "jump" and _is_gap_jump(source, destination):
-            middle = tuple((a + b) // 2 for a, b in zip(source, destination, strict=True))
-            x, y, z = middle
-            # A supported column between the banks is not a gap. Its closed
-            # passage or other obstacle retains its own crossing contract.
-            floor = (x, y - 1, z)
-            support = self.blocks._stance_support(floor)
-            if support is True:
-                return False
-            boxes = self.blocks.observed_block_collision_boxes(floor)
-            low, high = .5 - _PLAYER_HALF_WIDTH, .5 + _PLAYER_HALF_WIDTH
-            if boxes is not None and any(
-                15 / 16 <= box[4] <= 1.0 and box[0] < high and box[3] > low
-                and box[2] < high and box[5] > low for box in boxes
-            ):
-                return False
-            unknown_gap = support is None or boxes is None
+        gap = self.gap_open(source, destination) if _is_gap_jump(source, destination) else True
+        if gap is False:
+            return False
         stance = self._level_stance(destination)
         if stance is False:
             return False
@@ -518,7 +522,7 @@ class _StandingGraph(GraphEdits):
         launch = _ordinary_launch_pose(self.blocks, source, start)
         if launch is False:
             return False
-        if launch is None or stance is None or unknown_gap:
+        if launch is None or stance is None or gap is None:
             return None
         edge = _ordinary_step_edge(self.blocks, destination, kind, launch)
         if isinstance(edge, _OrdinaryEdge) or kind != "drop" or not self.allow_gap:

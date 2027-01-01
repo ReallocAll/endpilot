@@ -135,9 +135,67 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
                     self.assertEqual(result.reason, "position_changed")
                     self.assertFalse(any(after))
 
+    async def test_walk_carries_speed_through_a_gap_and_rechecks_the_exit(self):
+        for protocol, reported, veto in (
+            (2225, False, None), (2259, True, None), (2259, False, "exit"), (2259, True, "launch"),
+        ):
+            with self.subTest(protocol=protocol, reported=reported, veto=veto):
+                actor, blocks = RegionNativeModel().fixture(protocol)
+                bot = Client("RunningGap", protocol=protocol)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                air, = _hashes_for_name("minecraft:air", protocol=protocol)
+                for z in range(-7, 8):
+                    put_block(blocks, (3, 65, z, 0), air)
+                binding = bot.protocol.binding
+                if reported:
+                    actor._on_packet(bot.protocol.encode(binding.MovePlayerPacket(
+                        player_id=1, pos=binding.Vec3(x=.5, y=67.62, z=.5),
+                        rot=binding.Vec2(x=0., y=0.), on_ground=True, reset_position=0)))
+                else:
+                    actor._reports.observed_ground = None
+                inputs, jumps, landings, plans = [], [], [], []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    inputs.append(bool(packet.move.x or packet.move.y))
+                    if binding.PlayerAuthInputPacket.InputData.START_JUMPING in packet.input_data:
+                        jumps.append(len(inputs))
+
+                def observe(event):
+                    if event.kind == "transition_completed":
+                        landings.append((len(inputs), actor.state.velocity[0]))
+
+                def guard(view):
+                    if veto == "launch" and actor.input_position[0] > 2.7:
+                        return False
+                    return not (veto == "exit" and landings and view.nodes and view.nodes[0] == (5, 66, 0))
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((6, 66, 0)), rules=RULES, ticks=120, timeout=10,
+                                            on_plan=plans.append, on_event=observe, route_guard=guard)
+                self.assertFalse(result.input_release_unconfirmed, result)
+                self.assertEqual(len(plans), 1)
+                if veto == "launch":
+                    self.assertEqual(result.status, "stopped")
+                    self.assertFalse(jumps)
+                    self.assertFalse(inputs[-1])
+                    continue
+                launch, = jumps
+                self.assertTrue(all(inputs[:launch]))
+                (frame, speed), = landings
+                self.assertGreater(speed, .01)
+                if veto:
+                    self.assertEqual(result.status, "stopped")
+                    self.assertFalse(any(inputs[frame:]))
+                    self.assertEqual(actor.state.velocity, (0, 0, 0))
+                else:
+                    self.assertTrue(result.arrived, result)
+                    self.assertTrue(inputs[frame])
+
     async def test_gap_after_a_walk_without_a_ground_report(self):
-        for material, lose_bank in (("grass_block", False), ("stone", False), ("grass_block", True)):
-            with self.subTest(material=material, lose_bank=lose_bank):
+        for material, change in (("grass_block", None), ("stone", None), ("grass_block", "bank"), ("stone", "fill")):
+            with self.subTest(material=material, change=change):
                 actor, blocks = RegionNativeModel().fixture(2259)
                 bot = Client("DryGap", protocol=2259)
                 bot._live.movement, bot._live.blocks = actor, blocks
@@ -154,7 +212,9 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
                     jump = jumping in packet.input_data
                     if jump:
                         attempts.append(packet.client_tick)
-                        if lose_bank:
+                        if change == "fill":
+                            put_block(blocks, (3, 65, 0, 0), support)
+                        elif change == "bank":
                             put_block(blocks, (4, 65, 0, 0), air)
                     before_send()
                     if jump:
@@ -165,7 +225,7 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
                 result = await bot.navigate(goal, rules=RULES, ticks=120, timeout=10, on_plan=plans.append)
                 self.assertTrue(attempts)
                 self.assertFalse(result.input_release_unconfirmed, result)
-                if lose_bank:
+                if change:
                     self.assertEqual(launches, [])
                 else:
                     self.assertTrue(result.arrived, result)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from itertools import pairwise
 
+from ._navigation_goals import _is_gap_jump
 from ._movement_types import _fresh_walk_correction
 
 from ._route_recovery import window_capabilities
@@ -113,6 +114,9 @@ def rolling_departure(owner, landing):
     if len(route) > 1 and route[1][1] != landing[1]:
         return route.remaining_suffix(landing) is not None and moving_step(owner, route) is not None
     next_cell = _runout(owner.cursor.anchor, landing)
+    if _is_gap_jump(owner.cursor.anchor, landing):
+        # A gap spans two cells but the following walk starts one cell ahead.
+        next_cell = tuple((a + b) // 2 for a, b in zip(landing, next_cell))
     vx, _, vz = owner.motion.velocity
     dx, dz = next_cell[0] - landing[0], next_cell[2] - landing[2]
     if not (vx * dx + vz * dz >= _REST_SPEED and abs(vx * dz - vz * dx) < _REST_SPEED):

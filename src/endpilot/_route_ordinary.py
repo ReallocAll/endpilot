@@ -77,7 +77,7 @@ class OrdinaryCrossing:
         *,
         axial_source=None,
         departure=None,
-        launch: Literal["ordinary", "contact_rise", "supported_rise", "supported_drop", "supported_hop"] = "ordinary",
+        launch: Literal["ordinary", "contact_rise", "contact_gap", "supported_rise", "supported_drop", "supported_hop"] = "ordinary",
         contact_drop=None,
     ):
         self.edge = edge
@@ -87,10 +87,10 @@ class OrdinaryCrossing:
         # All supported hops check the flight and coast from the actual
         # takeoff. Only a level gap can include a grounded run-up.
         self.launch = launch
-        self.contact_hop = (launch in ("contact_rise", "supported_rise", "supported_hop")
+        self.contact_hop = (launch in ("contact_rise", "contact_gap", "supported_rise", "supported_hop")
                             or (self.owner.goal_spec.pickup_descent and edge.kind == "jump"
                                 and self.owner.reports.observed_ground is True))
-        self.gap_runup = False
+        self.gap_runup = launch == "contact_gap"
         if launch == "supported_hop":
             source = self.owner.actor._foot_cell(self.owner.actor.input_position)
             graph = self.owner.world.graph
@@ -273,6 +273,8 @@ class OrdinaryCrossing:
         )
 
     def approach_current(self, control):
+        if self.gap_runup and not self.jump_submitted:
+            return self.owner.world.graph.gap_open(self.owner.cursor.anchor, self.landing) is True
         if self.edge.compact_drop:
             return self.owner.world.blocks.terrain.dry_ledge_drop(self.axial_source, (self.landing,)) is True
         return (
@@ -483,7 +485,7 @@ class OrdinaryCrossing:
             self.indeterminate = True
             self.uncertain_jump = control.jump
             return False
-        if (self.launch in ("supported_rise", "supported_drop") and self.ground_hit is not None
+        if ((self.supported_hop or self.launch == "supported_drop") and self.ground_hit is not None
                 and before.on_ground and state.on_ground and not moving and receipt.confirmed
                 and not self.observed_since_prediction()):
             pose = self.owner.actor._unreported_ground_pose(self.owner.world.blocks)
@@ -504,7 +506,7 @@ class OrdinaryCrossing:
                 return False
             self.corrected_release.advance(before, state, self.owner.actor.input_position, receipt)
         if (
-            (self.from_descent or self.axial_source is not None or self.step_down or self.launch == "supported_rise")
+            (self.from_descent or self.axial_source is not None or self.step_down or self.gap_runup or self.launch == "supported_rise")
             and transport_tick is not None
             and not self.observed_since_prediction()
             and _landed(before, state)
@@ -637,6 +639,9 @@ class OrdinaryCrossing:
         if next_frame is None:
             return self.complete()
         index, (controls, expected) = next_frame
+        if self.gap_runup and (not index or controls.jump) and self.owner.callbacks.guard is not None:
+            if not self.owner.callbacks.guard.check():
+                return self.owner.outcome("stopped")
         if not self.owner.actor._standard_ground_motion(self.owner.world.blocks):
             return "edge_unavailable"
         current = self.current_pose()
@@ -653,6 +658,8 @@ class OrdinaryCrossing:
                      or self.launch == "supported_drop" and drop)
         else:
             carry = self.launch == "contact_rise" or self.launch == "ordinary" and drop
+        if self.gap_runup:
+            carry = self.jump_submitted and self.ground_hit is not None
         if (carry and self.contact is None and self.neutral_sent
                 and self.owner.actor._positions.sequence == self.launch_sequence
                 and current.on_ground and self.owner.actor.input_position is self.submitted_position

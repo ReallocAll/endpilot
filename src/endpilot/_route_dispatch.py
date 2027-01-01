@@ -107,6 +107,9 @@ async def advance(run: NavigationRun, step: RouteStep):
         if not run.cursor.consume(active, source):
             return run.abandon("unknown", "position_changed")
         edge, departure = proposal
+        if _is_gap_jump(source, landing):
+            return await cross(run, "ordinary_gap", OrdinaryCrossing(run).run(
+                edge, landing, departure=departure, launch="supported_hop" if departure else "contact_gap"))
         if edge.kind == "jump":
             return await cross_rise(run, edge, landing, departure)
         return await cross(run, "drop", OrdinaryCrossing(run).run(
