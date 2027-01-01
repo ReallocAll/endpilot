@@ -1,4 +1,4 @@
-"""RakNet revision 10 for Bedrock releases before 1.19.30."""
+"""RakNet revisions 9 and 10 for Bedrock releases before 1.19.30."""
 
 import asyncio
 import socket
@@ -11,18 +11,18 @@ from .._join_failure import _cleanup_failed_candidate
 class LegacyConnection:
     """Keep the peer's AnyIO task group on one owner task across SDK calls."""
 
-    def __init__(self, timeout_ms):
+    def __init__(self, timeout_ms, revision):
         options = {} if timeout_ms is None else {"timeout": timeout_ms}
-        self._peer = RakPeer(protocol_versions=10, max_local_addresses=20, **options)
+        self._peer = RakPeer(protocol_versions=revision, max_local_addresses=20, **options)
         self._stop = asyncio.Event()
         self._connected = asyncio.get_running_loop().create_future()
 
     @classmethod
-    async def connect(cls, host, port, timeout_ms):
+    async def connect(cls, host, port, timeout_ms, revision=10):
         loop = asyncio.get_running_loop()
         addresses = await loop.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
         family, _, _, _, address = addresses[0]
-        self = cls(timeout_ms)
+        self = cls(timeout_ms, revision)
         self._owner = asyncio.create_task(self._run(address[:2], family))
         try:
             await asyncio.wait((self._connected, self._owner), return_when=asyncio.FIRST_COMPLETED)

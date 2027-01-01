@@ -171,7 +171,7 @@ class Beds:
                 PacketConnection._notify(self._observers.values(), "wake")
         elif raw.packet_id == b.SetSpawnPositionPacket.ID:
             packet = protocol.decode(raw)
-            if packet.spawn_pos_type == b.SpawnPositionType.PLAYER_RESPAWN:
+            if packet.spawn_pos_type == b.SpawnPositionType.PLAYER_RESPAWN and hasattr(packet, "dimension_type"):
                 self.respawn_point = PlayerRespawnPoint(_position(packet.pos), int(packet.dimension_type),
                                                         _position(packet.spawn_block_pos))
         elif raw.packet_id == b.TextPacket.ID:

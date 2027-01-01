@@ -1,4 +1,4 @@
-"""Offline codec coverage for the releases listed by bedrock-protocol 0.5.2."""
+"""Offline codec coverage for the releases listed by bedrock-protocol."""
 
 import unittest
 

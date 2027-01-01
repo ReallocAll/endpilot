@@ -98,7 +98,7 @@ class _ReelObservation:
             if packet.actor_type == _HOOK and packet.entity_id != self.hook.entity_id:
                 self.other_hooks.add(int(packet.entity_id))
         elif raw.packet_id in (b.InventorySlotPacket.ID, b.InventoryContentPacket.ID,
-                               b.InventoryTransactionPacket.ID, b.ItemStackResponsePacket.ID):
+                               b.InventoryTransactionPacket.ID, b.packet_id("ItemStackResponsePacket")):
             self.inventory.observe(raw)
         return False
 
@@ -324,7 +324,7 @@ class Fishing:
             b = self.packets.protocol.binding
             packets = self._hook_packets + (
                 b.InventorySlotPacket.ID, b.InventoryContentPacket.ID, b.InventoryTransactionPacket.ID,
-                b.ItemStackResponsePacket.ID,
+                b.packet_id("ItemStackResponsePacket"),
             )
             with ExitStack() as subscriptions:
                 async with self._observing(packets, lambda raw: observation.observe(raw)) as (waiting, begin):

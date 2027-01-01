@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 
-from bedrock_protocol import v407, v431
+from bedrock_protocol import ProtocolVersion, v282, v431
 
 from endpilot.inventory import HeldItemStack, Inventory
 from endpilot.protocol import _inventory_transaction_actions
@@ -58,7 +58,7 @@ class InventoryDescriptorsTest(IsolatedAsyncioTestCase):
                 if number < 975:
                     item = b.NetworkItemStackDescriptor(id=4, stack_size=3, net_id=b.ItemStackNetId(raw_id=19))
                 else:
-                    item = v407.SerializedNetworkItemStackDescriptor(
+                    item = v282.SerializedNetworkItemStackDescriptor(
                         id=4, stack_size=3, net_id_variant=b.ItemStackRequestId(raw_id=-5),
                     )
                 packet = b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=0, item=item)
@@ -67,7 +67,7 @@ class InventoryDescriptorsTest(IsolatedAsyncioTestCase):
                 self.assertEqual(wire.sent[-1].item, item)
 
     async def test_drop_uses_native_actions_and_only_predicts_local_count(self):
-        for number in (924, 944, 975, 1001, 2168, 2259):
+        for number in (v.protocol for v in ProtocolVersion.SUPPORTED_VERSIONS if v.protocol >= 407):
             with self.subTest(number=number):
                 wire = Wire(number)
                 protocol = wire.protocol
@@ -75,22 +75,33 @@ class InventoryDescriptorsTest(IsolatedAsyncioTestCase):
                 inventory = Inventory(wire, 17)
                 descriptor = type(binding.InventorySlotPacket().item)
                 net_id = binding.ItemStackNetId(raw_id=19)
-                fields = dict(net_id=net_id) if number < 975 else dict(
-                    net_id_variant=net_id if number < 2168 else 19,
-                )
-                inventory._on_packet(protocol.encode(binding.InventorySlotPacket(
-                    inventory_id=binding.ContainerID.INVENTORY, slot=0,
-                    item=descriptor(id=4, stack_size=3, **fields),
-                )))
-
+                if number < 431:
+                    item = descriptor(id=4, aux_value=259, can_destroy=["stone"])
+                    packet = binding.InventorySlotPacket(item=item, net_id=net_id)
+                elif number < 975:
+                    packet = binding.InventorySlotPacket(item=descriptor(id=4, stack_size=3, net_id=net_id))
+                else:
+                    packet = binding.InventorySlotPacket(item=descriptor(
+                        id=4, stack_size=3, net_id_variant=net_id if number < 2168 else 19,
+                    ))
+                inventory._on_packet(protocol.encode(packet))
+                await inventory.select_hotbar(1)
+                await inventory.select_hotbar(0)
+                if number < 589:
+                    self.assertIsInstance(wire.sent[-1], binding.MobEquipmentPacket)
+                    self.assertEqual(wire.sent[-1].item.id, 4)
                 await inventory.drop_selected_item(False, SimpleNamespace(window=None))
                 world, local = _inventory_transaction_actions(wire.sent[-1])
                 self.assertEqual(world.source.type.name, "WORLD_INTERACTION")
                 self.assertEqual(local.source.container_id, binding.ContainerID.INVENTORY)
                 self.assertEqual(local.slot, 0)
-                self.assertEqual(world.to_item_descriptor.stack_size, 1)
-                self.assertEqual(local.from_item_descriptor.stack_size, 3)
-                self.assertEqual(local.to_item_descriptor.stack_size, 2)
+                for part, count in ((world.to_item_descriptor, 1), (local.from_item_descriptor, 3),
+                                    (local.to_item_descriptor, 2)):
+                    if number < 431:
+                        self.assertEqual(part.aux_value, 256 + count)
+                        self.assertEqual(part.can_destroy, ["stone"])
+                    else:
+                        self.assertEqual(part.stack_size, count)
                 self.assertEqual(inventory.held_item.predicted_count, 2)
                 self.assertEqual(inventory.count_item(4), 3)
 
@@ -100,7 +111,7 @@ class InventoryDescriptorsTest(IsolatedAsyncioTestCase):
         b = protocol.binding
         inventory = Inventory(wire, 17)
         action = v431.InventoryAction(
-            source=v407.InventorySource(
+            source=v282.InventorySource(
                 type=b.InventorySourceType.CONTAINER_INVENTORY, container_id=b.ContainerID.INVENTORY,
             ),
             slot=0, to_item_descriptor=b.NetworkItemStackDescriptor(

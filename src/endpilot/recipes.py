@@ -412,7 +412,7 @@ class Recipes:
                     window = self._sync_grid_window()
                     self._observe_grid_slot(window, int(action.slot), action.to_item_descriptor)
             self._notify_grid_observers()
-        elif raw.packet_id == b.ItemStackResponsePacket.ID:
+        elif raw.packet_id == b.packet_id("ItemStackResponsePacket"):
             # Inventory applies matching receipts before the grid events are delivered.
             self._sync_grid_window()
             self._notify_grid_observers()

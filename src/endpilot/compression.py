@@ -152,6 +152,8 @@ class PacketConnection:
         # Before 1.20.60 the negotiated compressor covers every batch and
         # there is no per-batch compression selector.
         self._batch_compression_header = protocol.number >= 649
+        # Pre-1.16 batches carry the zlib wrapper around the DEFLATE stream.
+        self._wbits = 15 if protocol.number < 407 else -15
         self._timeline = timeline
         self._clock = clock
         self._pending = deque()
@@ -215,7 +217,7 @@ class PacketConnection:
             raw = RawPacket(int(packet.header), bytes(packet.body)) if self._managed_player_input else packet
         else:
             raw = self.protocol.encode(packet)
-        movement = self._managed_player_input and raw.packet_id == self.protocol.binding.PlayerAuthInputPacket.ID
+        movement = self._managed_player_input and raw.packet_id == self.protocol.binding.packet_id("PlayerAuthInputPacket")
         if movement and not self._owns_player_input(packet, raw, _input_owner):
             raise PermissionError("player input is reserved for the current driver")
         data = write_batch([raw])
@@ -243,7 +245,7 @@ class PacketConnection:
         if self._batch_compression_header and (self.threshold <= 0 or len(data) < self.threshold):
             return b"\xff" + data
         if self.algorithm == 0:
-            compressed = zlib.compress(data, level=7, wbits=-15)
+            compressed = zlib.compress(data, level=7, wbits=self._wbits)
         else:
             compressed = snappy.compress_raw(data)
         if not self._batch_compression_header:
@@ -263,7 +265,7 @@ class PacketConnection:
             if algorithm not in (self.algorithm, 255):
                 raise ValueError(f"unexpected compression header {algorithm}")
         if algorithm == 0:
-            decoder = zlib.decompressobj(wbits=-15)
+            decoder = zlib.decompressobj(wbits=self._wbits)
             try:
                 data = decoder.decompress(data, MAX_DECOMPRESSED_BATCH_SIZE + 1)
             except zlib.error as error:
@@ -289,15 +291,20 @@ class PacketConnection:
         acknowledgements: tuple[Callable[[TeleportAcknowledgement], None], ...],
         movement_inputs: tuple[Callable[[SubmittedMovementInput], None], ...],
     ) -> None:
-        input_type = self.protocol.binding.PlayerAuthInputPacket
-        if raw.packet_id != input_type.ID:
+        if raw.packet_id != self.protocol.binding.packet_id("PlayerAuthInputPacket"):
             return
         try:
             packet = self.protocol.decode(raw)
         except DecodeError:
             # Raw sends can submit an undecodable body. The transport still accepted it.
             return
+        # A local handoff tick is not evidence of a tick in a legacy packet.
+        if not hasattr(packet, "client_tick"):
+            return
+        input_type = type(packet)
         flags = packet.input_data
+        if isinstance(flags, int):
+            flags = [flag for flag in input_type.InputData if int(flag) >= 0 and flags & (1 << int(flag))]
         handled_teleport = bool(acknowledgements) and input_type.InputData.HANDLED_TELEPORT in flags
         if not (movement_inputs or handled_teleport):
             return

@@ -1,6 +1,6 @@
 """Encode inventory requests using the selected packet schema."""
 
-from bedrock_protocol import v407, v431, v554, v557, v712, v729
+from bedrock_protocol import v282, v431, v554, v557, v712, v729
 
 
 def _legacy_slot(slot):
@@ -25,7 +25,7 @@ def _legacy_action(action, craft_results, item_names):
             kwargs["randomly"] = action.randomly
         return constructor(**kwargs)
     if name == "CreateActionData":
-        return v407.ItemStackRequestActionCreate(results_index=action.results_index)
+        return v282.ItemStackRequestActionCreate(results_index=action.results_index)
     if name == "CraftRecipeActionData":
         return v712.ItemStackRequestActionCraftRecipe(
             recipe_net_id=action.recipe_net_id, num_crafts=action.num_crafts,
@@ -50,7 +50,7 @@ def _legacy_action(action, craft_results, item_names):
         if len(action.craft_results) != len(craft_results):
             raise ValueError("legacy craft result count does not match recipe")
         return v431.ItemStackRequestActionCraftResults_DEPRECATEDASKTYLAING(
-            craft_results=[v407.SerializedNetworkItemInstanceDescriptor(
+            craft_results=[v282.SerializedNetworkItemInstanceDescriptor(
                 id=result.item_id, stack_size=result.count, aux_value=result.aux_value,
                 block_runtime_id=result.block_runtime_id & 0xFFFFFFFF,
                 user_data_buffer=result.user_data_buffer,

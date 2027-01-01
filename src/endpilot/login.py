@@ -618,12 +618,12 @@ class JoinSession:
                     self.crafting_data_packets.append(raw)
             elif raw.packet_id in creative_ids:
                 packet = protocol.decode(raw)
-                if raw.packet_id == binding.CreativeContentPacket.ID:
+                if raw.packet_id == binding.packet_id("CreativeContentPacket"):
                     self.creative_packets.append(packet)
                 else:
                     # Game modes and abilities must be replayed in the same order.
                     self.player_state_packets.append(packet)
-                    if raw.packet_id == binding.UpdatePlayerGameTypePacket.ID:
+                    if raw.packet_id == binding.packet_id("UpdatePlayerGameTypePacket"):
                         # Remote reports must also stay in order with roster and spawn packets.
                         self.entity_packets.append(raw)
             elif self.player_id is not None and raw.packet_id == binding.SetHealthPacket.ID:
@@ -654,6 +654,10 @@ class JoinSession:
                     self.player_state_packets.append(raw)
             elif self.player_id is not None and raw.packet_id == binding.RespawnPacket.ID:
                 packet = protocol.decode(raw)
+                if not hasattr(packet, "state"):
+                    # Before 388 Respawn only announces a point, without a respawn handshake.
+                    self.movement_packets.append(raw)
+                    continue
                 if packet.runtime_id in (0, self.player_id) and packet.state in (
                     binding.PlayerRespawnState.SEARCHING_FOR_SPAWN, binding.PlayerRespawnState.READY_TO_SPAWN,
                 ):
@@ -707,8 +711,8 @@ class JoinSession:
                 elif raw.packet_id == binding.MobEquipmentPacket.ID:
                     self.inventory_packets.append(raw)
             elif raw.packet_id in (
-                binding.packet_id("DimensionDataPacket"), binding.LevelChunkPacket.ID, binding.packet_id("SubChunkPacket"),
-                binding.NetworkChunkPublisherUpdatePacket.ID, binding.BlockActorDataPacket.ID,
+                binding.packet_id("DimensionDataPacket"), binding.packet_id("LevelChunkPacket"), binding.packet_id("SubChunkPacket"),
+                binding.packet_id("NetworkChunkPublisherUpdatePacket"), binding.BlockActorDataPacket.ID,
                 binding.UpdateBlockPacket.ID, binding.packet_id("UpdateSubChunkBlocksPacket"),
             ):
                 startup_chunks.append(raw)
@@ -741,7 +745,7 @@ class JoinSession:
                 self._replace_item_registry(protocol.decode(raw))
                 # Replay each registry at the point where startup drops saw it.
                 self.entity_packets.append(raw)
-            elif raw.packet_id == binding.AvailableActorIdentifiersPacket.ID:
+            elif raw.packet_id == binding.packet_id("AvailableActorIdentifiersPacket"):
                 self._replace_entity_registry(raw)
             elif raw.packet_id == self._biome_definition_packet_id:
                 self._replace_biome_definitions(raw)
@@ -767,7 +771,7 @@ class JoinSession:
                     self.player_game_type = (game.settings.game_type.name
                                              if mode.name in ("DEFAULT", "UNDEFINED", "WORLD_DEFAULT")
                                              else mode.name)
-                self.dimension_id = int(game.settings.spawn_settings.dimension)
+                self.dimension_id = int(getattr(game.settings, "spawn_settings", game.settings).dimension)
                 self.block_network_ids_are_hashes = getattr(game, "block_network_ids_are_hashes", False)
                 if protocol.number == 2225 or protocol.number in _HASHED_REGISTRIES:
                     # Vanilla announces data-driven blocks in both ID modes.
@@ -880,7 +884,7 @@ class JoinSession:
 
     def _on_definitions(self, raw: RawPacket) -> None:
         binding = self.packets.protocol.binding
-        if raw.packet_id == binding.AvailableActorIdentifiersPacket.ID:
+        if raw.packet_id == binding.packet_id("AvailableActorIdentifiersPacket"):
             self._replace_entity_registry(raw)
         elif raw.packet_id == self._biome_definition_packet_id:
             self._replace_biome_definitions(raw)

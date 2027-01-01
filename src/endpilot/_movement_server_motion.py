@@ -215,7 +215,7 @@ class ServerMotion:
             observed = swimming_metadata(packet, b)
             stale_swimming = False
             if observed is not None:
-                tick = int(packet.tick)
+                tick = int(getattr(packet, "tick", 0))
                 stale_swimming = (self.route_signals.water_swim_tick is not None
                                   and tick < max(self.route_signals.water_swim_tick, self._swim_metadata_tick))
                 if not stale_swimming:
@@ -242,6 +242,10 @@ class ServerMotion:
                 self._discard_predicted_jump()
 
     def _observe_respawn(self, packet, b, *, startup: bool) -> None:
+        if not hasattr(packet, "state"):
+            self._accept_position(_packet_point(packet.pos), "Respawn")
+            self._sync_observed_position()
+            return
         if packet.runtime_id not in (0, self.player_id) or packet.state not in (
             b.PlayerRespawnState.SEARCHING_FOR_SPAWN, b.PlayerRespawnState.READY_TO_SPAWN,
         ):

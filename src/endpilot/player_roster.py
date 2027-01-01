@@ -34,14 +34,14 @@ def player_changes(packet) -> tuple[PlayerListChange, ...]:
 def _player_added(entry) -> PlayerListChange:
     return PlayerListChange("add", entry.uuid, PlayerListEntry(
         uuid=entry.uuid,
-        name=entry.name,
+        name=entry.name if isinstance(entry.name, str) else entry.name.primary_name or entry.name.third_party_name,
         entity_id=int(entry.id),
         xuid=entry.xuid or None,
         play_fab_id=getattr(entry, "play_fab_id", None) or None,
         platform_online_id=entry.platform_online_id or None,
-        build_platform=int(entry.build_platform),
-        is_teacher=entry.is_teacher,
-        is_host=entry.is_host,
+        build_platform=int(getattr(entry, "build_platform", getattr(entry.name, "platform", -1))),
+        is_teacher=getattr(entry, "is_teacher", False),
+        is_host=getattr(entry, "is_host", False),
         is_sub_client=getattr(entry, "is_sub_client", False),
         color=_player_list_color(getattr(entry, "color", 0)),
         skin=_player_skin_snapshot(getattr(entry, "skin", None)),

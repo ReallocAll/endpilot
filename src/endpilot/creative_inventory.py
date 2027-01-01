@@ -166,8 +166,8 @@ class _Progress:
 
 def creative_packet_ids(binding):
     return (
-        binding.CreativeContentPacket.ID, binding.SetPlayerGameTypePacket.ID,
-        binding.UpdatePlayerGameTypePacket.ID, binding.SetDefaultGameTypePacket.ID,
+        binding.packet_id("CreativeContentPacket"), binding.SetPlayerGameTypePacket.ID,
+        binding.packet_id("UpdatePlayerGameTypePacket"), binding.SetDefaultGameTypePacket.ID,
     )
 
 

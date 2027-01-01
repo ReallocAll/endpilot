@@ -686,7 +686,7 @@ class Containers:
         blocks = self._blocks
         dimension = blocks.dimension_id
         b = self.packets.protocol.binding
-        snapshots = (b.packet_id("SubChunkPacket"), b.LevelChunkPacket.ID)
+        snapshots = (b.packet_id("SubChunkPacket"), b.packet_id("LevelChunkPacket"))
 
         stop_updates = blocks.subscribe_block_changes(
             lambda change: observe(change.after),
@@ -1051,7 +1051,7 @@ class Containers:
 
         def observe_world_packet(raw):
             # Blocks applies these roots before this watcher reads them.
-            if raw.packet_id in (b.BlockActorDataPacket.ID, b.packet_id("SubChunkPacket"), b.LevelChunkPacket.ID):
+            if raw.packet_id in (b.BlockActorDataPacket.ID, b.packet_id("SubChunkPacket"), b.packet_id("LevelChunkPacket")):
                 for position in halves:
                     observe(position)
 
@@ -1721,8 +1721,8 @@ class Containers:
                         or not same_column() or not unresolved(blocks.observed_block(position)))
 
             terrain_packets = (
-                b.packet_id("SubChunkPacket"), b.LevelChunkPacket.ID, b.UpdateBlockPacket.ID, b.packet_id("UpdateSubChunkBlocksPacket"),
-                b.NetworkChunkPublisherUpdatePacket.ID, b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID,
+                b.packet_id("SubChunkPacket"), b.packet_id("LevelChunkPacket"), b.UpdateBlockPacket.ID, b.packet_id("UpdateSubChunkBlocksPacket"),
+                b.packet_id("NetworkChunkPublisherUpdatePacket"), b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID,
             )
             try:
                 if deadline is not None and loop.time() >= deadline:

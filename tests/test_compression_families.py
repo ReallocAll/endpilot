@@ -4,6 +4,9 @@ import unittest
 import zlib
 
 from cramjam import snappy
+from bedrock_protocol import ProtocolVersion
+
+from endpilot._movement_wire import InputKeys, encode_player_input
 
 from endpilot.compression import PacketConnection
 from endpilot.login import request_network_settings
@@ -37,6 +40,30 @@ class CompressionFamiliesTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(zlib.decompress(link.sent[0], wbits=-15), write_batch([protocol.encode(login)]))
         self.assertEqual(await packets.recv(), status)
+
+    async def test_walk_frame_and_receipt_match_the_wire(self):
+        for version in ProtocolVersion.SUPPORTED_VERSIONS:
+            if version.protocol < 407:
+                continue
+            with self.subTest(protocol=version.protocol):
+                protocol = Protocol(version.protocol)
+                packet, _ = encode_player_input(
+                    protocol.binding, tick=12, rotation=(0., 0.), next_pos=(2., 68., 4.),
+                    delta=(0., 0., .1), keys=InputKeys(forward=True, forward_axis=1.),
+                )
+                link = _Link()
+                packets = PacketConnection(link, protocol, None)
+                reports = []
+                packets._subscribe_movement_inputs(reports.append)
+                await packets.send(packet)
+                decoded = protocol.decode(protocol.encode(packet))
+                self.assertEqual(decoded.move.y, 1.)
+                if version.protocol < 419:
+                    self.assertFalse(hasattr(decoded, "client_tick"))
+                    self.assertEqual(reports, [])
+                else:
+                    self.assertEqual(reports[0].client_tick, 12)
+                    self.assertIn("UP", reports[0].input_flags)
 
     async def test_negotiated_compression_gains_selector_at_649(self):
         for number in (554, 630, 649):

@@ -86,7 +86,7 @@ class ItemUse:
         protocol = self.packets.protocol
         if raw.packet_id == protocol.binding.RespawnPacket.ID:
             # BDS can address its clientbound local respawn as runtime ID 0.
-            return protocol.decode(raw).runtime_id in (0, self.runtime_id)
+            return getattr(protocol.decode(raw), "runtime_id", 0) in (0, self.runtime_id)
         return raw.packet_id in self._interruptions
 
     def _on_packet(self, raw) -> None:
@@ -223,7 +223,7 @@ class ItemUse:
                 return False
             if self.inventory.selection_revision != selection_revision:
                 raise RuntimeError("selected slot changed while awaiting consumption")
-            if raw.packet_id == b.CompletedUsingItemPacket.ID:
+            if raw.packet_id == b.packet_id("CompletedUsingItemPacket"):
                 packet = protocol.decode(raw)
                 method = _CONSUME_METHODS.get(packet.item_use_method)
                 if packet.item_id == item_id and self.using_item and method is not None:
@@ -262,7 +262,7 @@ class ItemUse:
                 raise RuntimeError("held item changed before consumption was submitted")
             consumption.submitted = True
 
-        ids = (b.CompletedUsingItemPacket.ID, b.InventoryTransactionPacket.ID, *self._interruptions)
+        ids = (b.packet_id("CompletedUsingItemPacket"), b.InventoryTransactionPacket.ID, *self._interruptions)
         pending = self.packets.expect_packet(ids, timeout=None, match=matches)
         try:
             await self.inventory.use_item(self.movement, before_send=before_send)

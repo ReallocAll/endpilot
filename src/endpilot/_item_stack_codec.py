@@ -1,8 +1,12 @@
 """Translate item stack observations at the native codec boundary."""
 
+from copy import copy
 from dataclasses import dataclass, replace
 
-from bedrock_protocol import ItemStackNetId, NetworkItemStackDescriptor, SerializedNetworkItemStackDescriptor, v407, v431, v1001
+from bedrock_protocol import (
+    ItemStackNetId, NetworkItemStackDescriptor, SerializedNetworkItemStackDescriptor,
+    v282, v332, v340, v407, v431, v1001,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,6 +18,7 @@ class _ObservedLegacyStack:
     block_runtime_id: int
     user_data_buffer: bytes
     wire_net_id: object | None
+    instance: object | None = None
 
 
 def _stack_net_id(item) -> int | None:
@@ -29,7 +34,7 @@ def _descriptor_fields(item):
 def _normalize_item_stack(item, *, legacy_net_id=None):
     if isinstance(item, v407.InventoryContentItem):
         return _normalize_item_stack(item.item, legacy_net_id=item.net_id)
-    if isinstance(item, v407.ItemInstance):
+    if isinstance(item, (v282.ItemInstance, v332.ItemInstance, v340.ItemInstance)):
         # This layout packs the count into the low byte of the aux value
         # and carries the stack network ID in its surrounding packet.
         if item.id in (0, -1):
@@ -37,9 +42,9 @@ def _normalize_item_stack(item, *, legacy_net_id=None):
         return _ObservedLegacyStack(
             item.id, item.aux_value & 0xFF, item.aux_value >> 8,
             None if legacy_net_id is None else legacy_net_id.raw_id,
-            0, b"", legacy_net_id,
+            0, b"", legacy_net_id, item,
         )
-    if isinstance(item, (NetworkItemStackDescriptor, v407.SerializedNetworkItemStackDescriptor)):
+    if isinstance(item, (NetworkItemStackDescriptor, v282.SerializedNetworkItemStackDescriptor)):
         return _ObservedLegacyStack(
             **_descriptor_fields(item), net_id_variant=_stack_net_id(item),
             wire_net_id=getattr(item, "net_id_variant", getattr(item, "net_id", None)),
@@ -55,11 +60,17 @@ def _wire_item_stack(item, descriptor):
     """Encode a cached descriptor in the layout declared by the packet."""
     if type(item) is descriptor:
         return item
+    if descriptor is v340.ItemInstance:
+        # Retain tags, placement restrictions and shield state on split stacks.
+        original = getattr(item, "instance", None)
+        stack = copy(original) if original is not None else descriptor(id=item.id)
+        stack.aux_value = (item.aux_value << 8) | item.stack_size
+        return stack
     raw_id = _stack_net_id(item)
     net_id = None if raw_id is None else ItemStackNetId(raw_id=raw_id)
     if descriptor is NetworkItemStackDescriptor:
         return descriptor(**_descriptor_fields(item), net_id=net_id)
-    if descriptor is v407.SerializedNetworkItemStackDescriptor:
+    if descriptor is v282.SerializedNetworkItemStackDescriptor:
         return descriptor(**_descriptor_fields(item), net_id_variant=getattr(item, "wire_net_id", net_id))
     if descriptor is SerializedNetworkItemStackDescriptor:
         return descriptor(**_descriptor_fields(item), net_id_variant=raw_id)
@@ -92,7 +103,7 @@ def _drop_item_packet(binding, slot, source, amount):
     packet = binding.InventoryTransactionPacket()
     if binding.VERSION < 1001:
         normal = packet.transaction
-        action_type = v431.InventoryAction
+        action_type = v340.InventoryAction if binding.VERSION < 431 else v431.InventoryAction
     else:
         normal = packet.variant_transaction
         action_type = v1001.CerealizedInventoryAction if binding.VERSION < 2168 else binding.InventoryAction

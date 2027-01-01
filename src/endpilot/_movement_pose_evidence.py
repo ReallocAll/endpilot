@@ -318,7 +318,7 @@ class PoseEvidence:
         speed = movement_speed_attribute(packet)
         if speed is None:
             return
-        tick = int(packet.tick)
+        tick = int(getattr(packet, "tick", 0))
         if tick and tick < self._movement_speed_tick:
             return
 

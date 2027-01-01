@@ -872,7 +872,7 @@ class Inventory:
                 else:
                     return
             elif raw.packet_id not in (b.InventorySlotPacket.ID, b.InventoryTransactionPacket.ID,
-                                       b.ItemStackResponsePacket.ID):
+                                       b.packet_id("ItemStackResponsePacket")):
                 return
             wake_if_observed()
 
@@ -948,7 +948,7 @@ class Inventory:
 
     def _on_packet(self, raw):
         b = self.packets.protocol.binding
-        if raw.packet_id == b.ItemStackResponsePacket.ID:
+        if raw.packet_id == b.packet_id("ItemStackResponsePacket"):
             try:
                 responses = self.packets.protocol.decode(raw).responses
             except Exception as error:
@@ -1615,10 +1615,10 @@ class Inventory:
                 await event.wait()
 
     async def select_hotbar(self, slot: int, *, _before_send: Callable[[], None] | None = None) -> None:
-        """Request a selected hotbar slot; only BDS can confirm the held item."""
+        """Request a slot. On 407 only MobEquipment changed the hand seen by another player."""
         if not 0 <= slot < 9:
             raise ValueError("hotbar slot must be between 0 and 8")
-        if _supports_feature(self.packets.protocol.number, "ordinary_survival_actions"):
+        if 407 <= self.packets.protocol.number < 589 or _supports_feature(self.packets.protocol.number, "ordinary_survival_actions"):
             await self.announce_equipment(slot, self.item_or_empty(slot), _before_send=_before_send)
             return
         b = self.packets.protocol.binding

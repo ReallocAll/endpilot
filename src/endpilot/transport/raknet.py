@@ -164,7 +164,9 @@ class RakNetTransport:
 async def connect(host: str, port: int, *, _connection_timeout_ms: int | None = None,
                   _protocol: int | None = None) -> RakNetTransport:
     if _protocol is not None and _protocol < 554:
-        return RakNetTransport(await LegacyConnection.connect(host, port, _connection_timeout_ms), protocol=_protocol)
+        revision = 9 if _protocol < 407 else 10
+        connection = await LegacyConnection.connect(host, port, _connection_timeout_ms, revision)
+        return RakNetTransport(connection, protocol=_protocol)
     try:
         peer = await _create_peer()
     except raknet.StartupError as error:

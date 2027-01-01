@@ -2,9 +2,17 @@
 
 Use [automatic selection](session.md#select-a-protocol-for-one-server) for
 ordinary connections. To repeat a test on a specific release, pin the
-**protocol** column. The binding column names the packet schema used by
-`bedrock-protocol` 0.5.2. For example, 2169 uses the 2168 codec but still
+**protocol** column. The binding column names the packet schema used by the
+[pinned codec](https://github.com/EndstoneMC/bedrock-protocol/commit/aaaa1b6d86ed2c7e20cc5fe4abff04903f927516). For example, 2169 uses the 2168 codec but still
 announces 2169 on the network.
+
+The supported ranges start at **282 for L1 and L2**, **407 for L3** and
+**776 for L4**. Xbox starts at **589** independently. The offline suite
+checks all 67 protocols, including simulated joins and inventory layouts.
+For all 57 protocols from 407 it also exercises chat, command submission,
+walking input, hotbar selection and split-stack drops. Run the live checks
+on the lower bounds and the newest release. Intermediate builds share
+implementations but can differ in behavior.
 
 These are individual observations from isolated Linux BDS sessions during
 development. L1–L4 use offline identities. [Xbox login](#xbox-login) was checked
@@ -12,7 +20,7 @@ separately. Individual results do not establish coverage of every hotfix,
 proxy, pack or gameplay operation. A dash means no
 passing test is claimed for that cell.
 
-- **L1** covers 11,108 release and packet combinations. Each registered
+- **L1** covers 12,386 release and packet combinations. Each registered
   packet was constructed with its default fields, encoded, framed,
   decoded and re-encoded byte-for-byte. Login and SetTime also have
   non-default golden bytes. Simulated joins exercise the login sequence.
@@ -25,10 +33,12 @@ passing test is claimed for that cell.
   and 428 probes used a four-chunk radius, a 60-second join timeout and a
   six-second pause. Both subsequently joined using the adaptive radius
   and the normal 30-second timeout. Immediate reconnects could fail on 428 and 544.
-- **L3** uses separately pinned sessions. Each exchanged chat and a command
+- **L3** exercises player actions. Each exchanged chat and a command
   announcement, walked for eight input ticks, selected cobblestone in the
   hotbar and observed one dropped item. Distance comes from two BDS
-  `querytarget` positions. BDS `testfor` checked the main hand.
+  `querytarget` positions. BDS `testfor` checked the main hand where available.
+  On 407, 408 and 582 a second client observed the empty hand and the
+  selected stack via MobEquipment. BDS confirmed the dropped item.
 - **L4** separates a short foot goal from a survival task. Reached means
   the planner reported arrival and BDS confirmed the displacement. The
   survival client gathered wood, crafted tools, mined cobblestone and
@@ -77,7 +87,7 @@ passing test is claimed for that cell.
 | 618 | 1.20.30 | 618 / 196 | 1.20.30.02 | 0.725 | — | — |
 | 594 | 1.20.10 | 594 / 195 | 1.20.10.01 | 0.736 | — | — |
 | 589 | 1.20.0 | 589 / 196 | 1.20.0.01 | 0.722 | — | — |
-| 582 | 1.19.80 | 582 / 196 | 1.19.80.02 | — | — | — |
+| 582 | 1.19.80 | 582 / 196 | 1.19.80.02 | 0.724 | — | — |
 | 575 | 1.19.70 | 575 / 193 | 1.19.70.02 | — | — | — |
 | 568 | 1.19.63 | 568 / 190 | 1.19.63.01 | — | — | — |
 | 567 | 1.19.60 | 567 / 190 | 1.19.60.04 | — | — | — |
@@ -98,9 +108,40 @@ passing test is claimed for that cell.
 | 431 | 1.16.220 | 431 / 159 | 1.16.220.02 | — | — | — |
 | 428 | 1.16.210 | 428 / 159 | 1.16.210.06 | — | — | — |
 | 422 | 1.16.200 | 422 / 158 | 1.16.201.02 | — | — | — |
-| 419 | 1.16.100 | 419 / 157 | — | — | — | — |
-| 408 | 1.16.20 | 408 / 153 | — | — | — | — |
-| 407 | 1.16.0 | 407 / 153 | — | — | — | — |
+| 419 | 1.16.100 | 419 / 157 | 1.16.100.04 | — | — | — |
+| 408 | 1.16.20 | 408 / 153 | 1.16.40.02 | 0.727 | — | — |
+| 407 | 1.16.0 | 407 / 153 | 1.16.0.2 | 0.732 | — | — |
+| 390 | 1.14.60 | 390 / 142 | 1.14.60.5 | — | — | — |
+| 389 | 1.14.0 | 389 / 142 | — | — | — | — |
+| 388 | 1.13.0 | 388 / 142 | — | — | — | — |
+| 361 | 1.12.0 | 361 / 134 | — | — | — | — |
+| 354 | 1.11.0 | 354 / 125 | — | — | — | — |
+| 340 | 1.10.0 | 340 / 123 | — | — | — | — |
+| 332 | 1.9.0 | 332 / 121 | — | — | — | — |
+| 313 | 1.8.0 | 313 / 120 | — | — | — | — |
+| 291 | 1.7.0 | 291 / 115 | — | — | — | — |
+| 282 | 1.6.0 | 282 / 114 | 1.6.1.0 | — | — | — |
+
+### Boundary checks
+
+- On 282 and 390, RakNet 9 and zlib framing reached spawn twice. These
+  and the 407 and 408 rejoin checks used a four-chunk radius, 55-second
+  timeout and six-second pause. On 282, BDS 1.6.1.0 reported the expected
+  position. The restored stack was numeric item 4 with count 3. Before 361
+  StartGame supplies no item name registry. On 390 the returned UUID matched
+  but the roster showed Steve despite the configured offline name.
+- Before 388 there is no PlayerAuthInput stream. The early Respawn packet
+  provides a position without a state or tick. Before 419 relative actor
+  deltas are not treated as absolute positions. On 407 and 408 the client
+  tracks local input order, but the wire carries no client tick or velocity
+  delta for a ticked input receipt.
+- The 582 walk used 1.19.83.01. The 589 Xbox recheck used 1.20.0.01.
+- On 776 (RakNet) and 2259 (NetherNet HTTP) the boundary rerun used a
+  prepared stone platform with oak logs, no granted items and a target two
+  blocks away. BDS confirmed 1.96 and 2.00 blocks of travel respectively.
+  On 776 navigation initially returned `unknown` after teleport. Requesting
+  the supporting sub-chunk and observing the floor before navigation worked.
+  Both servers independently confirmed the placed furnace with `testforblock`.
 
 ## Xbox login
 

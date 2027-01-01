@@ -206,7 +206,7 @@ class _CollectionObservation:
         self.watched = {
             b.InventoryContentPacket.ID, b.InventorySlotPacket.ID,
             b.InventoryTransactionPacket.ID, b.DisconnectPacket.ID, b.ChangeDimensionPacket.ID,
-            b.RespawnPacket.ID, b.RemoveActorPacket.ID, b.ItemStackResponsePacket.ID,
+            b.RespawnPacket.ID, b.RemoveActorPacket.ID, b.packet_id("ItemStackResponsePacket"),
         }
 
     def receive(self, raw):

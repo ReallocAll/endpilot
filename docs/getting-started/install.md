@@ -5,11 +5,17 @@ and the MCP server. You can check the installation without a game server.
 
 ## Requirements
 
-Use standard CPython 3.12 or later. The [native codec](https://pypi.org/project/bedrock-protocol/0.5.2/#files)
-and [RakNet](https://pypi.org/project/raknet/0.4.0/#files) provide wheels for
+Use standard CPython 3.12 or later, Git, Python development headers and a
+C++23 compiler. The [pinned native codec](https://github.com/EndstoneMC/bedrock-protocol/commit/aaaa1b6d86ed2c7e20cc5fe4abff04903f927516)
+includes ten older protocols missing from the 0.5.2 wheels. Pip builds
+it from source on first installation. Use a Visual Studio developer shell
+on Windows. On Linux, GCC 14 was tested. Set `CMAKE_BUILD_PARALLEL_LEVEL=2`
+if the compiler runs out of memory.
+
+[RakNet](https://pypi.org/project/raknet/0.4.0/#files) provides wheels for
 Windows x86-64 and Linux x86-64 with glibc 2.27 or later.
-The same installation includes [pyrak](https://pypi.org/project/pyrak/0.1.0/)
-for RakNet revision 10 servers before Bedrock 1.19.30. See the
+The installation includes [pyrak](https://pypi.org/project/pyrak/0.1.0/)
+for RakNet revisions 9 and 10. See the
 [protocol matrix](../reference/compatibility.md) for verified operations.
 
 On Windows, use CPython 3.15.2 for NetherNet if possible. CPython 3.12.13
@@ -34,7 +40,6 @@ or `.\.venv\Scripts\python.exe` to skip activation.
 ## Install the SDK
 
 Until EndPilot is published on PyPI, install the current source archive.
-This command needs no Git client.
 
 ```sh
 python -m pip install https://github.com/ReallocAll/endpilot/archive/refs/heads/main.zip

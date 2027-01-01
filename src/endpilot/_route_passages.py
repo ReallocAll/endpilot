@@ -571,7 +571,7 @@ async def execute_passage(owner, action, lease=None):
         b.MovePlayerPacket.ID,
         b.MoveActorAbsolutePacket.ID,
         b.MoveActorDeltaPacket.ID,
-        b.UpdatePlayerGameTypePacket.ID,
+        b.packet_id("UpdatePlayerGameTypePacket"),
     )
 
     def observe_competition(raw):

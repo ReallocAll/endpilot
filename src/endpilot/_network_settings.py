@@ -25,7 +25,7 @@ class LoginRefused(ConnectionError):
 
 async def request_network_settings(connection, protocol: Protocol, *, timeline: PacketTimeline | None = None,
                                    clock: ClientClock | None = None):
-    """Negotiate batches when supported. Earlier codecs use raw DEFLATE from login."""
+    """Negotiate batches when supported. Earlier codecs start with compressed login."""
     request_type = getattr(protocol.binding, "RequestNetworkSettingsPacket", None)
     if request_type is None:
         return None

@@ -37,7 +37,8 @@ class ItemUseWire(unittest.TestCase):
                         use = result.transaction if number < 1001 else result.variant_transaction
                     self.assertEqual((use.pos.x, use.pos.y, use.pos.z), (-3, 71, 6))
                     self.assertEqual(use.action_type.name, "PLACE")
-                    self.assertEqual(use.target_block_id, 3727763636)
+                    if number >= 340:
+                        self.assertEqual(use.target_block_id, 3727763636)
                     self.assertEqual(use.item.id, item.id)
                     if number >= 431:
                         self.assertEqual(use.item.stack_size, 3)

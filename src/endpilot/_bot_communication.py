@@ -4,7 +4,7 @@ from collections.abc import Callable, Sequence
 from re import Pattern
 from typing import Literal
 
-from bedrock_protocol import CommandOutputPacket, v407, v898
+from bedrock_protocol import CommandOutputPacket, v282, v898
 
 from .blocks import (
     BlockEntityUpdate,
@@ -229,7 +229,7 @@ class Communication:
 
     async def execute_command_output(
         self, command: str, *, timeout: float = 15,
-    ) -> CommandOutputPacket | v407.CommandOutputPacket | v898.CommandOutputPacket:
+    ) -> CommandOutputPacket | v282.CommandOutputPacket | v898.CommandOutputPacket:
         """Submit a player command and wait for matching native output.
 
         A leading slash is optional. The server must send a CommandOutputPacket

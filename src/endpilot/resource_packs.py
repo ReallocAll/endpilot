@@ -313,7 +313,7 @@ class ResourcePackExchange:
             raise ResourcePackError("server repeated the resource-pack offer")
         packs = packet.resource_packs
         self.plain_pack_info = not (
-            getattr(packet, "has_addon_packs", False) or packet.has_scripts
+            getattr(packet, "has_addon_packs", False) or getattr(packet, "has_scripts", False)
             or any(getattr(pack, "is_addon_pack", False) for pack in packs)
         )
         self._required = bool(packet.resource_pack_required)
@@ -324,7 +324,7 @@ class ResourcePackExchange:
         details = tuple(
             ResourcePackDetails(
                 item.pack_id_version.id, item.pack_id_version.version.version, int(item.pack_size),
-                item.subpack_name, bool(item.content_key), bool(item.has_scripts), bool(getattr(item, "is_addon_pack", False)),
+                item.subpack_name, bool(item.content_key), bool(getattr(item, "has_scripts", False)), bool(getattr(item, "is_addon_pack", False)),
             )
             for item in packs
         )

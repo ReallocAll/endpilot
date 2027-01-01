@@ -674,7 +674,7 @@ class Entities:
             attributes.update(updated)
             state = actor.update(attributes=tuple(attributes.values()))
         if self.attribute_events:
-            event = EntityAttributeUpdate(state, tuple(updated), int(packet.tick))
+            event = EntityAttributeUpdate(state, tuple(updated), int(getattr(packet, "tick", 0)))
             self.attribute_events.publish(event, runtime_id,
                                           "entity attribute observer failed")
 
@@ -707,7 +707,7 @@ class Entities:
             effects[effect.id] = effect
         state = actor.update(status_effects=tuple(effects[key] for key in sorted(effects)))
         if self.effect_events:
-            event = EntityEffectUpdate(state, action, effect, int(packet.tick))
+            event = EntityEffectUpdate(state, action, effect, int(getattr(packet, "tick", 0)))
             self.effect_events.publish(event, runtime_id, "entity effect observer failed")
 
     def _require_equipment_target(self, runtime_id: int) -> None:
@@ -1033,15 +1033,15 @@ class Entities:
                     notifications.append((stream, stream.audience(), state, "entity " + label))
         if not startup:
             if shield and self.shield_block_events:
-                edge = ShieldBlockEvent(runtime_id, self.actors.bound_entity_id(runtime_id), int(packet.tick))
+                edge = ShieldBlockEvent(runtime_id, self.actors.bound_entity_id(runtime_id), int(getattr(packet, "tick", 0)))
                 notifications.append((self.shield_block_events, self.shield_block_events.audience(), edge, "shield block"))
             if "visible_effects_value" in changes:
-                event = EntityVisibleEffectUpdate(state, int(packet.tick))
+                event = EntityVisibleEffectUpdate(state, int(getattr(packet, "tick", 0)))
                 notifications.append((self.visible_effect_events, self.visible_effect_events.audience(), event, "visible effect"))
             if "name_tag" in changes:
                 notifications.append((self.name_tag_events, self.name_tag_events.audience(), state, "entity name tag"))
             if metadata_instance is not None and self.metadata_events:
-                event = EntityMetadataUpdate(state, int(packet.tick), tuple(int(entry.id) for entry in metadata),
+                event = EntityMetadataUpdate(state, int(getattr(packet, "tick", 0)), tuple(int(entry.id) for entry in metadata),
                                              metadata_instance.metadata)
                 notifications.append((self.metadata_events, self.metadata_events.audience(), event, "entity metadata"))
         if glide_started:
@@ -1479,7 +1479,7 @@ class Entities:
             self._item_names = {int(item.id): str(item.name) for item in packet.items}
         elif packet_id == b.PlayerListPacket.ID:
             self._observe_roster(raw, lifecycle_events, startup)
-        elif packet_id == b.UpdatePlayerGameTypePacket.ID:
+        elif packet_id == b.packet_id("UpdatePlayerGameTypePacket"):
             packet = self.packets.protocol.decode(raw)
             entity_id = int(packet.target_player)
             mode = packet.player_game_type
@@ -1577,7 +1577,7 @@ class Entities:
             self._clear_actors()
         elif packet_id == b.RespawnPacket.ID and self._own_shield_asserted:
             packet = self.packets.protocol.decode(raw)
-            if (packet.runtime_id in (0, self.actors.own_runtime_id)
+            if (hasattr(packet, "state") and packet.runtime_id in (0, self.actors.own_runtime_id)
                     and packet.state == b.PlayerRespawnState.READY_TO_SPAWN):
                 self._own_shield_asserted = False
         elif packet_id == b.RemoveActorPacket.ID:
@@ -1607,7 +1607,7 @@ class Entities:
             self.pickups.publish(pickup, runtime_id, "pickup observer failed")
         elif packet_id == b.SetActorMotionPacket.ID:
             self._observe_velocity(raw, startup)
-        elif packet_id in (b.MoveActorAbsolutePacket.ID, b.MoveActorDeltaPacket.ID):
+        elif packet_id == b.MoveActorAbsolutePacket.ID or (b.VERSION >= 419 and packet_id == b.MoveActorDeltaPacket.ID):
             self._move_actor(raw)
         # Other packet observers may already have changed the subscriptions.
         if lifecycle_events and not self.actors.closed:

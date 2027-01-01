@@ -167,12 +167,12 @@ class _PassageObservation:
         self._allowed = None if permission is None else permission()
         self._game_type = blocks._player_game_type
         b = blocks.packets.protocol.binding
-        self._publication = b.NetworkChunkPublisherUpdatePacket.ID
+        self._publication = b.packet_id("NetworkChunkPublisherUpdatePacket")
         self._end_packets = (b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID)
         self._abilities_packet = b.packet_id("UpdateAbilitiesPacket")
-        self._game_type_packets = (b.SetPlayerGameTypePacket.ID, b.UpdatePlayerGameTypePacket.ID)
+        self._game_type_packets = (b.SetPlayerGameTypePacket.ID, b.packet_id("UpdatePlayerGameTypePacket"))
         self._terrain_packets = (b.UpdateBlockPacket.ID, b.packet_id("UpdateSubChunkBlocksPacket"),
-                                 b.packet_id("SubChunkPacket"), b.LevelChunkPacket.ID, self._publication)
+                                 b.packet_id("SubChunkPacket"), b.packet_id("LevelChunkPacket"), self._publication)
         keys = tuple((self.dimension, cell) for cell in self.cells)
         claims = blocks._passage_clicks
         if any(key in claims for key in keys):

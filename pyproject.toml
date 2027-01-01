@@ -11,7 +11,7 @@ requires-python = ">=3.12"
 license = "Apache-2.0 AND MIT"
 license-files = ["LICENSE", "LICENSE.nethernet"]
 dependencies = [
-    "bedrock-protocol==0.5.2",
+    "bedrock-protocol @ git+https://github.com/EndstoneMC/bedrock-protocol.git@aaaa1b6d86ed2c7e20cc5fe4abff04903f927516",
     "cramjam>=2.9",
     "cryptography>=43",
     "raknet>=0.4.0",

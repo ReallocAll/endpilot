@@ -1614,7 +1614,7 @@ class Commands:
 
         terrain_packets = (
             b.UpdateBlockPacket.ID, b.packet_id("UpdateSubChunkBlocksPacket"), b.packet_id("SubChunkPacket"),
-            b.LevelChunkPacket.ID, b.NetworkChunkPublisherUpdatePacket.ID,
+            b.packet_id("LevelChunkPacket"), b.packet_id("NetworkChunkPublisherUpdatePacket"),
         )
 
         def observe_terrain(raw: RawPacket):

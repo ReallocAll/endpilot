@@ -502,16 +502,17 @@ class WorldFeedback:
         self.binding = packets.protocol.binding
         self._is_2225 = packets.protocol.number == 2225
         b = self.binding
-        self._sound_ids = (b.PlaySoundPacket.ID, b.StopSoundPacket.ID, b.LevelSoundEventPacket.ID)
+        self._level_sound_id = b.packet_id("LevelSoundEventPacket") or b.packet_id("LevelSoundEventPacketV1")
+        self._sound_ids = (b.PlaySoundPacket.ID, b.StopSoundPacket.ID, self._level_sound_id)
         update = getattr(b, "ClientboundUpdateSoundDataPacket", None)
         if update is not None:
             self._sound_ids += (update.ID,)
-        self._particle_ids = (b.SpawnParticleEffectPacket.ID,)
-        self._block_ids = (b.BlockEventPacket.ID, b.LevelSoundEventPacket.ID,
+        self._particle_ids = (b.packet_id("SpawnParticleEffectPacket"),)
+        self._block_ids = (b.BlockEventPacket.ID, self._level_sound_id,
                            b.BlockActorDataPacket.ID, b.LevelEventPacket.ID)
         if self._is_2225:
             self._sound_ids += (b.LevelEventPacket.ID,)
-            self._particle_ids += (b.LevelEventPacket.ID, b.LevelEventGenericPacket.ID)
+            self._particle_ids += (b.LevelEventPacket.ID, b.packet_id("LevelEventGenericPacket"))
         self._end_state = end_state
         self._closed = False
         self._subscriptions: dict[object, Callable[[], None]] = {}
@@ -534,7 +535,7 @@ class WorldFeedback:
         try:
             packet = self.packets.protocol.decode(raw)
         except DecodeError:
-            if self._is_2225 and raw.packet_id == self.binding.LevelEventGenericPacket.ID:
+            if self._is_2225 and raw.packet_id == self.binding.packet_id("LevelEventGenericPacket"):
                 return None
             raise
         event = project(packet, self.blocks.dimension_id)
@@ -599,7 +600,7 @@ class WorldFeedback:
             return SoundEvent("play", dimension, packet, packet.name, position)
         if packet.ID == b.StopSoundPacket.ID:
             return SoundEvent("stop", dimension, packet, packet.name)
-        if packet.ID == b.LevelSoundEventPacket.ID:
+        if packet.ID == self._level_sound_id:
             name = _level_sound_name(packet)
             return SoundEvent("level", dimension, packet, name, _xyz(packet.pos))
         if self._is_2225 and packet.ID == b.LevelEventPacket.ID:
@@ -617,13 +618,13 @@ class WorldFeedback:
 
     def _particle(self, packet, dimension: int, *, include_unnamed: bool) -> ParticleEvent | None:
         b = self.binding
-        if packet.ID == b.SpawnParticleEffectPacket.ID:
+        if packet.ID == b.packet_id("SpawnParticleEffectPacket"):
             return ParticleEvent(dimension, packet.effect_name, _xyz(packet.pos), packet)
         name = _LEVEL_EVENT_PARTICLES_2225.get(packet.event_id)
         if name is None and not (include_unnamed and packet.ID == b.LevelEventPacket.ID
                                  and packet.event_id in _UNNAMED_LEVEL_EVENT_PARTICLES_2225):
             return None
-        if packet.ID == b.LevelEventGenericPacket.ID:
+        if packet.ID == b.packet_id("LevelEventGenericPacket"):
             if packet.event_id == 2026:
                 return _block_explosion_particle(packet, dimension, name)
             if packet.event_id == 2027:
@@ -703,7 +704,7 @@ class WorldFeedback:
             if kind == "crack_end" and position == (0, 0, 0):
                 # Vanilla sent an all-zero stop position after breaking a non-origin block.
                 position = None
-        elif packet.ID == b.LevelSoundEventPacket.ID and _level_sound_name(packet) == "note":
+        elif packet.ID == self._level_sound_id and _level_sound_name(packet) == "note":
             return BlockEvent("note", dimension, position, packet, _note_protocol=self.packets.protocol.number)
         else:
             return None

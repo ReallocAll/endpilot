@@ -198,7 +198,7 @@ class WorldEnvironment:
                 self.difficulty = int(packet.difficulty)
             elif (isinstance(packet, b.SetSpawnPositionPacket)
                   and packet.spawn_pos_type == b.SpawnPositionType.WORLD_SPAWN):
-                self._set_world_spawn(packet.pos, int(packet.dimension_type), notify=not at_join)
+                self._set_world_spawn(packet.pos, int(getattr(packet, "dimension_type", 0)), notify=not at_join)
 
     def _set_world_spawn(self, pos, dimension_id: int, *, notify: bool = False) -> None:
         y = None if pos.y == _UNFIXED_SPAWN_HEIGHT else int(pos.y)

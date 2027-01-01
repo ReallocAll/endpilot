@@ -76,7 +76,8 @@ advertisement, or a pinned protocol ends that search.
 
 Use `Client("Knight", protocol=2225)` to skip discovery. Servers before
 1.19.30 need a usable advertisement or an explicit protocol because they use
-RakNet revision 10 and start directly with login. Supplied transports use
+RakNet revision 9 (282–390) or 10 (407–545) and start directly with login.
+Before 407 the compressed batch includes a zlib header and checksum. Supplied transports use
 the caller's protocol or 2259. See [Xbox version support](../tutorials/login.md#sign-in-to-xbox-with-the-cli).
 
 Omit `chunk_radius` or pass `None` to request four chunks on protocols

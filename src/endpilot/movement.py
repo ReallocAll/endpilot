@@ -147,6 +147,8 @@ class Movement(FrameWriter, PoseEvidence, ServerMotion, StationaryInput, Facing,
         reader = self.packets.start_receiving() if _reader is None else _reader
         if reader is not None:
             reader.add_done_callback(self._reader_ended)
+        if self.packets.protocol.binding.packet_id("PlayerAuthInputPacket") is None:
+            return
         self._ticker = asyncio.create_task(self._run_inputs(reader))
 
     def _reader_ended(self, reader) -> None:
@@ -168,6 +170,8 @@ class Movement(FrameWriter, PoseEvidence, ServerMotion, StationaryInput, Facing,
                 and not self._changing_dimension and not self._respawn_pending)
 
     def _require_input(self) -> None:
+        if self.packets.protocol.binding.packet_id("PlayerAuthInputPacket") is None:
+            raise NotImplementedError("this protocol predates PlayerAuthInput")
         if self._closing:
             raise ConnectionError("movement is closed")
         if self._changing_dimension:

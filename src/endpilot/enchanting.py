@@ -164,7 +164,7 @@ class Enchanting:
             return
         if self._sync_window() is None:
             return
-        if raw.packet_id == b.PlayerEnchantOptionsPacket.ID:
+        if raw.packet_id == b.packet_id("PlayerEnchantOptionsPacket"):
             packet = self.packets.protocol.decode(raw)
             self._set_options(tuple(EnchantOption(
                 cost=int(option.cost), net_id=int(option.enchant_net_id), name=str(option.enchant_name),

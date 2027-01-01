@@ -5,13 +5,13 @@ from dataclasses import dataclass
 from importlib import import_module
 
 import bedrock_protocol
-from bedrock_protocol import v407, v568, v898, v924, v2168
+from bedrock_protocol import v282, v340, v568, v898, v924, v2168
 
 
 DEFAULT_PROTOCOL = 2259
 _XBOX_PROTOCOL_HELP = "Xbox login requires a supported protocol from Bedrock 1.20.0 (589) onward."
 
-# bedrock-protocol 0.5.2 lists these releases but emits modules only at schema
+# bedrock-protocol lists these releases but emits modules only at schema
 # boundaries. These releases share the preceding modelled codec.
 _CODEC_ALIASES = {545: 544, 860: 859, 2169: 2168}
 
@@ -42,18 +42,19 @@ def _inventory_transaction_actions(packet):
 
 # These packet constructors use helper types declared in earlier codec modules.
 _HELPER_OWNERS = {
+    "DataItemEntry": {291: v282, 313: v282, 354: v340},
     "ActorDataFlagComponent": {2193: v2168, 2225: v2168},
     "CommandOutput": {1001: v898, 2193: v898, 2225: v898},
-    "CommandOutputMessage": {1001: v407, 2193: v407, 2225: v407},
-    "DataStoreChange": {1001: v407, 2193: v407, 2225: v407},
-    "DataStoreRemoval": {1001: v407, 2193: v407, 2225: v407},
+    "CommandOutputMessage": {1001: v282, 2193: v282, 2225: v282},
+    "DataStoreChange": {1001: v282, 2193: v282, 2225: v282},
+    "DataStoreRemoval": {1001: v282, 2193: v282, 2225: v282},
     "DataStoreUpdate": {1001: v924, 2193: v924, 2225: v924},
     "ItemReleaseInventoryTransaction": {2193: v2168},
     "ItemStackRequestCereal": {2193: v2168},
     "ItemStackRequestPacketData": {2193: v2168},
     "ItemUseOnActorInventoryTransaction": {2193: v2168},
     "LevelSettings": {2193: v2168},
-    "PassengerOfBlockArguments": {2193: v407, 2225: v407},
+    "PassengerOfBlockArguments": {2193: v282, 2225: v282},
     "SerializedSkinRef": {1001: v568, 2193: v2168},
     "ServerConfigurationJoinInfo": {2193: v2168, 2225: v2168},
 }

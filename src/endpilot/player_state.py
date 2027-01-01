@@ -156,7 +156,7 @@ def swimming_metadata(packet, binding) -> bool | None:
 
 
 # Stock 2259 BDS sends actor flag word 3 as metadata ID 139, which
-# bedrock-protocol 0.5.2 labels RESERVED_139. Flag 132 is its bit 4.
+# bedrock-protocol labels RESERVED_139. Flag 132 is its bit 4.
 _ARMOR_HIDDEN_FLAG_2259 = 132
 _ACTOR_FLAGS_THIRD_WORD_2259 = 139
 
@@ -301,7 +301,7 @@ class PlayerState:
     def _local_respawn(self, raw):
         packet = self.packets.protocol.decode(raw)
         # Vanilla uses runtime ID 0 for the recipient in clientbound respawn packets.
-        return packet if packet.runtime_id in (0, self.runtime_id) else None
+        return packet if getattr(packet, "runtime_id", None) in (0, self.runtime_id) else None
 
     def _attributes(self, raw):
         packet = self.packets.protocol.decode(raw)
@@ -627,7 +627,7 @@ class PlayerState:
         packet = protocol.decode(raw)
         if (int(packet.runtime_id) == self.runtime_id
                 and packet.effect_type == protocol.binding.MovementEffectType.GLIDE_BOOST):
-            return GlideBoostEvent(self.runtime_id, int(packet.effect_duration), int(packet.tick))
+            return GlideBoostEvent(self.runtime_id, int(packet.effect_duration), int(getattr(packet, "tick", 0)))
         return None
 
     async def wait_for_glide_boost(self, timeout: float | None = 15) -> GlideBoostEvent:

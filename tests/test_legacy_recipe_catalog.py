@@ -1,7 +1,7 @@
 import unittest
 from importlib import import_module
 
-from bedrock_protocol import v407, v554, v567, v685
+from bedrock_protocol import v282, v554, v567, v685
 from endpilot.protocol import Protocol
 from endpilot.recipes import Recipes
 from test_ordinary_protocol_actions import Wire
@@ -18,8 +18,8 @@ class LegacyRecipeCatalog(unittest.TestCase):
                     descriptor=v554.ItemDescriptor(internal_type=v554.ItemDescriptor.InternalType.DEFAULT,
                                                    id=17, aux_value=0), stack_size=1)
                 payload = v685.ShapelessRecipePayload(recipe_id="test:planks", net_id=12, tag="crafting_table",
-                    ingredients=[ingredient], results=[v407.SerializedNetworkItemInstanceDescriptor(id=5, stack_size=4)])
-                entry = module.CraftingDataEntry(entry_type=v407.CraftingDataEntryType.SHAPELESS_RECIPE,
+                    ingredients=[ingredient], results=[v282.SerializedNetworkItemInstanceDescriptor(id=5, stack_size=4)])
+                entry = module.CraftingDataEntry(entry_type=v282.CraftingDataEntryType.SHAPELESS_RECIPE,
                                                   shapeless_recipe=payload)
                 packet = b.CraftingDataPacket(crafting_entries=[entry], clear_recipes=True)
                 recipes = Recipes(Wire(version), {17: "minecraft:oak_log", 5: "minecraft:oak_planks"},
@@ -43,9 +43,9 @@ class LegacyRecipeCatalog(unittest.TestCase):
         )
         payload = v567.SmithingTransformRecipePayload(
             recipe_id="test:upgrade", net_id=3, base_ingredient=base, addition_ingredient=addition,
-            result=v407.SerializedNetworkItemInstanceDescriptor(id=4, stack_size=1), tag="smithing_table",
+            result=v282.SerializedNetworkItemInstanceDescriptor(id=4, stack_size=1), tag="smithing_table",
         )
-        entry = v567.CraftingDataEntry(entry_type=v407.CraftingDataEntryType.SMITHING_TRANSFORM_RECIPE,
+        entry = v567.CraftingDataEntry(entry_type=v282.CraftingDataEntryType.SMITHING_TRANSFORM_RECIPE,
                                        smithing_transform_recipe=payload)
         packet = protocol.binding.CraftingDataPacket(crafting_entries=[entry], clear_recipes=True)
         recipes = Recipes(Wire(568), {2: "test:ingot", 4: "test:result"}, _observe_catalog=False)

@@ -116,10 +116,9 @@ class FrameWriter:
         else:
             await self.packets.send(packet, _input_owner=self._input_owner, _at_link=before_send)
 
-    async def _submit_auth(self, packet, receipt: InputReceipt, *, validate=None,
+    async def _submit_auth(self, packet, receipt: InputReceipt, *, tick, validate=None,
                            submission=None, displaced=False, pose=None):
         """Commit one input at link entry and publish completion only on return."""
-        tick = packet.client_tick
 
         def handoff():
             if receipt.tick is not None or tick != self._tick:
@@ -729,7 +728,7 @@ async def _transmit(self, intent: FrameIntent, captured: FrameOrigin, projected:
     try:
         if pending.moves and not pending.leaves_speed_stance and pending.direction_guard is None:
             self._ground_speed_moved_sequence = pending.position_sequence
-        await self._submit_auth(projected.packet, receipt, validate=validate, submission=submission,
+        await self._submit_auth(projected.packet, receipt, tick=captured.tick, validate=validate, submission=submission,
                                 pose=(captured.generation, captured.teleport_pending),
                                 displaced=projected.next_pos != captured.origin)
         if intent.override.tread_fall:

@@ -118,7 +118,7 @@ class PickupWindow(AbstractContextManager):
         b = packets.protocol.binding
         try:
             if raw.packet_id in (b.InventoryContentPacket.ID, b.InventorySlotPacket.ID,
-                                 b.InventoryTransactionPacket.ID, b.ItemStackResponsePacket.ID):
+                                 b.InventoryTransactionPacket.ID, b.packet_id("ItemStackResponsePacket")):
                 self._feedback.observe(raw)
                 self._dirty = True
             if self._dirty and packets.batch_ending:

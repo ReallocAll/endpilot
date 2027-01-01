@@ -217,11 +217,11 @@ class Signs:
                 self._editing.invalidated = True
         elif raw.packet_id == binding.DisconnectPacket.ID:
             self._end_session()
-        elif raw.packet_id == binding.NetworkChunkPublisherUpdatePacket.ID and self._editor is not None:
+        elif raw.packet_id == binding.packet_id("NetworkChunkPublisherUpdatePacket") and self._editor is not None:
             x, _, z = self._editor.position
             if not self.blocks._column_is_published(x >> 4, z >> 4):
                 self._invalidate_editor(self._editor.position)
-        elif raw.packet_id in (binding.packet_id("SubChunkPacket"), binding.LevelChunkPacket.ID):
+        elif raw.packet_id in (binding.packet_id("SubChunkPacket"), binding.packet_id("LevelChunkPacket")):
             editor = self._editor
             if editor is not None:
                 # A section may replace the block when no actor root was

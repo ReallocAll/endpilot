@@ -422,7 +422,7 @@ class Blocks(BlockView):
                             state.announced_air_sections = range(0)
                             self._coverage_changed(column)
                 self._dimension_definitions[dimension] = bounds
-        elif raw.packet_id == b.LevelChunkPacket.ID:
+        elif raw.packet_id == b.packet_id("LevelChunkPacket"):
             self._observe_column(self.packets.protocol.decode(raw))
         elif raw.packet_id == b.BlockActorDataPacket.ID:
             packet = self.packets.protocol.decode(raw)
@@ -488,7 +488,7 @@ class Blocks(BlockView):
                         self._publish_error(diagnostic)
                 elif self._sub_chunk_failures:
                     self._notify_observers(self._sub_chunk_failures, key)
-        elif raw.packet_id == b.NetworkChunkPublisherUpdatePacket.ID:
+        elif raw.packet_id == b.packet_id("NetworkChunkPublisherUpdatePacket"):
             bounds = _publisher_bounds(self.packets.protocol.decode(raw))
             if bounds != self._published_bounds:
                 self._published_bounds = bounds
@@ -504,7 +504,7 @@ class Blocks(BlockView):
                 self._end_life("respawn")
         elif raw.packet_id == b.SetPlayerGameTypePacket.ID:
             self._player_game_type = self.packets.protocol.decode(raw).player_game_type.name
-        elif raw.packet_id == b.UpdatePlayerGameTypePacket.ID:
+        elif raw.packet_id == b.packet_id("UpdatePlayerGameTypePacket"):
             packet = self.packets.protocol.decode(raw)
             if int(packet.target_player) == self._player_unique_id:
                 self._player_game_type = packet.player_game_type.name
@@ -513,7 +513,7 @@ class Blocks(BlockView):
         b = self.packets.protocol.binding
         packet = self.packets.protocol.decode(raw)
         player_id = None if self.movement is None else self.movement.player_id
-        return (packet.runtime_id in (0, player_id)
+        return (hasattr(packet, "state") and packet.runtime_id in (0, player_id)
                 and packet.state == b.PlayerRespawnState.READY_TO_SPAWN)
 
     def _end_life(self, reason):

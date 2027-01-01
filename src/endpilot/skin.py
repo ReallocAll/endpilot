@@ -78,7 +78,7 @@ def _player_skin_snapshot(skin) -> PlayerSkinSnapshot | None:
     if image is None:
         # Older bindings expose the image and model directly on SerializedSkinRef.
         width, height, rgba = int(skin.image_width), int(skin.image_height), bytes(skin.image_bytes)
-        arm_size = skin.arm_size
+        arm_size = getattr(skin, "arm_size", None)
     else:
         width, height, rgba = int(image.width), int(image.height), bytes(image.image_bytes)
         arm_size = skin.arm_size_type

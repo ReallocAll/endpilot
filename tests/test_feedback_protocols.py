@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 
 import bedrock_protocol as native
-from bedrock_protocol import ProtocolVersion, nbt, v407, v544
+from bedrock_protocol import ProtocolVersion, nbt, v282, v544
 
 from endpilot import Client, vanilla_note_instruments
 from endpilot.block_data import _hashes_for_name
@@ -56,7 +56,7 @@ class FeedbackPackets(TestCase):
                         callback(raw)
                     return [event.kind for event in events]
 
-                note = b.LevelSoundEventPacket()
+                note = (b.LevelSoundEventPacket if number >= 332 else b.LevelSoundEventPacketV1)()
                 self.assertEqual(emit(note), [])
                 if hasattr(note, "event_id"):
                     note.event_id = type(note.event_id).NOTE
@@ -135,7 +135,7 @@ class FeedbackPackets(TestCase):
                 packets = wire(number)
                 bot = Client("Player", protocol=number)
                 bot._live.player_state = PlayerState(packets, 1)
-                model = v407 if number < 544 else v544 if number < 729 else native
+                model = v282 if number < 544 else v544 if number < 729 else native
 
                 def report(level, player=1):
                     packet = packets.protocol.binding.UpdateAttributesPacket(runtime_id=player, attribute_data=[

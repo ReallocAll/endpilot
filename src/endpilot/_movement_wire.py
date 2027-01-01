@@ -169,6 +169,8 @@ def encode_player_input(
     )
     if version < 2168:
         packet_fields = {k: v for k, v in packet_fields.items() if v is not None}
+    if version < 419:
+        del packet_fields["client_tick"], packet_fields["pos_delta"]
     if version >= 527:
         packet_fields["new_interaction_model"] = b.NewInteractionModel.TOUCH
     if version >= 748:

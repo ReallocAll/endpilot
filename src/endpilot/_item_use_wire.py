@@ -1,6 +1,6 @@
 """Construct the standalone and movement-embedded variants of item use."""
 
-from bedrock_protocol import v407, v428, v431, v712, v944, v1001
+from bedrock_protocol import v282, v332, v340, v407, v428, v431, v712, v944, v1001
 
 from ._item_stack_codec import _wire_item_stack
 
@@ -14,6 +14,8 @@ def item_use_packet(b, action, *, position, face, slot, item, origin, click, tar
         if item.id:
             raise NotImplementedError("legacy ItemInstance use requires an empty hand")
         family = v428 if packed else v407
+        if version < 407:
+            family = v282 if version < 332 else v332 if version < 340 else v340
         transaction = family.ItemUseInventoryTransaction()
     elif version < 712:
         family = v431
@@ -39,7 +41,8 @@ def item_use_packet(b, action, *, position, face, slot, item, origin, click, tar
         transaction.item = _wire_item_stack(item, type(transaction.item))
     transaction.from_pos = b.Vec3(x=origin[0], y=origin[1], z=origin[2])
     transaction.click_pos = b.Vec3(x=click[0], y=click[1], z=click[2])
-    transaction.target_block_id = target
+    if version >= 340:
+        transaction.target_block_id = target
     if version >= 712:
         transaction.client_predicted_result = type(transaction.client_predicted_result).SUCCESS
     if version >= 944:
