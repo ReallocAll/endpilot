@@ -9,6 +9,7 @@ from itertools import pairwise
 from ._movement_intent import FrameIntent, GroundConstraints
 from ._route_arrival import corrected_window
 from ._route_contracts import _NO_EDIT_RESOURCES
+from ._route_input import can_release_input
 from ._route_motion import _direct_window_exit, _DirectWindowHandoff, _PassageRunoutBlocked, _StraightWalkUnsafe
 from ._route_passages import passage_motion_released, wait_passage_frame
 from ._route_recovery import window_capabilities
@@ -388,6 +389,34 @@ class DirectLeg:
         if self.bypass is not None:
             self.owner.clearance.check_passage_runout(origin, proposal, bypass=True)
 
+    async def settle_interrupted_exit(self, generation, release_tick):
+        """A rolling handoff lost footing. Wait only for the outstanding release."""
+        core = self.owner
+        actor = core.actor
+        if core.motion.unconfirmed_ground_release_tick is None:
+            return False
+
+        def current():
+            return (core.reports.pose_generation == generation and core.reports.teleport_pending is None
+                    and not actor._stop_requested and not actor._closing and not actor._server_disconnected
+                    and can_release_input(core) and core.budget.fits(2)
+                    and actor._positions.sequence != core.reports.external_motion_position_sequence
+                    and actor._standard_ground_motion(core.world.blocks))
+
+        def landing(cell):
+            if (cell[1] == self.level and core.world.graph.in_bounds(cell)
+                    and actor._navigation_start_status(core.world.graph, cell) is None):
+                return cell
+            return None
+
+        # Allow up to four more server ticks for a correction delayed past
+        # the neutral pair. Keep two frames in reserve for exit cleanup.
+        landed = await actor._settle_unexpected_walk_correction(
+            core.world.blocks, frames=min(4, core.budget.remaining - 2),
+            current=current, landing=landing, send_hold=core.release_frame, release_tick=release_tick,
+        )
+        return landed is not None and core.settled_controls()
+
     async def failed(self, reason="edge_unavailable"):
         if not self.sent and reason != "goal_unmatched":
             return False
@@ -399,8 +428,11 @@ class DirectLeg:
         core.invalidate(reason)
         if not self.sent:
             return True
+        generation, release_tick = core.reports.pose_generation, core.actor._tick
         if not await core.settle_supported_ground(budgeted=True, force=True):
-            return core.outcome("budget")
+            if (reason != "edge_unavailable" or self.local_crossing is None
+                    or not await self.settle_interrupted_exit(generation, release_tick)):
+                return core.outcome("budget")
         core.controls.retire_sweep()
         if core.budget.remaining <= 0 and self.owner.surfaces.horizontal_speed() >= _REST_SPEED:
             return core.outcome("budget")

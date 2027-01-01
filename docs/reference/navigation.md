@@ -1335,6 +1335,12 @@ a deadline can interrupt the first directional send before its await returns.
 Do not retry movement or continue an interaction based on that count when
 release is unconfirmed. Mining release evidence is separate.
 
+If a rolling window crossing loses its verified step and the first two
+neutral inputs leave release uncertain, navigation can spend up to four
+more ticks of the same budget holding position. This gives a delayed
+ground correction time to confirm the release. Navigation checks the
+actual stance and plans again before sending another direction.
+
 When a one-block descent would normally require space to run past the
 landing, the bot can also check a shorter motion from its actual stopped
 position. This requires a verified trajectory that stops on the landing

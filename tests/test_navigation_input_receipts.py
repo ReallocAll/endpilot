@@ -3,7 +3,7 @@ import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
-from endpilot import Client, FootGoal, NavigationEdit, NavigationEditReceipt, NavigationResult
+from endpilot import Client, FootGoal, NearXZGoal, NavigationEdit, NavigationEditReceipt, NavigationResult
 from endpilot.block_data import _hashes_for_name
 from endpilot._movement_intent import FrameIntent
 from native_ground import RegionNativeModel,RULES,put_block
@@ -255,6 +255,78 @@ class NavigationInputReceipts(IsolatedAsyncioTestCase):
                         self.assertTrue(stopped.stop_confirmed)
                         self.assertEqual(stopped.charged_ticks, 0)
                     self.assertEqual(len(packets), count)
+
+    async def test_rolling_exit_waits_for_a_delayed_ground_release_before_replanning(self):
+        for case in ("late", "veto", "blocked", "stale", "tight", "cancel"):
+            with self.subTest(case=case):
+                await self.interrupted_exit(case)
+
+    async def interrupted_exit(self, case):
+        actor, blocks, bot, _ = self.fixture()
+        binding = bot.protocol.binding
+        rules = replace(RULES, search_radius=2, prefer_feasible_ordinary=True)
+        goal = NearXZGoal((7, 0), 1)
+        packets, plans = [], []
+        crossing = False
+        sent = None
+
+        def guard(view):
+            nonlocal crossing
+            crossing = view.pending_exit is not None
+            return not (case == "veto" and sent is not None and view.phase == "adopted")
+
+        def correction(packet, grounded):
+            at_rest = binding.Vec3(x=1.5, y=67.62, z=.5)
+            actor._on_packet(bot.protocol.encode(binding.CorrectPlayerMovePredictionPacket(
+                tick=packet.client_tick, on_ground=grounded, pos=at_rest if grounded else packet.pos,
+                pos_delta=binding.Vec3(x=0., y=0., z=0.))))
+
+        async def send(packet, before_send=None):
+            nonlocal sent
+            if before_send:
+                before_send()
+            packets.append(packet)
+            if sent is None:
+                if crossing and directional(packet):
+                    sent = len(packets)
+                    correction(packet, False)
+            elif case == "cancel" and len(packets) == sent + 3:
+                task.cancel()
+            elif len(packets) == sent + 5 and case in ("late", "stale", "veto", "blocked"):
+                if case == "blocked":
+                    stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                    put_block(blocks, (1, 66, 0, 0), stone)
+                # An echo of the direction itself cannot confirm a neutral.
+                correction(packets[sent - 1 if case == "stale" else sent], True)
+
+        actor._send_typed_input = send
+        ticks = 15 if case == "tight" else 90
+        task = asyncio.create_task(bot.navigate(goal, rules=rules, ticks=ticks, timeout=8,
+                                                on_plan=plans.append, route_guard=guard))
+        if case == "cancel":
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        else:
+            result = await task
+            self.assertEqual(result.charged_ticks, len(packets))
+            self.assertLessEqual(result.charged_ticks, ticks)
+            self.assertEqual(result.cleanup_ticks_charged, 0)
+            self.assertEqual(result.arrived, case == "late", result)
+            if case == "veto":
+                self.assertEqual(result.status, "stopped")
+                self.assertTrue(result.stop_confirmed)
+            if case in ("stale", "tight"):
+                self.assertEqual(result.release_failure, "input_release_unconfirmed")
+        self.assertIsNotNone(sent)
+        self.assertFalse(any(map(directional, packets[sent:sent + 5])))
+        if case in ("late", "veto"):
+            self.assertGreater(len(plans), 1)
+            self.assertEqual(plans[1].start, (1, 66, 0))
+        if case != "late":
+            self.assertFalse(any(map(directional, packets[sent:])))
+        if case in ("stale", "tight", "cancel"):
+            retry = await bot.navigate(goal, rules=rules, ticks=90, timeout=2)
+            self.assertEqual((retry.release_failure, retry.charged_ticks), ("input_release_unconfirmed", 0))
 
     async def test_cancelling_entered_direction_preserves_release_obligation(self):
         actor, _, bot, rules = self.fixture()

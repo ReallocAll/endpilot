@@ -602,7 +602,8 @@ class NavigationFooting:
         self._finish_jump()
         self._motion.pending_landing = None
 
-    async def _settle_unexpected_walk_correction(self, blocks, *, frames, current, landing, send_hold):
+    async def _settle_unexpected_walk_correction(self, blocks, *, frames, current, landing, send_hold,
+                                                 release_tick=None):
         """Release a plain walk while the server reports an unexpected airborne pose.
 
         No movement or jump is predicted here. Require a fresh server grounding
@@ -611,7 +612,10 @@ class NavigationFooting:
         """
         if frames <= 0 or not current():
             return None
-        release_tick = self._tick
+        # A failed crossing can already have submitted its neutral pair.
+        # A delayed correction for that release still belongs to this hold.
+        if release_tick is None:
+            release_tick = self._tick
         self.defer_ground_release(release_tick)
         for _ in range(frames):
             if not current():
