@@ -23,7 +23,7 @@ from ._route_state import (
     RouteTarget, RouteWorld,
 )
 from ._water_terrain import _WadingShore, _WaterShore
-from .navigation import Cell, NavigationRules, _matches_by_cell
+from .navigation import Cell, NavigationRules, NearXZGoal, _matches_by_cell
 from ._navigation_goals import _GoalBounds, PlacementProbe, _VisibilityScanBudget, _is_gap_jump, _water_crossing_span
 from ._navigation_edits import _TerrainFrontier
 
@@ -96,6 +96,24 @@ class RouteSearch:
     edits: EditState
     visibility_standing: Callable[[],bool]
     visibility_budget: _VisibilityScanBudget
+
+    def recheck_window(self, current, goal):
+        """A settled replan can see beyond a clipped goal's nearest column."""
+        origins = self.world.window_origins
+        if (origins is None or len(origins) < 2 or current in origins
+                or self.edit_resources is not None or self.target.follow_wake is not None
+                or self.target.pickup is not None or not isinstance(goal.goal, NearXZGoal)):
+            return
+        graph = self.world.graph
+        x, z = goal.goal.position
+        radius = graph.rules.search_radius
+        ox, _, oz = graph.origin
+        if not max(abs(x - ox), abs(z - oz)) > radius >= max(abs(x - current[0]), abs(z - current[2])):
+            return
+        projected = min(ox + radius, max(ox - radius, x)), min(oz + radius, max(oz - radius, z))
+        if (goal.goal._contains_column(projected)
+                and (x - current[0])**2 + (z - current[2])**2 < (x - ox)**2 + (z - oz)**2):
+            self.world.advance_window(current)
 
     def search_rules(self):
         if self.edits.digs or self.edits.placements or self.world.graph.shared_passages:

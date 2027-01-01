@@ -568,6 +568,8 @@ class NavigationRun:
             if (proof is None and hint is not None and start_eye is not None
                     and self.walk_recovery.search_filter is None and not self.has_passage_permissions):
                 proof = self.planner.route_after_edit(hint, current, goal, bounds, start_eye, self._used_ascents, resources)
+            if proof is None and not self.edits.resume_handoffs and not self.has_passage_permissions:
+                self.planner.recheck_window(current, goal)
         else:
             self.cursor.continuation = None
         if proof is None:
