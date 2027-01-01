@@ -210,7 +210,7 @@ class PlayerControls:
         """
         movement, blocks, player = self._live.movement, self._live.blocks, self._live.player_state
         ended = self._session_end_state
-        if (self.protocol.number != 2225 or self.game_mode != GameType.SURVIVAL
+        if (not self._ordinary_survival_actions_supported() or self.game_mode != GameType.SURVIVAL
                 or movement is None or blocks is None or player is None
                 or (ended is not None and ended.result is not None)
                 or player.packets._reader_end_result()[0] or not player._gap_jump_allowed()):

@@ -92,7 +92,7 @@ determines it, or `None` when unknown.
 The query is synchronous and sends no packets.
 MCP scripts can call `bot.block_light([x, y, z])` with the same integer coordinates.
 
-The calculation uses verified dry states from the protocol 2225 vanilla palette.
+The calculation uses verified dry states from the session's supported vanilla palette.
 Air, ordinary glass blocks, clear glass panes, standard upright or wall
 torches, upright soul torches, and end rods in all six orientations transmit
 light. Standing and hanging
@@ -121,7 +121,7 @@ lighting samples are separate.
 
 `bot.sky_light((x, y, z))` synchronously calculates structural sky light on a
 clear-noon scale. It sends no packets. Use a tuple of three integer block
-coordinates in a verified protocol 2225 Overworld with block Y from `-64`
+coordinates in a verified vanilla Overworld with block Y from `-64`
 through `319`.
 MCP scripts can call `bot.sky_light([x, y, z])` with the same integer coordinates.
 
@@ -784,8 +784,9 @@ subscriptions in this section. [Configure world feedback](#configure-world-feedb
 `await bot.wait_for_sound("random.pop", kind="play")` waits for a future sound
 packet. Use `kind="stop"`, `"level"` or `"update"` for named stop requests,
 level sound events or sound-handle updates. `event.packet` preserves the decoded
-Bedrock fields. In protocol 2225, `PlaySound` keeps the encoded integer position
-in `event.packet.pos` and exposes world coordinates in `event.position`.
+Bedrock fields. A fixed `PlaySound` source keeps its encoded position in
+`event.packet.pos` and exposes world coordinates in `event.position` at
+one eighth of a block per unit. Attached sources return `None` for position.
 
 `await bot.wait_for_particle("minecraft:basic_flame_particle")` returns a named
 spawn event. The decoded packet provides `vanilla_dimension_id`, `actor_id`
@@ -876,14 +877,14 @@ from 944 onward, when four trumpet sounds occupy IDs 16–19.
 A crack-end packet with an all-zero position has `event.position` set to
 `None`. Its native `packet.pos` remains available.
 
-For protocol 2225, pass `kind="block_particle"` to `wait_for_block_event` or
-`subscribe_block_events` to observe the native `LevelEvent` packets for
-block-mining particles (`3603`–`3608`) and block-breaking particles (`2001`).
+Pass `kind="block_particle"` to `wait_for_block_event` or
+`subscribe_block_events` to observe block-breaking particles (`2001`).
+Protocol 2225 also recognizes mining particles (`3603`–`3608`).
 The event keeps the floating-point position and the bot's dimension at receipt.
 `event.packet.event_id` and `event.packet.data` expose the native event ID and
 signed data. In MCP scripts these are `event.event_id` and `event.data`.
 Omitting `kind` preserves the usual block-feedback stream. The same particle
-packet can also be observed through `wait_for_particle` and `subscribe_particle`.
+packet on 2225 can also be observed through `wait_for_particle` and `subscribe_particle`.
 
 On 2193, 2225 and 2259, pass `kind="record_started"` to `wait_for_block_event` or
 `subscribe_block_events` to receive `RecordStarted` notifications for a jukebox.
@@ -916,7 +917,7 @@ same ordinary, trapped, or copper chest block name and current, reciprocal
 chest block entity data. The field is `None` for single containers or when
 pairing cannot be confirmed. The position filter uses the packet's position.
 
-For a protocol 2225 `PistonArm` packet, `event.position` is the piston base.
+For a `PistonArm` packet, `event.position` is the piston base.
 `event.piston_attached_blocks` is an immutable tuple of signed, absolute
 `(x, y, z)` source block positions in the order reported by that packet's
 `AttachedBlocks` list. A valid empty list gives `()`. Missing or malformed

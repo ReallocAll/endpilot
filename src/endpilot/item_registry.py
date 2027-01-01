@@ -56,14 +56,10 @@ def _matches_vanilla_item_registry(protocol: int, item_names: Mapping[int, str])
 _LATER_DISC = "minecraft:music_disc_lava_chicken"
 
 
-def _matches_recipe_item_names(protocol: int, item_names: Mapping[int, str]) -> bool:
-    """Tags reference identifiers. The server may renumber the same items between builds."""
+def _matches_vanilla_item_names(protocol: int, item_names: Mapping[int, str]) -> bool:
+    """Compare identifiers for name-based metadata. The server may renumber the same items between builds."""
     limits = _stack_limits(_registry_protocol(protocol))
     return limits is not None and len(limits) == len(item_names) and limits.keys() == set(item_names.values())
-
-
-def _matches_2259_item_registry(item_names: Mapping[int, str]) -> bool:
-    return _matches_vanilla_item_registry(2259, item_names)
 
 
 @cache

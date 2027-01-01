@@ -9,11 +9,10 @@ from math import dist
 from typing import TYPE_CHECKING
 
 from .block_location import _cell
-from .data.v2225.stack_limits import STACK_LIMITS
 from .inventory import _InventoryMoveNotSubmitted, _PLAYER_CONTAINERS, _receipt_slot, _stack_snapshot
 from .range_transfer import (
     RangeTransferResult, _check_range, _DOUBLE_CHEST_SIZE, _known_slots, _merge_key, _PLAYER_SIZE, _receipt_stack,
-    _SINGLE_CONTAINER_SIZE, _TRANSFER_BLOCKS, _transfer_range,
+    _SINGLE_CONTAINER_SIZE, _TRANSFER_BLOCKS, _registered_stack_limit, _transfer_range,
 )
 
 if TYPE_CHECKING:
@@ -336,7 +335,8 @@ async def _put_whole_source(bot, item, count, source_slots, destination_slots, t
             observed[index] = stack
             endpoints[index] = endpoint
 
-    limit = STACK_LIMITS.get(item) if bot.protocol.number == 2225 else None
+    registry = bot.item_registry
+    limit = _registered_stack_limit(bot, source.id)
     capacity = {}
     unknown_capacity = len(observed) != len(destination_slots)
     for index, stack in observed.items():
@@ -368,6 +368,8 @@ async def _put_whole_source(bot, item, count, source_slots, destination_slots, t
     planned_endpoints = tuple(endpoints[index] for index in expected)
 
     def require_destinations(own=None):
+        if bot.item_registry is not registry:
+            raise _InventoryMoveNotSubmitted("item_registry_changed")
         if (any(not containers._can_plan_container_slot(index) for index in expected)
                 or any(request is not own for request in inventory._requests_for_endpoints(planned_endpoints))):
             raise _InventoryMoveNotSubmitted("unobserved")

@@ -352,7 +352,7 @@ class WorldEvents:
 
         Open the inventory screen first with open_inventory_screen(). BDS 1.26.52
         rejects a recipe-book request without that active window.
-        On protocol 2225, craft one multi-result recipe with an empty personal
+        Craft one multi-result recipe with an empty personal
         grid and one distinct confirmed empty main inventory slot per result.
         """
         return await self._require_recipe_catalog(inventory_action=True).craft_auto(
@@ -370,7 +370,8 @@ class WorldEvents:
         if type(filtering) is not bool:
             raise TypeError("filtering must be bool")
 
-        await packets.send(b.SetPlayerInventoryOptionsPacket(inventory_options=b.InventoryOptions(
+        options = b.require_packet("SetPlayerInventoryOptionsPacket")
+        await packets.send(options(inventory_options=b.InventoryOptions(
             filtering=filtering, layout_inv=_client_option(b.InventoryLayout, inventory_layout),
             layout_craft=_client_option(b.InventoryLayout, crafting_layout),
             left_inventory_tab=_client_option(b.InventoryLeftTabIndex, left_tab),
@@ -388,8 +389,14 @@ class WorldEvents:
             raise ValueError("provide graphics_mode or filter_profanity")
         if filter_profanity is not None and type(filter_profanity) is not bool:
             raise TypeError("filter_profanity must be bool or None")
+        packet = b.require_packet("UpdateClientOptionsPacket")
         graphics = None if graphics_mode is None else _client_option(b.GraphicsMode, graphics_mode)
-        await packets.send(b.UpdateClientOptionsPacket(graphics_mode=graphics, filter_profanity=filter_profanity))
+        options = packet(graphics_mode=graphics)
+        if filter_profanity is not None:
+            if not hasattr(options, "filter_profanity"):
+                raise NotImplementedError("this protocol cannot report filter_profanity")
+            options.filter_profanity = filter_profanity
+        await packets.send(options)
         if self._session is session and session._end_state.result is None:
             current = session.submitted_client_settings
             session.submitted_client_settings = SubmittedClientSettings(

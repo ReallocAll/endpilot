@@ -24,6 +24,8 @@ def _legacy_action(action, craft_results, item_names):
         if name == "DropActionData":
             kwargs["randomly"] = action.randomly
         return constructor(**kwargs)
+    if name == "CreateActionData":
+        return v407.ItemStackRequestActionCreate(results_index=action.results_index)
     if name == "CraftRecipeActionData":
         return v712.ItemStackRequestActionCraftRecipe(
             recipe_net_id=action.recipe_net_id, num_crafts=action.num_crafts,

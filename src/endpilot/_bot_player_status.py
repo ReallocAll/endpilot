@@ -59,7 +59,7 @@ class PlayerStatus:
 
     @property
     def estimated_glide_boost_ticks_remaining(self) -> int | None:
-        """Estimate the latest local glide boost in executed client ticks (protocol 2225)."""
+        """Estimate the latest local glide boost in executed client ticks."""
         state = self._live.player_state
         return None if state is None else state.estimated_glide_boost_ticks_remaining
 

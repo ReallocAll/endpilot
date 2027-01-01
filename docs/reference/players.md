@@ -730,7 +730,8 @@ boost effect for this player. Rocket sightings and boost reports are
 independent observations.
 
 `bot.estimated_glide_boost_ticks_remaining` is a read-only estimate for the
-local player on protocol 2225. It subtracts the logical client ticks executed
+local player when the server sends `MovementEffectPacket` (748 onward).
+It subtracts the logical client ticks executed
 since receipt from the latest reported boost duration. A new report replaces
 the previous one. The estimate stays at `0` when the countdown runs out or a
 server update confirms the player stopped gliding. Starting another glide

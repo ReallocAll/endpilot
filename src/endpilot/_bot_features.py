@@ -36,7 +36,7 @@ from .harvest import HarvestTools
 from .inventory import (
     Inventory,
 )
-from .item_registry import _matches_recipe_item_names
+from .item_registry import _matches_vanilla_item_names
 from .item_use import ItemUse
 from .movement import (
     Movement,
@@ -290,7 +290,7 @@ class SessionFeatures:
             session.packets, session.player_id, unique_id=session.player_unique_id,
             auto_respawn=bot._auto_respawn, initial_packets=session.player_state_packets,
             replay_game_mode=replay_game_mode,
-            glide_boost_tick=glide_boost_tick if session.spawned and session.packets.protocol.number == 2225 else None,
+            glide_boost_tick=glide_boost_tick if session.spawned else None,
             _on_observed_flight=self.movement._invalidate_prediction_pose,
         )
         for raw in session.movement_packets:
@@ -322,7 +322,7 @@ class SessionFeatures:
             self.recipes = Recipes(
                 session.packets, session.item_names, session.crafting_data_packets if observe_recipe_catalog else (),
                 inventory=self.inventory, containers=self.containers, environment=self.environment,
-                vanilla_recipe_tags=(session.vanilla_recipe_tags and _matches_recipe_item_names(
+                vanilla_recipe_tags=(session.vanilla_recipe_tags and _matches_vanilla_item_names(
                     session.packets.protocol.number, session.item_names,
                 )), initial_inventory_packets=initial_grid_packets,
                 game_mode_generation=lambda: creative._game_mode_generation,

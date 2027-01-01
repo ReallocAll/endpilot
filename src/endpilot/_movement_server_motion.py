@@ -59,7 +59,8 @@ class ServerMotion:
             # A kick may arrive before the transport itself closes.
             self._end_session()
             return
-        if packet_id in (b.MovePlayerPacket.ID, b.CorrectPlayerMovePredictionPacket.ID,
+        correction_id = b.packet_id("CorrectPlayerMovePredictionPacket")
+        if packet_id in (b.MovePlayerPacket.ID, correction_id,
                          b.packet_id("ServerPlayerPostMovePositionPacket")):
             if packet_id != b.MovePlayerPacket.ID:
                 self._reports.travel_reports += 1
@@ -68,7 +69,7 @@ class ServerMotion:
             packet = self.packets.protocol.decode(raw)
             if packet_id == b.MovePlayerPacket.ID:
                 self._observe_move(packet)
-            elif packet_id == b.CorrectPlayerMovePredictionPacket.ID:
+            elif packet_id == correction_id:
                 self._observe_correction(packet)
             else:
                 self._observe_post_move(packet)
@@ -98,7 +99,7 @@ class ServerMotion:
         own_exit_pose = not packet.riding_id and reset != 3
         if self._awaiting_dismount_pose and not own_exit_pose:
             return
-        tick = int(packet.tick)
+        tick = int(getattr(packet, "tick", 0))
         grounding = reports.server_grounding
         ground_move = (own_exit_pose and reset == 0 and packet.on_ground
                        and (tick == 0 or reports.last_correction_tick < tick < self._tick))
@@ -127,7 +128,7 @@ class ServerMotion:
             self._sending_rotation = None
         self._positions.origin_revision += 1
         self._reports.teleport_pending = self._tick
-        self._teleport_speed_anchor = int(packet.tick) + 1, self._positions.sequence + 1
+        self._teleport_speed_anchor = (int(packet.tick) + 1, self._positions.sequence + 1) if hasattr(packet, "tick") else None
         self._swim_epoch += 1
         self._swim_submitted = None
         self.route_signals.water_swim_tick = None
@@ -146,10 +147,12 @@ class ServerMotion:
         self._motion.pending_landing = None
 
     def _observe_correction(self, packet) -> None:
-        if int(packet.prediction_type) == 1:
+        # Before vehicle rewinds the only correction was for the player.
+        prediction_type = int(getattr(packet, "prediction_type", 0))
+        if prediction_type == 1:
             self._vehicles.observe_boat_correction(packet, next_input_tick=self._tick)
             return
-        if int(packet.prediction_type) != 0:
+        if prediction_type != 0:
             return
         self._reports.correction_count += 1
         tick = int(packet.tick)

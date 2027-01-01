@@ -342,13 +342,13 @@ class PlayerState:
 
     def _replay_collision_size(self, movement_packets) -> None:
         protocol = self.packets.protocol
-        if protocol.number != 2225:
-            return
         b = protocol.binding
         # Startup position negotiation can include size-only changes.
         for raw in movement_packets:
             if raw.packet_id == b.SetActorDataPacket.ID:
-                self._observe_collision_size(protocol.decode(raw))
+                packet = protocol.decode(raw)
+                if packet.id == self.runtime_id:
+                    self._observe_collision_size(packet)
             elif raw.packet_id == b.ChangeDimensionPacket.ID:
                 self._collision_size = (None, None)
 
@@ -607,7 +607,7 @@ class PlayerState:
             snapshot = self._read_abilities(data)
             return True
 
-        await self._wait(self.packets.protocol.binding.UpdateAbilitiesPacket.ID, timeout, own_update,
+        await self._wait(self.packets.protocol.binding.require_packet("UpdateAbilitiesPacket").ID, timeout, own_update,
                          require_live_after_match=False)
         assert snapshot is not None
         return snapshot
@@ -638,14 +638,14 @@ class PlayerState:
             event = self._glide_boost_event(raw)
             return event is not None
 
-        await self._wait(self.packets.protocol.binding.MovementEffectPacket.ID, timeout, own_boost,
+        await self._wait(self.packets.protocol.binding.require_packet("MovementEffectPacket").ID, timeout, own_boost,
                          require_live_after_match=False)
         assert event is not None
         return event
 
     async def wait_for_death(self, timeout: float = 15) -> DeathEvent:
         protocol = self.packets.protocol
-        raw = await self._wait(protocol.binding.DeathInfoPacket.ID, timeout)
+        raw = await self._wait(protocol.binding.require_packet("DeathInfoPacket").ID, timeout)
         message = protocol.decode(raw).death_cause_message
         return DeathEvent(message.attack_name, tuple(message.message_list))
 

@@ -318,6 +318,10 @@ in the login request that was sent. `locale` is a Bedrock language code,
 a boolean. A missing or unreadable declaration yields `None` for the affected
 field. The property itself is `None` outside an active joined session.
 
+Graphics reporting is available from protocol 786. Before 975, omit
+`filter_profanity`. Requesting an unavailable field raises
+`NotImplementedError` before either setting is sent.
+
 After `await bot.update_client_options(graphics_mode="FANCY", filter_profanity=False)`
 returns successfully, the current snapshot includes the submitted values.
 Omitted arguments preserve their current values, and a previously obtained
@@ -576,7 +580,8 @@ counts qualifying steps again after prediction resumes.
 ## Simulate a movement step offline
 
 `bot.capture_simulation_state()` copies a confirmed stationary survival pose
-and nearby dry block geometry. The snapshot covers five by five columns and
+and nearby dry block geometry on ordinary survival protocols. Outside
+2225 it requires a verified hashed vanilla palette. The snapshot covers five by five columns and
 seven block layers around the feet. The model uses ordinary ground friction on
 stone, grass blocks, cobblestone, stone bricks, oak planks, deepslate, smooth
 stone slabs and oak stairs.

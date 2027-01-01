@@ -382,14 +382,14 @@ class ContainerAccess:
     ) -> RangeTransferResult:
         """Move one entire stack to a specified empty personal slot in survival.
 
-        Requires an open personal inventory on protocol 2225 or 2259. Never
+        Requires an open personal inventory on an ordinary survival protocol. Never
         merge, split across requests, drop items or retry an uncertain write.
         """
         self._require_inventory_enabled()
         if (source_slot == destination_slot or any(type(i) is not int or i not in range(_PLAYER_SIZE)
                                                    for i in (source_slot, destination_slot))):
             raise ValueError("choose distinct player slots from 0 through 35")
-        inventory, _, _, width, current = _organization_window(self, timeout, personal_2259=True)
+        inventory, _, _, width, current = _organization_window(self, timeout, personal_only=True)
         if width is not None:
             raise RuntimeError("open the personal inventory before moving a stack")
         read = inventory._known_main_transfer_slot
@@ -428,7 +428,7 @@ class ContainerAccess:
         """Shift-click an observed stack without changing the cursor in survival.
 
         Move between storage and main inventory (2225), or between the hotbar and
-        slots 9–35 in the personal inventory (2225 or 2259). Merge first, then fill empty
+        slots 9–35 in the personal inventory on ordinary survival protocols. Merge first, then fill empty
         slots, each in ascending slot order. The result reports confirmed moves.
         """
         self._require_inventory_enabled()

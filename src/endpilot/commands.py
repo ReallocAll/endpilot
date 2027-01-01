@@ -852,37 +852,37 @@ def _jigsaw_prefix(packet, params, hard_enums) -> _CompletionPrefix | None:
 
 
 def _completion_prefix(
-    packet, params, hard_enums: tuple[tuple[str, ...], ...], *, command_name: str, protocol_number: int,
+    packet, params, hard_enums: tuple[tuple[str, ...], ...], *, command_name: str,
 ) -> _CompletionPrefix:
     if (
-        protocol_number == 2225 and command_name == "teleport"
+        command_name == "teleport"
         and (rotated := _teleport_rotation_prefix(packet, params, hard_enums)) is not None
     ):
         return rotated
     if (
-        protocol_number == 2225 and command_name == "summon"
+        command_name == "summon"
         and (rotated := _summon_rotation_prefix(packet, params, hard_enums)) is not None
     ):
         return rotated
     if (
-        protocol_number == 2225 and command_name == "schedule"
+        command_name == "schedule"
         and (delayed := _schedule_delay_prefix(packet, params, hard_enums)) is not None
     ):
         return delayed
     if (
-        protocol_number == 2225 and command_name == "place"
+        command_name == "place"
         and (jigsaw := _jigsaw_prefix(packet, params, hard_enums)) is not None
     ):
         return jigsaw
     if (
-        protocol_number == 2225 and command_name == "xp" and len(params) == 2
+        command_name == "xp" and len(params) == 2
         and params[0].name == "amount" and not params[0].optional
         and _advertised_postfix(packet, params[0].parse_symbol) == "l"
         and (params[1].name, params[1].parse_symbol, params[1].optional) == ("player", _SELECTION_SYMBOL, True)
     ):
         return ("xp-levels", "selection")
     if (
-        protocol_number == 2225 and command_name == "dialogue" and len(params) == 4
+        command_name == "dialogue" and len(params) == 4
         and params[0].name == "change" and not params[0].optional
         and _named_hard_enum(packet, params[0].parse_symbol, hard_enums, "DialogueChangeAction") == ("change",)
         and tuple((param.name, param.parse_symbol, param.optional) for param in params[1:]) == (
@@ -891,7 +891,7 @@ def _completion_prefix(
     ):
         return (("change",), "single-entity-target", "resource-id", "selection")
     if (
-        protocol_number == 2225 and command_name == "spreadplayers"
+        command_name == "spreadplayers"
         and tuple((param.name, param.parse_symbol, param.optional) for param in params) == (
             ("x", _RVAL_SYMBOL, False), ("z", _RVAL_SYMBOL, False),
             ("spreadDistance", _VAL_SYMBOL, False), ("maxRange", _VAL_SYMBOL, False),
@@ -905,29 +905,29 @@ def _completion_prefix(
         if param.parse_symbol == _WILDCARD_SELECTION_SYMBOL and not param.optional:
             result.append(None)
         elif param.parse_symbol == _SELECTION_SYMBOL and command_name != "tell":
-            if protocol_number == 2225 and _is_single_entity_before_collision_flags(
+            if _is_single_entity_before_collision_flags(
                 packet, params, index, hard_enums, result,
             ):
                 result.append("single-entity-target")
             else:
                 result.append("selection")
         elif (
-            protocol_number == 2225 and param.parse_symbol == _STRING_SYMBOL and param.name == "name" and not param.optional
+            param.parse_symbol == _STRING_SYMBOL and param.name == "name" and not param.optional
             and _is_structure_name(packet, params, index, hard_enums, result)
         ):
             result.append("structure-name")
         elif (
-            protocol_number == 2225 and command_name == "time" and index == len(params) - 2
+            command_name == "time" and index == len(params) - 2
             and _clock_marker_prefix(packet, params, hard_enums, result)
         ):
             result.append("clock-marker")
         elif (
-            protocol_number == 2225 and command_name == "loot" and param.parse_symbol == _STRING_SYMBOL
+            command_name == "loot" and param.parse_symbol == _STRING_SYMBOL
             and (tools := _loot_table_tools(packet, params, index, hard_enums, result)) is not None
         ):
             return (*result, "loot-table", tools)
         elif (
-            protocol_number == 2225 and command_name == "music" and index == 1 and len(params) == 5
+            command_name == "music" and index == 1 and len(params) == 5
             and params[0].name == "action" and not params[0].optional and result in ([("play",)], [("queue",)])
             and tuple((argument.name, argument.parse_symbol, argument.optional) for argument in params[1:4]) == (
                 ("trackName", _STRING_SYMBOL, False), ("volume", _VAL_SYMBOL, True), ("fadeSeconds", _VAL_SYMBOL, True),
@@ -937,20 +937,20 @@ def _completion_prefix(
         ):
             result.append("resource-id")
         elif (
-            protocol_number == 2225 and command_name == "playsound" and index == 0 and len(params) >= 2
+            command_name == "playsound" and index == 0 and len(params) >= 2
             and (param.name, param.parse_symbol, param.optional) == ("sound", _STRING_SYMBOL, False)
             and (params[1].name, params[1].parse_symbol, params[1].optional) == ("player", _SELECTION_SYMBOL, True)
         ):
             result.append("resource-id")
-        elif protocol_number == 2225 and param.parse_symbol == _BLOCK_STATES_SYMBOL:
+        elif param.parse_symbol == _BLOCK_STATES_SYMBOL and param.name in ("blockStates", "replaceBlockStates"):
             result.append("block-states")
         elif (
-            protocol_number == 2225 and command_name == "camera" and index >= 4 and param.parse_symbol == _RVAL_SYMBOL
+            command_name == "camera" and index >= 4 and param.parse_symbol == _RVAL_SYMBOL
             and (tail := _camera_rotation_tail(packet, params, index, result, hard_enums)) is not None
         ):
             return (*result, "relative-pair", *tail)
         elif (
-            protocol_number == 2225 and command_name == "tickingarea" and index == len(params) - 2
+            command_name == "tickingarea" and index == len(params) - 2
             and param.parse_symbol == _STRING_SYMBOL and param.name == "name"
             and (
                 (param.optional and result in ([("add",), "position", "position"],
@@ -962,7 +962,7 @@ def _completion_prefix(
         ):
             result.append("tickingarea-name" if param.optional else "preload-name")
         elif (
-            protocol_number == 2225 and command_name == "scoreboard" and index == 4 and len(params) == 7
+            command_name == "scoreboard" and index == 4 and len(params) == 7
             and param.parse_symbol == _SCOREBOARD_OPERATOR_SYMBOL and param.name == "operation"
             and result[:3] == [("players",), ("operation",), None] and _is_scoreboard_objective(packet, result[3])
             and params[5].name == "selector" and params[5].parse_symbol == _WILDCARD_SELECTION_SYMBOL
@@ -1025,7 +1025,7 @@ def _score_chain_parameters(packet, params, hard_enums, soft_enum_count: int, in
     return None
 
 
-def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_number: int) -> _ChainedGroups:
+def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _ChainedGroups:
     groups = {}
     for index in dict.fromkeys(getattr(record, "chained_subcommand_indexes", ())):
         if not 0 <= index < len(packet.chained_subcommands):
@@ -1053,7 +1053,7 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_n
             if not first_values:
                 continue
             if (
-                protocol_number == 2225 and native_execute and first_values == ("rotated",)
+                native_execute and first_values == ("rotated",)
                 and tuple((param.name, param.parse_symbol, param.optional) for param in rest) == (
                     ("yaw", _RVAL_SYMBOL, False), ("pitch", _RVAL_SYMBOL, False),
                     ("chainedCommand", 0x08100000 + index, False),
@@ -1062,13 +1062,13 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_n
                 overloads.append(_ChainedOverload((first_values, "relative-pair"), index))
                 continue
             if (
-                protocol_number == 2225 and native_execute and all(value in ("if", "unless") for value in first_values)
+                native_execute and all(value in ("if", "unless") for value in first_values)
                 and (score_parameters := _score_chain_parameters(packet, rest, hard_enums, soft_enum_count, index))
             ):
                 overloads.append(_ChainedOverload((first_values, *score_parameters), index))
                 continue
             if (
-                protocol_number == 2225 and native_execute and first_values == ("align",)
+                native_execute and first_values == ("align",)
                 and tuple((param.name, param.parse_symbol, param.optional) for param in rest) == (
                     ("axes", _STRING_SYMBOL, False), ("chainedCommand", 0x08100000 + index, False),
                 )
@@ -1110,7 +1110,7 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_n
                 if target.parse_symbol == _SELECTION_SYMBOL and not target.optional and (origin_branch or entity_branch):
                     parameters[-1] = "execute-target"
                 elif (
-                    protocol_number == 2225 and len(rest) == 3 and first_values == ("positioned",)
+                    len(rest) == 3 and first_values == ("positioned",)
                     and parameters[1] == ("as",) and rest[0].name == "secondary subcommand" and not rest[0].optional
                     and target.name == "origin" and target.parse_symbol == _SELECTION_SYMBOL and not target.optional
                     and rest[-1].name == "chainedCommand" and not rest[-1].optional
@@ -1122,7 +1122,7 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_n
     return groups
 
 
-def _command_advertisement(packet, protocol_number: int) -> _CommandAdvertisement:
+def _command_advertisement(packet) -> _CommandAdvertisement:
     values = packet.enum_values
     hard_enums = tuple(
         tuple(dict.fromkeys(values[index] for index in enum.values if 0 <= index < len(values)))
@@ -1156,7 +1156,7 @@ def _command_advertisement(packet, protocol_number: int) -> _CommandAdvertisemen
                 continue
             params = overload.params
             prefix = _completion_prefix(
-                packet, params, hard_enums, command_name=record.name, protocol_number=protocol_number,
+                packet, params, hard_enums, command_name=record.name,
             )
             if not prefix:
                 continue
@@ -1166,7 +1166,7 @@ def _command_advertisement(packet, protocol_number: int) -> _CommandAdvertisemen
                 and all(isinstance(ref, (int, tuple)) for ref in prefix[:2])
             ):
                 scoreboard_targets.append((prefix, _is_scoreboard_numeric_overload(packet, params, prefix)))
-        groups = _chained_groups(packet, record, hard_enums, len(soft_enums), protocol_number)
+        groups = _chained_groups(packet, record, hard_enums, len(soft_enums))
         if prefixes or groups:
             for name in names:
                 if prefixes:
@@ -1377,7 +1377,7 @@ class Commands:
         protocol = self.packets.protocol
         binding = protocol.binding
         if raw.packet_id == binding.AvailableCommandsPacket.ID:
-            self._advertisement = _command_advertisement(protocol.decode(raw), protocol.number)
+            self._advertisement = _command_advertisement(protocol.decode(raw))
         elif raw.packet_id == binding.UpdateSoftEnumPacket.ID:
             if self._advertisement is not None:
                 self._advertisement.update_soft_enum(protocol.decode(raw), binding.SoftEnumUpdateType)

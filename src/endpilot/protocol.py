@@ -132,6 +132,12 @@ class _Binding:
         packet = self._packet_types.get(name)
         return packet.ID if packet is not None else None
 
+    def require_packet(self, name: str):
+        packet = self._packet_types.get(name)
+        if packet is None:
+            raise NotImplementedError(f"{name} is unavailable on protocol {self._version.VERSION}")
+        return packet
+
     def __getattr__(self, name: str):
         if (packet := self._packet_types.get(name)) is not None:
             return packet

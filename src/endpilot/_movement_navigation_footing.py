@@ -651,7 +651,7 @@ class NavigationFooting:
         b = self.packets.protocol.binding
 
         observed = (
-            b.CorrectPlayerMovePredictionPacket.ID, b.MovePlayerPacket.ID,
+            b.packet_id("CorrectPlayerMovePredictionPacket"), b.MovePlayerPacket.ID,
             b.packet_id("ServerPlayerPostMovePositionPacket"), b.UpdateBlockPacket.ID,
             b.packet_id("UpdateSubChunkBlocksPacket"), b.LevelChunkPacket.ID, b.packet_id("SubChunkPacket"),
             b.SetActorLinkPacket.ID, b.ChangeDimensionPacket.ID, b.RespawnPacket.ID, b.DisconnectPacket.ID,

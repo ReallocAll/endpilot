@@ -15,8 +15,8 @@ value. Coverage alone cannot identify the source of a gain. See
 `vanilla_item_stack_limits(protocol=2225)` returns a new read-only snapshot
 from exact namespaced item names to their vanilla stack capacities. Keep the
 snapshot for repeated lookups. Paper stacks to 64, snowballs to 16, and iron
-pickaxes to 1. Lookup is local and sends no packets. Other protocols raise
-`ValueError`.
+pickaxes to 1. Lookup is local and sends no packets. Protocols without
+a bundled or derived capacity table raise `ValueError`.
 
 Use the current session's item registry to resolve an observed stack's item
 ID before looking up its capacity. For example, for a known occupied slot:
@@ -189,6 +189,13 @@ inventory into the open storage window. Use `direction="take"` with the
 source range in the window and the destination range in main inventory.
 Use `await bot.transfer_item(direction=..., item=..., count=...)` to wait
 for the contents and consider the full transferable ranges.
+
+When merging into an occupied slot, range transfers use the negotiated
+protocol's stack limits. On protocols other than 2225, the live item map
+must match the vanilla export. For 818 and 859, only a name set is available,
+so the SDK checks the entire set and resolves IDs from the session.
+An unknown capacity can leave a transfer at `unobserved` when no empty
+destination is available. An empty slot can still accept an existing stack.
 
 On protocol 2225, a tracked chested donkey or mule must report a full 16-slot
 equipment window. Use `range(1, 16)` for its cargo and `range(36)` for main
@@ -515,14 +522,14 @@ visible in the world.
 
 ### Organize window slots
 
-With a personal inventory open in survival on 2225 or 2259, use
+With a personal inventory open on an ordinary survival protocol, use
 `await client.move_inventory_stack(12, 2)` or `await bot.inventory.move_stack(12, 2)`
 to move the entire stack into an empty slot. An occupied destination returns
 `destination_occupied` without sending a request, even for compatible stacks.
 Check `result.stop_reason == "complete"` before using the destination.
 A partial correction stays in `result.steps`. Reconcile it before another move.
 
-Protocol 2259 supports `quick_move_window_slot` only for the main inventory
+Outside 2225, ordinary survival protocols support `quick_move_window_slot` for the main inventory
 in a current personal inventory window in survival. Transfers move between
 the hotbar and slots 9–35, filling confirmed compatible stacks (known
 capacity only) before confirmed empty slots. The current source, window,
@@ -574,7 +581,7 @@ verdicts and stack count corrections can arrive before a full item description.
 
 ### Click one observed slot
 
-Protocol 2259 also supports ordinary **main inventory** left/right clicks in
+Ordinary survival protocols support **main inventory** left/right clicks in
 a current personal inventory window in survival (`area="inventory"`). Open
 and refresh the window first; both the cursor and selected slot must have
 current, confirmed descriptions. Compatible merges use the pinned capacity
@@ -907,7 +914,7 @@ slot before submission can raise `RuntimeError` without sending a request.
 Recheck the live inventory before planning another craft. A delayed
 response cannot clear a different stack that appeared after the write.
 
-On protocol 2225, to craft a recipe with multiple results, the SDK needs
+For automatic multi-result crafting on ordinary survival protocols, the SDK needs
 all four slots of the personal crafting grid observed empty and one distinct,
 confirmed empty main inventory slot per result. Supply slots in the order
 of `recipe.results`. This form

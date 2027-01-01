@@ -343,6 +343,7 @@ class Signs:
         packets = self.packets
         protocol = packets.protocol
         b = protocol.binding
+        open_sign = b.require_packet("OpenSignPacket")
         position = target.position
         px, py, pz = position
         dx, dy, dz = FACE_OFFSETS[face]
@@ -384,7 +385,7 @@ class Signs:
                 x, y, z = await self.movement.wait_for_position_sync(timeout=None)
                 await self.movement.look_at((px + 0.5, py + 0.75, pz + 0.5))
                 pending = packets.expect_packet(
-                    (b.OpenSignPacket.ID, b.ChangeDimensionPacket.ID, b.RespawnPacket.ID),
+                    (open_sign.ID, b.ChangeDimensionPacket.ID, b.RespawnPacket.ID),
                     timeout=None, match=matches,
                 )
                 self._check_edit_target(target, epoch)

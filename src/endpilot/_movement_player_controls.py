@@ -77,7 +77,7 @@ class ManualControls:
             interruptions = (b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID, b.RespawnPacket.ID)
             try:
                 await self.packets.wait_for_packet(
-                    (b.CorrectPlayerMovePredictionPacket.ID, *interruptions), timeout=1,
+                    (b.require_packet("CorrectPlayerMovePredictionPacket").ID, *interruptions), timeout=1,
                     match=lambda _: generation != self._reports.pose_generation or self._motion.fall_velocity is not None,
                 )
             except TimeoutError:

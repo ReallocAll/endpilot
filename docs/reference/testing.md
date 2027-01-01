@@ -2,6 +2,30 @@
 
 <a name="testing-and-mcp"></a>
 
+## Cross-version checks on stock Bedrock servers
+
+Each row names the protocols tested in isolated offline RakNet sessions.
+These checks cover the listed actions only. The offline suite also checks
+native encodings without requiring a server.
+
+| Protocols | Procedure and observed result |
+| --- | --- |
+| 776, 859, 1001, 2225, 2259 | Put 60 cobblestone into chest slot 0, then 4 into that same slot. Both range transfers confirmed. Reopening showed 64. In personal inventory, refresh first, move the stack twice, split and return it, then quick-move 63 into 1. The server counted 64. |
+| 776, 859, 944, 1001, 2225, 2259 | Craft one honey bottle automatically and one via the personal grid. Both requests succeeded. Server inventory checks counted six sugar and two glass bottles. |
+| 630, 776, 859, 944, 1001, 2225, 2259 | Play a fixed harp sound at (19.25, 65.5, 87.75), power and unpower a piston, then destroy it. Check decoded coordinates, piston transitions and event 2001. |
+| 766, 776, 819, 2259 | Glide from altitude and use a rocket. Observe a local boost report and a decreasing estimate. The 766 and 776 runs used server-authoritative movement with rewind and an explicit teleport over loaded terrain. |
+| 776, 859, 1001, 2225, 2259 | Request terrain beside glowstone and at Y=319. The SDK calculated 14 for adjacent air and 15 for exposed top air. These are local calculations. Incomplete columns can still yield unknown sky light. |
+| 776, 859, 2225, 2259 | Capture a standing simulation snapshot on a dry stone platform after teleport and synchronization. |
+| 630, 712, 766 | Open and close a single chest with an empty hand. Check 27 slots and lid events. This does not establish item transfer support. |
+| 630, 712, 776, 859, 1001, 2225, 2259 | Check command completion against the operator catalog. All completed `/xp 1l E` and `/execute rotated ~ ~1r`. The 630 catalog used different parameter symbols for `align` and `tickingarea`, so those cases returned no suggestions. |
+
+Packet waits for abilities, death, cooldown and glide boost raise
+`NotImplementedError` when the corresponding packet is absent. A timeout
+still means a supported wait did not see a matching event in time.
+Standalone item-use encoding before 431 requires an empty hand. Embedded
+item use starts at 428. Neither encoding implies complete login or gameplay
+support for that release.
+
 ## Record a packet timeline
 
 Pass a new `endpilot.qa.PacketTimeline` as `timeline=` to `join_address()`,
@@ -89,7 +113,7 @@ a finite, nonzero single-precision value. For example,
 `/camera @s fade time 0.25 0.5 1.0 c` can return `color`. The same also
 works inside `/execute run`. The server checks permitted camera durations.
 
-On protocol 2225, the advertised `/execute rotated` overload takes two
+The advertised `/execute rotated` overload takes two
 absolute or relative angles. A relative angle uses `~` with an optional
 decimal offset, which can start with a decimal point. A relative pitch can
 follow the yaw without a space and can touch the next chain keyword. An
@@ -144,13 +168,13 @@ and replace the quoted target in the original text.
 For advertised position parameters, completion continues after all three
 coordinate components. Both `/execute positioned ~ ~ ~ r` and
 `/execute positioned ~~~r` can return `rotated` and `run`. In either form,
-the replacement covers `r`. On protocol 2225, an advertised
+the replacement covers `r`. An advertised
 `/execute positioned as` branch also continues after `@s` or an exact,
 unquoted one-word name from the current player list and a separator.
 Completion stops along a branch when an earlier argument requires unsupported
 parsing.
 
-On protocol 2225, completion continues after a closed block-state list at an advertised
+Completion continues after a closed block-state list at an advertised
 block-state parameter in an ordinary overload or the native
 `execute if block` and `unless block` overloads. For example,
 `/setblock 13 220 6 minecraft:rail ["rail_direction"=1] d` can return
@@ -162,7 +186,7 @@ or boolean values. Spaces may surround the delimiters. The opening bracket
 can follow the block name directly, and the next token can start immediately
 after the closing bracket. The server validates the states and permissions.
 
-On protocol 2225, `/scoreboard players operation Probe target += Source s`
+`/scoreboard players operation Probe target += Source s`
 can complete the source objective from the current scoreboard objectives.
 The same applies after `=Source` with no space between the operator and the
 source name. In the advertised `execute if/unless score` comparison overload,

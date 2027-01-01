@@ -1040,7 +1040,7 @@ class Blocks(BlockView):
         return None if emission is None else (entry_cost, emission, emission if entry_cost is not None else 0)
 
     def block_light(self, position: tuple[int, int, int]) -> int | None:
-        if (self._closed or self._protocol != 2225 or self._custom_blocks
+        if (self._closed or not self._can_read_block_state() or self._custom_blocks
                 or not isinstance(position, tuple) or len(position) != 3
                 or any(type(axis) is not int for axis in position)):
             return None
@@ -1123,7 +1123,7 @@ class Blocks(BlockView):
         return 1, None
 
     def sky_light(self, position: tuple[int, int, int]) -> int | None:
-        if (self._closed or self._protocol != 2225 or self._custom_blocks or self.dimension_id != 0
+        if (self._closed or not self._can_read_block_state() or self._custom_blocks or self.dimension_id != 0
                 or not isinstance(position, tuple) or len(position) != 3
                 or any(type(axis) is not int for axis in position)):
             return None
@@ -1742,7 +1742,10 @@ class Blocks(BlockView):
         """Request the 16³ section containing position; submission is not a response."""
         b = self.packets.protocol.binding
         x, y, z = position
-        request = b.SubChunkRequestPacket(
+        request_type = b.require_packet("SubChunkRequestPacket")
+        if not hasattr(request_type, "sub_chunk_pos_offsets"):
+            raise NotImplementedError("this protocol lacks offset-based sub-chunk requests")
+        request = request_type(
             dimension_type=self.dimension_id,
             center_pos=b.SubChunkPos(x=x >> 4, y=0, z=z >> 4),
             sub_chunk_pos_offsets=[b.SubChunkPacket.SubChunkPosOffset(x=0, y=y >> 4, z=0)],

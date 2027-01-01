@@ -132,8 +132,9 @@ class ItemUse:
             event = ItemCooldownEvent(packet.item_category, int(packet.duration_ticks))
             return True
 
+        cooldown = b.require_packet("PlayerStartItemCooldownPacket")
         await self.packets.wait_for_packet(
-            (b.PlayerStartItemCooldownPacket.ID, b.DisconnectPacket.ID), match=matches, timeout=timeout,
+            (cooldown.ID, b.DisconnectPacket.ID), match=matches, timeout=timeout,
         )
         assert event is not None
         return event

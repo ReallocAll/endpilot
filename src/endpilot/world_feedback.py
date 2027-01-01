@@ -507,11 +507,11 @@ class WorldFeedback:
         if update is not None:
             self._sound_ids += (update.ID,)
         self._particle_ids = (b.SpawnParticleEffectPacket.ID,)
-        self._block_ids = (b.BlockEventPacket.ID, b.LevelSoundEventPacket.ID)
+        self._block_ids = (b.BlockEventPacket.ID, b.LevelSoundEventPacket.ID,
+                           b.BlockActorDataPacket.ID, b.LevelEventPacket.ID)
         if self._is_2225:
             self._sound_ids += (b.LevelEventPacket.ID,)
             self._particle_ids += (b.LevelEventPacket.ID, b.LevelEventGenericPacket.ID)
-            self._block_ids += (b.BlockActorDataPacket.ID, b.LevelEventPacket.ID)
         self._end_state = end_state
         self._closed = False
         self._subscriptions: dict[object, Callable[[], None]] = {}
@@ -592,8 +592,10 @@ class WorldFeedback:
     def _sound(self, packet, dimension: int) -> SoundEvent | None:
         b = self.binding
         if packet.ID == b.PlaySoundPacket.ID:
-            # Vanilla 2225 encodes PlaySound positions in eighths of a block.
-            position = tuple(axis / 8 for axis in _xyz(packet.pos)) if self._is_2225 else None
+            # Fixed sources use eighths of a block. Attached sources can move.
+            position = None
+            if getattr(packet, "attach_options", None) is None:
+                position = tuple(axis / 8 for axis in _xyz(packet.pos))
             return SoundEvent("play", dimension, packet, packet.name, position)
         if packet.ID == b.StopSoundPacket.ID:
             return SoundEvent("stop", dimension, packet, packet.name)
@@ -707,9 +709,8 @@ class WorldFeedback:
             return None
         return BlockEvent(kind, dimension, position, packet, chest_partner, piston_face, piston_attached_blocks)
 
-    @staticmethod
-    def _block_particle(packet, dimension: int) -> BlockEvent | None:
-        if packet.event_id in _BLOCK_PARTICLE_EVENTS_2225:
+    def _block_particle(self, packet, dimension: int) -> BlockEvent | None:
+        if packet.event_id == 2001 or (self._is_2225 and packet.event_id in _BLOCK_PARTICLE_EVENTS_2225):
             return BlockEvent("block_particle", dimension, _xyz(packet.pos), packet)
         return None
 
@@ -740,8 +741,7 @@ class WorldFeedback:
 
     def _block_event_source(self, kind: str | None):
         if kind == "block_particle":
-            packet_ids = (self.binding.LevelEventPacket.ID,) if self._is_2225 else ()
-            return packet_ids, self._block_particle
+            return (self.binding.LevelEventPacket.ID,), self._block_particle
         if kind == "note_tuning":
             return (self.binding.BlockEventPacket.ID,), self._note_tuning
         if kind == "record_started":
@@ -751,6 +751,8 @@ class WorldFeedback:
 
     async def wait_for_block_event(self, position: _Position | None, kind: str | None, timeout: float) -> BlockEvent:
         packet_ids, project = self._block_event_source(kind)
+        if not packet_ids:
+            raise NotImplementedError(f"no packet for block event {kind!r} on this protocol")
         return await self._wait(packet_ids, project, timeout, position=position, kind=kind)
 
     def subscribe_block_events(

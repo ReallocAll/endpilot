@@ -836,8 +836,9 @@ class Recipes:
         protocol = self.packets.protocol
         window = None if self.containers is None else self.containers.window
         if multiple:
-            if protocol.number != 2225 or times != 1 or window is None or window.container_type != "INVENTORY":
-                raise ValueError("multiple automatic results require protocol 2225 and one craft in an open inventory screen")
+            if (not _supports_feature(protocol.number, "ordinary_survival_actions") or times != 1
+                    or window is None or window.container_type != "INVENTORY"):
+                raise ValueError("multiple automatic results require ordinary survival support and one craft in an open inventory screen")
             if not _fits_crafting_grid(recipe, 2):
                 raise ValueError("the announced recipe does not fit the personal crafting grid")
             _validate_multi_result_slots(recipe, destination_slots)
@@ -1306,8 +1307,6 @@ class Recipes:
             raise ValueError("grid crafting requires one destination slot per recipe result")
         multiple = len(destination_slots) > 1
         if multiple:
-            if self.packets.protocol.number == 2259:
-                raise ValueError("multiple grid results have not been verified on protocol 2259")
             if window.container_type not in ("INVENTORY", "WORKBENCH") or times != 1:
                 raise ValueError("multiple results require one craft in an open inventory screen or workbench")
             _validate_multi_result_slots(recipe, destination_slots)

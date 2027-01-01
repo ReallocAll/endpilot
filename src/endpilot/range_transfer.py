@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 from bedrock_protocol import GameType
 
 from .data.v2225.stack_limits import STACK_LIMITS
-from .item_registry import _matches_2259_item_registry, vanilla_item_stack_limits
+from .item_registry import _matches_vanilla_item_names, _matches_vanilla_item_registry, vanilla_item_stack_limits
 from .containers import (
     _BREWING_FUEL, _BREWING_INPUT, _BREWING_RESULT, _BREWING_SLOTS, _ENDER_CHEST, _FURNACE_SLOTS, _LLAMA, _PACK_ANIMALS,
     _PAIRED_CHEST_BLOCKS, _SHULKER_BOXES, _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
@@ -167,13 +167,15 @@ def _registered_stack_limit(bot: Client, item_id: int) -> int | None:
     registry = bot.item_registry
     if registry is None:
         return None
-    if bot.protocol.number == 2259:
-        # The pinned BDS dataset describes the vanilla registry, not custom
-        # item definitions. Never borrow a capacity for an unverified registry.
-        if not _matches_2259_item_registry(registry.by_id):
-            return None
-        return vanilla_item_stack_limits(2259).get(registry.name_for_id(item_id))
-    return STACK_LIMITS.get(registry.name_for_id(item_id))
+    number = bot.protocol.number
+    name = registry.name_for_id(item_id)
+    if number == 2225:
+        return STACK_LIMITS.get(name)
+    # 818 and 859 have name-only tables. Numeric IDs always come from this session.
+    matches = _matches_vanilla_item_names if number in (818, 859) else _matches_vanilla_item_registry
+    if name is None or not matches(number, registry.by_id):
+        return None
+    return vanilla_item_stack_limits(number).get(name)
 
 
 def _brewing_material_guard(bot: Client, cursor, expected_name: str) -> Callable[[], None]:
@@ -322,14 +324,14 @@ async def _click_window_slot(bot: Client, slot: int, *, area: str, button: str, 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
 
-    personal_2259 = (bot.protocol.number == 2259 and area == "inventory"
+    personal_only = (bot.protocol.number != 2225 and area == "inventory"
                      and bot.game_mode == GameType.SURVIVAL and containers is not None
                      and containers._is_personal_inventory_window(window)
                      and not containers._window_close_requested)
     if (inventory is None or window is None or inventory._cursor_window is not window
-            or (bot.protocol.number != 2225 and not personal_2259)):
+            or (bot.protocol.number != 2225 and not personal_only)):
         raise RuntimeError("open a supported protocol 2225 inventory or container window before clicking; "
-                           "protocol 2259 supports only personal survival main inventory clicks")
+                           "other supported protocols require a personal survival main inventory slot")
     furnace_window = window.container_type in _FURNACE_SLOTS
     brewing_window = window.container_type == "BREWING_STAND"
     workstation = furnace_window or brewing_window
@@ -364,7 +366,7 @@ async def _click_window_slot(bot: Client, slot: int, *, area: str, button: str, 
     if armor_slot or offhand_slot:
         if not containers._is_personal_inventory_window(window) or bot.game_mode != GameType.SURVIVAL:
             raise RuntimeError(f"clicking {area} requires an open personal inventory in survival mode")
-    mode_sensitive = crafting_slot or armor_slot or offhand_slot or workstation or personal_2259
+    mode_sensitive = crafting_slot or armor_slot or offhand_slot or workstation or personal_only
     if mode_sensitive:
         mode_generation = inventory._game_mode_generation()
     chest = window.container_type == "CONTAINER"
@@ -379,7 +381,7 @@ async def _click_window_slot(bot: Client, slot: int, *, area: str, button: str, 
 
     def window_is_current():
         return (inventory._cursor_window is window
-                and (not personal_2259 or (bot._live.inventory is inventory and bot._live.containers is containers
+                and (not personal_only or (bot._live.inventory is inventory and bot._live.containers is containers
                                            and containers.window is window and not containers._window_close_requested
                                            and containers._is_personal_inventory_window(window)
                                            and bot.game_mode == GameType.SURVIVAL))
@@ -529,16 +531,16 @@ async def _click_window_slot(bot: Client, slot: int, *, area: str, button: str, 
     )
 
 
-def _organization_window(bot: Client, timeout: float, *, cursor: bool = False, personal_2259: bool = False):
+def _organization_window(bot: Client, timeout: float, *, cursor: bool = False, personal_only: bool = False):
     _validate_inventory_timeout(timeout)
     inventory, containers, window = bot._live.inventory, bot._live.containers, bot.open_window
     if (inventory is None or containers is None or window is None
             or bot.game_mode != GameType.SURVIVAL):
-        raise RuntimeError("open a supported protocol 2225 window in survival mode")
+        raise RuntimeError("open a supported survival window")
     personal = containers._is_personal_inventory_window(window)
-    personal_2259 = personal_2259 and bot.protocol.number == 2259 and personal
-    if bot.protocol.number != 2225 and not personal_2259:
-        raise RuntimeError("open a supported protocol 2225 window in survival mode")
+    personal_only = personal_only and bot.protocol.number != 2225 and personal
+    if bot.protocol.number != 2225 and not personal_only:
+        raise RuntimeError("open a supported survival window")
     width = None
     storage_name = containers._window_open_block_name
     workbench = cursor and containers._is_workbench_window(window)
@@ -562,8 +564,8 @@ def _organization_window(bot: Client, timeout: float, *, cursor: bool = False, p
                 and bot.game_mode == GameType.SURVIVAL and not containers._window_close_requested
                 and containers._layout_token is layout
                 and inventory._game_mode_generation() is mode and (width is None or storage_width() == width)
-                and (not (cursor or personal_2259) or inventory._cursor_window is window)
-                and (not personal_2259 or containers._is_personal_inventory_window(window)))
+                and (not (cursor or personal_only) or inventory._cursor_window is window)
+                and (not personal_only or containers._is_personal_inventory_window(window)))
 
     if not current():
         raise RuntimeError("the organization window is no longer current")
@@ -582,7 +584,7 @@ def _organization_slots(area: str, width: int | None) -> range:
 
 async def _quick_move_window_slot(bot: Client, slot: int, *, area: str, timeout: float) -> RangeTransferResult:
     inventory, containers, _, width, current = _organization_window(
-        bot, timeout, personal_2259=area == "inventory")
+        bot, timeout, personal_only=area == "inventory")
     if type(slot) is not int or slot not in _organization_slots(area, width):
         raise ValueError("slot is outside the selected organization area")
     into_container = area == "inventory"
@@ -602,7 +604,6 @@ async def _quick_move_window_slot(bot: Client, slot: int, *, area: str, timeout:
         return await _transfer_within(
             bot, item=name, count=item.count, source_slots=source, destination_slots=destination,
             match=None, timeout=timeout, in_container=False, exact_source=item, window_guard=current,
-            personal_2259_capacity=bot.protocol.number == 2259,
         )
     return await _transfer_range(
         bot, direction="put" if into_container else "take", item=name, count=item.count,
@@ -1129,7 +1130,7 @@ async def _transfer_range(
                                      for slot in (0, _SINGLE_CONTAINER_SIZE))
 
         def window_is_current():
-            return (bot._live.containers is containers and bot._live.inventory is inventory
+            return (bot.item_registry is registry and bot._live.containers is containers and bot._live.inventory is inventory
                     and containers.window is window and containers._layout_token is layout
                     and (window_guard is None or window_guard())
                     and not containers._ordinary_chest_replaced()
@@ -1146,7 +1147,7 @@ async def _transfer_range(
         if not item_id:
             return result("unobserved")
 
-        limit = STACK_LIMITS.get(item) if bot.protocol.number == 2225 else None
+        limit = _registered_stack_limit(bot, item_id)
         if deadline is None:
             deadline = loop.time() + timeout
         exclusive_only = guarded_block is None and not animal_cargo
@@ -1194,7 +1195,7 @@ async def _transfer_range(
                 block_container=container_name if entity is None and utility_layout is None else None,
                 _expected_slot_count=slot_count,
                 _range_window_current=(
-                    window_is_current if (guarded_block is not None or tracked_pair or whole_window
+                    window_is_current if (step.expected[1].id or guarded_block is not None or tracked_pair or whole_window
                                           or utility_layout is not None or entity is not None
                                           or match is not None or before_write is not None
                                           or window_guard is not None) else None
@@ -1270,7 +1271,7 @@ async def transfer_container_range(
 
 
 async def _transfer_within(bot, *, item, count, source_slots, destination_slots, match, timeout, in_container,
-                           exact_source=None, window_guard=None, personal_2259_capacity=False):
+                           exact_source=None, window_guard=None):
     if not isinstance(item, str) or not item:
         raise ValueError("item must be a nonempty registered name")
     if type(count) is not int or count < 0:
@@ -1376,7 +1377,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                 target_replaced = True
 
         def window_is_current():
-            return (bot._live.inventory is inventory and bot._live.containers is containers
+            return (bot.item_registry is registry and bot._live.inventory is inventory and bot._live.containers is containers
                     and containers.window is window and containers._layout_token is layout
                     and (window is None or not containers._window_close_requested)
                     and (window_guard is None or window_guard())
@@ -1399,8 +1400,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
         if (in_container and storage_entity is None and not paired and name != _ENDER_CHEST
                 and (name != "minecraft:chest" or containers._storage_block_replaced is None)):
             stop_watching = containers._watch_transfer_block(window.position, observe_target)
-        limit = (STACK_LIMITS.get(item) if bot.protocol.number == 2225 else
-                 _registered_stack_limit(bot, item_id) if personal_2259_capacity else None)
+        limit = _registered_stack_limit(bot, item_id)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         def current():
@@ -1446,16 +1446,8 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                     expected=step.expected,window_is_current=window_is_current,on_submitted=retain_watch_until,
                     on_confirmed=step.confirm,entity=storage_entity,
                 )
-            def step_is_current():
-                if not window_is_current():
-                    return False
-                if not personal_2259_capacity:
-                    return True
-                live=bot.item_registry
-                return (live is not None and live.name_for_id(item_id)==item
-                        and (not step.expected[1].id or _registered_stack_limit(bot,item_id)==limit))
             return await inventory.move_item(
-                step.source,step.destination,step.amount,timeout=left,_window_is_current=step_is_current,
+                step.source,step.destination,step.amount,timeout=left,_window_is_current=window_is_current,
                 _expected_slots=tuple(map(_stack_snapshot,step.expected)),_on_range_confirmed=step.confirm,
             )
 
