@@ -140,7 +140,13 @@ async def steer(run: NavigationRun, step: RouteStep):
     if ice:
         step.walk_input = replace(step.walk_input, ground=replace(step.walk_input.ground, ice_cruise=True))
     brake = None if step.extra is not None else "corridor" if run.travel.rolling else "active"
-    directions = run.surfaces.ground_directions(dx, dz, ice=ice, brake=brake)
+    # Braking into a pivot and pressing forward again on exit can trigger
+    # BDS double-tap sprint. Keep the checked world-space turn at walk speed.
+    sideways = ((step.turning or run.travel.corner_corridor is not None)
+                and run.unassisted_route and not run.has_passage_permissions and step.sprint_strip is None
+                and not (ice or step.deck_walk or step.water_walk or step.descent_walk
+                         or step.walk_input.ground.walk_height or run.launch.parkour_ground_cells))
+    directions = run.surfaces.ground_directions(dx, dz, ice=ice, sideways=sideways, brake=brake)
     if directions is None:
         return run.abandon("unreachable", "edge_unavailable")
     command = WalkCommand(directions)

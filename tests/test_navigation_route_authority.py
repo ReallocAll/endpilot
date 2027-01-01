@@ -236,15 +236,28 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                     if valley:
                         self.assertGreater(packets[frame].pos_delta.y, .4)
 
-    async def test_drop_can_coast_after_a_late_vanilla_boost(self):
-        for ground, vanilla, reset in ((True, True, True), (None, True, False), (True, False, False)):
-            with self.subTest(ground=ground, vanilla=vanilla, reset=reset):
+    async def test_gap_runup_and_drop_can_coast_after_a_late_vanilla_boost(self):
+        for gap, ground, vanilla, reset in (
+            (None, True, True, True), (None, None, True, False), (None, True, False, False),
+            (1, True, True, True), (3, None, True, False), (3, True, False, False),
+        ):
+            with self.subTest(gap=gap, ground=ground, vanilla=vanilla, reset=reset):
                 actor, blocks, bot, rules = self.fixture()
                 actor._reports.observed_ground = ground
                 air, = _hashes_for_name("minecraft:air", protocol=2259)
-                for x in range(3, 10):
-                    for z in range(-5, 6):
-                        region.put_block(blocks, (x, 65, z, 0), air)
+                if gap is None:
+                    goal = FootGoal((6, 65, 0))
+                    rules = replace(rules, vertical_radius=1, search_radius=7)
+                    for x in range(3, 10):
+                        for z in range(-5, 6):
+                            region.put_block(blocks, (x, 65, z, 0), air)
+                else:
+                    # Dirt uses the simulated crossing even at a standing start.
+                    goal, rules = FootGoal((4, 66, 0)), region.RULES
+                    dirt, = _hashes_for_name("minecraft:dirt", protocol=2259)
+                    region.put_block(blocks, (gap - 1, 65, 0, 0), dirt)
+                    for z in range(-8, 9):
+                        region.put_block(blocks, (gap, 65, z, 0), air)
                 boosted = False
                 coast, plans = [], []
 
@@ -256,13 +269,14 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                         coast.append(packet)
                         if reset and len(coast) == 2:
                             observe_speed(bot, actor, coast[0].client_tick, False)
-                    elif not boosted and packet.pos.x > 2.5 and directional(packet):
+                    elif not boosted and packet.pos.x > (gap or 3) - .5 and directional(packet):
+                        self.assertEqual(packet.move.y, 0)
+                        self.assertEqual(packet.pos_delta.y, 0)
                         boosted = True
                         observe_speed(bot, actor, packet.client_tick - 1, True, vanilla=vanilla)
 
                 actor._send_typed_input = send
-                result = await bot.navigate(FootGoal((6, 65, 0)), ticks=100, timeout=10, on_plan=plans.append,
-                                            rules=replace(rules, vertical_radius=1, search_radius=7))
+                result = await bot.navigate(goal, ticks=100, timeout=10, on_plan=plans.append, rules=rules)
                 self.assertTrue(boosted)
                 self.assertTrue(coast)
                 self.assertFalse(any(directional(p) or any("JUMP" in f.name for f in p.input_data)
@@ -481,6 +495,8 @@ class RouteGuardCursorContracts(IsolatedAsyncioTestCase):
                 turning = [p for p in packets if min(abs(p.pos_delta.x), abs(p.pos_delta.z)) > .01]
                 self.assertEqual(bool(turning), not regions)
                 for p in turning:
+                    # Avoid a second forward press while carrying speed through the pivot.
+                    self.assertGreater(abs(p.move.x), abs(p.move.y))
                     for dx in (-.3, .3):
                         for dz in (-.3, .3):
                             self.assertIn((math.floor(p.pos.x+dx), 66, math.floor(p.pos.z+dz)), plan.nodes)

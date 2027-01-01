@@ -8,11 +8,12 @@ import asyncio
 import math
 from typing import Literal
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ._route_state import RECHECK, GroundSweep, ReleaseGeometry
 from ._route_arrival import ROLLING_LANDING, rolling_departure
 from ._movement_wire import InputReceipt
+from ._movement_types import _wrap_yaw
 from ._route_contracts import _input_release_outcome
 
 from ._route_motion import _PredictedDescent, _StraightWalkUnsafe, _walking_footprint
@@ -143,7 +144,8 @@ class OrdinaryCrossing:
         self.step_down = (edge.kind == "drop" and source[1] == landing[1] + 1
                           and abs(source[0] - landing[0]) + abs(source[2] - landing[2]) == 1
                           and not edge.allow_ice)
-        self.witnessed = (self.step_down or self.edge.allow_ice or self.contact is not None or self.from_descent or self.axial_source is not None
+        self.gap = edge.kind == "jump" and _is_gap_jump(source, landing)
+        self.witnessed = (self.step_down or self.gap or self.edge.allow_ice or self.contact is not None or self.from_descent or self.axial_source is not None
                           or self.contact_hop or self.launch == "supported_drop" or self.owner.goal_spec.pickup_descent)
         self.ground_hit = None
         self.predicted = None
@@ -376,9 +378,9 @@ class OrdinaryCrossing:
         if actor._standard_ground_motion(self.owner.world.blocks):
             return True
         # A late vanilla speed change affects acceleration, not a simulated
-        # zero-input coast. It grants neither sprint ownership nor a new jump.
+        # zero-input coast. A gap run-up can need that stop before takeoff.
         boost = actor._observed_sprint_speed_at
-        return (neutral_release and self.witnessed and (self.jump_submitted or self.step_down)
+        return (neutral_release and self.witnessed and (self.jump_submitted or self.step_down or self.gap)
                 and boost is not None and boost[1] == self.generation
                 and self.owner.surfaces.neutral_sprint_motion()
                 and self.last_wire is not None and self.last_wire[0].confirmed
@@ -672,6 +674,12 @@ class OrdinaryCrossing:
             self.owner.travel.land(self.landing[1])
             self.completed = True
             return ROLLING_LANDING
+        # BDS can interpret a second forward press as sprint during a
+        # walk-speed takeoff. Strafe along the same world vector and check
+        # the actual input against both the planned step and its coast.
+        if (controls.forward and (self.gap or self.step_down) and self.owner.cursor.movement_only
+                and not (self.owner.leases.opened_passages or self.owner.leases.pressure_passages)):
+            controls = replace(controls, strafe=controls.forward, forward=0., yaw=_wrap_yaw(controls.yaw + 90.))
         step = _simulate_dry_step(current,controls)
         if (not self.approach_current(controls) or not self.matches(expected,step)
                 or not isinstance(self.coast_from(step),tuple)):
