@@ -738,6 +738,23 @@ class SearchPass:
             cost = sum(search.ordinary_cost(a, b) for a, b in pairwise(prefix))
             return NavigationPlan(*search.args, "partial", prefix, cost=cost, expanded=search.expanded)
 
+    def unresolved_boundary(self):
+        search = self.search
+        if (self.optimistic or not search.outside_window or search.accept_terrain is None
+                or search.window.clipped_unknown is None or not search.clipped
+                or not search.water or search.wading_start):
+            return False
+        if search.unresolved_exit:
+            return True
+        # Only a disjoint rectangle rules out every possible match.
+        # Publication bounds use chunk coordinates, including both ends.
+        bounds = search.graph.blocks.published_bounds
+        if not search.uncertain or bounds is None or not isinstance(search.goal.goal, (NearXZGoal, XZGoal)):
+            return False
+        left, right, near, far = search.goal_bounds._horizontal_extent()
+        x0, x1, z0, z1 = bounds
+        return right >> 4 < x0 or left >> 4 > x1 or far >> 4 < z0 or near >> 4 > z1
+
     def can_observe_boundary(self):
         """Replay the first uncertain edges that a speculative route could expose."""
         search = self.search
@@ -945,9 +962,7 @@ class SearchPass:
             # The goal lies outside this window and all observed exits
             # have been tried. A speculative pass can only offer a new
             # frontier by crossing a first unresolved edge to a new cell.
-            if (not self.optimistic and self.search.outside_window and self.search.accept_terrain is not None
-                    and self.search.window.clipped_unknown is not None and self.search.clipped
-                    and self.search.water and self.search.unresolved_exit and not self.search.wading_start):
+            if self.unresolved_boundary():
                 for _, neighbor in self.unknown_steps:
                     yield from self.search.pause()
                     if self.search.timed_out():

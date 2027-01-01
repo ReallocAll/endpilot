@@ -315,3 +315,31 @@ class UnknownWindowDetour(IsolatedAsyncioTestCase):
             counts.append(result.expanded)
         # Both orders pay once for local search and once for the dry proof.
         self.assertEqual(*counts)
+
+    async def test_distant_unpublished_goal_keeps_a_detour_to_the_near_edge(self):
+        for center in (21, 16):
+            with self.subTest(center=center):
+                bot, actor, blocks, rules = self.side_gap()
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                # Leave a dry side exit and a missing, unrequestable step.
+                # The east wall extends beyond both sides of the first window.
+                for x in range(-5, 0):
+                    put_block(blocks, (x, 65, 0, 0), stone)
+                for z in (-2, -3):
+                    for y in (66, 67, 68):
+                        put_block(blocks, (1, y, z, 0), stone)
+                blocks._published_bounds = (-1, 0, -1, 0)
+                plans = []
+                with patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send:
+                    result = await bot.navigate(
+                        NearXZGoal((center, 0), 5), rules=replace(rules, max_expansions=520),
+                        ticks=200, timeout=10, route_guard=lambda view: view.phase != "adopted",
+                        on_plan=plans.append)
+                send.assert_not_awaited()
+                if center == 21:
+                    self.assertEqual((result.status, plans), ("unknown", []))
+                    self.assertLess(result.expanded, 520)
+                else:
+                    # The center is still outside, but x=11 is reachable.
+                    self.assertEqual(result.status, "stopped")
+                    self.assertEqual(plans[0].status, "partial")
