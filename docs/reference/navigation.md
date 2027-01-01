@@ -1285,7 +1285,10 @@ walking, so short grass can cover the approach, landing or braking cell.
 On protocol 2259, a fixed foot or nearby horizontal goal can end in
 one layer of still water. With swimming enabled and no edits or passage
 operations, the player can enter straight from a dry bank two to eight
-blocks away. The entry lane must support a return to the bank. For
+blocks away. A stopped walk from an earlier water exit can use its
+verified dry support for this departure. It is rechecked at the first
+input submission and cannot confirm the new landing.
+The entry lane must support a return to the bank. For
 goals spanning at most five columns on each axis, the player can also
 stop on the shallow bed and turn once by 90 degrees, then wade two
 to twelve blocks on continuous support. Both legs require two extra
