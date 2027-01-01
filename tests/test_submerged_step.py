@@ -97,7 +97,7 @@ class SubmergedStep(IsolatedAsyncioTestCase):
                 await self.rise_at_step(case)
 
     async def test_late_step_correction_after_neutral_release(self):
-        for case in ("late", "missing", "grounded", "changed_bank", "low_air"):
+        for case in ("late", "delayed_face", "missing", "grounded", "changed_bank", "low_air"):
             with self.subTest(case=case):
                 await self.rise_at_step(case, delayed=True)
 
@@ -160,6 +160,8 @@ class SubmergedStep(IsolatedAsyncioTestCase):
                 actor._navigation_air_supply = lambda: 79
             elif case == "lost_lower" and len(frames) == 8:
                 forget_block(blocks, (12, 63, 0, 0))
+            elif case == "delayed_face" and len(frames) == 25:
+                later(correct, tick, 11.69993, 65.803719)
             elif case in ("late", "deep") and len(frames) == 15:
                 # Two release frames, then twelve neutral inputs before
                 # the first server correction covering the push.
@@ -180,11 +182,11 @@ class SubmergedStep(IsolatedAsyncioTestCase):
                                         on_event=lambda event: events.append(event.kind))
         self.assertFalse(result.release_failure)
         self.assertEqual(events.count("recovery"), 1)
-        expected = case in ("contact", "late", "deep")
+        expected = case in ("contact", "late", "deep", "delayed_face")
         self.assertEqual(result.arrived, expected, result)
         self.assertEqual(events.count("transition_completed"), int(expected))
         if delayed:
-            end = 15 if case in ("late", "missing", "deep") else 8
+            end = {"late": 15, "deep": 15, "delayed_face": 25, "missing": 27}.get(case, 8)
             self.assertFalse(any(flags.UP in f or flags.WANT_UP in f for f in frames[1:end]))
             self.assertEqual(result.budget_ticks_charged, len(frames))
             if expected:
@@ -193,7 +195,7 @@ class SubmergedStep(IsolatedAsyncioTestCase):
                 self.assertEqual(len(frames), end)
                 self.assertEqual(result.reason, "edge_unavailable")
         self.assertNotIn(flags.UP, frames[1])
-        jumps = {"lost_runout": 1, "no_ground": 1, "contact": 2, "late": 2, "deep": 2}
+        jumps = {"lost_runout": 1, "no_ground": 1, "contact": 2, "late": 2, "deep": 2, "delayed_face": 2}
         self.assertEqual(sum(flags.JUMP_PRESSED_RAW in f for f in frames), jumps.get(case, 0))
         self.assertEqual(shelf, expected or case == "no_ground")
         if result.arrived:
