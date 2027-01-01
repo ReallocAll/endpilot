@@ -51,6 +51,23 @@ class ConfinedExit(TestCase):
                 self.assertEqual(spare.nodes, only.nodes)
                 self.assertLessEqual(spare.expanded, limit + (32 - limit) // 8)
 
+    def test_missed_final_descent_prefers_an_alternative_but_still_allows_retry(self):
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        landing = (4, 65, 0)
+        for side in (True, False):
+            bot = corridor(roof=None, side=side)
+            actor, blocks = bot._live.movement, bot._live.blocks
+            for x in range(1, 4):
+                put_block(blocks, (x, 65, 0, 0), stone)
+            for source in ((3, 66, 0), (3, 66, 1)):
+                with self.subTest(side=side, source=source):
+                    graph, start, goal, _, _, args = actor._prepare_navigation_plan(
+                        blocks, NearXZGoal((9, 0), 0), RULES)
+                    args["window"] = replace(args["window"], missed_exit=(source, landing))
+                    plan = graph.plan(start, goal, **args)
+                    expected = (4, 66, 3) if side and source == (3, 66, 0) else landing
+                    self.assertEqual((plan.status, plan.endpoint), ("partial", expected))
+
     def test_the_final_approach_keeps_a_direct_exit_into_the_tunnel(self):
         for goal in (FootGoal((7, 65, 0)), NearXZGoal((7, 0), 0)):
             with self.subTest(goal=goal):

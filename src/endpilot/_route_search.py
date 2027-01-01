@@ -370,8 +370,7 @@ class RouteSearch:
                     # Keep work for the full solver even if both probes fail.
                     limit = self.dry_probe_limit(graph, current, current_goal, limit) if detour else min(384, limit // 2)
                 steps = graph._plan_steps(
-                    current, current_goal,
-                    limit=limit,
+                    current, current_goal, limit=limit,
                     expired=self.budget.expired,
                     should_pause=should_pause,
                     launch=(replace(launch, defer_walk_edge=probe_deferral)
