@@ -17,6 +17,7 @@ from ._route_motion import (
     _ICE_RETENTION, _ICE_REST_SPEED,
     _SPRINT_RESET_TIMEOUT,
     _StraightWalkUnsafe,
+    _WalkInterrupted,
 )
 from .client_clock import TICK_PERIOD_NS
 from .simulation import _GROUND_FRICTION, _REST_SPEED
@@ -436,6 +437,17 @@ async def submit_ground_input(
                 and receipt.current(owner.reports) and can_release_input(owner)):
             owner.actor.require_release_since(submitted_tick+int(directional))
 
+def _ordinary_release_ticks(speed):
+    """Neutral frames until ordinary ground motion settles, including key release."""
+    if not math.isfinite(speed):
+        return math.inf
+    frames = 0
+    while speed >= _REST_SPEED:
+        speed *= _GROUND_FRICTION
+        frames += 1
+    return max(2, frames)
+
+
 async def send_ground_frame(
     owner,
     directions,
@@ -487,6 +499,14 @@ async def send_ground_frame(
                 check_pressure_step(owner,origin, proposal, retention=retention)
             if runout or owner.world.rules.pressure_passages or passage_validate is not None:
                 runout_proof = origin, proposal, owner.actor._ground_speed_pose(), owner.actor._movement_speed
+
+        # A level walk can inherit the landing's obligation to coast to rest.
+        if directional and not profile.ground.ice_cruise:
+            coast = owner.controls.resolved_geometry(geometry)
+            if coast.direct and not coast.ice:
+                speed = max(abs(proposal[i] - origin[i]) for i in (0, 2)) * retention
+                if owner.budget.remaining <= _ordinary_release_ticks(speed):
+                    raise _WalkInterrupted(owner.outcome("budget"))
 
     def mark(tick):
         if runout_proof is not None:

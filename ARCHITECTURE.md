@@ -200,6 +200,14 @@ completion. After callbacks, normal dispatch rechecks the route and simulates
 the next crossing from the current velocity before consuming the landing.
 A veto here leaves the first crossing's stop available.
 
+A level walk can inherit that stop. Before submitting each directional
+frame on ordinary ground with a direct coast, use the projected movement
+and ground friction to count the neutral ticks needed to settle. Keep
+those ticks in the caller's allowance. If the next input would spend
+them, release from the current pose and report budget exhaustion. This
+estimate reserves time only. The release still checks the actual terrain
+and motion before reporting its result.
+
 [Baritone checks the space beyond a descent before carrying speed](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementDescend.java#L274-L293).
 A one-block dry drop can use a level runout on the route. Without one,
 use the graph's short descent permission and simulate a compact drop

@@ -88,10 +88,15 @@ class InputState:
     def geometry(self) -> ReleaseGeometry:
         return self._geometry
 
+    def resolved_geometry(self, geometry: ReleaseGeometry) -> ReleaseGeometry:
+        if geometry.retain:
+            return self.geometry
+        return replace(geometry, direct=self.geometry.direct if geometry.direct is None else geometry.direct,
+                       ice=self.geometry.ice if geometry.ice is None else geometry.ice)
+
     def select_release_geometry(self, geometry: ReleaseGeometry):
         """The actual/current coast proof may change without issuing input."""
-        self._geometry = replace(geometry, direct=self.geometry.direct if geometry.direct is None else geometry.direct,
-                                 ice=self.geometry.ice if geometry.ice is None else geometry.ice)
+        self._geometry = self.resolved_geometry(geometry)
 
     def clear_surface(self, *, retain_sweep=False, keep_entry=False, direct=None):
         sweep = self.geometry.sweep
@@ -107,8 +112,7 @@ class InputState:
 
     def record_ground(self, geometry: ReleaseGeometry):
         self._release_input = True
-        if not geometry.retain:
-            self.select_release_geometry(geometry)
+        self.select_release_geometry(geometry)
 
     def acknowledge_release(self):
         self._release_input = False

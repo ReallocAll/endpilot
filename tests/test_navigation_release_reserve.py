@@ -1,9 +1,12 @@
 """Ordinary direction handoffs leave bounded time for their release."""
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from endpilot import FootGoal
+from endpilot import Client, FootGoal
+from endpilot.block_data import _hashes_for_name
+from native_ground import RegionNativeModel, RULES, put_block
 from endpilot._route_action import NavigationRun, _ordinary_release_seconds
 from endpilot._route_motion import _WalkInterrupted
 from endpilot._route_state import CONTROL_RELEASE
@@ -67,3 +70,31 @@ class NavigationReleaseReserve(IsolatedAsyncioTestCase):
         self.assertLess(_ordinary_release_seconds(.01), _ordinary_release_seconds(.2))
         self.assertEqual(_ordinary_release_seconds(0), .1)
         self.assertLessEqual(_ordinary_release_seconds(100), .4)
+
+    async def test_walk_after_rise_keeps_enough_ticks_to_coast(self):
+        for ticks, status in ((28, "budget"), (40, "budget"), (80, "reached")):
+            with self.subTest(ticks=ticks):
+                actor, blocks = RegionNativeModel().fixture()
+                bot = Client("Rise", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                for x in range(3, 10):
+                    for z in range(-4, 5):
+                        put_block(blocks, (x, 66, z, 0), stone)
+                inputs = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    inputs.append(bool(packet.move.x or packet.move.y))
+
+                actor._send_typed_input = send
+                rules = replace(RULES, vertical_radius=1, preserve_ordinary_route=False)
+                result = await bot.navigate(FootGoal((8, 67, 0)), rules=rules, ticks=ticks, timeout=10)
+                self.assertEqual(result.status, status)
+                self.assertEqual(actor.state.feet_position[1], 67)
+                self.assertEqual(actor.state.velocity, (0, 0, 0))
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertLessEqual(result.charged_ticks, ticks)
+                self.assertEqual(result.cleanup_ticks_charged, 0)
+                self.assertEqual(inputs[-2:], [False, False])

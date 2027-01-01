@@ -1,10 +1,9 @@
 """Navigation lifecycle, action boundaries and domain bindings."""
 from ._route_follow import parked_status
-from ._route_input import release as release_route_input, send_ground_frame
+from ._route_input import _ordinary_release_ticks, release as release_route_input, send_ground_frame
 from ._route_passages import passage_timeout_outcome, watch_passages
 from dataclasses import dataclass, replace
 import asyncio
-import math
 from collections.abc import Callable
 from contextlib import asynccontextmanager, closing
 from fractions import Fraction
@@ -54,7 +53,7 @@ from ._route_watch import _FlatRouteWatch
 from .client_clock import TICK_PERIOD_NS
 from .navigation import _EntityGoal, NavigationResult, NavigationRules
 from ._navigation_goals import _VisibilityBudgetExhausted, _VisibilityScanBudget
-from .simulation import _GROUND_FRICTION, _REST_SPEED
+from .simulation import _REST_SPEED
 
 from ._movement_types import (
     _NavigationMiningEvidence, _FollowTargetLost, _RouteGoalMoved, _NavigationGroundSpeedLost, _NAVIGATION_SEARCH_SLICE_NS
@@ -84,11 +83,7 @@ class RouteInteractions:
 
 def _ordinary_release_seconds(speed):
     """Bound the two neutral frames and ordinary ground coast in server ticks."""
-    frames = 0
-    while math.isfinite(speed) and speed >= _REST_SPEED and frames < 8:
-        speed *= _GROUND_FRICTION
-        frames += 1
-    return max(2, frames if math.isfinite(speed) else 8) * TICK_PERIOD_NS / 1e9
+    return min(8, _ordinary_release_ticks(speed)) * TICK_PERIOD_NS / 1e9
 
 
 class NavigationRun:
