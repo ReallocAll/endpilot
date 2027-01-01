@@ -111,28 +111,52 @@ class SubmergedStart(IsolatedAsyncioTestCase):
         self.assertEqual(sum(self.flags.JUMP_RELEASED_RAW in f for f in self.frames), 1)
         self.assertFalse(self.actor._motion.jump_was_pressed)
 
-    async def test_seven_layer_ascent_observes_the_next_section_before_rising(self):
+    def column(self, top):
         air, = _hashes_for_name("minecraft:air", protocol=2259)
-        for y in range(66, 76 + 1):
+        for y in range(66, top + 4):
             for layer in (0, 1):
-                put_block(self.blocks, (0, y, 0, layer), _SOURCE_WATER_HASH if y < 73 and not layer else air)
-        forget_block(self.blocks, (0, 76, 0, 0))
+                value = _SOURCE_WATER_HASH if y < top and not layer else air
+                put_block(self.blocks, (0, y, 0, layer), value)
+        return air
+
+    async def test_seven_layer_ascent_observes_the_next_section_before_rising(self):
+        await self.observe_column(73)
+
+    async def test_fourteen_layer_ascent_observes_headroom_across_section_boundary(self):
+        await self.observe_column(80)
+
+    async def observe_column(self, top):
+        air = self.column(top)
+        roof = (0, top + 3, 0, 0)
+        forget_block(self.blocks, roof)
         observed = []
 
         async def observe(blocks, sections, current):
             self.assertTrue(current())
             self.assertFalse(self.frames)
             observed.append(sections)
-            put_block(blocks, (0, 76, 0, 0), air)
+            put_block(blocks, roof, air)
             return True
 
         self.actor._observe_navigation_terrain = observe
-        result = await self.bot.navigate(self.goal, rules=replace(self.rules, vertical_radius=12),
+        result = await self.bot.navigate(self.goal, rules=replace(self.rules, vertical_radius=16),
                                          ticks=3, timeout=3)
-        self.assertEqual(observed, [{(0, 4, 0)}])
+        self.assertEqual(observed, [{(0, roof[1] // 16, 0)}])
         self.assertEqual((result.status, result.frames), ("budget", 3))
         self.assertFalse(result.arrived)
         self.assertTrue(all(self.flags.WANT_UP in f for f in self.frames[:3]))
+        self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[3])
+
+    async def test_deep_ascent_rejects_excess_depth_low_ceiling_and_vertical_limit(self):
+        for top, limit, ceiling in ((81, 16, False), (80, 13, False), (80, 16, True)):
+            self.column(top)
+            if ceiling:
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                put_block(self.blocks, (0, top + 1, 0, 0), stone)
+            result = await self.bot.navigate(self.goal, rules=replace(self.rules, vertical_radius=limit),
+                                             ticks=3, timeout=3)
+            self.assertFalse(result.arrived)
+            self.assertFalse(self.frames)
 
     def bank(self):
         air, = _hashes_for_name("minecraft:air", protocol=2259)

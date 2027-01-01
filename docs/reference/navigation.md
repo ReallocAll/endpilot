@@ -1343,7 +1343,13 @@ On stock protocol 2259 an upright player can start submerged. For a
 fixed cell or column goal, live navigation with swimming enabled can
 recover from an observed still-water column before the first walk plan.
 It reports a `recovery` event and spends the same input and time budgets.
-It can hold jump for up to four seconds through at most seven water layers.
+It can hold jump for up to four seconds through seven source layers.
+For eight to fourteen layers the limit is 96 inputs or 4.8 seconds,
+whichever comes first. In fourteen layers the first position correction
+can arrive after 4.5 seconds even during continuous ascent. Deeper
+starts lack timing and air evidence. Without a verified exit, the bot
+releases input and may sink again. Reaching the surface alone does not
+confirm arrival.
 It requests missing sections above the water before rising and rechecks
 clearance on each input. A fresh surface correction with low air allows
 up to three additional seconds of upward input to recover breath within
