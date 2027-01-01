@@ -151,8 +151,17 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
             and owner.partial_advances(owner.cursor.current_goal, partial_drop.endpoint)
         )
 
+    def supported_route():
+        # A verified window authorizes only its current suffix. The released
+        # launch and its trajectory still need fresh local support.
+        return (owner.unassisted_route or (
+            owner.cursor.route is active and active.candidate.current_detour_segment
+            and owner.cursor.movement_only and not owner.cursor.terrain_prefix
+            and owner.cursor.current_goal.fixed_walk_goal() and current_partial_drop()
+        ))
+
     def supported_departure():
-        return (owner.unassisted_route and (owner.cursor.plan.status == "found" or current_partial_drop())
+        return (supported_route() and (owner.cursor.plan.status == "found" or current_partial_drop())
                 and owner.actor._navigation_supported_step_start(owner.world.blocks, source, landing) is not None)
 
     async def supported_drop():
@@ -164,7 +173,7 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
                 return owner.outcome("budget")
         if (result := owner.interrupted()) is not None:
             return result
-        if partial_drop is not None and not current_partial_drop():
+        if not supported_route() or partial_drop is not None and not current_partial_drop():
             return owner.abandon("unknown", "edge_unavailable")
         departure, edge, reads = owner.edges.supported_step(source, landing, axial=True)
         if not isinstance(edge, _OrdinaryEdge):
