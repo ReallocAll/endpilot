@@ -1529,6 +1529,14 @@ more ticks of the same budget holding position. This gives a delayed
 ground correction time to confirm the release. Navigation checks the
 actual stance and plans again before sending another direction.
 
+When a walk onto a partial-height surface such as layered snow receives
+an unexpected airborne correction, navigation can hold neutral input
+for up to 20 ticks once within the same budget. It reserves two ticks
+for cleanup. Resuming requires a fresh grounded release report and
+clearance at the actual footprint on the same section of the route.
+The bot then plans again from that position. A missing release report
+can still leave `input_release_unconfirmed` set.
+
 When a one-block descent would normally require space to run past the
 landing, the bot can also check a shorter motion from its actual stopped
 position. This requires a verified trajectory that stops on the landing
