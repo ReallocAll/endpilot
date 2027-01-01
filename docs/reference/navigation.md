@@ -1107,7 +1107,9 @@ supported hashed palettes for protocols 2225 and 2259. Pass integer feet
 cells. The banks can be at the same height. For a player already standing
 in one block of still water, use the submerged feet cell as the source
 and a dry landing one block higher. This exit needs a straight, shallow
-lane with stable support and room to brake beyond the bank.
+lane with stable support and room to brake beyond the bank. Dry bank
+cells use the same foot clearance as walking, so short grass can cover
+the approach, landing or braking cell.
 
 To leave the shallows, use `await bot.navigate(FootGoal(bank),
 rules=NavigationRules(allow_swimming=True))` from rest near the center of

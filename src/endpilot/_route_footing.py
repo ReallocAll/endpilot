@@ -224,7 +224,7 @@ class SurfaceChecks:
             return False
         x, y, z = self.actor.input_position
         return abs(y - (level + 1.62)) <= 0.001 and all(
-            self.world.blocks.terrain.flat_stance(cell) is True
+            self.world.blocks.terrain.flat_stance(cell, allow_vegetation=True) is True
             and self.world.blocks._dry_full_support((cell[0], cell[1] - 1, cell[2]), excluded=_UNSTABLE_WATER_FOOTING)
             is True
             for cell in deck | _walking_footprint(level, x, z)

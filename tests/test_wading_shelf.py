@@ -238,7 +238,11 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                     put_block(blocks, (x, y, z, 1), air)
 
     async def test_shallow_channel_jumps_onto_the_bank_after_one_grounded_report(self):
-        bot, actor, _ = self.shallow_channel()
+        bot, actor, blocks = self.shallow_channel()
+        grass, = _hashes_for_name("minecraft:short_grass", protocol=2259)
+        for cell in (SOURCE, SHALLOW_LANDING, (7, 66, 0)):
+            put_block(blocks, (*cell, 0), grass)
+        self.assertIs(bot.observed_wading_crossing(SOURCE, SHALLOW_LANDING), True)
         protocol = actor.packets.protocol
         b = protocol.binding
         flags = b.PlayerAuthInputPacket.InputData
@@ -273,6 +277,9 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
         self.assertGreater(len(held), 1)
         self.assertEqual(held, list(range(edge.client_tick, edge.client_tick + len(held))))
         self.assertAlmostEqual(edge.pos.y - 66.62, .04, places=4)
+
+        put_block(blocks, (*SHALLOW_LANDING, 1), _SOURCE_WATER_HASH)
+        self.assertIs(bot.observed_wading_crossing(SOURCE, SHALLOW_LANDING), False)
 
     def shallow_channel(self):
         bot, actor, blocks, _, stone = self.channel(continuation=False)

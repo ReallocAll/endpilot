@@ -205,7 +205,7 @@ class WaterTerrain:
 
         def dry(n):
             return (self.world._dry_full_support(at(n, y - 1), excluded=_UNSTABLE_WATER_FOOTING),
-                    self.stance_clearance(at(n, y)), self.stance_clearance(at(n, y + 1)))
+                    self.stance_clearance(at(n, y), allow_vegetation=True), self.stance_clearance(at(n, y + 1)))
 
         # Heights in the lane are relative to the dry bank.
         if wet_start:
