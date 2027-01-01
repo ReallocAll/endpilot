@@ -283,6 +283,37 @@ class PoseEvidence:
                    for a, b in zip(points, points[1:])
                    for touched in footprint_cells(a[0], cell[1], a[2], b[0] - a[0], b[2] - a[2]))
 
+    def _corrected_walk_speed_release(self, tick: int) -> bool:
+        """Correlate a turn's neutral input with a grounded correction."""
+        if not self._ground_speed_inputs or self._tick != tick + 1:
+            return False
+        frame = self._ground_speed_inputs[-1]
+        if self._ground_stop_input is not None and self._ground_stop_input[0] is frame:
+            return False  # Explicit stops have separate world and stance checks.
+        sent, before, moving, checked, proposed, airborne = frame
+        boost = self._observed_sprint_speed_at
+        if (sent != tick or moving or not checked or airborne or before[0] is None
+                or boost is None or boost[3] != before or self._sprinting):
+            return False
+        # A provisional stance carries its position sequence. Once grounded,
+        # use only the immediately preceding movement that triggered the burst.
+        sequence = before[3][-1]
+        if sequence is None and boost[0] == tick - 1:
+            sequence = self._ground_speed_moved_sequence
+        pose = self._ground_speed_pose()
+        ground = self._reports.server_grounding
+        return (sequence is not None and self._positions.sequence == sequence + 1
+                and pose is not None and pose[:2] == before[:2] and pose[2] == before[2] + 1
+                and pose[3] == (*before[3][:-1], None)
+                and ground is not None and ground[:2] == (tick, True)
+                and ground[2] is self.position is self._positions.input_origin
+                and self._reports.external_motion_position_sequence not in (sequence, sequence + 1)
+                and self._reports.teleport_pending is None and not self._changing_dimension
+                and self._motion.jump.floor is None and self._motion.pending_landing is None
+                and self._motion.unconfirmed_ground_release_tick is None
+                and self._foot_cell(ground[2]) == self._foot_cell(proposed)
+                and abs(ground[2][1] - proposed[1]) <= .001)
+
     def _observe_movement_speed(self, packet) -> None:
         speed = movement_speed_attribute(packet)
         if speed is None:
@@ -327,6 +358,8 @@ class PoseEvidence:
                              and self._ground_speed_pose_matches(frame[1], pose, same_action=False)
                              and self._positions.sequence == sequence and self._positions.input_origin == frame[4]
                              and sprint is self._observed_sprint_speed_at)
+            if not (released or late_stop or corrected_stop):
+                corrected_stop = self._corrected_walk_speed_release(tick)
             if not (released or late_stop or corrected_stop):
                 return
 
