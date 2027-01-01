@@ -203,7 +203,7 @@ async def claim_window(owner, approach, goal, window, crossing_clear):
                 return None
             cursor.preview = None
             candidate = await owner.finish_search(preview.job)
-            if not preview.current(owner):
+            if preview.job.deferred_approach or not preview.current(owner):
                 return None
             if candidate is not None and candidate.activation_reads.current:
                 return candidate

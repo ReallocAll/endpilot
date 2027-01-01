@@ -527,9 +527,9 @@ class NavigationRun:
                 if self.actor.input_position is None or not self.actor._ray_pose_current:
                     raise _WalkInterrupted(self.abandon("unknown", "position_changed"))
                 self.walk_recovery.note_motion()
-                # A forecast becomes eligible once we have actually arrived
-                # at its origin. Until then it owns its already paid work.
-                if (parked or not job.staged) and self.walk_recovery.retire_stalled_search(job.detour):
+                approach = job.staged and not parked
+                if self.walk_recovery.retire_stalled_search(job.detour, approach=approach):
+                    job.deferred_approach = approach
                     self.check_active()
                     return None
             return job.result

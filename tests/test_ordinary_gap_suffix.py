@@ -331,6 +331,51 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
         self.assertEqual(len(replans), 2)
         self.assertEqual(replans[1].start, goal.position)
 
+    async def test_slow_forecast_after_a_gap_yields_to_the_verified_approach(self):
+        from endpilot._route_action import NavigationRun
+        from endpilot._route_search import RouteSearch
+
+        actor, bot = self.fixture()
+        loop = asyncio.get_running_loop()
+        now, offset = loop.time, 0
+        events, frames = [], []
+        finish, steps = NavigationRun.finish_search, RouteSearch.live_steps
+
+        async def send(packet, before_send=None):
+            before_send()
+            frames.append(packet.pos.x)
+
+        async def claim(run, job, *, parked=False):
+            nonlocal offset
+            if job.staged and not parked and not job.done and not run.controls.release_input:
+                offset = 3
+            return await finish(run, job, parked=parked)
+
+        def delayed(search, *args, **kwargs):
+            if kwargs.get("staged_window") is not None:
+                # The optional preview still has work at the end of the jump.
+                for _ in range(80):
+                    yield
+            return (yield from steps(search, *args, **kwargs))
+
+        def observe(event):
+            if event.kind == "recovery":
+                events.append((actor._foot_cell(actor.input_position), len(frames)))
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=3, prefer_feasible_ordinary=True, max_expansions=100)
+        with (patch.object(loop, "time", lambda: now() + offset),
+              patch.object(NavigationRun, "finish_search", claim),
+              patch.object(RouteSearch, "live_steps", delayed)):
+            result = await bot.navigate(NearXZGoal((6, 0), 0), rules=rules, ticks=180, timeout=20, on_event=observe)
+        self.assertEqual(offset, 3)
+        self.assertTrue(result.arrived, result)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertEqual(len(events), 1)
+        (cell, index), = events
+        self.assertEqual(cell, (2, 66, 0))
+        self.assertGreater(frames[index], frames[index - 1])
+
     async def test_supported_gap_retains_the_same_adopted_route(self):
         end = (4, 66, 0)
         for goal in (FootGoal(end), BoxGoal(end, end), XZGoal((4, 0)), NearXZGoal((4, 0), 0)):
