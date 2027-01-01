@@ -19,6 +19,19 @@ SHALLOW_LANDING = (6, 66, 0)
 BENT_LANDING = (9, 66, -9)
 
 
+def submerged_lip(crossing, actor, protocol):
+    b = protocol.binding
+    # The server reports descent onto the submerged floor, then
+    # accepts the whole exit and stop without a ground report.
+    crossing.phase = "rise"
+    crossing.swim_tick, crossing.swim_confirmed = 157, 158
+    actor._swim_metadata_tick, actor._swimming = 170, False
+    actor._tick += 2
+    actor._on_packet(protocol.encode(b.CorrectPlayerMovePredictionPacket(
+        tick=actor._tick - 1, on_ground=False, pos=b.Vec3(x=12.699997, y=66.62004, z=.49635),
+        pos_delta=b.Vec3(y=-.005))))
+
+
 class WadingStart(IsolatedAsyncioTestCase):
     @staticmethod
     def fixture(protocol=2259):
@@ -678,15 +691,7 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                 put_block(blocks, (13, 65, 0, 0), runtime)
 
         async def against_bank(crossing):
-            # The server reports descent onto the submerged floor, then
-            # accepts the whole exit and stop without a ground report.
-            crossing.phase = "rise"
-            crossing.swim_tick, crossing.swim_confirmed = 157, 158
-            actor._swim_metadata_tick, actor._swimming = 170, False
-            actor._tick += 2
-            actor._on_packet(protocol.encode(b.CorrectPlayerMovePredictionPacket(
-                tick=actor._tick - 1, on_ground=False, pos=b.Vec3(x=12.699997, y=66.62004, z=.49635),
-                pos_delta=b.Vec3(y=-.005))))
+            submerged_lip(crossing, actor, protocol)
             return await drive(crossing)
 
         async def send(packet, before_send=None):
