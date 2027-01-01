@@ -55,7 +55,7 @@ class PlacementSupport(IsolatedAsyncioTestCase):
         self.assertEqual(tuple(hit.destination for hit in hits), targets)
 
     def test_alternative_stands_keep_shared_hits_and_filtered_membership(self):
-        from endpilot._navigation_goals import _resolve_goal
+        from endpilot._navigation_goals import _GoalState, _resolve_goal
 
         _, blocks = RegionNativeModel().fixture(2259)
         stand = (0, 66, 0)
@@ -73,6 +73,16 @@ class PlacementSupport(IsolatedAsyncioTestCase):
         valid, hits = filtered.check(stand)
         self.assertTrue(valid)
         self.assertEqual(tuple(hit.destination for hit in hits), targets)
+
+        check = _GoalState.check
+
+        def check_selected(child, cell, **kwargs):
+            self.assertNotEqual(child.goal, FootGoal(other))
+            return check(child, cell, **kwargs)
+
+        with patch.object(_GoalState, "check", check_selected):
+            self.assertEqual(state.check(stand), (True, hits))
+        self.assertEqual(state.check(stand, edited_blocks=blocks), (True, hits))
 
     def test_stand_pricing_keeps_independent_bounds(self):
         from endpilot._navigation_goals import _GoalBounds

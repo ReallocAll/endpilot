@@ -59,7 +59,9 @@ class _GoalState:
     visibility_probe: Callable[[Point, _OutlineAt | None], bool | None] | None = None
 
     includes_near: bool = field(init=False, compare=False, repr=False)
-    _candidate_cells: frozenset[Cell] | None = field(init=False, default=None, compare=False, repr=False)
+    _children_by_cell: dict[Cell, tuple[_GoalState, ...]] | None = field(
+        init=False, default=None, compare=False, repr=False,
+    )
 
     def __post_init__(self):
         # Filtering replaces children without changing the public goal.
@@ -68,15 +70,15 @@ class _GoalState:
         object.__setattr__(self, "includes_near", near)
         if not isinstance(self.goal, AnyGoal):
             return
-        cells = set()
+        by_cell: dict[Cell, list[_GoalState]] = {}
         for child in self.children:
             # Only skip branches that would reject the cell before any
             # ray or visibility probe. Keep all matches at a shared stand.
             first = child.children[0] if isinstance(child.goal, AllGoal) and child.children else child
             if not isinstance(first.goal, FootGoal):
                 return
-            cells.add(first.goal.position)
-        object.__setattr__(self, "_candidate_cells", frozenset(cells))
+            by_cell.setdefault(first.goal.position, []).append(child)
+        object.__setattr__(self, "_children_by_cell", {cell: tuple(children) for cell, children in by_cell.items()})
 
     def fixed_walk_goal(self) -> bool:
         """Static geometry for a walk. A radius still needs actual feet at arrival."""
@@ -380,10 +382,9 @@ class _GoalState:
                 return True, (BlockInteractionMatch(hit.position, hit.face, hit.click_pos),)
             return (None if hit.status == "unknown" else False), ()
 
-        if self._candidate_cells is not None and cell not in self._candidate_cells:
-            return False, ()
+        children = self.children if self._children_by_cell is None else self._children_by_cell.get(cell, ())
         values = []
-        for child in self.children:
+        for child in children:
             value = child.check(cell, eye=eye, visibility_standing=visibility_standing,
                                 edited_blocks=edited_blocks, interaction_stance=interaction_stance,
                                 edge_pose=edge_pose, feet=feet, traversal_only=traversal_only)
