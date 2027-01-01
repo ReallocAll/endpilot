@@ -3,7 +3,7 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
-from endpilot import AnyGoal, Client, FootGoal
+from endpilot import AnyGoal, Client, FootGoal, NearXZGoal
 from endpilot.block_data import _hashes_for_name
 from endpilot._route_ordinary import OrdinaryCrossing
 from endpilot.simulation import _capture_pose, _ice_braking_speed, _ICE_ACCELERATION, _ICE_RETENTION
@@ -171,6 +171,33 @@ class IceArrival(IsolatedAsyncioTestCase):
                 self.assertTrue(result.arrived, result)
                 self.assertEqual(result.stand_position, goal.position)
                 self.assertFalse(result.input_release_unconfirmed)
+
+    async def test_partial_descent_from_a_settled_respawn_but_not_an_airborne_report(self):
+        for ground in (None, False):
+            with self.subTest(ground=ground):
+                actor, blocks = RegionNativeModel().fixture()
+                bot = Client("Ice", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                actor._reports.observed_ground = ground
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                ice, = _hashes_for_name("minecraft:ice", protocol=2259)
+                for x in range(-2, 3):
+                    for z in range(8):
+                        put_block(blocks, (x, 65, z, 0), air if z else ice)
+                        put_block(blocks, (x, 64, z, 0), ice)
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+
+                actor._send_typed_input = send
+                rules = replace(RULES, search_radius=4, vertical_radius=3,
+                                max_expansions=1200, prefer_feasible_ordinary=True)
+                result = await bot.navigate(NearXZGoal((0, 7), 1), rules=rules, ticks=220, timeout=15)
+                self.assertEqual(result.arrived, ground is None, result)
+                self.assertFalse(result.input_release_unconfirmed)
+                if ground is False:
+                    self.assertEqual(result.frames, 0)
 
     async def test_brakes_on_first_ice_cell_without_changing_the_requested_route(self):
         for protocol in (2225, 2259):

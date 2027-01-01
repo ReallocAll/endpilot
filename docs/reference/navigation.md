@@ -521,6 +521,12 @@ landing surface can invalidate the planned stop before takeoff. A single
 footprint that simultaneously rests on ice and ordinary ground still has
 no supported friction model for this maneuver.
 
+A partial route can begin with a one-block descent after joining a
+world without a ground report. The stationary input origin must match
+the accepted position, the player must fit on the source block, and the
+remaining segment must advance toward the goal. A reported airborne
+position cannot use this evidence.
+
 When a route continues from a stopped ice surface onto a shallow step,
 the current movement owner can recheck the floor and body clearance
 without a new server ground report. The step uses its own stopping

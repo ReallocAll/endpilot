@@ -98,7 +98,7 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
         if (initial is not None or not isinstance(owner.cursor.goal, _CellGoal) or not owner.unassisted_route
                 or owner.goal_spec.pickup is not None or owner.goal_spec.follow_wake is not None
                 or owner.cursor.route is not active or not active or active[0] != landing
-                or active.plan.status != "found" or active.plan.goal != owner.cursor.goal
+                or active.plan.goal != owner.cursor.goal
                 or not owner.surfaces.reached_cell(source, *owner.actor.input_position[::2])
                 or max(map(abs, owner.motion.velocity)) >= _REST_SPEED):
             return initial
@@ -106,7 +106,13 @@ async def ordinary_drop(owner, source, landing, buffer, *, terminal):
         complete_suffix = suffix is not None and suffix.matches(active) and suffix.follows(source)
         if pose is None or not (complete_suffix or terminal and active.plan.endpoint == landing):
             return None
-        if not verified_prefix(owner,source, owner.actor.position) and not (
+        # A partial walk can also begin on a stationary respawn pose.
+        # Require the exact origin and recheck that its exit advances.
+        if active.plan.status == "partial":
+            if not (complete_suffix and owner.partial_advances(owner.cursor.current_goal, suffix.endpoint)
+                    and owner.actor._settled_unreported_descent_origin(owner.world.blocks, source)):
+                return None
+        elif not verified_prefix(owner,source, owner.actor.position) and not (
             complete_suffix
             and (
                 owner.actor._settled_unreported_descent_origin(owner.world.blocks, source)
