@@ -138,6 +138,13 @@ required tool or building block may be gone. Check for
 current resources and prepare a new route if needed. A timeout or
 an unconfirmed edit has a different recovery path.
 
+If a search window runs out after movement, `status="range_limited"`
+can carry `motion_outcome="released_range_limit"`. This requires confirmed
+input release, recorded movement and no terrain edits. The goal remains
+unreached. Use `released_partial` to decide when to observe the actual
+feet and support again before choosing a new route. Do not infer that
+the player is standing at the original position or ready to interact.
+
 ### Execute a route with terrain edits
 
 For a static cell goal such as `FootGoal`, inspect the proposed actions

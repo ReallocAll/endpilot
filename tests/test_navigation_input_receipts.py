@@ -26,6 +26,20 @@ class NavigationInputReceipts(IsolatedAsyncioTestCase):
         self.assertEqual(replace(nav, input_release_unconfirmed=True).hold_reason, "input_release_unconfirmed")
         self.assertIsNone(replace(nav, edit_receipts=(replace(pending, effect="confirmed"),)).hold_reason)
 
+    def test_range_limit_after_travel_allows_observation_only(self):
+        nav = NavigationResult("range_limited", 30, input_attempted=True, movement_attempted=True)
+        self.assertEqual(nav.motion_outcome, "released_range_limit")
+        self.assertTrue(nav.released_partial)
+        self.assertFalse(nav.arrived)
+        self.assertIsNotNone(nav.hold_reason)
+        edit = NavigationEdit("place", (0, 66, 0), (1, 65, 0), "minecraft:dirt")
+        for change in (dict(frames=0), dict(movement_attempted=None), dict(input_attempted=False),
+                       dict(input_release_unconfirmed=True), dict(mining_release_unconfirmed=True),
+                       dict(reason="effect_unobserved"),
+                       dict(edit_receipts=(NavigationEditReceipt(edit, 0, "confirmed"),))):
+            with self.subTest(change=change):
+                self.assertEqual(replace(nav, **change).motion_outcome, "hold")
+
     def fixture(self):
         actor,blocks=RegionNativeModel().fixture()
         bot=Client("NativeHandoff",protocol=2259)

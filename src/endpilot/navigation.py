@@ -880,7 +880,7 @@ class NavigationResult:
 
     @property
     def motion_outcome(self) -> Literal[
-        "hold", "arrival", "not_started", "released_budget", "released_stance_refusal"
+        "hold", "arrival", "not_started", "released_budget", "released_stance_refusal", "released_range_limit"
     ]:
         """Evidence for ordinary movement. Released partial travel permits observation only."""
         if self.release_failure or self.break_receipt is not None or self.edit_effect_unconfirmed:
@@ -893,13 +893,15 @@ class NavigationResult:
                 and self.input_attempted is True and self.movement_attempted is True):
             if self.status == "budget" and self.reason is None:
                 return "released_budget"
+            if self.status == "range_limited" and self.reason is None and not self.edit_receipts:
+                return "released_range_limit"
             if self.status in ("unknown", "unreachable") and self.reason == "stance_unavailable":
                 return "released_stance_refusal"
         return "hold"
 
     @property
     def released_partial(self) -> bool:
-        return self.motion_outcome in ("released_budget", "released_stance_refusal")
+        return self.motion_outcome in ("released_budget", "released_stance_refusal", "released_range_limit")
 
 
 @dataclass(frozen=True, slots=True)
