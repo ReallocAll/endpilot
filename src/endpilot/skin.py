@@ -55,37 +55,21 @@ class PlayerSkinSnapshot:
     cape: PlayerCapeSnapshot | None = field(default=None, kw_only=True)
 
 
-def _player_cape_snapshot(skin) -> PlayerCapeSnapshot | None:
-    cape_id = getattr(skin, "cape_id", None)
-    image = getattr(skin, "cape_image", None)
-    if image is None:
-        width = getattr(skin, "cape_image_width", None)
-        height = getattr(skin, "cape_image_height", None)
-        rgba = getattr(skin, "cape_image_bytes", None)
-    else:
-        width = getattr(image, "width", None)
-        height = getattr(image, "height", None)
-        rgba = getattr(image, "image_bytes", None)
-    if cape_id is None or width is None or height is None or rgba is None:
-        return None
-    return PlayerCapeSnapshot(str(cape_id), int(width), int(height), bytes(rgba))
+def _player_cape_snapshot(skin) -> PlayerCapeSnapshot:
+    image = skin.cape_image
+    return PlayerCapeSnapshot(str(skin.cape_id), int(image.width), int(image.height), bytes(image.image_bytes))
 
 
 def _player_skin_snapshot(skin) -> PlayerSkinSnapshot | None:
     if skin is None:
         return None
-    image = getattr(skin, "skin_image", None)
-    if image is None:
-        # Older bindings expose the image and model directly on SerializedSkinRef.
-        width, height, rgba = int(skin.image_width), int(skin.image_height), bytes(skin.image_bytes)
-        arm_size = getattr(skin, "arm_size", None)
-    else:
-        width, height, rgba = int(image.width), int(image.height), bytes(image.image_bytes)
-        arm_size = skin.arm_size_type
+    image = skin.skin_image
+    width, height, rgba = int(image.width), int(image.height), bytes(image.image_bytes)
+    arm_size = getattr(skin, "arm_size_type", None)
     skin_id = str(skin.id)
     cape = _player_cape_snapshot(skin)
     if not skin_id and width == height == 0 and not rgba:
-        if cape is None or (not cape.id and cape.width == cape.height == 0 and not cape.rgba):
+        if not cape.id and cape.width == cape.height == 0 and not cape.rgba:
             return None
     model = {"WIDE": "wide", "SLIM": "slim"}.get(getattr(arm_size, "name", None))
     return PlayerSkinSnapshot(skin_id, width, height, rgba, model, str(skin.resource_patch), cape=cape)

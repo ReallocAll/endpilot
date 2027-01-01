@@ -842,14 +842,14 @@ class IncomingChat:
         )
 
     def _project_managed(self, packet: ChatPacket) -> TextEvent | None:
-        signed = packet.signed_chat
+        signed = packet.signed_
         signature_status = "unsigned"
         if signed.signature:
             if not signed.key_id:
                 return None
             signature_status = "unverified"
             if self._managed_chat_verifier is not None:
-                if self._managed_chat_verifier(packet.signed_chat) is not True:
+                if self._managed_chat_verifier(signed) is not True:
                     return None
                 signature_status = "verified"
         decorations = packet.formatting
@@ -1026,7 +1026,7 @@ class _ChatSender:
             if (not isinstance(signed, chat.SignedChat) or signed.scan_text != message
                     or not all((signed.key_id, signed.sender_id, signed.message_id, signed.signature))):
                 raise ManagedChatUnavailable("the managed chat signer did not return a complete envelope for this message")
-            await self.packets.send(chat(signed_chat=signed))
+            await self.packets.send(chat(signed_=signed))
             return
         text = self.packets.protocol.binding.TextPacket
         fields = dict(type=TextPacketType.CHAT, author=self.name, message=message)

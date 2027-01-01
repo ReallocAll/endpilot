@@ -25,7 +25,7 @@ class Wire:
         if version < 2168 and net_id is not None:
             net_id = b.ItemStackNetId(raw_id=net_id)
         if version < 1001:
-            return b.NetworkItemStackDescriptor(id=item_id, stack_size=count, net_id=net_id)
+            return b.NetworkItemStackDescriptor(id=item_id, stack_size=count, net_id_variant=net_id)
         descriptor = type(b.InventorySlotPacket().item)
         return descriptor(id=item_id, stack_size=count, net_id_variant=net_id)
 
@@ -99,7 +99,7 @@ class OrdinaryActions(IsolatedAsyncioTestCase):
                 await inventory.select_hotbar(2)
                 sent, = wire.sent
                 self.assertIs(type(sent), b.MobEquipmentPacket)
-                net_id = sent.item.net_id if version < 975 else sent.item.net_id_variant
+                net_id = sent.item.net_id_variant
                 self.assertEqual((sent.selected_slot, getattr(net_id, "raw_id", net_id)), (2, 12))
                 self.assertEqual(inventory.held_item.selection_source, "local")
                 inventory._on_packet(wire.protocol.encode(sent))

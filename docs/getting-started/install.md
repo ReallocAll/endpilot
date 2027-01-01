@@ -6,7 +6,7 @@ and the MCP server. You can check the installation without a game server.
 ## Requirements
 
 Use standard CPython 3.12 or later, Git, Python development headers and a
-C++23 compiler. The [pinned native codec](https://github.com/EndstoneMC/bedrock-protocol/commit/aaaa1b6d86ed2c7e20cc5fe4abff04903f927516)
+C++23 compiler. The [pinned native codec](https://github.com/EndstoneMC/bedrock-protocol/commit/2430c9ddf216c90f41264f75a5395e9db1a30ec3)
 includes ten older protocols missing from the 0.5.2 wheels. Pip builds
 it from source on first installation. Use a Visual Studio developer shell
 on Windows. On Linux, GCC 14 was tested. Set `CMAKE_BUILD_PARALLEL_LEVEL=2`

@@ -150,7 +150,7 @@ def _validate_join(protocol: Protocol | None, chunk_radius: int | None, locale: 
 
 
 def _experiments_allow_vanilla_recipe_tags(experiments) -> bool:
-    return all(not toggle.enabled or toggle.name == "gametest" for toggle in getattr(experiments, "toggles", experiments))
+    return all(not toggle.enabled or toggle.name == "gametest" for toggle in experiments.experiment_data)
 
 
 def _record_candidate_failure(error: BaseException, transport: str | None, stage: str | None,
@@ -742,7 +742,7 @@ class JoinSession:
             elif startup_dimension_change and raw.packet_id == binding.packet_id("ServerPlayerPostMovePositionPacket"):
                 self.movement_packets.append(raw)
             elif raw.packet_id == binding.packet_id("ItemRegistryPacket"):
-                self._replace_item_registry(protocol.decode(raw))
+                self._replace_item_registry(protocol.decode(raw).items)
                 # Replay each registry at the point where startup drops saw it.
                 self.entity_packets.append(raw)
             elif raw.packet_id == binding.packet_id("AvailableActorIdentifiersPacket"):
@@ -755,14 +755,14 @@ class JoinSession:
             elif raw.packet_id == binding.StartGamePacket.ID:
                 packs.check_ready()
                 game = self.packets.protocol.decode(raw)
-                if hasattr(game, "items"):
-                    self._replace_item_registry(game)
+                if hasattr(game, "item_data"):
+                    self._replace_item_registry(game.item_data)
                 self.player_id = int(game.runtime_id)
                 self.player_unique_id = int(game.entity_id)
                 self._enchantment_seed_at_join = getattr(game, "enchantment_seed", None)
                 self.reported_server_version = getattr(game, "server_version", "") or None
                 config = getattr(game, "server_configuration_join_info", None)
-                chat_config = getattr(config, "managed_chat", None)
+                chat_config = getattr(config, "managed_chat_configuration", None)
                 self.managed_chat_enabled = chat_config is not None and chat_config.enabled
                 if self.commands_enabled is None:
                     self.commands_enabled = getattr(game.settings, "commands_enabled", None)
@@ -843,8 +843,8 @@ class JoinSession:
         await self.packets.send(initialized)
         self.spawned = True
 
-    def _replace_item_registry(self, packet):
-        snapshot = ItemRegistrySnapshot({int(item.id): str(item.name) for item in packet.items})
+    def _replace_item_registry(self, items):
+        snapshot = ItemRegistrySnapshot({int(item.id): str(item.name) for item in items})
         # Gameplay consumers borrow the same dictionary throughout this session.
         self.item_names.clear()
         self.item_names.update(snapshot.by_id)
@@ -853,7 +853,7 @@ class JoinSession:
     def _on_item_registry(self, raw):
         protocol = self.packets.protocol
         if raw.packet_id == protocol.binding.packet_id("ItemRegistryPacket"):
-            self._replace_item_registry(protocol.decode(raw))
+            self._replace_item_registry(protocol.decode(raw).items)
         elif raw.packet_id == protocol.binding.DisconnectPacket.ID:
             self._clear_item_registry()
 

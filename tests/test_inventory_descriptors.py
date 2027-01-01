@@ -29,8 +29,6 @@ class InventoryDescriptorsTest(IsolatedAsyncioTestCase):
                 content_type = b.NetworkItemStackDescriptor if number < 1001 else slot_type
 
                 def stack(descriptor, count):
-                    if descriptor is b.NetworkItemStackDescriptor:
-                        return descriptor(id=4, stack_size=count, net_id=network_id)
                     return descriptor(
                         id=4, stack_size=count, net_id_variant=network_id if number < 2168 else 19,
                     )
@@ -56,7 +54,7 @@ class InventoryDescriptorsTest(IsolatedAsyncioTestCase):
                 b = p.binding
                 inventory = Inventory(wire, 17)
                 if number < 975:
-                    item = b.NetworkItemStackDescriptor(id=4, stack_size=3, net_id=b.ItemStackNetId(raw_id=19))
+                    item = b.NetworkItemStackDescriptor(id=4, stack_size=3, net_id_variant=b.ItemStackNetId(raw_id=19))
                 else:
                     item = v282.SerializedNetworkItemStackDescriptor(
                         id=4, stack_size=3, net_id_variant=b.ItemStackRequestId(raw_id=-5),
@@ -78,8 +76,6 @@ class InventoryDescriptorsTest(IsolatedAsyncioTestCase):
                 if number < 431:
                     item = descriptor(id=4, aux_value=259, can_destroy=["stone"])
                     packet = binding.InventorySlotPacket(item=item, net_id=net_id)
-                elif number < 975:
-                    packet = binding.InventorySlotPacket(item=descriptor(id=4, stack_size=3, net_id=net_id))
                 else:
                     packet = binding.InventorySlotPacket(item=descriptor(
                         id=4, stack_size=3, net_id_variant=net_id if number < 2168 else 19,
@@ -115,7 +111,7 @@ class InventoryDescriptorsTest(IsolatedAsyncioTestCase):
                 type=b.InventorySourceType.CONTAINER_INVENTORY, container_id=b.ContainerID.INVENTORY,
             ),
             slot=0, to_item_descriptor=b.NetworkItemStackDescriptor(
-                id=4, stack_size=3, net_id=b.ItemStackNetId(raw_id=19),
+                id=4, stack_size=3, net_id_variant=b.ItemStackNetId(raw_id=19),
             ),
         )
         transaction = v431.NormalTransactionData(transaction=v431.InventoryTransaction(actions=[action]))

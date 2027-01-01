@@ -3,29 +3,40 @@
 Use [automatic selection](session.md#select-a-protocol-for-one-server) for
 ordinary connections. To repeat a test on a specific release, pin the
 **protocol** column. The binding column names the packet schema used by the
-[pinned codec](https://github.com/EndstoneMC/bedrock-protocol/commit/aaaa1b6d86ed2c7e20cc5fe4abff04903f927516). For example, 2169 uses the 2168 codec but still
+[pinned codec](https://github.com/EndstoneMC/bedrock-protocol/commit/2430c9ddf216c90f41264f75a5395e9db1a30ec3). For example, 2169 uses the 2168 codec but still
 announces 2169 on the network.
 
-The supported ranges start at **282 for L1 and L2**, **407 for L3** and
-**776 for L4**. Xbox starts at **589** independently. The offline suite
-checks all 67 protocols, including simulated joins and inventory layouts.
-For all 57 protocols from 407 it also exercises chat, command submission,
-walking input, hotbar selection and split-stack drops. Run the live checks
-on the lower bounds and the newest release. Intermediate builds share
-implementations but can differ in behavior.
+## Support levels
 
-These are individual observations from isolated Linux BDS sessions during
-development. L1–L4 use offline identities. [Xbox login](#xbox-login) was checked
-separately. Individual results do not establish coverage of every hotfix,
-proxy, pack or gameplay operation. A dash means no
-passing test is claimed for that cell.
+Each level includes the previous one. The ranges cover listed protocols
+through 2259. Individual operations can require newer packets or game data.
 
-- **L1** covers 12,386 release and packet combinations. Each registered
+| Level | First protocol | Releases | What to expect |
+|---|---|---:|---|
+| L1 Session | 282 (1.6.0) | 67 | Join, initialize a player, maintain the session and rejoin |
+| L2 Interaction | 407 (1.16.0) | 57 | Chat, send commands, walk, select a hotbar slot and drop items |
+| L3 Automation | 776 (1.21.60) | 19 | Observe terrain, navigate, gather, craft and place blocks |
+
+[Xbox login](#xbox-login) starts at 589 independently of these levels.
+The offline suite checks all 67 protocols, including simulated joins,
+inventory layouts and item names where the server supplies a registry.
+It exercises basic interactions across all 57 protocols from 407.
+Run live checks at the lower bounds and the newest release. Intermediate
+builds share implementations but can differ in behavior.
+
+## Reading the results
+
+The binding column records offline checks. The remaining test columns
+record individual observations from isolated Linux BDS sessions with
+offline identities. A dash means no passing live test is claimed for that
+cell. The results do not cover every hotfix, proxy, pack or operation.
+
+- **Codec regression testing** covers 12,386 release and packet combinations. Each registered
   packet was constructed with its default fields, encoded, framed,
   decoded and re-encoded byte-for-byte. Login and SetTime also have
   non-default golden bytes. Simulated joins exercise the login sequence.
   Optional fields and non-default variants are not exhaustively covered.
-- **L2** records an unpinned join to spawn, normal close, and another
+- **L1** records an unpinned join to spawn, normal close, and another
   automatic join with the same Client. The inventory again contained three
   cobblestone. Servers through 2169 used RakNet. The 2193, 2225 and 2259
   runs used NetherNet HTTP. This does not test recovery from a network
@@ -33,13 +44,15 @@ passing test is claimed for that cell.
   and 428 probes used a four-chunk radius, a 60-second join timeout and a
   six-second pause. Both subsequently joined using the adaptive radius
   and the normal 30-second timeout. Immediate reconnects could fail on 428 and 544.
-- **L3** exercises player actions. Each exchanged chat and a command
+- **L2** exercises player actions. Each exchanged chat and a command
   announcement, walked for eight input ticks, selected cobblestone in the
   hotbar and observed one dropped item. Distance comes from two BDS
   `querytarget` positions. BDS `testfor` checked the main hand where available.
-  On 407, 408 and 582 a second client observed the empty hand and the
-  selected stack via MobEquipment. BDS confirmed the dropped item.
-- **L4** separates a short foot goal from a survival task. Reached means
+  The drop uses `drop_selected_item()`. Arbitrary inventory slot requests
+  require newer protocols. On 407, 408 and 582 a second client observed
+  the empty hand and the selected stack via MobEquipment. BDS confirmed
+  the dropped item.
+- **L3** separates a short foot goal from a survival task. Reached means
   the planner reported arrival and BDS confirmed the displacement. The
   survival client gathered wood, crafted tools, mined cobblestone and
   placed a furnace. Each listed furnace was checked with BDS
@@ -52,7 +65,7 @@ passing test is claimed for that cell.
 
 ## Tested builds
 
-| Protocol | Codec release | L1 binding / packets | L2 auto + rejoin BDS | L3 walk (blocks) | L4 route | L4 first furnace BDS |
+| Protocol | Codec release | Binding / packets | L1 auto + rejoin BDS | L2 walk (blocks) | L3 route | L3 first furnace BDS |
 |---:|---|---:|---|---:|---|---|
 | 2259 | 1.26.70 | 2259 / 244 | 1.26.71.1 | 1.442 | reached | 1.26.71.1 |
 | 2225 | 1.26.60 | 2225 / 239 | 1.26.63.1 | 1.442 | reached | 1.26.66.1 |
@@ -86,7 +99,7 @@ passing test is claimed for that cell.
 | 622 | 1.20.40 | 622 / 196 | 1.20.40.01 | 0.729 | — | — |
 | 618 | 1.20.30 | 618 / 196 | 1.20.30.02 | 0.725 | — | — |
 | 594 | 1.20.10 | 594 / 195 | 1.20.10.01 | 0.736 | — | — |
-| 589 | 1.20.0 | 589 / 196 | 1.20.0.01 | 0.722 | — | — |
+| 589 | 1.20.0 | 589 / 196 | 1.20.0.01 | 0.724 | — | — |
 | 582 | 1.19.80 | 582 / 196 | 1.19.80.02 | 0.724 | — | — |
 | 575 | 1.19.70 | 575 / 193 | 1.19.70.02 | — | — | — |
 | 568 | 1.19.63 | 568 / 190 | 1.19.63.01 | — | — | — |
@@ -110,7 +123,7 @@ passing test is claimed for that cell.
 | 422 | 1.16.200 | 422 / 158 | 1.16.201.02 | — | — | — |
 | 419 | 1.16.100 | 419 / 157 | 1.16.100.04 | — | — | — |
 | 408 | 1.16.20 | 408 / 153 | 1.16.40.02 | 0.727 | — | — |
-| 407 | 1.16.0 | 407 / 153 | 1.16.0.2 | 0.732 | — | — |
+| 407 | 1.16.0 | 407 / 153 | 1.16.0.2 | 0.724 | — | — |
 | 390 | 1.14.60 | 390 / 142 | 1.14.60.5 | — | — | — |
 | 389 | 1.14.0 | 389 / 142 | — | — | — | — |
 | 388 | 1.13.0 | 388 / 142 | — | — | — | — |
@@ -135,13 +148,18 @@ passing test is claimed for that cell.
   deltas are not treated as absolute positions. On 407 and 408 the client
   tracks local input order, but the wire carries no client tick or velocity
   delta for a ticked input receipt.
-- The 582 walk used 1.19.83.01. The 589 Xbox recheck used 1.20.0.01.
+- With codec `2430c9dd`, 282, 407 and 589 restored the same three items.
+  On 407, StartGame provided 807 item names. On 589, BDS confirmed
+  both hand changes with `testfor`. A separate Xbox join on 1.20.0.01
+  verified the server XUID, roster identity, skin and two given items.
+  The earlier 582 walk used 1.19.83.01.
 - On 776 (RakNet) and 2259 (NetherNet HTTP) the boundary rerun used a
   prepared stone platform with oak logs, no granted items and a target two
   blocks away. BDS confirmed 1.96 and 2.00 blocks of travel respectively.
   On 776 navigation initially returned `unknown` after teleport. Requesting
   the supporting sub-chunk and observing the floor before navigation worked.
-  Both servers independently confirmed the placed furnace with `testforblock`.
+  Both servers independently confirmed the furnace with `testforblock`
+  after reloading their respective worlds.
 
 ## Xbox login
 
@@ -177,7 +195,7 @@ and [offline checks](../../tests/test_xbox_protocols.py).
 
 Run `python -m unittest discover -s tests -p test_feedback_protocols.py`
 for non-default command, experience, block, sound, container and dimension
-exchanges across the release list. These checks are separate from L1–L4.
+exchanges across the release list. These checks are separate from L1–L3.
 
 Isolated stock BDS checks used the builds above and offline login. The
 feedback runs used RakNet through 1001, RakNet and NetherNet HTTP on

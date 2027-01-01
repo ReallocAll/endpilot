@@ -5,9 +5,9 @@ import json
 import unittest
 import zlib
 
-from bedrock_protocol import ProtocolVersion, v407
+from bedrock_protocol import ProtocolVersion, v361, v407, v419, v776
 
-from endpilot import Client
+from endpilot import Client, ManagedChatUnavailable
 from endpilot.inventory import HeldItemStack
 from endpilot.protocol import write_batch
 from test_public_wire_receipts import Wire
@@ -31,6 +31,24 @@ def claims(token):
 
 
 class LoginFamiliesTest(unittest.IsolatedAsyncioTestCase):
+    async def test_managed_chat_cannot_fall_back_to_plain_text(self):
+        client = Client("ContractBot", protocol=2259)
+        self.addAsyncCleanup(client.close)
+        peer = Wire(client.protocol)
+        b = client.protocol.binding
+        peer.emit(b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE))
+        config = b.ServerConfigurationJoinInfo(managed_chat_configuration=b.ManagedChatJoinInfo(enabled=True))
+        peer.emit(b.StartGamePacket(runtime_id=7, entity_id=7, server_configuration_join_info=config),
+                  b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN))
+        await client.join_transport(peer, server_address="localhost:19132", timeout=3)
+        self.assertTrue(client.managed_chat_enabled)
+        with self.assertRaises(ManagedChatUnavailable):
+            await client.send_chat("hello")
+        peer.emit(b.ChatPacket(signed_=b.ChatPacket.SignedChat(author_name="Tester", scan_text="hello")))
+        event = await client.wait_for_text(message="hello", timeout=2)
+        self.assertEqual(event.author, "Tester")
+        self.assertEqual(event.managed_chat.signature_status, "unsigned")
+
     async def test_offline_join(self):
         for release in ProtocolVersion.SUPPORTED_VERSIONS:
             number = release.protocol
@@ -59,9 +77,20 @@ class LoginFamiliesTest(unittest.IsolatedAsyncioTestCase):
                             inventory_id=binding.ContainerID.INVENTORY, slots=[stack],
                         ),
                     )
+                start = binding.StartGamePacket(runtime_id=7, entity_id=7)
+                registry = ()
+                if 361 <= number < 776:
+                    item_type = v361.ItemData if number < 419 else v419.ItemData
+                    start.item_data = [item_type(id=5, name="minecraft:planks")]
+                elif number >= 776:
+                    items = [binding.ItemData(id=5, name="minecraft:planks")]
+                    entry_type = v776.CreativeItemEntryPayload if number < 2168 else binding.CreativeItemEntryPayload
+                    descriptor = type(entry_type().item_descriptor)
+                    entry = entry_type(creative_item_net_id=1, item_descriptor=descriptor(id=5, stack_size=1))
+                    registry = (binding.ItemRegistryPacket(items=items), binding.CreativeContentPacket(entries=[entry]))
                 peer.emit(
                     binding.ResourcePacksInfoPacket(), binding.ResourcePackStackPacket(),
-                    binding.StartGamePacket(runtime_id=7, entity_id=7),
+                    start, *registry,
                     *((binding.RespawnPacket(pos=binding.Vec3(x=2, y=70, z=3)),) if number < 388 else ()),
                     *initial_inventory,
                     binding.PlayStatusPacket(status=binding.PlayStatus.PLAYER_SPAWN),
@@ -69,6 +98,12 @@ class LoginFamiliesTest(unittest.IsolatedAsyncioTestCase):
                 try:
                     await client.join_transport(peer, server_address="localhost:19132", timeout=3)
                     self.assertEqual(client.player_id, 7)
+                    if number >= 361:
+                        self.assertEqual(client.item_registry.by_id[5], "minecraft:planks")
+                    else:
+                        self.assertIsNone(client.item_registry)
+                    if number >= 776:
+                        self.assertEqual(client.creative_catalog.entries[0].item.name, "minecraft:planks")
                     if number < 431:
                         self.assertEqual(client.held_item.observed_item, HeldItemStack(5, 2, 1, 19 if number >= 407 else None, 0, b""))
                         peer.emit(binding.InventorySlotPacket(

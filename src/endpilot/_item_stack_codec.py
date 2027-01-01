@@ -22,7 +22,7 @@ class _ObservedLegacyStack:
 
 
 def _stack_net_id(item) -> int | None:
-    net_id = getattr(item, "net_id_variant", getattr(item, "net_id", None))
+    net_id = getattr(item, "net_id_variant", None)
     return None if net_id is None else int(getattr(net_id, "raw_id", net_id))
 
 
@@ -47,7 +47,7 @@ def _normalize_item_stack(item, *, legacy_net_id=None):
     if isinstance(item, (NetworkItemStackDescriptor, v282.SerializedNetworkItemStackDescriptor)):
         return _ObservedLegacyStack(
             **_descriptor_fields(item), net_id_variant=_stack_net_id(item),
-            wire_net_id=getattr(item, "net_id_variant", getattr(item, "net_id", None)),
+            wire_net_id=item.net_id_variant,
         )
     return item
 
@@ -69,7 +69,7 @@ def _wire_item_stack(item, descriptor):
     raw_id = _stack_net_id(item)
     net_id = None if raw_id is None else ItemStackNetId(raw_id=raw_id)
     if descriptor is NetworkItemStackDescriptor:
-        return descriptor(**_descriptor_fields(item), net_id=net_id)
+        return descriptor(**_descriptor_fields(item), net_id_variant=net_id)
     if descriptor is v282.SerializedNetworkItemStackDescriptor:
         return descriptor(**_descriptor_fields(item), net_id_variant=getattr(item, "wire_net_id", net_id))
     if descriptor is SerializedNetworkItemStackDescriptor:
