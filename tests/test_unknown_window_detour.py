@@ -56,31 +56,82 @@ class UnknownWindowDetour(IsolatedAsyncioTestCase):
         self.assertTrue(all(p.goal == goal and not (p.edits or p.passages) for p in plans))
         self.assertFalse(any(x < 0 and z == 0 for p in plans for x, _, z in p.nodes))
 
-    async def test_side_gap_beside_open_water_still_requests_the_missing_section(self):
+    def side_gap(self, *, start_z=0):
         actor, blocks = RegionNativeModel().fixture()
         actor._navigation_air_supply = lambda: 300
         bot = Client("Walker", protocol=2259)
         bot._live.movement, bot._live.blocks = actor, blocks
         b = bot.protocol.binding
-        blocks._observe_column(b.LevelChunkPacket(pos=b.ChunkPos(x=0, z=-1), sub_chunks_count=0,
+        if start_z:
+            pos = (0.5, 67.62, start_z + 0.5)
+            actor._positions.observe(pos, "Respawn")
+            actor._positions.set_origin(pos)
+        blocks._observe_column(b.LevelChunkPacket(pos=b.ChunkPos(x=0, z=0), sub_chunks_count=0,
                                                   client_request_sub_chunk_limit=10))
         # Open water to the west and a known dry exit south. Only the
         # missing northern step leads around the wall within this window.
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
-        for z in range(-1, 3):
+        radius = 2 + start_z
+        for z in range(-1, start_z + radius + 1):
             for y in (66, 67, 68):
                 put_block(blocks, (1, y, z, 0), stone)
         for x in range(-5, 0):
             put_block(blocks, (x, 65, 0, 0), _SOURCE_WATER_HASH)
         forget_block(blocks, (0, 66, -1, 0))
-        rules = replace(RULES, search_radius=2, allow_swimming=True, prefer_feasible_ordinary=True)
+        rules = replace(RULES, search_radius=radius, allow_swimming=True, prefer_feasible_ordinary=True,
+                        max_expansions=40)
+        return bot, actor, blocks, rules
+
+    async def test_side_gap_beside_open_water_still_requests_the_missing_section(self):
+        for wait in (False, True):
+            with self.subTest(wait_for_announcement=wait):
+                bot, actor, blocks, rules = self.side_gap()
+                if wait:
+                    # From an observed section the player can wait for the adjoining column.
+                    blocks._columns[0, 0].received[4] = None
+                else:
+                    b = bot.protocol.binding
+                    blocks._observe_column(b.LevelChunkPacket(pos=b.ChunkPos(x=0, z=-1), sub_chunks_count=0,
+                                                              client_request_sub_chunk_limit=10))
+                with (patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send,
+                      patch.object(actor, "_observe_navigation_terrain", return_value=False) as request):
+                    result = await bot.navigate(FootGoal((6, 66, 0)), rules=rules, ticks=200, timeout=10,
+                                                route_guard=lambda view: view.phase != "adopted")
+                    request.assert_awaited_once()
+                    self.assertEqual(request.await_args.args[1], {(0, 4, -1)})
+                    self.assertIs(request.await_args.kwargs["await_announcement"], wait)
+                    self.assertEqual(result.status, "unknown")
+                    send.assert_not_awaited()
+
+    async def test_side_gap_still_allows_approaching_an_unannounced_column(self):
+        bot, actor, blocks, rules = self.side_gap(start_z=1)
+        blocks._columns[0, 0].received[4] = None
+        plans = []
         with (patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send,
               patch.object(actor, "_observe_navigation_terrain", return_value=False) as request):
+            result = await bot.navigate(FootGoal((6, 66, 1)), rules=replace(rules, max_expansions=110),
+                                        ticks=200, timeout=10,
+                                        route_guard=lambda view: view.phase != "adopted", on_plan=plans.append)
+            self.assertEqual(result.status, "stopped")
+            self.assertEqual([p.nodes for p in plans], [((0, 66, 1), (0, 66, 0))])
+            request.assert_not_awaited()
+            send.assert_not_awaited()
+
+    async def test_unrequestable_side_gap_leaves_room_for_the_known_dry_detour(self):
+        bot, actor, _, rules = self.side_gap()
+        plans = []
+        with (patch.object(actor, "_send_typed_input", new_callable=AsyncMock) as send,
+              patch.object(actor, "_observe_navigation_terrain", return_value=False) as request):
+            # The first pass alone can exhaust the allowance. It cannot authorize a move.
+            short = await bot.navigate(FootGoal((6, 66, 0)), rules=replace(rules, max_expansions=8),
+                                       ticks=200, timeout=10, route_guard=lambda view: view.phase != "adopted")
+            self.assertEqual((short.status, short.frames), ("budget", 0))
             result = await bot.navigate(FootGoal((6, 66, 0)), rules=rules, ticks=200, timeout=10,
-                                        route_guard=lambda view: view.phase != "adopted")
-            request.assert_awaited_once()
-            self.assertEqual(request.await_args.args[1], {(0, 4, -1)})
-            self.assertEqual(result.status, "unknown")
+                                        route_guard=lambda view: view.phase != "adopted", on_plan=plans.append)
+            self.assertEqual(result.status, "stopped")
+            self.assertLessEqual(result.expanded, rules.max_expansions)
+            self.assertEqual([p.endpoint for p in plans], [(0, 66, 2)])
+            request.assert_not_awaited()
             send.assert_not_awaited()
 
     async def test_open_water_preserves_the_request_for_a_real_bank(self):

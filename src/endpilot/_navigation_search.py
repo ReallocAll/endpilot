@@ -65,6 +65,7 @@ class SearchWindow:
     detour_progress: DetourProgress | None = None
     require_edit: bool = True
     accept_terrain: Callable[[_TerrainFrontier], bool] | None = None
+    section_coverage: Callable[[Cell, set[Cell]], tuple[bool, bool]] | None = None
     follow_partial: list[NavigationPlan] | None = None
     clipped_unknown: list[tuple[NavigationPlan, NavigationPlan | None]] | None = None
 

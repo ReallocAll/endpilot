@@ -656,6 +656,28 @@ class SearchPass:
         if search.timed_out():
             return search.budget_result()
 
+    def can_observe_boundary(self):
+        """Replay the first uncertain edges that a speculative route could expose."""
+        search = self.search
+        coverage = search.window.section_coverage
+        # Leave a tight allowance to the normal pass instead of rechecking
+        # more edges than there are expansions left.
+        if coverage is None or search.limit is not None and len(self.unknown_steps) > search.limit - search.expanded:
+            return True
+        for (state, neighbor), source in self.unknown_steps.items():
+            yield from search.pause()
+            if search.timed_out():
+                return True
+            if self.open_water(neighbor):
+                continue
+            # A cheaper speculative step to a known cell could change the
+            # first missing section on the way to a new exit. Include it too.
+            with self.prefix_graph.blocks._track_missing_sections() as missing:
+                edge = search.walk_edge(self.prefix_graph, source, neighbor, first=state == self.initial)
+            if edge is not None or missing and any(coverage(source, missing)):
+                return True
+        return False
+
     def finish(self):
         # The first fully confirmed pass has every reachable no-edit state.
         # Keep its native predecessors for follow without probing all the
@@ -820,6 +842,8 @@ class SearchPass:
                     if neighbor not in self.ranks and not self.open_water(neighbor):
                         break
                 else:
+                    return (yield from self.search.finish_without_route("unknown"))
+                if not (yield from self.can_observe_boundary()):
                     return (yield from self.search.finish_without_route("unknown"))
         if not self.optimistic:
             self.search.confirmed = ({cell for cell, edits, _ in self.ranks if edits == _NO_EDITS} if self.using_states else self.ranks.keys())

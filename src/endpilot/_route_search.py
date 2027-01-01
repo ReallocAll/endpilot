@@ -304,8 +304,7 @@ class RouteSearch:
                     # Keep work for the full solver even if both probes fail.
                     limit = self.dry_probe_limit(graph, current, current_goal, limit) if detour else min(384, limit // 2)
                 steps = graph._plan_steps(
-                    current,
-                    current_goal,
+                    current, current_goal,
                     limit=limit,
                     expired=self.budget.expired,
                     should_pause=should_pause,
@@ -323,6 +322,7 @@ class RouteSearch:
                                          and not (allow_edits or probe and history.probe_detour) else None),
                         clipped_unknown=clipped_unknown if out_handoffs is None and not probe else None,
                         accept_terrain=offer if out_handoffs is None and not probe else None,
+                        section_coverage=self._section_coverage if clipped_unknown is not None else None,
                         follow_partial=follow_partial if out_handoffs is None else None,
                     ),
                 )
@@ -633,21 +633,27 @@ class RouteSearch:
                 slice_end = perf_counter_ns() + self.slice_ns
 
     def terrain_coverage(self, frontier, *, start_confirmed):
-        fx, fy, fz = (axis >> 4 for axis in frontier.nodes[-1])
+        announced, approach = self._section_coverage(
+            frontier.nodes[-1], frontier.sections, supported=start_confirmed or len(frontier.nodes) > 1)
+        return announced, approach and not frontier.observation_only
+
+    def _section_coverage(self, cell, sections, *, supported=True):
+        """Check request and approach eligibility without offering or reserving a route."""
+        fx, fy, fz = (axis >> 4 for axis in cell)
         announced = any(
             self.world.blocks._requestable_column(tuple(axis << 4 for axis in section)) is not None
-            for section in frontier.sections
+            for section in sections
         )
         # An observed section may be air even when the starting footprint still lacks known support.
         approach = (
-            (start_confirmed or len(frontier.nodes) > 1)
+            supported
             and self.world.blocks._section_observed((fx, fy, fz))
             and any(
                 (sx, sz) != (fx, fz) and not self.world.blocks.column_coverage((sx, sz)).announced
-                for sx, _, sz in frontier.sections
+                for sx, _, sz in sections
             )
         )
-        return announced, approach and not frontier.observation_only
+        return announced, approach
 
     def fixed_route_cost(self, graph, goal, launch, resources, nodes, edits):
         """Replay only the chosen edges and ordered edits in the caller's terrain proof."""
