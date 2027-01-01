@@ -2,14 +2,62 @@
 
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from endpilot import FootGoal, NearXZGoal
-from endpilot.block_data import _hashes_for_name
-from native_ground import forget_block, put_block
+from endpilot._route_water import WadingCrossing
+from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
+from native_ground import RULES, forget_block, put_block
 import test_wading_shelf
 
 
 class ShoreTurn(IsolatedAsyncioTestCase):
+    async def test_dry_rise_after_a_silent_bank_walk_rechecks_original_support(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                await self.bank_walk(changed)
+
+    async def bank_walk(self, changed):
+        bot, actor, blocks, air, stone = test_wading_shelf.CorrectedWadingShelf().channel(continuation=True)
+        put_block(blocks, (11, 63, 0, 0), _SOURCE_WATER_HASH)
+        for x in range(15, 18):
+            for z in range(-2, 3):
+                put_block(blocks, (x, 66, z, 0), stone)
+        protocol, b = bot.protocol, bot.protocol.binding
+        drive = WadingCrossing.drive
+
+        async def against_bank(crossing):
+            test_wading_shelf.submerged_lip(crossing, actor, protocol)
+            result = await drive(crossing)
+            # Isolate the branch with only carried water footing. Some exits
+            # also produce a separate local landing contact.
+            actor._idle_motion.discard_contact()
+            return result
+
+        attempted, submitted = [], []
+
+        async def send(packet, before_send=None):
+            jump = packet.pos.x > 14 and b.PlayerAuthInputPacket.InputData.JUMP_PRESSED_RAW in packet.input_data
+            if jump:
+                attempted.append(packet.client_tick)
+                if changed:
+                    put_block(blocks, (13, 65, 0, 0), air)
+            if before_send:
+                before_send()
+            if jump:
+                submitted.append(packet.client_tick)
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=17, vertical_radius=2, allow_swimming=True, prefer_feasible_ordinary=True)
+        with patch.object(WadingCrossing, "drive", against_bank):
+            result = await bot.navigate(FootGoal((16, 67, 0)), rules=rules, ticks=180, timeout=12)
+        self.assertTrue(attempted)
+        self.assertEqual(bool(submitted), not changed)
+        self.assertEqual(result.arrived, not changed, result)
+        self.assertFalse(result.release_failure)
+        self.assertIs(bot.movement_state.on_ground, False)
+        self.assertIsNone(bot.stationary_supported_feet())
+
     async def test_dry_rise_after_wading_can_hand_off_to_a_drop(self):
         for case in ("partial", "local", "changed_bank"):
             with self.subTest(case=case):
