@@ -144,6 +144,106 @@ class WadingStart(IsolatedAsyncioTestCase):
 
 
 class CorrectedWadingShelf(IsolatedAsyncioTestCase):
+    def test_steep_shelf_and_short_bank_need_observed_solid_faces(self):
+        for protocol in (2225, 2259):
+            bot, actor, blocks, air, stone = self.channel(continuation=False, protocol=protocol)
+            # Replace the two-deep transition by another deep column and
+            # replace the second braking cell by a step.
+            put_block(blocks, (11, 63, 0, 0), _SOURCE_WATER_HASH)
+            put_block(blocks, (14, 66, 0, 0), stone)
+            self.assertIs(bot.observed_wading_crossing(SOURCE, LANDING), protocol == 2259)
+            rules = replace(RULES, search_radius=14, max_expansions=1, allow_swimming=True,
+                            prefer_feasible_ordinary=True)
+            goal = FootGoal(LANDING)
+            if protocol == 2225:
+                self.assertEqual(bot.plan_navigation(goal, rules=rules).status, "budget")
+                continue
+            self.assertEqual(bot.plan_navigation(goal, rules=rules).nodes, (SOURCE, LANDING))
+            for cell in ((12, 63, 0, 0), (14, 65, 0, 0), (14, 66, 0, 1)):
+                with self.subTest(cell=cell):
+                    forget_block(blocks, cell)
+                    self.assertIsNone(bot.observed_wading_crossing(SOURCE, LANDING))
+                    put_block(blocks, cell, _SOURCE_WATER_HASH if cell[3] else air)
+                    self.assertIs(bot.observed_wading_crossing(SOURCE, LANDING), False)
+                    self.assertEqual(bot.plan_navigation(goal, rules=rules).status, "budget")
+                    put_block(blocks, cell, air if cell[3] else stone)
+            actor._navigation_air_supply = lambda: 80 + 9 * 8 - 1
+            self.assertEqual(bot.plan_navigation(goal, rules=rules).status, "budget")
+
+    async def test_steep_shelf_rises_to_contact_and_stops_inside_one_dry_cell(self):
+        await self.steep_exit(changed=False)
+
+    async def test_losing_the_stop_face_during_ascent_invalidates_the_short_bank(self):
+        await self.steep_exit(changed=True)
+
+    async def steep_exit(self, *, changed):
+        bot, actor, blocks, air, stone = self.channel(continuation=False)
+        put_block(blocks, (11, 63, 0, 0), _SOURCE_WATER_HASH)
+        put_block(blocks, (14, 66, 0, 0), stone)
+        protocol, b = bot.protocol, bot.protocol.binding
+        drive = WadingCrossing.drive
+        frames = []
+        corrected = False
+
+        def correct(tick, x, y, grounded, vx=0.):
+            actor._on_packet(protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                tick=tick, on_ground=grounded, pos=b.Vec3(x=x, y=y, z=.501), pos_delta=b.Vec3(x=vx))))
+
+        async def at_face(crossing):
+            crossing.phase = "swim"
+            crossing.swim_tick, crossing.swim_confirmed = 157, 158
+            actor._swim_metadata_tick, actor._swimming = 160, True
+            actor._tick += 2
+            correct(actor._tick - 1, 11.69998, 65.4, False)
+            return await drive(crossing)
+
+        def on_shelf(tick):
+            actor._swim_metadata_tick, actor._swimming = tick, False
+            correct(tick, 12.5, 66.62001, True)
+
+        async def send(packet, before_send=None):
+            nonlocal corrected
+            if changed and len(frames) == 4:
+                # A valid two-cell landing would need a different stop.
+                put_block(blocks, (14, 66, 0, 0), air)
+            if before_send:
+                before_send()
+            packet = protocol.decode(protocol.encode(packet))
+            frames.append(packet)
+            tick = int(packet.client_tick)
+            # Supply vertical reports against the wall, then horizontal
+            # progress over it, without granting an early ground contact.
+            if len(frames) <= 8:
+                asyncio.get_running_loop().call_soon(correct, tick, 11.69998, 65.4 + .16 * len(frames), False)
+            elif len(frames) <= 13:
+                asyncio.get_running_loop().call_soon(correct, tick, 11.7 + .13 * (len(frames) - 8), 66.68, False)
+            elif len(frames) == 14:
+                asyncio.get_running_loop().call_soon(on_shelf, tick)
+            elif not corrected and packet.pos.x > 13 and abs(packet.pos.y - 67.62) < .001:
+                # The server gives a faster landing. Its unimpeded coast
+                # would leave the one-block deck.
+                corrected = True
+                asyncio.get_running_loop().call_soon(correct, tick, 13.28, 67.62001, True, .225)
+
+        rules = replace(RULES, search_radius=14, allow_swimming=True, prefer_feasible_ordinary=True)
+        with patch.object(WadingCrossing, "drive", at_face), patch.object(actor, "_send_typed_input", send):
+            result = await bot.navigate(FootGoal(LANDING), rules=rules, ticks=220, timeout=15)
+        self.assertFalse(result.input_release_unconfirmed)
+        if changed:
+            self.assertEqual((result.status, result.reason), ("unknown", "edge_unavailable"))
+            self.assertIs(bot.observed_wading_crossing(SOURCE, LANDING), True)
+            self.assertGreater(len(frames), 4)
+            self.assertFalse(any(p.move.x or p.move.y for p in frames[4:]))
+            return
+        self.assertTrue(result.arrived, result)
+        self.assertTrue(corrected)
+        self.assertTrue(all(p.rot.x < 0 and p.pos.x <= 11.7 for p in frames[:8]))
+        flag = b.PlayerAuthInputPacket.InputData.JUMP_PRESSED_RAW
+        jump, = [p for p in frames if flag in p.input_data]
+        self.assertGreater(jump.client_tick, frames[13].client_tick)
+        self.assertAlmostEqual(max(p.pos.x for p in frames), 13.6999, places=4)
+        self.assertAlmostEqual(bot.movement_state.feet_position[0], 13.5, delta=.12)
+
     async def test_direct_crossing_requires_the_actual_goal_and_available_runout(self):
         bot, actor, blocks, _, _ = self.channel(continuation=False)
         goal = NearXZGoal((14, 1), 1.5)
@@ -585,14 +685,14 @@ class CorrectedWadingShelf(IsolatedAsyncioTestCase):
                     self.assertEqual(len(plans), 1)
                     self.assertEqual(result.status, "budget")
 
-    def channel(self, *, continuation, wide_shelf=False):
-        actor, blocks = RegionNativeModel().fixture(protocol=2259)
+    def channel(self, *, continuation, wide_shelf=False, protocol=2259):
+        actor, blocks = RegionNativeModel().fixture(protocol=protocol)
         actor._navigation_air_supply = lambda: 300
         actor._tick = 177
-        bot = Client("ContractBot", protocol=2259)
+        bot = Client("ContractBot", protocol=protocol)
         bot._live.movement, bot._live.blocks = actor, blocks
-        air, = _hashes_for_name("minecraft:air", protocol=2259)
-        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        air, = _hashes_for_name("minecraft:air", protocol=protocol)
+        stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
         depths = (0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 2 if wide_shelf else 3,
                   1 if wide_shelf else 2, 1, 0, 0)
         for x, depth in enumerate(depths):

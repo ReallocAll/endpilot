@@ -631,6 +631,11 @@ class WadingCrossing:
         return column - 0.5 - _PLAYER_HALF_WIDTH
 
     def constrain(self, origin, proposal):
+        # The exit arc stays below the top of a full step behind a
+        # one-cell bank. Clip thrust at its face, never on an open shore.
+        if self.shore.length == 1 and (over := self.along(proposal) - self.finish) > 0:
+            proposal = (proposal[0] - self.dx * (over + .0001), proposal[1],
+                        proposal[2] - self.dz * (over + .0001))
         if not self.clear_lane(origin) or not self.clear_lane(proposal):
             raise _StraightWalkUnsafe
         start, end = self.along(origin), self.along(proposal)

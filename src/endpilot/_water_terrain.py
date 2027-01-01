@@ -245,7 +245,22 @@ class WaterTerrain:
             depths.append(depth)
             checks.extend(self.stance_clearance(at(n, level)) for level in range(y, y + 3))
         checks.extend(dry(stride))
-        checks.extend(dry(stride + 1))
+        runout = dry(stride + 1)
+        straight_swim = (self.world._protocol == 2259 and not wet_start and bend is None
+                         and depths[-1] == 1 and 3 in depths)
+        length = 2
+        if straight_swim and runout[1] is False:
+            # One dry landing can stop the exit if the next column has
+            # a full step. Keep that face and its floor in the lane proof.
+            checks.extend((
+                runout[0],
+                self.world._dry_full_support(at(stride + 1, y), excluded=_UNSTABLE_WATER_FOOTING,
+                                             ordinary_friction=True),
+                self.stance_clearance(at(stride + 1, y + 1), allow_vegetation=True),
+            ))
+            length = 1
+        else:
+            checks.extend(runout)
         checks.extend(self.stance_clearance(at(n, y + 2)) for n in (stride, stride + 1))
         if (verdict := _terrain_verdict(checks)) is not True:
             return verdict
@@ -257,8 +272,16 @@ class WaterTerrain:
         shoal = last_deep + 1
         if (any(d != 3 for d in depths[deep:shoal])
                 or any(b < a for a, b in zip(depths[:deep], depths[1:deep]))
-                or any(a - b not in (0, 1) for a, b in zip(depths[shoal - 1:], depths[shoal:]))):
+                or any(a - b not in (0, 1) for a, b in zip(depths[shoal:], depths[shoal + 1:]))):
             return False
+        if depths[shoal] == 1:
+            # A direct rise from deep water meets a two-block face. The
+            # top alone cannot rule out swimming into a recess below it.
+            if not straight_swim:
+                return False
+            lower = self.world._dry_full_support(at(shoal, y - 3), excluded=_UNSTABLE_WATER_FOOTING)
+            if lower is not True:
+                return lower
         if bend is not None:
             # Keep the swim entry and the shelf approach outside the
             # steering area with a further two columns to settle heading.
@@ -266,7 +289,7 @@ class WaterTerrain:
                 return False
             if (clear := self.turn_clearance(bend.corner)) is not True:
                 return clear
-        return _WadingShore(tuple(depths), deep, shoal, bend=bend)
+        return _WadingShore(tuple(depths), deep, shoal, length=length, bend=bend)
 
     def roofed_water_crossing(self, source, dx, dz, stride) -> _RoofedWaterShore | bool | None:
         if self.world._protocol != 2225 or not self.world.hashed_runtime_ids or stride != 4:
