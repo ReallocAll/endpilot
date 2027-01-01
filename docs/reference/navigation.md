@@ -1102,9 +1102,17 @@ After the edit, navigation checks the remaining route against live terrain.
 A changed landing can require another search within the original budget.
 A chain of jumps still needs observed terrain.
 
-`bot.observed_wading_crossing(source, landing)` checks cached geometry for a
-same-height wading crossing on supported hashed palettes for protocols
-2225 and 2259. Each bank is an integer feet cell. The query checks the
+`bot.observed_wading_crossing(source, landing)` checks cached geometry on
+supported hashed palettes for protocols 2225 and 2259. Pass integer feet
+cells. The banks can be at the same height. For a player already standing
+in one block of still water, use the submerged feet cell as the source
+and a dry landing one block higher. This exit needs a straight, shallow
+lane with stable support and room to brake beyond the bank.
+
+To leave the shallows, use `await bot.navigate(FootGoal(bank),
+rules=NavigationRules(allow_swimming=True))` from rest near the center of
+the source cell. The initial server position can establish the starting
+pose without a ground flag. An airborne report rules it out. The query checks the
 observed water depths, clearance, shelf and dry runout used by the planner.
 It returns `True` for a proved shape, `False` for incompatible geometry or
 an unsupported palette, and `None` when the terrain or shelf evidence is

@@ -321,10 +321,20 @@ class _StandingGraph(GraphEdits):
         return (abs(cell[0] - self.origin[0]) <= self.rules.search_radius
                 and abs(cell[2] - self.origin[2]) <= self.rules.search_radius)
 
+    def wading_start(self, cell):
+        return (self.allow_water and cell == self.origin
+                and self.blocks.terrain.shallow_footing(cell) is True)
+
     def _water_shore(self, source: Cell, landing: Cell, span: int, *, bounded: bool = True):
         if not self.allow_water:
             return False
         x, y, z = landing
+        if y == source[1] + 1:
+            if not self.wading_start(source) or not span:
+                return False
+            if bounded and not self.in_bounds((x + (x - source[0]) // span, y, z + (z - source[2]) // span)):
+                return False
+            return self.blocks.terrain.wading_exit(source, landing)
         if x != source[0] and z != source[2]:
             return self.blocks.terrain.bent_water_crossing(
                 source, landing, in_bounds=self.in_bounds if bounded else None)
@@ -546,6 +556,14 @@ class _StandingGraph(GraphEdits):
                 space = self.pressure_space(plate, door)
                 if space is not True:
                     return space
+        if self.wading_start(source):
+            dx, dz = abs(destination[0] - source[0]), abs(destination[2] - source[2])
+            if destination[1] != source[1] + 1:
+                return False
+            shore = self._water_shore(source, destination, dx + dz, bounded=bounded)
+            if isinstance(shore, _WadingShore):
+                return self._water_entry_filter is None or self._water_entry_filter(shore)
+            return shore
         platform = self.ladder_platform_edge(source, destination)
         if platform is not False:
             return platform

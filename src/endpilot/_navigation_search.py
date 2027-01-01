@@ -235,7 +235,9 @@ class StandingSearch:
             return NavigationPlan(*self.args, "unreachable")
         self.tread_start = self.graph.tread_kind(self.start) is not None
         self.actual_feet = None if self.launch.start_eye is None else (self.launch.start_eye[0], self.launch.start_eye[1] - 1.62, self.launch.start_eye[2])
-        self.traversal_start = self.actual_feet is not None and self.graph.traversal_pose(self.start, self.actual_feet)
+        self.wading_start = self.graph.wading_start(self.start)
+        self.traversal_start = (not self.wading_start and self.actual_feet is not None
+                                and self.graph.traversal_pose(self.start, self.actual_feet))
         if self.launch.entry_edge is None and not (self.tread_start or self.traversal_start):
             self.actual_feet = None
 
@@ -275,6 +277,8 @@ class StandingSearch:
             self.ordinary_memo = _OrdinaryPlanEdgeMemo(self.graph, level_only=level_only)
 
     def start_stance(self):
+        if self.wading_start:
+            return True
         if self.launch.entry_edge is not None:
             return self.launch.entry_edge(self.start)
         if self.actual_feet is not None and (self.tread_start or self.traversal_start):

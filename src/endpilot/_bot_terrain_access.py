@@ -180,7 +180,10 @@ class TerrainAccess:
     def observed_wading_crossing(
         self, source: tuple[int, int, int], landing: tuple[int, int, int],
     ) -> bool | None:
-        """Check cached geometry for a same-height wading crossing with at most one turn.
+        """Check a wading route between two foot cells.
+
+        Dry banks can be level with at most one turn. A shallow water
+        start needs a straight lane to a bank one block higher.
 
         True identifies the observed wading shape. False means invalid or
         incompatible geometry or an unsupported palette. None means more
@@ -192,6 +195,9 @@ class TerrainAccess:
         blocks = self._live.blocks
         if blocks is None or self.session_end is not None or blocks.movement._changing_dimension:
             return None
+        if landing[1] == source[1] + 1:
+            shore = blocks.terrain.wading_exit(source, landing)
+            return None if shore is None else shore is not False
         span = _water_crossing_span(source, landing)
         if span is None:
             return False

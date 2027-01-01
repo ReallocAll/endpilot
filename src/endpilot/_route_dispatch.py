@@ -228,7 +228,13 @@ async def choose(run: NavigationRun, step: RouteStep):
         if len(cluster)>1:
             return await cross_treads(run, step, cluster, platforms)
 
-    if graph.ladder_platform_edge(source, landing) is True:
+    if graph.wading_start(source):
+        span = abs(source[0] - landing[0]) + abs(source[2] - landing[2])
+        if not run.actor._wading_origin(graph, source) or graph.edge(source, landing) is not True:
+            return run.abandon("unknown", "edge_unavailable")
+        mode = "water"
+        crossing = SwimCrossing(run).run
+    elif graph.ladder_platform_edge(source, landing) is True:
         crossing = LadderPlatform(run).run
     elif graph.ladder_edge(source, landing) is True:
         crossing = (LadderClimb if dy > 0 else LadderDescent)(run).run

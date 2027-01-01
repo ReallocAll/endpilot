@@ -332,6 +332,13 @@ stop within the launch and landing columns. Only the landing column can
 supply a lower contact. The long driver always rechecks its full lane
 before submission, even when the shorter maneuver would still be possible.
 
+[Mineflayer Pathfinder models water exits as directed moves](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/movements.js#L566-L595).
+A supported shallow start admits a directed first edge to a dry bank.
+Keep the submerged feet datum at the origin and measure depths from the
+bank. This lets the existing shelf approach and liquid jump driver handle
+a shallow spawn without inventing a ground report or permitting ordinary
+dry steps from a water cell.
+
 `_water_terrain` describes open, roofed and wading crossings. Recheck
 the same type and geometry during execution. A different valid crossing
 can require different inputs. Wading keeps the continuous one-block-deep

@@ -125,6 +125,26 @@ class WaterTerrain:
             return False
         return True if block is not None and block.runtime_id == _SOURCE_WATER_HASH and extra is True else None
 
+    def shallow_footing(self, cell):
+        """Still water over a continuous solid floor, with standing headroom."""
+        x, y, z = cell
+        water = self.still_water(cell)
+        if water is not True:
+            return water
+        return _terrain_verdict((
+            self.world._dry_full_support((x, y - 1, z), excluded=_UNSTABLE_WATER_FOOTING),
+            self.stance_clearance((x, y + 1, z)),
+        ))
+
+    def wading_exit(self, source, landing):
+        """A straight shallow bed leading up to a dry bank and a braking cell."""
+        dx, dz = landing[0] - source[0], landing[2] - source[2]
+        span = abs(dx) + abs(dz)
+        if not span or (dx and dz) or landing[1] != source[1] + 1:
+            return False
+        return self.wading_water_crossing(source, dx // span, dz // span, span, wet_start=True,
+                                          stop_at_unknown_surface=True)
+
     def water_surface_extent(self, source, dx, dz, limit):
         x, y, z = source
         first = 1
@@ -171,7 +191,7 @@ class WaterTerrain:
         return None if unknown else True
 
     def wading_water_crossing(
-        self, source, dx, dz, stride, *, stop_at_unknown_surface=False, bend=None,
+        self, source, dx, dz, stride, *, stop_at_unknown_surface=False, bend=None, wet_start=False,
     ) -> _WadingShore | bool | None:
         if (not self.world.hashed_runtime_ids or self.world._protocol not in (2225, 2259)
                 or self.world._protocol == 2259 and not self.world._can_read_block_state()):
@@ -187,9 +207,15 @@ class WaterTerrain:
             return (self.world._dry_full_support(at(n, y - 1), excluded=_UNSTABLE_WATER_FOOTING),
                     self.stance_clearance(at(n, y)), self.stance_clearance(at(n, y + 1)))
 
-        first = self.still_water(at(1, y - 1))
-        entry = 2 if first is False else 1
-        if entry == 2:
+        # Heights in the lane are relative to the dry bank.
+        if wet_start:
+            y += 1
+        entry = 0 if wet_start else 1
+        first = self.still_water(at(entry, y - 1))
+        if first is False:
+            if wet_start:
+                return False
+            entry = 2
             first = self.still_water(at(2, y - 1))
             if first is False:
                 return False
@@ -220,7 +246,7 @@ class WaterTerrain:
             return verdict
         if bend is None and all(d == 1 for d in depths[entry:]):
             return _WadingShore(tuple(depths), None, entry)
-        if depths[-1] != 1 or 3 not in depths:
+        if wet_start or depths[-1] != 1 or 3 not in depths:
             return False
         deep, last_deep = depths.index(3), len(depths) - 1 - depths[::-1].index(3)
         shoal = last_deep + 1

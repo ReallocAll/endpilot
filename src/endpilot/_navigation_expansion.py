@@ -309,7 +309,8 @@ class SearchPass:
         dig_limit = graph.rules.max_digs
         can_dig = self.search.dig_enabled and (dig_limit is None or edits.dig_count < dig_limit)
         can_place = len(edits.placed) < self.search.place_count
-        can_edit = self.allow_edits and self.search.can_edit and not entering and (can_dig or can_place)
+        wet_entry = is_start and self.search.wading_start
+        can_edit = self.allow_edits and self.search.can_edit and not (entering or wet_entry) and (can_dig or can_place)
         for dx, dz in _ENTRY_STEPS if entering else self.search.moves.directions:
             for neighbor, stride, cost in self.neighbor_moves(graph, cell, dx, dz, entering):
                 dy = neighbor[1] - y
@@ -326,7 +327,8 @@ class SearchPass:
                 candidate = rank.cost + cost
                 can_edit_step = (can_edit and not (dx and dz) and stride == 1
                                  and (dy in (0, 1) or (dy == -1 and can_dig)))
-                can_open = not entering and (neighbor in self.search.pressure_doors or graph.possible_passage_click(neighbor))
+                can_open = not (entering or wet_entry) and (
+                    neighbor in self.search.pressure_doors or graph.possible_passage_click(neighbor))
                 can_take_exit = can_handoff and graph._window_clips_edge(cell, neighbor, dx, dz)
                 old_rank = self.ranks.get(next_state)
                 if not (can_edit_step or can_take_exit or can_open) and old_rank is not None and candidate > old_rank.cost:
@@ -467,6 +469,17 @@ class SearchPass:
 
     def neighbor_moves(self, graph, cell, dx, dz, entering):
         prices = self.search.moves
+        if self.search.wading_start and cell == self.search.start:
+            if dx and dz:
+                return
+            x, y, z = cell
+            for span in range(1, graph.rules.search_radius + 1):
+                surface = x + span * dx, y, z + span * dz
+                if graph.blocks.terrain.still_water(surface) is not True:
+                    cost = prices.up + (span - 1) * prices.walk + span * prices.water_penalty
+                    yield (surface[0], y + 1, surface[2]), span, cost
+                    break
+            return
         if not (dx and dz or entering or prices.ordinary):
             yield from self.direction_moves(graph, cell, dx, dz)
             return

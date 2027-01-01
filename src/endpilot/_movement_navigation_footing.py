@@ -146,6 +146,21 @@ class NavigationFooting:
         feet = (x, eye - 1.62, z)
         return blocks.terrain.level_walk_clearance(feet, feet) is True
 
+    def _wading_origin(self, graph, cell):
+        if not graph.wading_start(cell):
+            return False
+        x, _, z = self._positions.input_origin
+        return (self._standard_ground_motion(graph.blocks) and self._swimming is False
+                and self._positions.input_origin == self.position
+                and self._reports.observed_ground is not False and self._reports.teleport_pending is None
+                and self._positions.sequence != self._reports.external_motion_position_sequence
+                and self._motion.pending_landing is None and not self._motion.jump_was_pressed
+                and self._motion.jump.floor is None and self._motion.fall_velocity is None
+                and self._motion.unconfirmed_ground_release_tick is None
+                and max(map(abs, self._motion.velocity)) < _REST_SPEED
+                and self._at_standing_height(cell[1], tolerance=.001)
+                and math.hypot(cell[0] + .5 - x, cell[2] + .5 - z) <= .12)
+
     def _navigation_start_status(self, graph: _StandingGraph, cell: Cell) -> Literal["unknown", "unreachable"] | None:
         if (self._motion.unconfirmed_ground_release_tick is not None
                 or (graph.allow_water and self._positions.sequence == self._reports.external_motion_position_sequence)):
@@ -159,6 +174,8 @@ class NavigationFooting:
         blocks = graph.blocks
         if graph.grass_path_walking is not None and self._navigation_grounded_move(blocks):
             return None
+        if graph.wading_start(cell):
+            return None if self._wading_origin(graph, cell) else "unknown"
         carpet = graph.carpet_walking and blocks.terrain.walking_carpet(cell)
         if carpet and blocks.terrain.carpet_walk_stance(cell) is None:
             return "unknown"
@@ -222,6 +239,8 @@ class NavigationFooting:
             return pose, self._reports.pose_generation, self._positions.sequence, self._reports.correction_count
 
     def _navigation_walk_stance(self, graph: _StandingGraph, cell: Cell) -> tuple[bool | None, bool]:
+        if graph.wading_start(cell):
+            return self._wading_origin(graph, cell), False
         traversal = self._navigation_traversal_pose(graph, cell)
         offset_tread = self._navigation_offset_tread(graph, cell)
         if traversal or offset_tread:

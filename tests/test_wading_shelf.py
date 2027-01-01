@@ -18,6 +18,102 @@ SHALLOW_LANDING = (6, 66, 0)
 BENT_LANDING = (9, 66, -9)
 
 
+class WadingStart(IsolatedAsyncioTestCase):
+    @staticmethod
+    def fixture(protocol=2259):
+        actor, blocks = RegionNativeModel().fixture(protocol)
+        actor._navigation_air_supply = lambda: 300
+        actor._reports.observed_ground = None
+        bot = Client("Wader", protocol=protocol)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+        for x in range(-8, 10):
+            for z in range(-8, 9):
+                put_block(blocks, (x, 66, z, 0), _SOURCE_WATER_HASH if x < 3 else stone)
+        rules = replace(RULES, vertical_radius=1, allow_swimming=True, costs=NavigationCosts(water_penalty=.5))
+        return bot, actor, blocks, rules
+
+    async def test_wade_from_supported_respawn_and_continue_on_land(self):
+        for protocol in (2225, 2259):
+            with self.subTest(protocol=protocol):
+                bot, actor, blocks, rules = self.fixture(protocol)
+                flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+                frames = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    frames.append(bot.protocol.decode(bot.protocol.encode(packet)))
+
+                actor._send_typed_input = send
+                goal = FootGoal((5, 67, 0))
+                plan = bot.plan_navigation(goal, rules=rules)
+                self.assertEqual(plan.nodes[:2], (SOURCE, (3, 67, 0)))
+                self.assertEqual(plan.cost, 6.5)
+                self.assertIs(bot.observed_wading_crossing(SOURCE, (3, 67, 0)), True)
+                result = await bot.navigate(goal, rules=rules, ticks=100, timeout=9)
+                self.assertTrue(result.arrived, result)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertIsNone(actor._reports.server_grounding)
+                self.assertFalse(any(flags.START_SWIMMING in p.input_data for p in frames))
+                jump, = [p for p in frames if flags.JUMP_PRESSED_RAW in p.input_data]
+                self.assertAlmostEqual(jump.pos_delta.y, .04, places=4)
+
+    async def test_changed_wet_lane_is_rechecked_before_wading(self):
+        bot, actor, blocks, rules = self.fixture()
+        packets = []
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            packets.append(packet)
+
+        def change(plan):
+            put_block(blocks, (1, 65, 0, 0), _SOURCE_WATER_HASH)
+
+        actor._send_typed_input = send
+        result = await bot.navigate(FootGoal((3, 67, 0)), rules=rules, on_plan=change, ticks=100, timeout=5)
+        self.assertFalse(result.arrived)
+        self.assertFalse(result.input_release_unconfirmed)
+        self.assertFalse(any(p.move.x or p.move.y for p in packets))
+        self.assertIs(bot.observed_wading_crossing(SOURCE, (3, 67, 0)), False)
+
+    async def test_wet_departure_rechecks_bank_support_at_jump_submission(self):
+        bot, actor, blocks, rules = self.fixture()
+        flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        changed = False
+        submitted = []
+
+        async def send(packet, before_send=None):
+            nonlocal changed
+            if not changed and flags.JUMP_PRESSED_RAW in packet.input_data:
+                put_block(blocks, (3, 66, 0, 0), air)
+                changed = True
+            if before_send:
+                before_send()
+            submitted.append(packet)
+
+        actor._send_typed_input = send
+        result = await bot.navigate(FootGoal((3, 67, 0)), rules=rules, ticks=100, timeout=5)
+        self.assertTrue(changed)
+        self.assertTrue(any(p.move.x or p.move.y for p in submitted))
+        self.assertFalse(any(flags.JUMP_PRESSED_RAW in p.input_data for p in submitted))
+        self.assertFalse(result.arrived)
+
+    def test_wet_departure_needs_permission_floor_clearance_and_dry_runout(self):
+        goal = FootGoal((3, 67, 0))
+        bot, actor, blocks, rules = self.fixture()
+        self.assertNotEqual(bot.plan_navigation(goal, rules=replace(rules, allow_swimming=False)).status, "found")
+        actor._reports.observed_ground = False
+        self.assertNotEqual(bot.plan_navigation(goal, rules=rules).status, "found")
+        for cell in ((0, 65, 0, 0), (1, 65, 0, 0), (4, 66, 0, 0), (0, 66, 0, 1), (2, 67, 0, 0)):
+            with self.subTest(cell=cell):
+                bot, _, blocks, rules = self.fixture()
+                put_block(blocks, cell, _SOURCE_WATER_HASH)
+                self.assertNotEqual(bot.plan_navigation(goal, rules=rules).status, "found")
+
+
 class CorrectedWadingShelf(IsolatedAsyncioTestCase):
     def test_water_penalty_prefers_the_longer_dry_route(self):
         bot, _, blocks, air, stone = self.channel(continuation=True)

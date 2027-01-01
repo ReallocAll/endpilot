@@ -10,9 +10,9 @@ import math
 from ._route_state import CONTROL_RELEASE
 from ._route_direct import preview_window
 
-from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering
+from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering, SubmissionChecks
 
-from ._route_motion import _WATER_PHASE_TICKS, _StraightWalkUnsafe, _walking_footprint
+from ._route_motion import _WATER_PHASE_TICKS, _StraightWalkUnsafe, _WalkInterrupted, _walking_footprint
 from ._water_terrain import _TURN_RADIUS, _OpenWaterShore, _RoofedWaterShore, _WadingShore
 from .navigation import _WATER_SHORT_SPAN
 from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _REST_SPEED, _manual_acceleration
@@ -535,8 +535,8 @@ class WadingCrossing:
         self.source = source
         self.landing = landing
         self.shore = shore
-        self.sx, self.sy, self.sz = self.source
-        lx, _, lz = self.landing
+        self.sx, start_y, self.sz = self.source
+        lx, self.sy, lz = self.landing
         self.span = len(self.shore.depths)
         self.bend = shore.bend
         self.offset = 0
@@ -559,7 +559,7 @@ class WadingCrossing:
         if (
             not self.owner.actor._standard_ground_motion(self.owner.world.blocks)
             or not self.owner.surfaces.at_center(self.source, x, z)
-            or not self.owner.actor._at_standing_height(self.sy)
+            or not self.owner.actor._at_standing_height(start_y)
             or self.owner.reports.observed_ground is False
             or self.owner.reports.teleport_pending is not None
             or self.owner.motion.jump_was_pressed
@@ -576,6 +576,12 @@ class WadingCrossing:
         self.phase, self.held_sneak, self.held_sprint = "wade", False, False
         self.wet_ticks = self.settled = self.waiting_for_shelf = 0
         self.approach_jump = False
+        self.wet_origin = None
+        if self.shore.depths[0] == 1:
+            if not self.owner.actor._wading_origin(self.owner.world.graph, self.source):
+                return self.owner.abandon("unknown", "edge_unavailable")
+            self.wet_origin = self.jump_sequence = self.owner.actor._positions.sequence
+            self.phase = "shelf_approach"
 
         return await self.drive()
 
@@ -767,7 +773,9 @@ class WadingCrossing:
             ):
                 # The server may accept the whole shelf walk without
                 # correcting the predicted stop against the dry lip.
-                if ground is None or not (self.on_wet_shelf(ground[2]) or self.supported_at_lip(ground)):
+                if self.wet_origin != self.jump_sequence and (
+                    ground is None or not (self.on_wet_shelf(ground[2]) or self.supported_at_lip(ground))
+                ):
                     return self.owner.abandon("unknown", "edge_unavailable")
                 self.phase = "jump"
         if self.phase == "air" and self.owner.actor._positions.sequence != self.jump_sequence:
@@ -804,7 +812,21 @@ class WadingCrossing:
         if self.phase == "air" and self.owner.motion.jump.floor is None and self.upper_footing(self.owner.actor.input_position):
             self.phase = "stop"
 
+    def lane_check(self, reads):
+        sequence = self.owner.actor._positions.sequence
+
+        def verify(tick):
+            if (self.owner.reports.pose_generation != self.generation
+                    or self.owner.reports.teleport_pending is not None
+                    or self.owner.actor._positions.sequence != sequence):
+                raise _WalkInterrupted(self.owner.abandon("unknown", "position_changed"))
+            if not reads.current:
+                raise _WalkInterrupted(self.owner.abandon("unknown", "edge_unavailable"))
+
+        return verify
+
     async def drive(self):
+        reads = None
         self.owner.travel.use_ground_velocity = True
         try:
             while True:
@@ -818,7 +840,13 @@ class WadingCrossing:
                     or not self.clear_lane(self.owner.actor.input_position)
                 ):
                     return self.owner.abandon("unknown", "position_changed")
-                current = self.owner.world.graph._water_shore(self.source, self.landing, self.span)
+                # Reuse the same lane evidence through submission. A changed
+                # cell between frames needs a fresh geometry check.
+                if reads is None or not reads.current:
+                    blocks = self.owner.world.blocks
+                    reads = blocks.terrain_proof()
+                    with blocks._track_navigation_terrain(reads):
+                        current = self.owner.world.graph._water_shore(self.source, self.landing, self.span)
                 status = self.owner.surfaces.stance_failure(
                     None if current is None else current == self.shore,
                     self.owner.actor._standard_motion(self.owner.world.blocks, owns_sprint=self.held_sprint, owns_sneak=self.held_sneak),
@@ -875,6 +903,7 @@ class WadingCrossing:
                             # Keep support under the remaining coast. The next step
                             # checks its own clearance even if the runout changes.
                             self.owner.travel.water_footing = self.generation, self.jump_sequence, contact
+                        self.owner.travel.land(self.sy)
                         self.owner.settled_controls()
                         return None
                 if self.owner.budget.remaining <= 2:
@@ -901,6 +930,7 @@ class WadingCrossing:
                     tick = await self.owner.send_input(
                         FrameIntent(
                             jump=self.bank_jump(),
+                            hooks=SubmissionChecks(on_transport_send=self.lane_check(reads)),
                             steering=Steering(move_vector=(0.0, forward), sneak_changed=sneak_changed),
                             ground=GroundConstraints(constrain_horizontal=self.constrain,
                                                      predict_grounded=self.phase == "stop",

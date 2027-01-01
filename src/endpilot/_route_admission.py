@@ -145,7 +145,11 @@ async def admit(run: NavigationRun, step: RouteStep):
     step.tread_standing = False
     step.offset_tread = run.actor._navigation_offset_tread(run.world.graph, step.current)
     step.traversal_standing = run.actor._navigation_traversal_pose(run.world.graph, step.current)
-    if run.launch.parkour_ground_cells:
+    wading_start = run.world.graph.wading_start(step.current)
+    if wading_start:
+        step.standing = run.actor._wading_origin(run.world.graph, step.current)
+        step.traversal_standing = False
+    elif run.launch.parkour_ground_cells:
         # A compatible old airborne correction remains a server observation.
         # The committed contact and coast permit supported movement from this pose.
         try:
@@ -312,7 +316,7 @@ async def recover(run: NavigationRun, step: RouteStep):
             run.invalidate("goal_unmatched", preserve_cruise=True)
         run.moving_anchors = anchors
         run.world.restart_window(run.world.graph.origin)
-    if step.tread_standing:
+    if step.tread_standing or run.world.graph.wading_start(step.current):
         step.stance, step.edge_pose = True, False
     elif run.cursor.route is None:
         step.stance, step.edge_pose = run.actor._navigation_walk_stance(run.world.graph, step.current)
