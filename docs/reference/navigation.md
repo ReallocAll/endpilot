@@ -919,9 +919,13 @@ actual landing. If the check fails, the same detour search continues.
 With ordinary walking preferred and edits and parkour disabled, a
 distant `NearXZGoal` can also use the last sideways window exit. When
 a local route doubles back or remains unknown, the planner can follow
-the same side past the obstacle. It checks that each step is reversible,
-that the route ends closer beyond the previous boundary and that one
-more forward step is available. The check spends up to 384 expansions
+the same side past the obstacle. It checks for a reversible approach,
+a closer endpoint beyond the previous boundary and one more forward
+step. If both horizontal axes are distant, a forward approach drifting
+away from the secondary axis can continue around a ridge. After a
+reversible first window, this can include isolated two-block descents
+when the caller permits them. Each needs a verified stop in the landing
+column and a known onward route. A lower drop limit still applies. The check spends up to 384 expansions
 or one eighth of the remaining allowance, whichever is smaller. Each
 window remains partial, including the last. Changed terrain can cancel
 the remaining route. Navigation replans at the actual landing.

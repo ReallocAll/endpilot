@@ -42,14 +42,24 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
         return
     radius = rules.search_radius
     axes = search.goal_bounds.axial_exits(start, 2 * radius)
-    if not radius or len(axes) != 1:
+    if not radius or not axes:
         return
     dx, dz = axes[0]
     x, _, z = start
     # The previous window ended on one side perpendicular to the goal.
     offset = (x - previous_origin[0]) * dz - (z - previous_origin[2]) * dx
-    if abs(offset) != radius:
+    # After a forward exit a diagonal target may lie across a ridge.
+    # Continue the actual lateral drift only when it leads away from
+    # the secondary target axis. A failed probe never authorizes a drop.
+    diagonal = len(axes) == 2
+    if diagonal:
+        along = (x - previous_origin[0]) * dx + (z - previous_origin[2]) * dz
+        tx, tz = axes[1]
+        if along != radius or offset * (tx * dz - tz * dx) >= 0:
+            return
+    elif abs(offset) != radius:
         return
+    side = 1 if offset > 0 else -1
     metric = graph._window_metric(search.goal)
     if metric is None or metric(start) >= metric(previous_origin):
         return
@@ -57,6 +67,8 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
     scanned = blocks._collect_navigation_reads or blocks.terrain_proof()
     limit = search.expanded + search.exit_credit(search.expanded)
     levels = (0, 1, -1) if graph.allow_vertical else (0,)
+    if diagonal and graph.allow_vertical and graph.permits_ledge(2):
+        levels += (-2,)
     weight = Fraction(rules.detour_heuristic_weight) * search.moves.walk
     windows = {start: graph}
 
@@ -71,8 +83,13 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
             if not window._window_handoff_open(a, b, b[0] - a[0], b[2] - a[2], next_window=windows[a]):
                 return None
             window = windows[a]
-        if search.walk_edge(window, a, b, first=a == start) is True and window.edge(b, a) is True:
-            return window
+        if search.walk_edge(window, a, b, first=a == start) is True:
+            if a[1] - b[1] == 2:
+                # A running descent can settle beyond this column. Only a
+                # compact stop leaves the proven suffix at the same cell.
+                return window if window.compact_drop(a, b, None) else None
+            if window.edge(b, a) is True:
+                return window
         return None
 
     def forward(cell):
@@ -81,7 +98,7 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
     def priority(cell, cost):
         # Reward continuing around the obstacle for at most two windows,
         # then prefer the return towards the goal. Only queue order changes.
-        lateral = ((cell[0] - x) * dz - (cell[2] - z) * dx) * (offset // radius)
+        lateral = ((cell[0] - x) * dz - (cell[2] - z) * dx) * side
         return cost - weight * (forward(cell) + min(lateral, 2 * radius))
 
     serial = count()
@@ -105,7 +122,7 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
             # inside the same pocket. Prove one further step in this window.
             onward = None
             if forward(a) >= radius + 2 and metric(a) < metric(start):
-                for dy in levels:
+                for dy in levels[:3]:
                     b = a[0] + dx, a[1] + dy, a[2] + dz
                     if (b not in path and window.in_bounds(b) and metric(b) < metric(a)
                             and advance(window, a, b) is not None):
@@ -114,6 +131,10 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
             if onward is None:
                 for sx, sz in _HORIZONTAL_STEPS:
                     for dy in levels:
+                        # Only descend after a reversible approach, and leave
+                        # the next launch on the ordinary walking surface.
+                        if dy == -2 and (window is graph or path[-2][1] - a[1] == 2):
+                            continue
                         b = a[0] + sx, a[1] + dy, a[2] + sz
                         if b in path:
                             continue
@@ -121,7 +142,7 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
                         if step is None:
                             continue
                         key = b, step.origin
-                        price = cost + search.ordinary_cost(a, b)
+                        price = cost + search.moves.dry_price(step, a, b)
                         if key in closed or key in best and price >= best[key]:
                             continue
                         best[key] = price
@@ -148,7 +169,7 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
                     handoffs.append(_WindowHandoff(source, landing, len(path) - i - 1, total, True, True))
                     window = step
                 if landing != onward:
-                    total += search.ordinary_cost(source, landing)
+                    total += search.moves.dry_price(step, source, landing)
         if search.timed_out() or not selected.current:
             return
         plan = NavigationPlan(*search.args, "partial", path, cost=total, expanded=search.expanded)

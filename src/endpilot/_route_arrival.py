@@ -389,7 +389,7 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     # window. A partial suffix must still advance and pass the live pose
     # and departure checks below.
     settled_walk = fixed and suffix is not None and (
-        (compact_drop and suffix.plan.status == "found")
+        (compact_drop and (suffix.plan.status == "found" or active.candidate.current_detour_segment))
         or (suffix.plan.status == "partial" and not owner.cursor.handoffs
             and (compact_drop or _is_gap_jump(source, landing)))
     )
