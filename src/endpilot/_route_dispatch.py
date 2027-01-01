@@ -356,6 +356,16 @@ async def ordinary_departure(run, landing):
 
 async def rise(run: NavigationRun, step: RouteStep):
     source, landing = run.cursor.anchor, run.cursor.route[0]
+    if (step.water_walk and step.idle_contact is None and run.unassisted_route
+            and run.cursor.current_goal.fixed_walk_goal() and not run.has_passage_permissions
+            and not (run.goal_spec.pickup or run.goal_spec.follow_wake)):
+        if await run.travel.pacing.finish():
+            return RECHECK
+        if run.controls.release_input:
+            return await release_and_recheck(run)
+        if (result := run.interrupted()) is not None:
+            return result
+        step.idle_contact = run.surfaces.bank_rise_contact(source)
     edge = run.actor._proved_axis_ascent_edge(run.world.graph, source, landing)
     departure = None
     if not isinstance(edge, _OrdinaryEdge):
