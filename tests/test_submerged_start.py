@@ -448,6 +448,25 @@ class ShelfLaunch(IsolatedAsyncioTestCase):
                 result = await self.attempt(height=height)
                 self.assertTrue(result.arrived, result)
 
+    async def test_wire_rounding_only_permits_exact_bank_contact(self):
+        for x, allowed in ((1.700001, False), (1.7, True)):
+            with self.subTest(x=x):
+                bot, actor, blocks, rules = self.fixture(x, .15, -.005)
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                put_block(blocks, (1, 66, 0, 0), _SOURCE_WATER_HASH)
+                put_block(blocks, (3, 66, 0, 0), stone)
+                frames = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    frames.append(packet)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(NearXZGoal((3, 0), 0), rules=rules, ticks=100, timeout=5)
+                self.assertEqual(bool(frames), allowed, result)
+                self.assertEqual(result.arrived, allowed, result)
+
     async def test_no_lift_away_from_the_face_in_flight_or_without_the_exit(self):
         for case in (dict(x=.65), dict(vy=.1), dict(vy=-.4), dict(height=.51), dict(replace_bank=True)):
             with self.subTest(**case):

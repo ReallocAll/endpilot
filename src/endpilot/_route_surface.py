@@ -85,8 +85,7 @@ def water_start(actor, graph, start):
                 or not any(_open_column(blocks, start, top) and _clipped_step(actor, blocks, start, top)
                            for top in (y + 2, y + 3))):
             return None
-    elif _walking_footprint(y, cx, cz) != {(x, y, z)}:
-        return None
+    footprint = _walking_footprint(y, cx, cz)
     if (blocks.terrain.still_water((x, y, z)) is not True
             or not (submerged or blocks._dry_full_support(bed) is True)):
         return None
@@ -101,10 +100,19 @@ def water_start(actor, graph, start):
             return None
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             if abs((cx - x - .5) * dx + (cz - z - .5) * dz - .2) <= .001:
+                # A float32 correction at the exact face may round into
+                # the bank. Never excuse a second overlap at a corner.
+                if footprint != {start}:
+                    edge = .5 - _PLAYER_HALF_WIDTH
+                    if (footprint != {start, (x + dx, y, z + dz)}
+                            or (cx if dx else cz) != _float32(x + .5 + dx * edge if dx else z + .5 + dz * edge)):
+                        continue
                 bank = x + dx, y + 1, z + dz
                 shore = graph._water_shore(start, bank, 1)
                 if isinstance(shore, _WadingShore):
                     return WaterStart(y + 1, (bank, shore))
+        return None
+    if actor.input_position == actor.position and footprint != {(x, y, z)}:
         return None
     # The four-second ascent window covers seven full blocks of source water
     # on stock 2259. Longer ascents need their own correction and air traces.

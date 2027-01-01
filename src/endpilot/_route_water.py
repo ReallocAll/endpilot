@@ -15,7 +15,7 @@ from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steeri
 from ._route_motion import _WADING_FACE_INSET, _WATER_PHASE_TICKS, _StraightWalkUnsafe, _WalkInterrupted, _walking_footprint
 from ._water_terrain import _TURN_RADIUS, _OpenWaterShore, _RoofedWaterShore, _WadingShore
 from .navigation import _WATER_SHORT_SPAN
-from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED, _manual_acceleration
+from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _PLAYER_HEIGHT, _POSE_TOLERANCE, _REST_SPEED, _manual_acceleration
 
 
 def check_footing(owner, current_y):
@@ -614,7 +614,8 @@ class WadingCrossing:
 
     def clear_lane(self, pos):
         x, y, z = pos
-        if not self.eye_y - 3.001 <= y <= self.eye_y + .70:
+        clearance = 3 - _PLAYER_HEIGHT if self.shore.depths[0] == 1 and self.span == 1 else .70
+        if not self.eye_y - 3.001 <= y <= self.eye_y + clearance:
             return False
         if self.bend is not None and self.in_turn(x, z):
             return True
