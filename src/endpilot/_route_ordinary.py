@@ -476,6 +476,11 @@ class OrdinaryCrossing:
             self.indeterminate = True
             self.uncertain_jump = control.jump
             return False
+        if (self.launch == "supported_rise" and self.ground_hit is not None
+                and before.on_ground and state.on_ground and not moving and receipt.confirmed
+                and not self.observed_since_prediction()):
+            pose = self.owner.actor._unreported_ground_pose(self.owner.world.blocks)
+            self.owner.travel.dry_paced_step = self.owner.cursor.plan, pose, origin, self.owner.actor.input_position
         self.predicted = state
         self.submitted_position = self.owner.actor.input_position
         if control.jump:

@@ -186,13 +186,20 @@ acknowledgements still require their own input evidence.
 [Baritone checks directions across movement types](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/path/PathExecutor.java#L368-L445).
 [Mineflayer Pathfinder uses physics to choose the next control](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/index.js#L617-L638).
 When a straight walk approaches a dry one-block change of height with
-a level continuation or two consecutive rises, `_route_vertical.moving_step`
-simulates the first crossing from
-the actual centered feet and remaining velocity. A missing ground report
+a level continuation or consecutive rises, `_route_motion.moving_step`
+simulates the crossing from the actual feet and remaining velocity. A missing ground report
 requires the most recent dry step on the same plan and pose. Recheck that
 evidence at submission. Keep the walk and its release path until a full
 trajectory including its neutral stop fits the remaining budget.
 A moving ascent jumps on the first input without adding a run-up.
+Between consecutive rises, keep the landing at the head of the selected
+route while the next jump is feasible. With no ground report, a confirmed
+level coast after touchdown supplies the same support evidence as a walk.
+The first crossing hands its stop to the navigation action before reporting
+completion. After callbacks, normal dispatch rechecks the route and simulates
+the next jump from the current velocity before consuming the landing.
+A veto here leaves the first crossing's stop available.
+
 For dry jumps and axial drops, compare the launch and live prediction
 poses using the same dry-motion rule as the corrected coast. The first
 explicit non-swimming flag can arrive in flight. It does not change a

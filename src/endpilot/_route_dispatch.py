@@ -10,13 +10,13 @@ from ._route_ladder_descent import LadderDescent
 from ._route_ordinary import OrdinaryCrossing
 from ._route_stairs import SlabLane, StairAscent, descend_stair, tread_run
 from ._route_tread import TreadCrossing
-from ._route_vertical import Descent, ascend, descend_dry_ledge, moving_step, ordinary_contact_drop
+from ._route_vertical import Descent, ascend, descend_dry_ledge, ordinary_contact_drop
 from ._route_water import SwimCrossing
 from functools import partial
 from typing import TYPE_CHECKING
 
 from ._route_motion import (
-    _walking_footprint,
+    _walking_footprint, moving_step,
 )
 from ._water_terrain import _WaterShore
 from .navigation import FootGoal, NavigationEdit, NavigationResult, _aim_point
@@ -99,7 +99,8 @@ async def advance(run: NavigationRun, step: RouteStep):
     )
     stopped_here = run.surfaces.reached_cell(run.cursor.route[0], step.x, step.z)
     if (not stopped_here and step.current == active[0] and _can_carry_transition(run)
-            and (proposal := moving_step(run, step, active)) is not None):
+            and not step.descent_walk and not step.deck_walk
+            and (proposal := moving_step(run, active)) is not None):
         if await run.travel.pacing.finish():
             return RECHECK
         source, landing = active[0], active[1]

@@ -9,7 +9,7 @@ from ._movement_types import _fresh_walk_correction
 
 from ._route_execution import _RouteActivationStamp
 from ._route_state import GroundSweep, ReleaseGeometry, RECHECK
-from ._route_motion import _OrdinaryAscentLanding
+from ._route_motion import _OrdinaryAscentLanding, moving_step
 from ._route_input import can_release_input, release as release_route_input
 
 from .navigation import (
@@ -92,7 +92,7 @@ def _has_landing_preview(owner, landing, next_cell):
 
 
 def rolling_departure(owner, landing):
-    """Carry grounded momentum into a straight suffix or an already planned window."""
+    """Check whether a selected straight step or finished window can take over."""
     route = owner.cursor.route
     if (not route or route[0] != landing
             or not _can_carry_transition(owner) or owner.cursor.terrain_prefix or owner.cursor.handoffs
@@ -109,6 +109,8 @@ def rolling_departure(owner, landing):
         or not owner.surfaces.cruise_has_footing(landing[1])
     ):
         return False
+    if len(route) > 1 and route[1][1] > landing[1] > owner.cursor.anchor[1]:
+        return route.remaining_suffix(landing) is not None and moving_step(owner, route) is not None
     next_cell = _runout(owner.cursor.anchor, landing)
     vx, _, vz = owner.motion.velocity
     dx, dz = next_cell[0] - landing[0], next_cell[2] - landing[2]
@@ -476,7 +478,8 @@ async def cross(owner, mode, movement, *, prefix=None):
             return await _continue_window(owner, landing)
         else:
             owner.flat_watch.update(active)
-            if not owner.cursor.consume(active, landing):
+            # Keep the landing at the head for moving_step to recheck and consume.
+            if active[1][1] == landing[1] and not owner.cursor.consume(active, landing):
                 return owner.abandon("unknown", "position_changed")
             _reset_walk_evidence(owner)
             if owner.callbacks.guard is not None:
