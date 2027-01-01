@@ -121,6 +121,8 @@ class NavigationRun:
                 self.actor.defer_ground_release()
             self.budget.settle_input(released=not unresolved and self.dimension_is_current())
         # Both releases are final only after all input and edit tasks drain.
+        if not unresolved and self.dimension_is_current() and self.path_stop is not None:
+            self.actor._idle_motion.accept_path_release(self.path_stop)
         return self.mining.outcome(_input_release_outcome(
             replace(result, edit_receipts=self.edits.receipts), unconfirmed=unresolved))
 
@@ -128,6 +130,7 @@ class NavigationRun:
         self.inherited_sprint = self.actor._observed_sprint_speed_at is not None
         self.timeout = asyncio.timeout_at(self.budget.deadline)
         self.controls = InputState()
+        self.path_stop = None
         self.travel = TravelState(
             accepted_level=self.world.start[1],
             use_ground_velocity=(
@@ -256,6 +259,7 @@ class NavigationRun:
                     raise _WalkInterrupted(self.abandon("unknown", "edge_unavailable"))
 
         def account(tick, displaced):
+            self.path_stop = None
             if ground_release is not None and (moving or displaced or ground_release.stationary_control):
                 self.controls.record_ground(ground_release)
                 if ground_release.walkoff:
@@ -272,8 +276,15 @@ class NavigationRun:
         )
 
     async def release_frame(self, intent=FrameIntent(), *, count_motion=False, ground_release=None, receipt=None):
-        return await self._submit_frame(intent, count_motion, business=False,
+        stop = None
+        if not count_motion and self.controls.contact is not None:
+            stop = self.actor._idle_motion.path_release(self.world.graph, self.controls.contact)
+            receipt = receipt or InputReceipt()
+        tick = await self._submit_frame(intent, count_motion, business=False,
                                         ground_release=ground_release, receipt=receipt)
+        if stop is not None and receipt.confirmed:
+            self.path_stop = stop
+        return tick
 
     async def _submit_frame(self, intent, moving, *, business, ground_release, receipt):
         hooks = intent.hooks

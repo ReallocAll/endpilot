@@ -58,8 +58,8 @@ class IdleFallContact:
 
 
 @dataclass(frozen=True, slots=True)
-class RespawnIdleFall:
-    """A short dry gravity sequence anchored to an actual unreported Respawn."""
+class _UnreportedPose:
+    """Local prediction bound to an accepted observation and dry terrain."""
 
     blocks: "Blocks"
     observation: PositionObservation
@@ -68,6 +68,12 @@ class RespawnIdleFall:
     prediction_pose: tuple
     terrain: "TerrainProof"
     position: Point
+
+
+@dataclass(frozen=True, slots=True)
+class RespawnIdleFall(_UnreportedPose):
+    """A short dry gravity sequence anchored to an actual unreported Respawn."""
+
     velocity: Point
     frames: tuple[PlayerSimulationState, ...]
     path: bool
@@ -97,7 +103,7 @@ class IdleMotion:
         self.contact: IdleFallContact | None = None
         self.release: _IdleFallRelease | None = None
         self.respawn: RespawnIdleFall | None = None
-        self._path_landing: tuple[RespawnIdleFall, int] | None = None
+        self._path_landing: tuple[_UnreportedPose, int] | None = None
         self._respawn_rest: int | None = None
         self._coverage_requests: set[Cell] = set()
         self._last_coverage_request_tick: int | None = None
@@ -114,7 +120,7 @@ class IdleMotion:
         return stamp is not None and ((reference is not None and reference.blocks is blocks
                 and reference.stamp==stamp and reference.position is actor.input_position)
                 or actor._settled_unreported_ground_origin()
-                or self._path_landing_current(blocks, stamp))
+                or self._path_landing_current(self._path_landing, blocks, stamp))
 
     def unreported_surface_current(self,reference,*,traversal=False):
         if self.unreported_reference(reference.blocks,reference.stamp,reference.position) is None:return False
@@ -371,7 +377,7 @@ class IdleMotion:
             return None
         return actor._unreported_ground_pose(blocks)
 
-    def _respawn_evidence(self, attempt: RespawnIdleFall) -> bool:
+    def _dry_pose_current(self, attempt: _UnreportedPose) -> bool:
         actor = self._actor
         return (
             actor._predicted_jump_blocks is attempt.blocks
@@ -382,24 +388,48 @@ class IdleMotion:
             and attempt.terrain.current
         )
 
-    def _path_landing_current(self, blocks, stamp) -> bool:
-        if self._path_landing is None:
+    def _path_landing_current(self, landing, blocks, stamp) -> bool:
+        if landing is None:
             return False
-        attempt, revision = self._path_landing
+        attempt, revision = landing
         actor = self._actor
         return (
             actor._positions.origin_revision == revision
             and actor.input_position == attempt.position
             and attempt.blocks is blocks and attempt.pose == stamp
             and actor._motion.velocity == (0.0, 0.0, 0.0)
-            and self._respawn_evidence(attempt)
+            and self._dry_pose_current(attempt)
         )
+
+    def path_release(self, graph, reference):
+        """Capture a stationary path contact before its neutral submission."""
+        actor, blocks = self._actor, graph.blocks
+        if (reference.blocks is not blocks or any(actor._motion.velocity)
+                or self.unreported_reference(blocks, reference.stamp, reference.position) is None):
+            return None
+        cell = actor._foot_cell(reference.position)
+        if (not actor._at_standing_height(cell[1] - 1 / 16, tolerance=.001)
+                or actor._stopped_input_pose(blocks, owner="navigation") is None):
+            return None
+        reads = blocks.terrain_proof()
+        with blocks._track_navigation_terrain(reads):
+            if actor._lowered_path_support(graph, cell) is not None:
+                return None
+        pose = _UnreportedPose(blocks, actor.position_observation, actor._dimension_epoch, reference.stamp,
+                               actor._dry_prediction_pose(actor._ordinary_prediction_pose()), reads, reference.position)
+        return pose, actor._positions.origin_revision
+
+    def accept_path_release(self, landing):
+        blocks = landing[0].blocks
+        if (self._path_landing_current(landing, blocks, self._actor._unreported_ground_pose(blocks))
+                and self._actor._stopped_input_pose(blocks, owner="navigation") is not None):
+            self._path_landing = landing
 
     def respawn_current(self, attempt: RespawnIdleFall) -> bool:
         actor = self._actor
         return (
             self.respawn is attempt
-            and self._respawn_evidence(attempt)
+            and self._dry_pose_current(attempt)
             and self._respawn_origin(attempt.blocks) == attempt.pose
             and actor._positions.input_origin is attempt.position
             and actor._motion.velocity == attempt.velocity

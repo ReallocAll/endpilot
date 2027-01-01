@@ -204,22 +204,23 @@ class NavigationFooting:
         if (grass_path_walking is not None and grass_path_walking()
                 and self._at_standing_height(cell[1] - 1 / 16, tolerance=.001)):
             if self._idle_motion.unreported_standing(blocks, None):
-                x, eye, z = self._positions.input_origin
-                footprint = _walking_footprint(cell[1], x, z)
-                if all(map(graph.in_bounds, footprint)):
-                    # A settled own pose on the lowered path plane has local
-                    # support only if every overlapping column proves that
-                    # surface and the actual body footprint is dry and clear.
-                    # This is not a server grounding report.
-                    feet = x, eye - 1.62, z
-                    evidence = (*map(blocks.terrain.dry_grass_path_stance, footprint),
-                                blocks.terrain.level_walk_clearance(feet, feet))
-                    if False in evidence:
-                        return "unreachable"
-                    return None if all(evidence) else "unknown"
+                return self._lowered_path_support(graph, cell)
             if blocks.terrain.dry_grass_path_stance(cell) is None:
                 return "unknown"
         return "unreachable"
+
+    def _lowered_path_support(self, graph, cell):
+        """Check the entire footprint at a known lowered path height."""
+        x, eye, z = self._positions.input_origin
+        feet = x, eye - 1.62, z
+        footprint = _walking_footprint(cell[1], x, z)
+        terrain = graph.blocks.terrain
+        if not all(map(graph.in_bounds, footprint)):
+            return "unknown" if terrain.dry_grass_path_stance(cell) is None else "unreachable"
+        evidence = (*map(terrain.dry_grass_path_stance, footprint), terrain.level_walk_clearance(feet, feet))
+        if False in evidence:
+            return "unreachable"
+        return None if all(evidence) else "unknown"
 
     def _navigation_edge_pose(self, level: int, blocks=None) -> bool:
         if blocks is not None and self._idle_motion.contact_at(blocks, level) is not None:

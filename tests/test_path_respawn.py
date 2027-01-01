@@ -37,6 +37,69 @@ class PathRespawn(IsolatedAsyncioTestCase):
         for _ in range(count):
             await actor._send_input(FrameIntent(manual=ControlIntent(manual_input=True, idle_fall=True)))
 
+    async def test_two_actions_can_share_only_a_released_path_stop(self):
+        back = FootGoal((0, 66, 0))
+        for protocol, ticks in ((2225, 40), (2259, 40), (2259, 10)):
+            with self.subTest(protocol=protocol, ticks=ticks):
+                bot, actor, blocks, packets = self.fixture(protocol)
+                await self.idle(actor, 2)
+                report = bot.position_observation
+                first = await bot.navigate(EAST, rules=RULES, ticks=ticks)
+                # The shorter allowance expires before arrival is checked,
+                # but its final neutral frame still proves a stationary stop.
+                self.assertEqual(first.status, "budget" if ticks == 10 else "reached")
+                self.assertGreater(first.release_frames_handed_off, 0)
+                self.assertFalse(first.input_release_unconfirmed)
+                self.assertGreater(bot.feet_position[0], 1.4)
+                self.assertFalse(any(actor.state.velocity))
+                await self.idle(actor, 3)
+                air, = _hashes_for_name("minecraft:air", protocol=protocol)
+                put_block(blocks, (4, 65, 0, 0), air)
+                self.assertIsNone(bot.stationary_supported_feet())
+                self.assertEqual(bot.plan_navigation(back, rules=RULES).status, "found")
+                second = await bot.navigate(back, rules=RULES, ticks=40)
+                self.assertTrue(second.arrived)
+                self.assertFalse(second.input_release_unconfirmed)
+                self.assertGreater(second.frames, 0)
+                self.assertLess(packets[-1].pos.x, .6)
+                self.assertIs(bot.position_observation, report)
+                self.assertIsNone(actor.state.on_ground)
+
+    async def test_stale_or_unsettled_release_cannot_authorize_a_new_walk(self):
+        for case in ("coast", "uncertain", "replaced", "corrected"):
+            with self.subTest(case=case):
+                bot, actor, blocks, packets = self.fixture()
+                await self.idle(actor, 2)
+                send = actor._send_typed_input
+                changed = False
+
+                async def interrupt(packet, before_send=None):
+                    nonlocal changed
+                    await send(packet, before_send)
+                    if bot.feet_position[0] < 1.4 or any(actor.state.velocity):
+                        return
+                    changed = True
+                    if case == "uncertain":
+                        raise RuntimeError("unconfirmed neutral")
+                    if case == "replaced":
+                        for kind in ("air", "grass_path"):
+                            runtime, = _hashes_for_name("minecraft:" + kind, protocol=2259)
+                            put_block(blocks, (1, 65, 0, 0), runtime)
+                    if case == "corrected":
+                        codec = actor.packets.protocol
+                        actor._on_packet(codec.encode(codec.binding.CorrectPlayerMovePredictionPacket(
+                            tick=actor._tick - 1, pos=packet.pos, on_ground=False)))
+
+                actor._send_typed_input = interrupt
+                if case == "uncertain":
+                    with self.assertRaisesRegex(RuntimeError, "unconfirmed neutral"):
+                        await bot.navigate(EAST, rules=RULES, ticks=10)
+                else:
+                    result = await bot.navigate(EAST, rules=RULES, ticks=5 if case == "coast" else 10)
+                    self.assertFalse(result.arrived)
+                self.assertEqual(changed, case != "coast")
+                self.assertFalse(bot.plan_navigation(FootGoal((0, 66, 0)), rules=RULES).nodes)
+
     async def test_one_path_step_down_across_full_blocks_to_another_path(self):
         goal = FootGoal((0, 65, -4))
         rules = replace(RULES, vertical_radius=2, max_expansions=48)
