@@ -100,6 +100,28 @@ async def visit_first(bot, destinations):
         attempt.close()
 ```
 
+For a nonempty list of `(block, standing_cell)` pairs, use one search to find
+an approach. Several blocks can be in reach at the same endpoint. Choose
+among those matches in input order and pass the selected branch to execution.
+
+```python
+from endpilot import InteractionTargets
+
+async def approach(attempt, pairs):
+    targets = InteractionTargets(pairs)
+    proposal = await attempt.prepare(targets.goal)
+    if proposal.executable:
+        for branch, hit in targets.matches(proposal.plan, protect_supports=True):
+            return hit.position, await attempt.execute(proposal, goal=branch)
+    return None
+```
+
+`protect_supports=True` excludes targets immediately below any route node.
+Set `use_block=True` and the appropriate `max_distance` on the constructor
+for a block-use approach. The planned face can change during travel. Check
+the returned navigation status and final matches before interacting.
+Approaching the block leaves it untouched.
+
 When searching for a height or region, you can keep the exact destination
 you inspected. Pass `goal=FootGoal(proposal.plan.endpoint)` to `execute()`
 to keep replans aimed at that same cell. This works for found routes to

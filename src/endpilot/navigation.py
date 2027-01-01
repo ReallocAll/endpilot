@@ -1,6 +1,6 @@
 """Immutable goals and bounded planning over observed standing positions."""
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from itertools import pairwise
@@ -792,6 +792,37 @@ class NavigationPlan:
     @property
     def endpoint(self) -> Cell | None:
         return self.nodes[-1] if self.nodes else None
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class InteractionTargets:
+    """Search (block, standing cell) pairs together and narrow to a matched branch."""
+
+    goal: AllGoal | AnyGoal
+
+    def __init__(self, pairs: Iterable[tuple[Cell, Cell]], *, max_distance: float = 5.0,
+                 use_block: bool = False):
+        branches = tuple(dict.fromkeys(
+            AllGoal((FootGoal(stand), BlockInteractionGoal(block, max_distance, use_block)))
+            for block, stand in pairs
+        ))
+        object.__setattr__(self, "goal", branches[0] if len(branches) == 1 else AnyGoal(branches))
+
+    def matches(self, plan: NavigationPlan, *, protect_supports: bool = False
+                ) -> tuple[tuple[AllGoal, BlockInteractionMatch], ...]:
+        """Return matched branches in input order, optionally excluding blocks below route nodes."""
+        if plan.status != "found" or not plan.nodes or plan.goal != self.goal:
+            return ()
+        hits = {m.position: m for m in plan.matches if isinstance(m, BlockInteractionMatch) and 0 <= m.face <= 5}
+        supports = {(x, y - 1, z) for x, y, z in plan.nodes} if protect_supports else set()
+        branches = self.goal.goals if isinstance(self.goal, AnyGoal) else (self.goal,)
+        choices = []
+        for branch in branches:
+            foot, interaction = branch.goals
+            hit = hits.get(interaction.position)
+            if foot.position == plan.endpoint and hit is not None and hit.position not in supports:
+                choices.append((branch, hit))
+        return tuple(choices)
 
 
 @dataclass(frozen=True, slots=True)

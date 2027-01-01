@@ -8,7 +8,7 @@ from unittest.mock import patch
 from endpilot._movement_intent import FrameIntent
 from endpilot._navigation_interactions import NavigationInteractions
 from endpilot._route_contracts import _NavigationEditResources
-from endpilot import AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, BoxGoal, Client, FootGoal, EntityNearGoal, NearGoal, NavigationCosts, NavigationRegion, YGoal
+from endpilot import InteractionTargets, AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, BoxGoal, Client, FootGoal, EntityNearGoal, NearGoal, NavigationCosts, NavigationRegion, YGoal
 from endpilot.entities import Entities
 from endpilot.block_data import _hashes_for_name
 from endpilot.blocks import HASHED_AIR_RUNTIME_ID
@@ -23,6 +23,24 @@ class NavigationAttemptContracts(IsolatedAsyncioTestCase):
         rules = replace(region.RULES, preserve_ordinary_route=True, max_expansions=max_expansions)
         return actor, blocks, bot, rules, bot.navigation_attempt(rules=rules, ticks=120, timeout=timeout)
 
+
+    async def test_interaction_choices_keep_only_the_matching_stand_and_face(self):
+        _, _, _, _, attempt = self.fixture()
+        here, other = (0, 66, 0), (1, 66, 0)
+        left, right, floor = (-1, 65, 0), (1, 65, 0), (0, 65, 0)
+        targets = InteractionTargets([(left, other), (right, here), (floor, here), (left, here), (right, here)])
+        try:
+            proposal = await attempt.prepare(targets.goal)
+            plan = proposal.plan
+            self.assertEqual([hit.position for _, hit in targets.matches(plan)], [right, floor, left])
+            choices = targets.matches(plan, protect_supports=True)
+            self.assertEqual([hit.position for _, hit in choices], [right, left])
+            self.assertFalse(targets.matches(replace(plan, status="partial")))
+            self.assertFalse(targets.matches(replace(plan, matches=())))
+            result = await attempt.execute(proposal, goal=choices[1][0])
+            self.assertEqual((result.status, result.matches[0].position), ("reached", left))
+        finally:
+            attempt.close()
 
     def test_digging_down_through_a_plant_needs_two_authorized_breaks(self):
         for protocol in (2225, 2259):
