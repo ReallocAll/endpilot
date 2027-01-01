@@ -6,8 +6,9 @@ import math
 from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering, SubmissionChecks
 from ._route_input import release
 from ._route_motion import _WalkInterrupted, _walking_footprint
-from ._route_state import CONTROL_RELEASE
-from ._water_terrain import _UNSTABLE_WATER_FOOTING
+from ._route_state import CONTROL_RELEASE, WaterStart
+from ._route_water import WadingCrossing
+from ._water_terrain import _UNSTABLE_WATER_FOOTING, _WadingShore
 from .navigation_terrain_facts import is_dry_air
 from .simulation import _REST_SPEED
 
@@ -18,8 +19,8 @@ def _open_column(blocks, start, top):
             and all(is_dry_air(blocks, (x, j, z)) for j in range(top, top + 4)))
 
 
-def surface_level(actor, graph, start):
-    """Only recover from a reported underwater launch without horizontal drift. Keep shallow wading separate."""
+def water_start(actor, graph, start):
+    """Qualify a stationary horizontal origin for a liquid ascent, never a standing start."""
     rules, blocks = graph.rules, graph.blocks
     motion, reports = actor._motion, actor._reports
     if (not rules.allow_swimming or rules._ordinary_steps_only or blocks._protocol != 2259
@@ -38,13 +39,29 @@ def surface_level(actor, graph, start):
             or blocks.terrain.still_water((x, y, z)) is not True
             or not (submerged or blocks._dry_full_support(bed) is True)):
         return None
+    if not submerged and y == start[1] and is_dry_air(blocks, (x, y + 1, z)):
+        # A descending report against the bank can stay airborne even
+        # when the feet reach the shallow bed. A liquid jump needs water
+        # and a clear exit. Bound the bobbing pose to the measured lower
+        # quarter of the water cell and one tick of liquid acceleration.
+        report = reports.server_grounding
+        if (report is None or report[1] or report[2] is not actor.position or actor._swimming is not False
+                or eye - 1.62 - y > .25 or not -.04 <= report[3][1] <= 0):
+            return None
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            if abs((cx - x - .5) * dx + (cz - z - .5) * dz - .2) <= .001:
+                bank = x + dx, y + 1, z + dz
+                shore = graph._water_shore(start, bank, 1)
+                if isinstance(shore, _WadingShore):
+                    return WaterStart(y + 1, (bank, shore))
+        return None
     # The four-second ascent window covers six full blocks of source water
     # on stock 2259. Longer ascents need their own correction and air traces.
     for top in range(y + (1 if submerged else 2), y + 7):
         if not graph.in_bounds((x, top, z)):
             break
         if _open_column(blocks, (x, y, z), top):
-            return top
+            return WaterStart(top)
     return None
 
 
@@ -60,13 +77,29 @@ def _surface_report(run, launch_tick):
     correction = run.reports.server_grounding
     position = run.actor.position
     return (correction is not None and correction[0] >= launch_tick and correction[2] is position
-            and position[1] - 1.62 >= run.world.surface - 1)
+            and position[1] - 1.62 >= run.world.water_start.level - 1)
 
 
-async def rise(run):
+async def recover_water_start(run):
+    world = run.world
+    start = world.water_start
+    run.check_active()
+    if start.shelf is None:
+        return await _rise(run)
+    run.walk_recovery.announce_recovery()
+    if water_start(run.actor, world.graph, world.start) != start:
+        return run.outcome("unknown", reason="edge_unavailable")
+    landing, shore = start.shelf
+    result = await WadingCrossing(run).run(world.start, landing, shore, lift=True)
+    if result is None:
+        world.restart_window(landing)
+    return result
+
+
+async def _rise(run):
     """Hold WANT_UP in the existing stream. Never turn a prediction into a stance."""
     actor, world = run.actor, run.world
-    start, top = world.start, world.surface
+    start, top = world.start, world.water_start.level
     y = math.floor(actor.position[1] - 1.62 + .001)
     start = (start[0], y, start[2])
     generation = run.reports.pose_generation
@@ -105,7 +138,7 @@ async def rise(run):
 
 def _span(world, dx, dz):
     """A straight two-deep surface lane ending in a dry cell against a solid step."""
-    blocks, top = world.blocks, world.surface
+    blocks, top = world.blocks, world.water_start.level
     x, _, z = world.start
 
     def solid(cell):
@@ -134,7 +167,7 @@ def _exit(run):
     for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         span = _span(world, dx, dz)
         if span is not None:
-            distance = goal.progress_distance((x + span * dx, world.surface, z + span * dz))
+            distance = goal.progress_distance((x + span * dx, world.water_start.level, z + span * dz))
             banks.append((span, distance or 0, dx, dz))
     if banks:
         span, _, dx, dz = min(banks)
@@ -144,7 +177,7 @@ def _exit(run):
 
 async def _leave(run, lane, generation, launch_tick):
     actor, world = run.actor, run.world
-    top = world.surface
+    top = world.water_start.level
     x, _, z = world.start
     dx, dz, span = lane
     eye = top + 1.62

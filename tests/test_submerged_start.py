@@ -186,3 +186,63 @@ class SubmergedStart(IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.reason), ("unknown", "edge_unavailable"))
         self.assertEqual(sum(self.flags.UP in f for f in self.frames), 2)
         self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[3])
+
+
+class ShelfLaunch(IsolatedAsyncioTestCase):
+    """Resolve a descending correction at the face without changing the server report."""
+
+    async def attempt(self, *, x=.6999, height=.17, vy=-.014, replace_bank=False):
+        bot, actor, blocks, rules = self.fixture(x, height, vy)
+        goal = NearXZGoal((2, 0), 0)
+        self.assertFalse(bot.plan_navigation(goal, rules=rules).nodes)
+        frames = []
+        flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+
+        async def send(packet, before_send=None):
+            if replace_bank and flags.JUMP_PRESSED_RAW in packet.input_data:
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                put_block(blocks, (2, 66, 0, 0), air)
+            if before_send:
+                before_send()
+            frames.append(packet.input_data)
+
+        actor._send_typed_input = send
+        events = []
+        result = await bot.navigate(goal, rules=rules, ticks=100, timeout=5, on_event=events.append)
+        self.assertFalse(result.release_failure)
+        self.assertIs(bot.movement_state.on_ground, False)
+        if result.arrived:
+            self.assertIn(flags.JUMP_PRESSED_RAW, frames[0])
+            self.assertEqual(sum(flags.JUMP_RELEASED_RAW in f for f in frames), 1)
+            self.assertEqual(result.stand_position, (2, 67, 0))
+            self.assertEqual(events[1].kind, "recovery")
+        else:
+            self.assertFalse(any(flags.WANT_UP in f or flags.UP in f for f in frames))
+        return result
+
+    @staticmethod
+    def fixture(x, height, vy):
+        actor, blocks = RegionNativeModel().fixture()
+        actor._navigation_air_supply = lambda: 300
+        bot = Client("Bather", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        put_block(blocks, (0, 66, 0, 0), _SOURCE_WATER_HASH)
+        for i in (1, 2):
+            put_block(blocks, (i, 66, 0, 0), stone)
+        b = bot.protocol.binding
+        actor._tick = 10
+        actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
+            tick=9, on_ground=False, pos=b.Vec3(x=x, y=67.62 + height, z=.5), pos_delta=b.Vec3(y=vy))))
+        return bot, actor, blocks, replace(RULES, vertical_radius=1, allow_swimming=True)
+
+    async def test_sinking_at_a_shallow_lip_can_climb_and_continue(self):
+        for height in (.17, .000045):
+            with self.subTest(height=height):
+                result = await self.attempt(height=height)
+                self.assertTrue(result.arrived, result)
+
+    async def test_no_lift_away_from_the_face_in_flight_or_without_the_exit(self):
+        for case in (dict(x=.65), dict(vy=.1), dict(vy=-.4), dict(height=.51), dict(replace_bank=True)):
+            with self.subTest(**case):
+                self.assertFalse((await self.attempt(**case)).arrived)

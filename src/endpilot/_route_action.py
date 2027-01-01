@@ -62,7 +62,7 @@ from ._movement_types import (
 
 
 from ._route_state import RECHECK, RouteStep
-from ._route_surface import rise
+from ._route_surface import recover_water_start
 from ._route_execution import RouteCandidate
 from ._route_admission import (
     admit as admit_route,
@@ -937,7 +937,7 @@ class NavigationRun:
                 async with (self.timeout, self.release_on_exit(), self.flat_watch.observe(
                         self.world.blocks, active=lambda: self.cursor.route is not None,
                         accepted_level=lambda: self.travel.accepted_level), watch_passages(self)):
-                    if self.world.surface is not None and (result := await rise(self)) is not None:
+                    if self.world.water_start is not None and (result := await recover_water_start(self)) is not None:
                         return result
                     while True:
                         try:

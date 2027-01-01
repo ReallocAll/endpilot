@@ -11,6 +11,7 @@ from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ._route_direct import WindowPreview
+    from ._water_terrain import _WadingShore
     from ._movement_idle import UnreportedGroundContact
     from ._movement_entity_approach import PickupTarget
 
@@ -371,6 +372,12 @@ class JumpState:
         self.gap_recenter_ahead = None
 
 
+@dataclass(frozen=True, slots=True)
+class WaterStart:
+    level: int
+    shelf: tuple[Cell, _WadingShore] | None = None
+
+
 @dataclass(slots=True, kw_only=True)
 class RouteWorld:
     """One live graph for all readers. Staged searches must not publish their graph."""
@@ -383,7 +390,7 @@ class RouteWorld:
     start: Cell
     window_origins: set[Cell] | None
     ordinary_departure: Callable
-    surface: int | None = None
+    water_start: WaterStart | None = None
 
     @property
     def grass_path_walking(self):

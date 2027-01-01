@@ -531,7 +531,7 @@ class WadingCrossing:
     def __init__(self,owner):
         self.owner=owner
 
-    async def run(self, source, landing, shore):
+    async def run(self, source, landing, shore, *, lift=False):
         self.source = source
         self.landing = landing
         self.shore = shore
@@ -554,12 +554,11 @@ class WadingCrossing:
         air = self.owner.actor._navigation_air_supply()
         if not self.owner.planner.water_entry_fits(self.shore):
             return self.owner.outcome("budget")
-        x, y, z = self.owner.actor.input_position
-        if (
-            not self.owner.actor._standard_ground_motion(self.owner.world.blocks)
+        actor = self.owner.actor
+        x, _, z = actor.input_position
+        if (not actor._standard_ground_motion(self.owner.world.blocks)
             or (self.shore.depths[0] != 1 and not self.owner.surfaces.at_center(self.source, x, z))
-            or not self.owner.actor._at_standing_height(start_y)
-            or self.owner.reports.observed_ground is False
+            or (not lift and (not actor._at_standing_height(start_y) or self.owner.reports.observed_ground is False))
             or self.owner.reports.teleport_pending is not None
             or self.owner.motion.jump_was_pressed
             or self.owner.surfaces.horizontal_speed() >= _REST_SPEED
@@ -576,11 +575,10 @@ class WadingCrossing:
         self.approach_jump = False
         self.wet_origin = None
         if self.shore.depths[0] == 1:
-            if not self.owner.actor._wading_origin(self.owner.world.graph, self.source):
+            if not lift and not actor._wading_origin(self.owner.world.graph, self.source):
                 return self.owner.abandon("unknown", "edge_unavailable")
             self.wet_origin = self.jump_sequence = self.owner.actor._positions.sequence
-            self.phase = "shelf_approach"
-
+            self.phase = "jump" if lift else "shelf_approach"
         return await self.drive()
 
     def in_turn(self, x, z):
@@ -832,7 +830,8 @@ class WadingCrossing:
                     or self.owner.reports.teleport_pending is not None
                     or self.owner.actor._positions.sequence != sequence):
                 raise _WalkInterrupted(self.owner.abandon("unknown", "position_changed"))
-            if not reads.current:
+            air = self.owner.actor._navigation_air_supply()
+            if not reads.current or air is None or air < 80:
                 raise _WalkInterrupted(self.owner.abandon("unknown", "edge_unavailable"))
 
         return verify

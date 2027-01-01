@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from ._movement_intent import FrameIntent, GroundConstraints, MotionOverride, SubmissionChecks
 from ._route_state import RouteTarget, RouteWorld
-from ._route_surface import surface_level
+from ._route_surface import water_start
 from ._navigation_attempt import NavigationBudget, NavigationProposal, _RouteEvidence
 from ._route_contracts import _NO_EDIT_RESOURCES, _EditResources
 from ._route_motion import (
@@ -915,7 +915,7 @@ class RouteAdmission:
                         start_status = "unknown"
                     if start_status is None or (
                         local_windows and prepared is None and wake is None and budget.remaining > 0
-                        and _matches_by_cell(goal) and (surface := surface_level(self, graph, start)) is not None
+                        and _matches_by_cell(goal) and (surface := water_start(self, graph, start)) is not None
                     ):
                         break
                     if start_status != "unknown" or not missing:
@@ -951,7 +951,7 @@ class RouteAdmission:
                 result = await NavigationRun(
                     self,
                     RouteWorld(
-                        blocks=blocks, graph=graph, start=start, dimension=dimension, epoch=epoch, rules=rules, surface=surface,
+                        blocks=blocks, graph=graph, start=start, dimension=dimension, epoch=epoch, rules=rules, water_start=surface,
                         window_origins={start} if local_windows else None,
                         ordinary_departure=partial(self._navigation_ordinary_start, blocks),
                     ),

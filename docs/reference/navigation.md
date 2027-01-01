@@ -1217,6 +1217,15 @@ the dry landing allows ordinary navigation to resume toward the original
 goal. Missing landing evidence can leave the player afloat or ashore
 with an `unknown` result. Planning alone never performs this recovery.
 
+At a one-layer still-water shelf, the last correction can show the
+player descending even after it stops against a bank. On 2259 a player
+with no horizontal motion at the lip can jump directly from the water
+if the dry landing and braking space are known. This only covers a
+current correction in the bottom quarter of the water cell with at most
+0.04 blocks per tick of downward speed. Faster falls and departures away
+from the lip need separate movement traces. This recovery spends the
+original budget and preserves the reported ground state.
+
 On 2259 a straight swim from dry ground can meet a two-block vertical
 face at the shallow shelf if both layers of the face are confirmed
 solid. One dry landing cell can suffice when a full step behind it
