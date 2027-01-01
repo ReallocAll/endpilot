@@ -155,7 +155,7 @@ class OrdinaryCrossing:
         self.indeterminate = self.completed = self.uncertain_jump = False
         self.last_wire = None
         self.launch_sequence = self.owner.actor._positions.sequence
-        self.jump_submitted = False
+        self.jump_tick = None
         self.corrected_release = None
         end = self.edge.frames[-1][1]
         self.floor = min(self.owner.actor.input_position[1] - 1.62, end.feet_position[1])
@@ -275,7 +275,7 @@ class OrdinaryCrossing:
         )
 
     def approach_current(self, control):
-        if self.gap_runup and not self.jump_submitted:
+        if self.gap_runup and self.jump_tick is None:
             return self.owner.world.graph.gap_open(self.owner.cursor.anchor, self.landing) is True
         if self.edge.compact_drop:
             return self.owner.world.blocks.terrain.dry_ledge_drop(self.axial_source, (self.landing,)) is True
@@ -380,7 +380,7 @@ class OrdinaryCrossing:
         # A late vanilla speed change affects acceleration, not a simulated
         # zero-input coast. A gap run-up can need that stop before takeoff.
         boost = actor._observed_sprint_speed_at
-        return (neutral_release and self.witnessed and (self.jump_submitted or self.step_down or self.gap)
+        return (neutral_release and self.witnessed and (self.jump_tick is not None or self.step_down or self.gap)
                 and boost is not None and boost[1] == self.generation
                 and self.owner.surfaces.neutral_sprint_motion()
                 and self.last_wire is not None and self.last_wire[0].confirmed
@@ -495,7 +495,7 @@ class OrdinaryCrossing:
         self.predicted = state
         self.submitted_position = self.owner.actor.input_position
         if control.jump:
-            self.jump_submitted = True
+            self.jump_tick = transport_tick
         if self.corrected_release is not None:
             if (
                 transport_tick is None
@@ -570,9 +570,14 @@ class OrdinaryCrossing:
             and report is not None and report[1] is True
             and report[0] == self.last_wire[0].tick == self.owner.reports.ground_correction_tick
         )
+        # A stationary hop down one step can be corrected onto a side
+        # support. Only an airborne report from this jump can anchor the
+        # landing and neutral frames. A level gap has its own run-up proof.
         corrected_jump = (
             self.result == "position_changed" and self.edge.kind == "jump"
-            and self.jump_submitted and not self.witnessed and report is not None and not report[1]
+            and self.jump_tick is not None and report is not None and not report[1]
+            and report[0] >= self.jump_tick
+            and (not self.witnessed or self.launch == "supported_hop" and not self.gap_runup)
         )
         if (
             (corrected_drop or corrected_jump)
@@ -662,7 +667,7 @@ class OrdinaryCrossing:
         else:
             carry = self.launch == "contact_rise" or self.launch == "ordinary" and drop
         if self.gap_runup:
-            carry = self.jump_submitted and self.ground_hit is not None
+            carry = self.jump_tick is not None and self.ground_hit is not None
         if (carry and self.contact is None and self.neutral_sent
                 and self.owner.actor._positions.sequence == self.launch_sequence
                 and current.on_ground and self.owner.actor.input_position is self.submitted_position
