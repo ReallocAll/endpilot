@@ -164,12 +164,18 @@ class NavigationFooting:
         footprint = _walking_footprint(cell[1], x, z)
         if footprint == {cell} and max(map(abs, self._motion.velocity)) < _REST_SPEED:
             return True
-        # A grounded 2259 correction at the wall can retain the liquid
-        # gravity step and put the body a few microns into the solid face.
+        # Both respawn and grounded corrections can round a 2259
+        # bank contact slightly inside its face. Only a grounded
+        # correction can additionally retain one tick of liquid gravity.
+        if graph.blocks._protocol != 2259 or max(map(abs, self._motion.velocity[::2])) >= _REST_SPEED:
+            return False
         report = self._reports.server_grounding
-        if (graph.blocks._protocol != 2259 or report is None or not report[1]
-                or report[2] is not self.position or not -.005 <= report[3][1] <= 0
-                or max(map(abs, self._motion.velocity[::2])) >= _REST_SPEED):
+        if report is None:
+            pose = self.position_observation
+            if (pose is None or pose.source != "Respawn" or pose.position is not self.position
+                    or abs(self._motion.velocity[1]) >= _REST_SPEED):
+                return False
+        elif not report[1] or report[2] is not self.position or not -.005 <= report[3][1] <= 0:
             return False
         i, y, k = cell
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):

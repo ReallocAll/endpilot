@@ -1211,10 +1211,10 @@ the approach, landing or braking cell.
 To leave the shallows, use `await bot.navigate(FootGoal(bank),
 rules=NavigationRules(allow_swimming=True))` from rest with the full
 footprint over the submerged source cell. This includes a player stopped
-against the bank. On protocol 2259, a current grounded correction may
-place the footprint within the simulation contact tolerance of a verified
-bank face while retaining one tick of liquid gravity. Initial spawn reports
-still require the full footprint. Dry approaches and arrivals keep their usual centering
+against the bank. On protocol 2259, the current respawn position or grounded
+correction can place the footprint within the simulation contact
+tolerance of a verified bank face. Only a grounded correction may
+also retain one tick of liquid gravity. Dry approaches and arrivals keep their usual centering
 checks. The initial server position can establish the starting
 pose without a ground flag. An airborne report rules it out. The query checks the
 observed water depths, clearance, shelf and dry runout used by the planner.

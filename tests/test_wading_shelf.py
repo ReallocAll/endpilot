@@ -89,9 +89,10 @@ class WadingStart(IsolatedAsyncioTestCase):
                 if not allowed:
                     self.assertFalse(frames)
 
-    async def test_respawn_against_a_bank_needs_the_whole_submerged_footprint(self):
+    async def test_respawn_face_tolerance_needs_a_verified_bank(self):
         for protocol in (2225, 2259):
             for x, z, supported in ((.6998, .472, True), (.472, .6998, True),
+                                    (.700003, .496, protocol == 2259), (.700003, .700003, False),
                                     (.7001, .472, False), (.472, .7001, False)):
                 with self.subTest(protocol=protocol, x=x, z=z):
                     bot, actor, blocks, rules = self.fixture(protocol)
