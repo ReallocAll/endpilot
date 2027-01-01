@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from .movement import Movement
 from ._route_footing import SurfaceChecks
 from .navigation import FootGoal, NearXZGoal
-from .simulation import PlayerSimulationState, _ordinary_launch_pose, _ordinary_step_edge
+from .simulation import PlayerSimulationState, _OrdinaryEdge, _ordinary_launch_pose, _ordinary_step_edge
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -120,6 +120,26 @@ class RouteEdges:
             is True
         )
 
+    def contact_descent(self, source, destination):
+        """A settled contact can repeat a fresh entry's one-step downhill jump."""
+        if (source[1] - destination[1] != 1
+                or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1
+                or self.controls.release_input or self.controls.release_sneak
+                or not self.cursor.movement_only or self.cursor.terrain_prefix or self.cursor.handoffs
+                or not self.cursor.current_goal.fixed_walk_goal()):
+            return None
+        graph = self.world.graph
+        contact = self.actor._idle_motion.contact_at(self.world.blocks, source[1])
+        if contact is None or not self.surfaces.reached_cell(source, contact.position[0], contact.position[2]):
+            return None
+        # Keep graph bounds and step permissions. An entry trajectory on
+        # its own proves only physical feasibility from the actual pose.
+        start = self.actor._navigation_ordinary_start(self.world.blocks, idle_contact=True)
+        if not isinstance(start, tuple) or graph.edge(source, destination, ordinary_start=start) is not True:
+            return None
+        motion = self.actor._navigation_entry_motion(graph, contact.position, source, destination)
+        return motion if isinstance(motion, _OrdinaryEdge) and motion.kind == "jump" else None
+
     def walks(self, source, destination, *, live_departure=False):
         if source == destination and self.world.graph.is_door(source):
             return self.world.graph.walk_stance(source)
@@ -160,6 +180,8 @@ class RouteEdges:
             allow_parkour=self.allows_parkour(),
             shallow_arrival=shallow,
         )
+        if ordinary is not True and live_departure and self.contact_descent(source, destination) is not None:
+            return True
         if ordinary is None and live_departure:
             # Revalidate the live dry launch instead of using the old spawn
             # report or the fictional centered start used for future edges.

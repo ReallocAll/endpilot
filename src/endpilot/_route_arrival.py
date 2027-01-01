@@ -494,18 +494,14 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     if terminal or (owner.cursor.action is not None and len(active) == 1):
         anchor_transition_suffix(owner, landing)
         return True
-    # An idle contact can enter an axial descent through the existing
-    # fresh-plan entry-motion proof. Do not exchange that for the
-    # ordinary in-route descent executor, which needs other footing.
-    if (
-        owner.cursor.route[1][1] < landing[1]
-        and owner.actor._idle_motion.contact_at(owner.world.blocks, landing[1]) is not None
-    ):
-        return False
-    # A committed transition proves only the landing. The remaining
-    # route owns no old movement lease; recheck its next live edge,
-    # and let the normal route loop validate each subsequent edge.
-    if owner.edges.walks(landing, owner.cursor.route[1], live_departure=True) is not True:
+    # A committed contact proves only this landing. A further descent
+    # needs its own entry motion, checked again before takeoff.
+    next_cell = owner.cursor.route[1]
+    if (next_cell[1] < landing[1]
+            and owner.actor._idle_motion.contact_at(owner.world.blocks, landing[1]) is not None):
+        if owner.edges.contact_descent(landing, next_cell) is None:
+            return False
+    elif owner.edges.walks(landing, next_cell, live_departure=True) is not True:
         return False
     owner.flat_watch.update(owner.cursor.route)
     anchor_transition_suffix(owner,landing)
