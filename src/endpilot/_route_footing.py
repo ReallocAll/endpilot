@@ -233,6 +233,29 @@ class SurfaceChecks:
             for cell in deck | _walking_footprint(level, x, z)
         )
 
+    def bank_rise_contact(self, source):
+        """Bind a stopped dry walk after a shelf exit to its last water correction."""
+        actor, blocks = self.actor, self.world.blocks
+        position, report = actor.input_position, self.reports.server_grounding
+        if (self.travel.water_footing is None or report is None or report[1]
+                or self.reports.observed_ground is not False or position is None
+                or report[2][1] >= source[1] + 1.62 - .05
+                or actor._foot_cell(position) != source or self.motion.velocity != (0., 0., 0.)
+                or self.controls.release_input or self.controls.release_sneak
+                or not self.water_has_footing(source[1])
+                or not self.reached_cell(source, position[0], position[2])):
+            return None
+        # Carried footing proves the exit, not a server ground bit. Keep
+        # the bank in the takeoff read set until the first input commits.
+        contact = actor._idle_motion.remember_contact(
+            blocks, position, actor._ordinary_prediction_pose(), full_footprint=True, navigation_only=True)
+        if contact is not None:
+            with blocks._track_navigation_terrain(contact.terrain):
+                if self.water_has_footing(source[1]):
+                    return contact
+            actor._idle_motion.discard_contact(contact)
+        return None
+
     def cruise_has_footing(self, level, *, ice=False):
         if (
             self.travel.ladder_deck is not None
