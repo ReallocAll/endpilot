@@ -2,6 +2,9 @@
 
 from dataclasses import replace
 from unittest import TestCase
+from unittest.mock import patch
+
+from endpilot._navigation_graph import _StandingGraph
 
 from endpilot import Client, FootGoal, NearXZGoal
 from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
@@ -77,3 +80,26 @@ class WindowExitSearch(TestCase):
         for z in range(-8, 9):
             forget_block(self.blocks, (2, 65, z, 0))
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
+
+    def test_contact_checked_window_can_exit_without_exhaustive_search(self):
+        original = _StandingGraph._plan_steps
+        rules = replace(RULES, search_radius=6, prefer_feasible_ordinary=True, max_expansions=60)
+        goal = NearXZGoal((30, 0), 1)
+
+        def verified(graph, start, target, **kwargs):
+            def entry(destination):
+                if destination == start:
+                    return True
+                return destination in allowed and graph.edge(start, destination)
+
+            kwargs['launch'] = replace(kwargs['launch'], entry_edge=entry, start_eye=(.5, 67.62, .5))
+            return original(graph, start, target, **kwargs)
+
+        with patch.object(_StandingGraph, '_plan_steps', verified):
+            allowed = {(0, 66, 1)}
+            plan = self.bot.plan_navigation(goal, rules=rules)
+            self.assertEqual(plan.status, 'partial', plan)
+            self.assertEqual(plan.nodes[1], (0, 66, 1))
+            self.assertEqual(plan.endpoint[0], 6)
+            allowed.clear()
+            self.assertIsNone(self.bot.plan_navigation(goal, rules=rules).endpoint)
