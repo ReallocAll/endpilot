@@ -146,3 +146,16 @@ class TerminalLedge(IsolatedAsyncioTestCase):
         self.assertEqual((through.status, through.endpoint), ("partial", (5, 62, 0)))
         open_route = bot.plan_navigation(goal, rules=rules)
         self.assertEqual((open_route.status, open_route.nodes), ("partial", limited.nodes))
+
+    def test_a_walk_after_one_drop_does_not_prove_an_exit(self):
+        rules = replace(WINDOW, search_radius=5, max_expansions=512)
+        goal = NearXZGoal((13, 1), 0)
+        # The last walk crosses the original boundary on the lower level,
+        # but the corridor ends just beyond it. Returning requires a two-block rise.
+        bot = turn_at_ledge(end=6)
+        trapped = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((trapped.status, trapped.nodes), ("unknown", ()))
+        through = turn_at_ledge(end=10).plan_navigation(goal, rules=rules)
+        self.assertEqual((through.status, through.nodes[-2:]), ("partial", (LANDING, (5, 64, 1))))
+        nearby = bot.plan_navigation(FootGoal((6, 64, 1)), rules=rules)
+        self.assertEqual((nearby.status, nearby.nodes), ("partial", through.nodes))

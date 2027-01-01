@@ -974,14 +974,9 @@ class _StandingGraph(GraphEdits):
         credit = search.exit_credit(plan.expanded)
         if not credit or not drops:
             return plan
-        # A side exit above the final drop says nothing about the pocket below.
-        # Both probes share the original landing allowance.
-        if len(drops) > 1:
-            checks = (drops[0], drops[-1])
-        elif drops[0] == plan.nodes[-2:]:
-            checks = drops
-        else:
-            return plan
+        # Walkable steps after the last drop can still end in a pocket.
+        # Share one allowance across the first and last landings.
+        checks = (drops[0], drops[-1]) if len(drops) > 1 else drops
         for source, landing in checks:
             future = StandingSearch(
                 self._with_origin(landing), landing, goal,

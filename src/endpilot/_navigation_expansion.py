@@ -714,17 +714,18 @@ class SearchPass:
             return replace(plan, expanded=search.expanded)
         if future.partial or source in self.ranks or future.clipped:
             return None
-        approach = (yield from self.approach_before_drop(search, plan)) if turn else None
+        approach = (yield from self.approach_before_drop(search, plan, source)) if turn else None
         if search.timed_out():
             return search.budget_result()
         status = "unknown" if future.uncertain else "range_limited"
         return (yield from search.finish_without_route(status, approach=approach))
 
-    def approach_before_drop(self, search, plan):
+    def approach_before_drop(self, search, plan, source):
         """Spend only unused landing credit on one reversible turn above the pocket."""
-        if len(plan.nodes) < 3 or self.search.exhausted():
+        lip = plan.nodes.index(source)
+        if not lip or self.search.exhausted():
             return
-        turn = min(plan.nodes[1:-1], key=search.exit_metric)
+        turn = min(plan.nodes[1:lip + 1], key=search.exit_metric)
         prefix = plan.nodes[:plan.nodes.index(turn) + 1]
         if (not search.advancing_cell(turn) or not search.graph.dry_steps(prefix, level=False)
                 or not search.window.window_origins.isdisjoint(prefix[1:])):
