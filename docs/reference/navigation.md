@@ -1302,6 +1302,15 @@ This needs six consecutive stationary neutral frames. A change of position
 report, pose generation or predicted origin invalidates that stop.
 A prediction alone cannot establish arrival.
 
+For a distant `NearXZGoal` on 2259, a no-edit walk with
+`prefer_feasible_ordinary=True` and zero water penalty may exhaust its
+ordinary exits at a shallow crossing. A partial plan can then end on a
+straight submerged bed. Its `shelf_exit` is an observed dry bank beyond
+the current window, reachable from that stop in the next window.
+The bank is rechecked during entry. The controller requires a recent
+grounded approach and a centered stop before replanning. This stop
+does not confirm the destination or commit to the next route.
+
 To leave the shallows, use `await bot.navigate(FootGoal(bank),
 rules=NavigationRules(allow_swimming=True))` from rest with the full
 footprint over the submerged source cell. This includes a player stopped

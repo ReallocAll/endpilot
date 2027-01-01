@@ -24,6 +24,10 @@ async def enter_shallows(run, source, landing, *, bank=None):
     lane = world.blocks.terrain.shallow_arrival(source, target, in_bounds=world.graph.in_bounds)
     if not lane:
         return run.abandon("unknown", "edge_unavailable")
+    onward = run.cursor.plan.shelf_exit
+    intermediate = onward is not None
+    if intermediate and (lane.bend or world.window_origins is None):
+        return run.abandon("unknown", "edge_unavailable")
     turn = lane.bend
     if turn:
         if (source, turn.corner, target) not in run.cursor.plan.water_turns:
@@ -55,7 +59,9 @@ async def enter_shallows(run, source, landing, *, bank=None):
             raise _WalkInterrupted(run.abandon("unknown", "position_changed"))
         air = actor._navigation_air_supply() if actor._navigation_air_supply is not None else None
         if (not actor._standard_ground_motion(world.blocks) or actor._swimming is not False
-                or air is None or air < 80 or world.blocks.terrain.shallow_arrival(
+                or air is None or air < 80
+                or (intermediate and world.graph._with_origin(target).edge(target, onward) is not True)
+                or world.blocks.terrain.shallow_arrival(
                     source, target, in_bounds=world.graph.in_bounds) != lane):
             raise _WalkInterrupted(run.abandon("unknown", "edge_unavailable"))
 
@@ -94,15 +100,22 @@ async def enter_shallows(run, source, landing, *, bank=None):
             centered = run.surfaces.reached_cell(landing, x, z)
             # Offset along the entry becomes permanent cross-track error
             # after the turn. Reserve half the centering tolerance for it.
-            if landing != target:
+            if landing != target or intermediate:
                 centered = centered and abs(span - along(origin)) <= .06
-            if landing != target and centered and rest.frames >= 2 and current and run.settled_controls():
+            if (landing != target or intermediate) and centered and rest.frames >= 2 and current and run.settled_controls():
                 # A turn spends the same movement budget. Require a grounded
                 # correction on the approach and a fully stopped corner.
                 if (abs(origin[1] - ly - 1.62) <= .001 and actor._tick - report[0] <= 32
                         and abs(report[2][1] - ly - 1.62) <= .001
                         and span - 1.5 <= along(report[2]) <= span + .2
                         and run.motion.velocity == (0., 0., 0.)):
+                    if intermediate:
+                        run.motion.shallow_rest = (sequence, actor._positions.origin_revision, generation)
+                        if not actor._wading_origin(world.graph._with_origin(landing), landing):
+                            return run.abandon("unknown", "stance_unavailable")
+                        run.travel.land(ly)
+                        world.restart_window(landing)
+                        return None
                     sx, sy, sz = landing
                     landing = target
                     dx, dz = turn.outgoing

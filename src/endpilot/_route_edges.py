@@ -170,7 +170,7 @@ class RouteEdges:
         # the actual final wet edge without enabling any earlier stops.
         plan = self.cursor.plan
         shallow = (self.world.graph.allow_water and destination[1] == source[1] - 1
-                   and plan is not None and plan.status == "found"
+                   and plan is not None and (plan.status == "found" or plan.shelf_exit is not None)
                    and isinstance(plan.goal, (FootGoal, NearXZGoal))
                    and plan.nodes[-2:] == (source, destination)
                    and self.world.blocks.terrain.still_water(destination) is True)

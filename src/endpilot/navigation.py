@@ -781,6 +781,7 @@ class NavigationPlan:
     edits: tuple[NavigationEdit, ...] = ()
     passages: tuple[NavigationPassage, ...] = ()
     reused: bool = field(default=False, kw_only=True, compare=False)
+    shelf_exit: Cell | None = field(default=None, kw_only=True)
     water_turns: tuple[tuple[Cell, Cell, Cell], ...] = field(default=(), kw_only=True)
 
     def __post_init__(self):

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from ._water_terrain import BendBanks
+from ._navigation_shelf import shelf_exit
 from ._navigation_turn import DetourTurn
 from .navigation_terrain_facts import is_dry_air
 from .navigation import (
@@ -806,8 +807,7 @@ class SearchPass:
         return (heappop(exits)[-1] for _ in range(len(exits)))
 
     def finish(self, low=None):
-        # A missing shelf can justify observing or approaching its dry
-        # bank. Never lend the unresolved landing to a speculative route.
+        # Observe the bank without lending an unconfirmed landing to a speculative route.
         for bank, landing in self.missing_arrivals if low is None else ():
             yield from self.search.pause()
             if self.search.timed_out():
@@ -937,6 +937,8 @@ class SearchPass:
         elif best is not None:
             yield from self.partial_route(best_state, best[1])
         else:
+            if ordered and (shelf := (yield from shelf_exit(self, progress_limit))) is not None:
+                return shelf
             for (state, neighbor), cell in self.unknown_steps.items():
                 yield from self.search.pause()
                 distance = self.search.distance_to_goal(neighbor)
