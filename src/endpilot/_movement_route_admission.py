@@ -336,7 +336,7 @@ class RouteAdmission:
         contact_entry = self._navigation_contact_entry(graph, start, current_goal, edge_pose)
         entry_edge = (partial(self._navigation_entry_edge, graph, self._positions.input_origin, start, offset_tread=offset_tread)
                       if contact_entry else None)
-        actual_feet = (contact_entry or graph.tread_kind(start) is not None or self._navigation_traversal_pose(graph, start))
+        actual_feet = (contact_entry or graph.wading_start(start) or graph.tread_kind(start) is not None or self._navigation_traversal_pose(graph, start))
         options = dict(
             limit=rules.max_expansions,
             launch=self._search_launch(

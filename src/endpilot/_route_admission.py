@@ -593,7 +593,7 @@ async def select_plan(run: NavigationRun, step: RouteStep):
             and await wait_for_target_contact(run)):
         return RECHECK
     contact_entry = run.actor._navigation_contact_entry(run.world.graph, step.current, run.cursor.current_goal, step.edge_pose)
-    actual_footing = contact_entry or step.tread_standing
+    actual_footing = contact_entry or step.tread_standing or run.world.graph.wading_start(step.current)
     start_eye = ((step.x, step.y, step.z) if actual_footing or run.surfaces.reached_cell(step.current, step.x, step.z)
                  or run.goal_spec.follow_wake is not None and run.surfaces.horizontal_speed() < _REST_SPEED else None)
     entry_edge = (partial(run.actor._navigation_entry_edge, run.world.graph, (step.x, step.y, step.z), step.current,
