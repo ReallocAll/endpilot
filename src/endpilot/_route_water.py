@@ -741,7 +741,9 @@ class WadingCrossing:
 
     def advance_exit(self, ground):
         """Follow the observed shelf, then transfer support to the dry bank."""
-        shallow = self.shore.deep is None
+        # A stride can clear a deep pocket without ever entering swim mode.
+        direct = self.bend is None and self.swim_tick is None and self.shore.deep is not None
+        shallow = self.shore.deep is None or direct
         entering = self.phase in ("wade" if shallow else "rise", "await_shelf")
         actor = self.owner.actor
         can_settle = entering and actor._swimming is False and (shallow or actor._swim_metadata_tick > self.swim_confirmed)
@@ -766,18 +768,18 @@ class WadingCrossing:
             ):
                 if self.held_sprint:
                     actor.steer_sprint(False)
-                if recent and self.supported_at_lip(ground):
+                if not direct and recent and self.supported_at_lip(ground):
                     self.jump_sequence = actor._positions.sequence
                     self.phase = "shelf"
                 else:
                     self.phase = "await_shelf"
         if self.phase == "await_shelf" and self.waiting_for_shelf >= 12:
             return self.owner.abandon("unknown", "edge_unavailable")
-        if (not shallow and self.phase in ("wade", "submerge", "swim_start", "swim", "rise")
+        if (self.shore.deep is not None and self.phase in ("wade", "submerge", "swim_start", "swim", "rise")
                 and self.against_submerged_step() and self.owner.walk_recovery.settle_bank()):
             # A clipped prediction can be a full step behind the dry lip.
             # Release pressure. Only a confirmed swim exit may await footing.
-            if not can_settle:
+            if direct or not can_settle:
                 return "submerged_step"
             if self.held_sprint:
                 actor.steer_sprint(False)
@@ -888,7 +890,8 @@ class WadingCrossing:
                 ground = self.owner.reports.server_grounding
                 confirmed = ground is not None and ground[0] >= self.first_tick and ground[2] is self.owner.actor.position
                 if (self.phase == "wade" and self.shore.deep is not None and confirmed and not ground[1]
-                        and self.along(ground[2]) >= self.shore.deep - 0.5 and ground[2][1] < self.eye_y - 0.25):
+                        and self.along(ground[2]) >= self.shore.deep - 0.5 and ground[2][1] < self.eye_y - 0.25
+                        and (self.bend is not None or not self.on_wet_shelf(ground[2]))):
                     self.phase, self.source_air = "submerge", air
                 if self.phase == "submerge" and self.held_sneak and air < self.source_air:
                     self.phase = "stand"
@@ -898,9 +901,7 @@ class WadingCrossing:
                     and (self.owner.actor._swimming is True and self.owner.actor._swim_metadata_tick >= self.swim_tick)
                 ):
                     self.phase, self.swim_confirmed = "swim", self.owner.actor._swim_metadata_tick
-                # The clipped approach can reach a bed face without a new
-                # position packet. A native swim report is required to
-                # command upward swim; shelf contact is a separate receipt.
+                # At a clipped face, require native swim metadata before rising.
                 if self.phase == "swim" and self.owner.actor._swimming is True and self.against_submerged_step():
                     self.phase = "rise"
                 if self.bend is not None and self.phase == "swim" and self.owner.actor._swimming is not True:
@@ -909,8 +910,7 @@ class WadingCrossing:
                 failure = self.advance_exit(ground if confirmed else None)
                 if failure is not None:
                     return failure
-                # A descending shelf correction may be the last report
-                # before the liquid jump. Keep its proof through braking.
+                # Preserve the descending shelf correction through braking.
                 if (self.phase == "jump" and confirmed and not ground[1] and self.swim_confirmed is not None
                         and self.owner.world.blocks._protocol == 2259 and self.supported_at_lip(ground)):
                     shelf = ground, reads, self.owner.actor._ordinary_prediction_pose()
@@ -921,8 +921,7 @@ class WadingCrossing:
                     if self.settled >= 2 and self.owner.surfaces.horizontal_speed() < _REST_SPEED:
                         if not (confirmed and ground[1] and ground[0] >= self.jump_tick
                                 and ground[2] == self.owner.actor.input_position and self.upper_footing(ground[2])):
-                            # Keep support under the remaining coast. The next step
-                            # checks its own clearance even if the runout changes.
+                            # Preserve coast support. The next step rechecks clearance.
                             self.owner.travel.water_footing = self.generation, self.jump_sequence, contact
                         self.owner.travel.land(self.sy)
                         if self.owner.settled_controls() and shelf is not None:
