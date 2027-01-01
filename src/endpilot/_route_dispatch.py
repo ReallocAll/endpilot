@@ -238,7 +238,8 @@ async def choose(run: NavigationRun, step: RouteStep):
             return run.abandon("unknown", "edge_unavailable")
         mode = "water"
         crossing = partial(cross_water, run)
-    elif (dy == -1 and len(run.cursor.route) == 1 and run.cursor.plan.status == "found"
+    elif (dy == -1 and len(run.cursor.route) == 1
+          and (run.cursor.plan.status == "found" or run.cursor.plan.shelf_exit is not None)
           and graph.shallow_arrival(source, landing) is True):
         mode = "shallow"
         crossing = partial(enter_shallows, run)

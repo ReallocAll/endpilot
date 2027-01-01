@@ -1,0 +1,62 @@
+"""Plan a wet window boundary only when an observed exit lies beyond it."""
+
+from .navigation import NavigationPlan, NearXZGoal, _HORIZONTAL_STEPS
+
+
+def shelf_exit(frontier, limit):
+    search, graph = frontier.search, frontier.prefix_graph
+    if (not search.outside_window or not isinstance(search.goal.goal, NearXZGoal)
+            or not graph.rules.prefer_feasible_ordinary or graph.blocks._protocol != 2259
+            or not graph.permits_shallow_arrival() or search.wading_start or search.stance is not True
+            or search.window.handoffs is not None or search.window.preferred_handoffs
+            or search.launch.entry_edge is not None or search.moves.water_penalty):
+        return
+    terrain = graph.blocks.terrain
+    metric = search.distance_to_goal
+    radius = graph.rules.search_radius
+    axes = search.goal_bounds.axial_exits(graph.origin, radius)
+    credit = search.expanded + search.exit_credit(search.expanded)
+    if not axes or credit <= search.expanded:
+        return
+    banks = yield from frontier.ranked_exits()
+    if banks is None:
+        return search.budget_result()
+    best = None
+    for bank in banks:
+        yield from search.pause()
+        if search.timed_out():
+            return search.budget_result()
+        x, _, z = bank
+        # A point extent admits only straight entries, never a bent terminal lane.
+        for stop, span in terrain.shallow_targets(bank, (x, x, z, z), _HORIZONTAL_STEPS):
+            if search.expanded >= credit:
+                break
+            if (not graph.in_bounds(stop) or metric(stop) >= limit or stop in search.window.window_origins
+                    or terrain.still_water(stop) is not True):
+                continue
+            yield from search.pause()
+            if search.timed_out():
+                return search.budget_result()
+            search.expanded += 1
+            if graph.shallow_arrival(bank, stop, entry=True) is not True:
+                continue
+            shifted = graph._with_origin(stop)
+            for dx, dz in axes:
+                for step in range(1, radius):
+                    dry = stop[0] + dx * step, stop[1] + 1, stop[2] + dz * step
+                    if terrain.still_water((dry[0], stop[1], dry[2])) is True:
+                        continue
+                    if (metric(dry) < metric(stop) and not graph.in_bounds(dry)
+                            and shifted.edge(stop, dry) is True):
+                        cost = frontier.ranks[bank].cost + search.moves.down + (span - 1) * search.moves.walk
+                        candidate = metric(dry), cost, bank, stop, dry
+                        if best is None or candidate < best:
+                            best = candidate
+                    break
+        if search.expanded >= credit:
+            break
+    if best is not None:
+        _, cost, bank, stop, dry = best
+        nodes, _, _, turns = yield from search.route_to(bank, frontier.previous)
+        return NavigationPlan(*search.args, "partial", nodes + (stop,), cost=cost,
+                              expanded=search.expanded, water_turns=turns, shelf_exit=dry)
