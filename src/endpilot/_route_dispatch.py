@@ -11,7 +11,7 @@ from ._route_ordinary import OrdinaryCrossing
 from ._route_stairs import SlabLane, StairAscent, descend_stair, tread_run
 from ._route_tread import TreadCrossing
 from ._route_vertical import Descent, ascend, descend_dry_ledge, ordinary_contact_drop
-from ._route_surface import cross_water
+from ._route_surface import cross_water, wade_from_bank
 from ._route_shallow import enter_shallows
 from functools import partial
 from typing import TYPE_CHECKING
@@ -302,6 +302,12 @@ async def choose(run: NavigationRun, step: RouteStep):
         return None
 
     contact = step.idle_contact
+    if mode == "water" and (contact is not None or run.travel.water_footing is not None):
+        if await run.travel.pacing.finish():
+            return RECHECK
+        if run.controls.release_input:
+            return await release_and_recheck(run)
+        return await cross(run, mode, wade_from_bank(run, step, source, landing))
     if contact is not None and not (mode == "ledge" or mode == "drop" and dy == -1
                                     and abs(source[0]-landing[0]) + abs(source[2]-landing[2]) == 1):
         return run.abandon("unknown", "landing_unconfirmed")
