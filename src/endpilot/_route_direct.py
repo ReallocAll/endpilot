@@ -207,7 +207,10 @@ async def claim_window(owner, approach, goal, window, crossing_clear):
                 return None
             if candidate is not None and candidate.activation_reads.current:
                 return candidate
-            if owner.walk_recovery.probe_pending or not crossing_clear():
+            # A stale forecast used this approach's search slot. Finish
+            # the verified leg before paying for a replacement that could
+            # be cancelled at the very next input deadline.
+            if owner.controls.release_input or owner.walk_recovery.probe_pending or not crossing_clear():
                 return None
         else:
             cursor.discard_preview()
