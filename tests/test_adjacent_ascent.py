@@ -47,12 +47,12 @@ class AdjacentAscent(TestCase):
                     self.assertNotEqual(plan.status, "found")
 
     def test_covered_step_can_feed_another_rise_only_with_dry_layers(self):
-        for protocol in (2225, 2259):
+        for protocol, name in ((2225, "leaf_litter"), (2259, "leaf_litter"), (2259, "wildflowers")):
             actor, blocks = RegionNativeModel().fixture(protocol)
             bot = Client("Walker", protocol=protocol)
             bot._live.movement, bot._live.blocks = actor, blocks
             stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
-            cover = _hashes_for_name("minecraft:leaf_litter", protocol=protocol)[0]
+            cover = _hashes_for_name("minecraft:" + name, protocol=protocol)[0]
             water = _hashes_for_name("minecraft:water", protocol=protocol)[0]
             for x, y in ((1, 66), (2, 66), (2, 67)):
                 put_block(blocks, (x, y, 0, 0), stone)

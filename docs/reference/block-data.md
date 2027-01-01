@@ -140,12 +140,16 @@ the ordinary stance and the pinned current shape agrees: the 14 vanilla
 leaf families have full-cube bodies and dry support, and known state-free
 non-liquid-containing ordinary flowers, fungi and ground plants with
 explicitly empty current collision remain clear in the dry layer.
-This uses the matching typed identity/hash, ordinary friction and known
-old terrain classification, and still requires the observed auxiliary
-layer. It does not treat leaf bodies or unknown states as air, broaden
-conditional or multi-state thin-layer behavior, or infer selection
-outlines from empty body collision. Some plants have world-position
-dependent outlines; their unresolved selection remains separate.
+These checks require matching typed states and hashes, ordinary friction,
+known prior terrain classification and an observed auxiliary layer.
+
+For the 32 wildflower growth and direction combinations, the 2259
+registry records an empty collision body and an unchanged selection
+outline for each exact state. Walking and dry steps require known support
+and an observed empty auxiliary layer. The flowers remain selectable.
+This check is specific to wildflowers. Other thin covers, including
+pink petals, require their own evidence. Some plants have world-position
+dependent outlines. Their unresolved selection remains separate.
 Live server action results remain the evidence for success.
 
 Reproduce the data with `python scripts/generate_registry_2259.py

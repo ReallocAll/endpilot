@@ -115,6 +115,32 @@ class BlockFamilies(unittest.TestCase):
                 self.assertIsNone(blocks.observed_block_collision_boxes(pos))
                 self.assertIsNone(actor.stationary_supported_feet(blocks))
 
+    def test_2259_wildflowers_keep_selection_and_require_a_known_dry_layer(self):
+        from endpilot.block_data import _hashes_for_name
+        from native_ground import forget_block
+
+        actor, blocks = RegionNativeModel().fixture(2259)
+        pos = (0, 66, 0)
+        flowers = _hashes_for_name("minecraft:wildflowers", protocol=2259)
+        self.assertEqual(len(flowers), 32)
+        for runtime in flowers:
+            state = vanilla_block_state(runtime, hashed=True, protocol=2259)
+            self.assertFalse(state.is_air)
+            self.assertEqual(state.outline, (0, 0, 0, 1, .1875, 1))
+            put_block(blocks, (*pos, 0), runtime)
+            self.assertEqual(blocks.observed_block_collision_boxes(pos), ())
+            self.assertEqual(actor.stationary_supported_feet(blocks), (.5, 66., .5))
+
+        put_block(blocks, (*pos, 1), _hashes_for_name("minecraft:water", protocol=2259)[0])
+        self.assertIsNone(actor.stationary_supported_feet(blocks))
+        forget_block(blocks, (*pos, 1))
+        self.assertIsNone(actor.stationary_supported_feet(blocks))
+        # Pink petals share the same outline and state layout. Neither is
+        # evidence of a compatible ordinary body shape.
+        petals = _hashes_for_name("minecraft:pink_petals", protocol=2259)[0]
+        self.assertIsNone(vanilla_block_state(petals, hashed=True, protocol=2259).collision_boxes)
+        self.assertIsNone(vanilla_block_state(flowers[0], hashed=True, protocol=2225).collision_boxes)
+
     def test_tulips_keep_dry_footing_only_without_a_liquid_layer(self):
         from endpilot.block_data import _hashes_for_name
 
