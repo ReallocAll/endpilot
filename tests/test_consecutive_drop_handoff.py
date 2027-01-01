@@ -124,3 +124,58 @@ class ConsecutiveDropHandoff(IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(client.feet_position[1], floor, places=4)
                 self.assertLessEqual(max(p.pos.x for p in packets), 1.7)
                 self.assertFalse(packets[-1].move.x or packets[-1].move.y)
+
+    async def test_compact_drop_accepts_verified_dry_cover_only_at_the_feet(self):
+        actor, blocks = RegionNativeModel().fixture()
+        client = Client("Walker", protocol=2259)
+        client._live.movement, client._live.blocks = actor, blocks
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        mushroom, = _hashes_for_name("minecraft:red_mushroom", protocol=2259)
+        torch = _hashes_for_name("minecraft:torch", protocol=2259)[0]
+        water = _hashes_for_name("minecraft:water", protocol=2259)[0]
+        for x in (1, 2, 3):
+            for y in range(62, 66):
+                put_block(blocks, (x, y, 0, 0), stone if y == 62 else air)
+                put_block(blocks, (x, y, 0, 1), air)
+        rules = replace(RULES, search_radius=1, vertical_radius=3, max_ledge_drop=3)
+        landing = (1, 63, 0)
+        goal = FootGoal(landing)
+        put_block(blocks, (*landing, 0), torch)
+        self.assertEqual(blocks.observed_block_collision_boxes(landing), ())
+        self.assertFalse(client.plan_navigation(goal, rules=rules).nodes)
+        put_block(blocks, (*landing, 0), mushroom)
+        put_block(blocks, (1, 64, 0, 0), mushroom)
+        self.assertFalse(client.plan_navigation(goal, rules=rules).nodes)
+        put_block(blocks, (1, 64, 0, 0), air)
+        forget_block(blocks, (*landing, 1))
+        self.assertFalse(client.plan_navigation(goal, rules=rules).nodes)
+        put_block(blocks, (*landing, 1), air)
+        self.assertFalse(client.plan_navigation(goal, rules=replace(rules, max_ledge_drop=2)).nodes)
+        self.assertEqual(client.plan_navigation(goal, rules=rules).nodes, ((0, 66, 0), landing))
+
+        # Even with a full runway available, stop on the first lower
+        # block. A liquid update before submission must veto the drop.
+        rules = replace(rules, search_radius=3)
+        for flooded in (True, False):
+            packets = []
+
+            async def send(packet, before_send=None):
+                if flooded:
+                    put_block(blocks, (*landing, 1), water)
+                if before_send:
+                    before_send()
+                packets.append(packet)
+
+            put_block(blocks, (*landing, 1), air)
+            with patch.object(actor, "_send_typed_input", side_effect=send) as writer:
+                result = await client.navigate(goal, rules=rules, ticks=60, timeout=5)
+            writer.assert_awaited()
+            self.assertFalse(result.input_release_unconfirmed)
+            if flooded:
+                self.assertFalse(result.arrived)
+                self.assertFalse(packets)
+            else:
+                self.assertTrue(result.arrived, result)
+                self.assertLessEqual(max(p.pos.x for p in packets), 1.7)
+                self.assertEqual(client.movement_state.velocity, (0., 0., 0.))

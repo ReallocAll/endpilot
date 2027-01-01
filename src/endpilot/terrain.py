@@ -13,7 +13,7 @@ from ._water_terrain import WaterTerrain
 from .simulation import (
     _overlap_times, _world_boxes, _CONTACT_EPSILON, _PLAYER_HEIGHT, _SHAPE_BOTTOM, _SHAPE_TOP,
     _AIR_FRICTION, _EPSILON, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED,
-    _horizontal_velocity, _jump_step, _manual_acceleration, _slide,
+    _horizontal_velocity, _is_dry_ledge_drop, _jump_step, _manual_acceleration, _slide,
 )
 
 _ORDINARY_SUPPORT = frozenset({
@@ -43,9 +43,12 @@ class Terrain(WaterTerrain):
         return (self.world._dry_full_support((x, y - 1, z), ordinary_friction=True) is True
                 and self._ordinary_stance(cell) is True)
 
-    def _ordinary_stance(self, cell):
+    def _ordinary_cover(self, cell):
         cover = self.world._observed_vanilla(self.world.observed_block(cell))
-        return self.flat_stance(cell, allow_vegetation=_ordinary_dry_vegetation(cover, self.world._protocol))
+        return _ordinary_dry_vegetation(cover, self.world._protocol)
+
+    def _ordinary_stance(self, cell):
+        return self.flat_stance(cell, allow_vegetation=self._ordinary_cover(cell))
 
     def ice_stance(self, cell):
         x, y, z = cell
@@ -857,7 +860,12 @@ class Terrain(WaterTerrain):
         support = self.world._dry_full_support
         required = [support((sx, sy - 1, sz), ordinary_friction=True),
                     self.stance_clearance(source), self.stance_clearance((sx, sy + 1, sz))]
-        for x, y, z in runout:
+        for landing in runout:
+            x, y, z = landing
             required.append(support((x, y - 1, z), ordinary_friction=True))
-            required.extend(self.stance_clearance((x, level, z)) for level in range(y, sy + 2))
+            # Only the compact driver simulates braking inside the landing
+            # column. Accept ordinary dry plants at its feet, never overhead.
+            cover = len(runout) == 1 and _is_dry_ledge_drop(source, landing) and self._ordinary_cover(landing)
+            required.append(self.stance_clearance(landing, allow_vegetation=cover))
+            required.extend(self.stance_clearance((x, level, z)) for level in range(y + 1, sy + 2))
         return _terrain_verdict(required)
