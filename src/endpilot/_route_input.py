@@ -14,7 +14,7 @@ from ._movement_wire import InputReceipt
 from ._route_state import RECHECK, SurfaceHeight, GroundSweep, ReleaseGeometry
 from ._route_motion import (
     _SPRINT_FORWARD_THRESHOLD,
-    _ICE_RETENTION, _ICE_REST_SPEED,
+    _ICE_ACCELERATION, _ICE_RETENTION, _ICE_REST_SPEED,
     _SPRINT_RESET_TIMEOUT,
     _StraightWalkUnsafe,
     _WalkInterrupted,
@@ -453,6 +453,30 @@ def _ordinary_release_ticks(speed):
     return max(2, frames)
 
 
+def _ice_directions(owner, directions):
+    """Leave room for opposing input on ice before the neutral release."""
+    vx, _, vz = owner.motion.velocity
+    speed = math.hypot(vx, vz)
+    if not math.isfinite(speed):
+        raise _StraightWalkUnsafe
+    # Price this impulse at full acceleration, then brake each tick until
+    # friction clears the velocity. The last two frames are neutral.
+    carried = (speed + _ICE_ACCELERATION) * _ICE_RETENTION
+    ticks = 1 + 2
+    while carried >= _ICE_REST_SPEED:
+        carried = (carried - _ICE_ACCELERATION) * _ICE_RETENTION
+        ticks += 1
+    if owner.budget.fits(ticks):
+        return directions
+    if speed == 0:
+        raise _WalkInterrupted(owner.outcome("budget"))
+    # Face along the drift so the brake cannot tap forward again. This is
+    # still a regular steering input subject to the live sweep and guard.
+    yaw = math.atan2(-vx, vz)
+    owner.actor._set_facing(owner.actor._rotation[0], math.degrees(yaw))
+    return owner.actor._ground_target_directions(0., 0., yaw, ice_cruise=True)
+
+
 async def send_ground_frame(
     owner,
     directions,
@@ -467,6 +491,9 @@ async def send_ground_frame(
     release_geometry: ReleaseGeometry | None = None,
     receipt: InputReceipt | None = None,
 ):
+    if (profile.ground.ice_cruise and owner.travel.shore_entry is None
+            and owner.unassisted_route and not owner.has_passage_permissions):
+        directions = _ice_directions(owner, directions)
     height = profile.ground.walk_height
     tread = isinstance(height,SurfaceHeight) and (height.kind == "tread" or height.traversal)
     # Centering can leave roundoff in an otherwise neutral direction vector.

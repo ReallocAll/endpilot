@@ -16,6 +16,48 @@ import test_navigation_input_receipts as receipts
 class NavigationReleaseReserve(IsolatedAsyncioTestCase):
     fixture = receipts.NavigationInputReceipts.fixture
 
+    async def test_ice_walk_brakes_before_the_wall_clock_expires(self):
+        for overrun in (False, True):
+            with self.subTest(overrun=overrun):
+                actor, blocks, bot, rules = self.fixture()
+                ice, = _hashes_for_name("minecraft:ice", protocol=2259)
+                for x in range(6):
+                    put_block(blocks, (x, 65, 0, 0), ice)
+                packets = []
+                original = NavigationRun._start
+
+                def start(run):
+                    original(run)
+                    # Plenty of ticks, but only twelve more 20 Hz slots.
+                    # A delayed first write can also consume all of them.
+                    def now():
+                        elapsed = .7 if overrun and packets else .05 * len(packets)
+                        return run.budget.deadline - .6 + elapsed
+
+                    run.budget.loop = SimpleNamespace(time=now)
+
+                async def send(packet, before_send=None):
+                    before_send()
+                    packets.append(packet)
+
+                actor._send_typed_input = send
+                with patch.object(NavigationRun, "_start", start):
+                    result = await bot.navigate(FootGoal((5, 66, 0)), ticks=120, timeout=10,
+                                                rules=replace(rules, preserve_ordinary_route=True))
+                self.assertEqual(result.status, "budget", result)
+                self.assertEqual(result.input_release_unconfirmed, overrun, result)
+                if overrun:
+                    self.assertEqual(result.reason, "input_release_unconfirmed")
+                    continue
+                braking = [i for i, p in enumerate(packets) if p.move.y < -.5]
+                self.assertTrue(braking)
+                self.assertFalse(any(p.move.y > .01 for p in packets[braking[0]:]))
+                self.assertEqual(result.release_frames_handed_off, 2)
+                self.assertTrue(all(not receipts.directional(p) for p in packets[-2:]))
+                self.assertEqual(actor.state.velocity, (0, 0, 0))
+                self.assertLessEqual(result.charged_ticks, 12)
+                self.assertEqual(result.cleanup_ticks_charged, 0)
+
     async def test_real_route_admission_reserves_coast_and_allows_first_input(self):
         actor, _, bot, rules = self.fixture()
         runs, checks = [], []

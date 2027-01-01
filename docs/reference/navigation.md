@@ -503,7 +503,9 @@ On level approaches to ice and packed ice, ordinary walking selects
 friction under the current feet and can apply opposing input to stop at
 the target. On straight stretches it can cross intermediate cells without
 stopping when the observed path also supports the projected slide. Budget
-for braking as well as forward movement. A release receipt describes
+for braking as well as forward movement. When time or ticks run low,
+ordinary ice walking can brake before the target and return `budget`.
+A delayed write can still leave release unconfirmed. A release receipt describes
 input ownership. For a follow-up interaction, check the current position
 and velocity after any server correction.
 
