@@ -385,14 +385,19 @@ async def retain_ordinary_transition_arrival(owner, source, landing, *, completi
     terminal = (fixed and active is not None and len(active) == 1 and active[0] == landing
                 and active.plan.status == "found" and active.plan.goal == owner.cursor.goal
                 and not (active.plan.edits or active.plan.passages))
+    # Stopping inside the landing cell can preserve the current walking
+    # window. A partial suffix must still advance and pass the live pose
+    # and departure checks below.
+    settled_walk = fixed and suffix is not None and (
+        (compact_drop and suffix.plan.status == "found")
+        or (suffix.plan.status == "partial" and not owner.cursor.handoffs
+            and (compact_drop or _is_gap_jump(source, landing)))
+    )
     if (
         (water and (not fixed or active is None or active.plan.status != "found"
                     or owner.cursor.handoffs or owner.cursor.action is not None
                     or not _shore_ready(owner, landing, suffix)))
-        # A compact descent ends inside its landing cell. Keep a complete
-        # walk only through the same settled pose and live next-edge checks.
-        or (not water and not terminal and abs(source[1] - landing[1]) != 1
-            and not (compact_drop and fixed and suffix is not None and suffix.plan.status == "found"))
+        or (not water and not terminal and abs(source[1] - landing[1]) != 1 and not settled_walk)
         or not (fixed or block_face or interaction or isinstance(owner.cursor.goal, (NearGoal, EntityNearGoal)))
         or owner.cursor.preferred_goal is not None
         or owner.cursor.terrain_prefix

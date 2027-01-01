@@ -1463,6 +1463,10 @@ or an obstructed fall prevents the compact descent. Dry, noncolliding
 ground cover can remain at foot level on the compact landing. After
 stopping there, the bot can continue a complete walk to a fixed cell
 goal without another search if the pose, goal and next step still check out.
+After a compact descent or a one-block gap jump, a stopped player can
+also continue a partial walk toward a fixed cell goal. The remaining
+route must still advance toward the goal and pass the same checks.
+Reaching the window boundary still requires planning the next window.
 
 Use `NavigationRules(max_ledge_drop=1)` to search for another route before
 committing to a multi-block dry drop. This does not guarantee a return path.
