@@ -834,6 +834,13 @@ class Terrain(WaterTerrain):
             known = known and support is True and feet is True and head is True
         return True if known else None
 
+    def ladder_backing(self, cell: tuple[int, int, int]) -> bool | None:
+        support = self.world._stance_support(cell)
+        dry = self.world.air(cell, layer=1)
+        if support is True and not self.world._has_full_collision(cell):
+            return False
+        return _terrain_verdict((support, dry))
+
     def ladder_rung(self, position: tuple[int, int, int], facing: int) -> bool | None:
         rung = self.world.observed_block(position)
         if rung is not None and rung.is_air is True:
