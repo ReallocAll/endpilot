@@ -100,3 +100,34 @@ class TreadRelease(IsolatedAsyncioTestCase):
             self.assertEqual(directions[-1], first)
             if case in ("stale", "moving", "tight", "stop"):
                 self.assertTrue(result.input_release_unconfirmed, result)
+
+    async def test_unreported_snow_stop_can_start_another_walk_only_on_unchanged_support(self):
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        for change in ("none", "support", "away_and_back"):
+            with self.subTest(change=change):
+                actor, blocks = RegionNativeModel().fixture(2259)
+                actor._reports.observed_ground = None
+                actor._send_typed_input = send
+                bot = Client("Tread", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                snow = _hashes_for_name("minecraft:snow_layer", protocol=2259)
+                put_block(blocks, (1, 66, 0, 0), snow[1])
+                first = await bot.navigate(FootGoal((1, 66, 0)), rules=RULES, ticks=50, timeout=5)
+                self.assertTrue(first.arrived)
+                self.assertFalse(first.input_release_unconfirmed)
+                self.assertIsNone(actor._reports.observed_ground)
+                point = actor.input_position
+                self.assertAlmostEqual(point[1] - 1.62, 66.125)
+                if change == "support":
+                    put_block(blocks, (1, 66, 0, 0), snow[2])
+                    put_block(blocks, (1, 66, 0, 0), snow[1])
+                elif change == "away_and_back":
+                    actor._positions.set_origin((point[0] + 1, point[1], point[2]))
+                    actor._positions.set_origin(point)
+                second = await bot.navigate(FootGoal((2, 66, 0)), rules=RULES, ticks=50, timeout=5)
+                self.assertEqual(second.arrived, change == "none")
+                self.assertEqual(second.movement_attempted, change == "none")
+                self.assertIsNone(actor._reports.observed_ground)

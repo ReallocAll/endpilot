@@ -557,6 +557,17 @@ class NavigationFooting:
                 and self._at_standing_height(source[1], tolerance=.001)
                 and blocks.terrain.level_walk_clearance(feet, feet) is True)
 
+    def _navigation_fractional_stop(self, graph, cell):
+        """Require fresh support under a stationary, unreported release."""
+        if self._at_standing_height(cell[1] - 1 / 16, tolerance=.001):
+            return self._lowered_path_support(graph, cell) is None
+        x, eye, z = self.input_position
+        if (eye - 1.62 <= cell[1] or _walking_footprint(cell[1], x, z) != {cell}
+                or graph.tread_kind(cell) != "snow"):
+            return False
+        level = self._navigation_tread_footing(graph, predicted=True)
+        return level is not False and level is not None and abs(eye - 1.62 - level) <= .001
+
     def _navigation_tread_footing(self, graph: _StandingGraph, *, predicted=False, traversal=False):
         if ((self._reports.observed_ground is False or self._motion.fall_velocity is not None)
                 and self._idle_motion.contact_at(graph.blocks) is None):
@@ -565,7 +576,7 @@ class NavigationFooting:
                 or not self._standard_ground_motion(graph.blocks)):
             return False
         if self._reports.observed_ground is None and (self._unreported_ground_pose(graph.blocks) is None
-                or not predicted and not self._settled_unreported_ground_origin()):
+                or not predicted and not self._idle_motion.unreported_standing(graph.blocks, None)):
             return False
         x, eye_y, z = self._positions.input_origin
         feet = x, eye_y - 1.62, z
