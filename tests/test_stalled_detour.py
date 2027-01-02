@@ -31,6 +31,36 @@ class StalledDetour(IsolatedAsyncioTestCase):
                 put_block(blocks, (1, y, z, 0), stone)
         return client, actor, blocks, stone
 
+    async def test_overlapping_dry_windows_keep_the_side_exit_and_the_original_limit(self):
+        for end, limit, expected in ((8, 380, "range_limited"), (6, 380, "stopped"), (8, 72, "budget")):
+            with self.subTest(end=end, limit=limit):
+                client, _, blocks, stone = self.wall(end)
+                # Both side corridors cross the first window. Only the
+                # shorter wall lets the southern one turn toward the goal.
+                border = {(-4, z) for z in range(-8, 9)}
+                border.update((x, z) for x in range(-3, 2) for z in (-8, 8))
+                for x, z in border:
+                    for y in (66, 67, 68):
+                        put_block(blocks, (x, y, z, 0), stone)
+                forget_block(blocks, (-2, 65, -6, 0))
+                rules = replace(RULES, search_radius=3, vertical_radius=4, allow_swimming=True,
+                                prefer_feasible_ordinary=True, max_expansions=limit)
+                plans = []
+                result = await client.navigate(
+                    NearXZGoal((8, 0), 0), rules=rules, ticks=160, timeout=10, on_plan=plans.append,
+                    route_guard=lambda view: view.phase != "adopted")
+                self.assertEqual((result.status, result.frames), (expected, 0))
+                self.assertLessEqual(result.expanded, limit)
+                if expected == "stopped":
+                    self.assertEqual([p.endpoint for p in plans], [(0, 66, 3)])
+                    self.assertEqual(plans[0].cost, 3)
+                else:
+                    self.assertFalse(plans)
+                    if expected == "range_limited":
+                        self.assertLess(result.expanded, limit // 2)
+                    else:
+                        self.assertEqual(result.expanded, limit)
+
     async def test_axial_probe_keeps_budget_for_a_required_gap(self):
         for gap in (False, True):
             with self.subTest(gap=gap):
