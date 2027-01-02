@@ -707,7 +707,7 @@ class SearchPass:
         if search.timed_out():
             return search.budget_result()
 
-    def check_landing(self, search, source, plan, *, turn):
+    def check_landing(self, search, source, plan, *, turn, final=False):
         """Keep incomplete probes inconclusive. Only a closed landing rules out the route."""
         result = yield from self.run()
         future = self.search
@@ -716,7 +716,7 @@ class SearchPass:
             return search.budget_result()
         if result is not None:
             return replace(plan, expanded=search.expanded)
-        if future.partial or source in self.ranks or future.clipped:
+        if future.partial or source in self.ranks or future.clipped or (final and (future.uncertain or future.unresolved_exit)):
             return None
         approach = (yield from self.approach_before_drop(search, plan, source)) if turn else None
         if search.timed_out():

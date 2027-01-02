@@ -60,6 +60,7 @@ class SearchWindow:
     missed_exit: tuple[Cell, Cell] | None = None
     detour: bool = False
     skip_jump_chains: bool = False
+    axial_probe: bool = False
     detour_progress: DetourProgress | None = None
     require_edit: bool = True
     accept_terrain: Callable[[_TerrainFrontier], bool] | None = None
@@ -287,11 +288,10 @@ class StandingSearch:
             return NavigationPlan(*self.args, "unknown")
 
         self.uncertain = self.stance is None
-        self.moves = MoveSet(self.graph, offset_tread=self.launch.offset_tread, dig_ticks=self.resources.dig_ticks)
+        self.moves = MoveSet(self.graph, offset_tread=self.launch.offset_tread,
+                             dig_ticks=self.resources.dig_ticks, axial=self.window.axial_probe)
 
-        # The no-edit pass and the empty overlay share the exact same
-        # graph. Projected edits and recentered windows have their own
-        # graphs and bypass the memo in walk_edge.
+        # Only the empty overlay can share the original graph in walk_edge.
         rules = self.graph.rules
         repeated_edges = self.resources.editable or isinstance(self.goal.goal, (FootGoal, NearXZGoal))
         self.ordinary_memo = None

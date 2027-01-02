@@ -5,7 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 
 from endpilot import Client, FootGoal, NearXZGoal
 from endpilot.block_data import _hashes_for_name
-from native_ground import RULES, RegionNativeModel, put_block
+from native_ground import RULES, RegionNativeModel, forget_block, put_block
 
 
 WINDOW = replace(RULES, search_radius=4, vertical_radius=3, max_expansions=128,
@@ -94,6 +94,51 @@ class TerminalLedge(IsolatedAsyncioTestCase):
         near = bot.plan_navigation(FootGoal((5, 64, 1)), rules=WINDOW)
         self.assertEqual((near.status, near.nodes, near.cost), ("partial", outlet.nodes, outlet.cost))
         self.assertEqual(bot.plan_navigation(FootGoal(LANDING), rules=WINDOW).status, "found")
+
+    def test_last_window_requires_a_proven_dead_end_to_decline_the_drop(self):
+        goal = NearXZGoal((8, 1), 2)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        for end, limit, observed, closed in ((5, 128, True, True), (6, 128, True, False),
+                                              (5, 38, True, False), (5, 128, False, False)):
+            with self.subTest(end=end, limit=limit, observed=observed):
+                bot = turn_at_ledge(end=end)
+                if observed:
+                    for x in range(10):
+                        for z in range(-4, 6):
+                            for y in range(58, 63):
+                                put_block(bot._live.blocks, (x, y, z, 0), stone)
+                                put_block(bot._live.blocks, (x, y, z, 1), air)
+                plan = bot.plan_navigation(goal, rules=replace(WINDOW, max_expansions=limit))
+                self.assertLessEqual(plan.expanded, limit)
+                if closed:
+                    self.assertEqual(plan.status, "range_limited")
+                    self.assertFalse(plan.nodes)
+                else:
+                    self.assertEqual((plan.status, plan.endpoint), ("partial", LANDING))
+
+    def test_last_landing_requires_an_observed_closure_beyond_the_boundary(self):
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        for outlet in ("sealed", "open", "unknown"):
+            with self.subTest(outlet=outlet):
+                bot = turn_at_ledge(end=8)
+                blocks = bot._live.blocks
+                for x in range(11):
+                    for z in range(-5, 7):
+                        for y in range(58, 63):
+                            put_block(blocks, (x, y, z, 0), stone)
+                            put_block(blocks, (x, y, z, 1), air)
+                if outlet != "sealed":
+                    for y in range(64, 71):
+                        put_block(blocks, (9, y, 1, 0), air)
+                if outlet == "unknown":
+                    forget_block(blocks, (9, 64, 1, 0))
+                plan = bot.plan_navigation(NearXZGoal((8, 3), 0), rules=replace(WINDOW, max_expansions=512))
+                if outlet == "sealed":
+                    self.assertEqual(plan.status, "range_limited")
+                else:
+                    self.assertEqual((plan.status, plan.endpoint), ("partial", LANDING))
 
     def test_an_incomplete_probe_keeps_the_verified_exit_and_charges_its_work(self):
         bot = turn_at_ledge()

@@ -31,6 +31,58 @@ class StalledDetour(IsolatedAsyncioTestCase):
                 put_block(blocks, (1, y, z, 0), stone)
         return client, actor, blocks, stone
 
+    async def test_axial_probe_keeps_budget_for_a_required_gap(self):
+        for gap in (False, True):
+            with self.subTest(gap=gap):
+                await self.cross_ledge_wall(gap)
+
+    async def test_enabling_axial_probe_preserves_the_full_search_allowance(self):
+        # A gap beyond the wall needs the unrestricted search on both
+        # sides of the threshold for trying adjacent columns first.
+        for budget in (214, 215, 216, 217, 218, 219, 254, 255):
+            with self.subTest(budget=budget):
+                await self.cross_ledge_wall(True, budget=budget)
+
+    async def cross_ledge_wall(self, gap, *, budget=None):
+        client, actor, blocks, _ = self.wall(7 if budget else 3)
+        if gap:
+            air, = _hashes_for_name("minecraft:air", protocol=2259)
+            for z in range(-8, 9):
+                for y in (64, 65):
+                    put_block(blocks, (1, y, z, 0), air)
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+
+        actor._send_typed_input = send
+        rules = replace(RULES, search_radius=2, allow_swimming=True,
+                        prefer_feasible_ordinary=True, max_expansions=8192)
+        if budget:
+            plans = []
+            await client.navigate(NearXZGoal((2, 0), 0), rules=replace(rules, max_expansions=budget),
+                                  ticks=160, timeout=10, on_plan=plans.append,
+                                  route_guard=lambda view: view.phase != "adopted")
+            self.assertTrue(plans)
+            self.assertEqual(plans[0].status, "partial")
+            self.assertLessEqual(plans[0].expanded, budget)
+            return
+        attempts = []
+        solve = StandingSearch.plans
+
+        def observe(search):
+            plan = yield from solve(search)
+            attempts.append((search.window.axial_probe, plan.status, plan.expanded))
+            return plan
+
+        with patch.object(StandingSearch, "plans", observe):
+            result = await client.navigate(NearXZGoal((2, 0), 0), rules=rules, ticks=250, timeout=16)
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(result.expanded, sum(count for _, _, count in attempts))
+        self.assertTrue(attempts[1][0])
+        self.assertLessEqual(attempts[1][2], 2 * (2 * rules.search_radius + 1) ** 2)
+        self.assertEqual(attempts[-1][:2], (not gap, "found"))
+
     async def cross_wall(self, weight, limit, delayed):
         client, actor, _, _ = self.wall(3)
 
