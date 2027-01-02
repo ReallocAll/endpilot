@@ -262,7 +262,8 @@ class WaterTerrain:
         x, y, z = source
         a, b = landing[0] - x, landing[2] - z
         ax, az = (a // abs(a), 0), (0, b // abs(b))
-        if (allow_ice and self.world._protocol == 2259 and self.ice_stance(source)
+        unknown = False
+        if (allow_ice and abs(a) + abs(b) <= 16 and self.world._protocol == 2259 and self.ice_stance(source)
                 and self.ice_stance(landing) and min(abs(a), abs(b)) >= _ICE_TURN_LEG):
             for first, second, dist in ((ax, az, abs(a)), (az, ax, abs(b))):
                 corner = x + first[0] * dist, y, z + first[1] * dist
@@ -270,12 +271,15 @@ class WaterTerrain:
                 span = abs(a) + abs(b)
                 if in_bounds and not (bend.fits(in_bounds, span) and in_bounds(bend.at(span + 2, y))):
                     continue
-                if self.turn_clearance(corner) is True and isinstance(
-                        self.ice_lane(source, *first, span, bend=bend), _SurfaceSwim):
-                    return _SurfaceSwim(bend, span, 2)
+                clear = self.turn_clearance(corner)
+                if clear is False:
+                    continue
+                lane = self.ice_lane(source, *first, span, bend=bend)
+                if clear is True and isinstance(lane, _SurfaceSwim):
+                    return lane
+                unknown |= lane is None or (clear is None and lane is not False)
         if min(abs(a), abs(b)) < _TURN_LEG:
-            return False
-        unknown = False
+            return None if unknown else False
         for first, second, dist in ((ax, az, abs(a)), (az, ax, abs(b))):
             corner = x + first[0] * dist, y, z + first[1] * dist
             bend = _WaterBend(corner, first, second, dist)

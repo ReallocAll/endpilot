@@ -65,8 +65,7 @@ def shelf_exit(frontier, limit):
 def ice_exit(frontier, limit):
     """Before exiting sideways, check a second crossing clipped by this window."""
     search, graph = frontier.search, frontier.prefix_graph
-    axes = search.goal_bounds.axial_exits(graph.origin, graph.rules.search_radius)
-    if (not axes or not graph.allow_water or search.start != graph.origin
+    if (not graph.allow_water or search.start != graph.origin
             or not isinstance(search.goal.goal, NearXZGoal) or graph.blocks._protocol != 2259
             or not graph.permits_shallow_arrival() or search.wading_start
             or search.launch.entry_edge is not None or search.moves.water_penalty
@@ -76,8 +75,9 @@ def ice_exit(frontier, limit):
         return
     ox, _, oz = graph.origin
     radius = graph.rules.search_radius
+    axes = search.goal_bounds.axial_exits(graph.origin, radius)
     x, _, z = search.partial[0][-1]
-    if any((x - ox) * dx + (z - oz) * dz >= radius for dx, dz in axes):
+    if not axes or any((x - ox) * dx + (z - oz) * dz >= radius for dx, dz in axes):
         return
     credit = search.expanded + search.exit_credit(search.expanded)
     terrain = graph.blocks.terrain
@@ -85,6 +85,9 @@ def ice_exit(frontier, limit):
     children = {}
     islands = []
     for cell, parent in frontier.previous.items():
+        yield from search.pause()
+        if search.timed_out():
+            return search.budget_result()
         if parent is None or parent[1] != cell[1]:
             continue
         span = abs(parent[0] - cell[0]) + abs(parent[2] - cell[2])
@@ -111,7 +114,8 @@ def ice_exit(frontier, limit):
             for dx, dz in axes:
                 for stop, _, _ in frontier.direction_moves(shifted, bank, dx, dz):
                     sx, _, sz = stop
-                    if ((sx - ox) * dx + (sz - oz) * dz > radius and metric(stop) < limit
+                    if (stop[1] == bank[1] and abs(sx - bank[0]) + abs(sz - bank[2]) >= 4
+                            and (sx - ox) * dx + (sz - oz) * dz > radius and metric(stop) < limit
                             and terrain.ice_stance(stop) and stop not in search.window.window_origins
                             and search.walk_edge(shifted, bank, stop, first=False) is True):
                         yield from frontier.partial_route(landing, frontier.ranks[landing].cost)

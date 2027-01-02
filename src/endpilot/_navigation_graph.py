@@ -635,6 +635,7 @@ class _StandingGraph(GraphEdits):
             return True
         if self.uses_tread(source, destination):
             return tread_edge(self, source, destination, tread_origin=tread_origin, allow_ordinary=allow_ordinary)
+        shore = False
         if (span := _water_crossing_span(source, destination)) is not None:
             shore = self._water_shore(source, destination, span, bounded=bounded)
             if isinstance(shore, _WaterShore):
@@ -645,10 +646,11 @@ class _StandingGraph(GraphEdits):
                 return None if shore is False and parkour is None else shore
         if _is_lower_slab_lane(source, destination):
             if not self.allow_lower_slab_lane or (bounded and not self.in_bounds(source)):
-                return False
+                return shore
             span = abs(destination[0] - source[0]) + abs(destination[2] - source[2])
             dx, dz = (destination[0] - source[0]) // span, (destination[2] - source[2]) // span
-            return self.blocks.terrain.lower_slab_lane(source, dx, dz, span)
+            slab = self.blocks.terrain.lower_slab_lane(source, dx, dz, span)
+            return None if slab is False and shore is None else slab
         if _is_gap_jump(source, destination):
             gap = self.blocks.terrain.gap_jump(source, destination) if self.allow_gap else False
             if gap is True or not allow_ordinary:
