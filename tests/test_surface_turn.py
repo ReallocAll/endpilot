@@ -287,3 +287,44 @@ class SurfaceTurn(IsolatedAsyncioTestCase):
         self.assertEqual(plan.water_turns, ((wading.SOURCE, (8, 66, 0), (8, 66, -9)),))
         forget_block(blocks, (8, 65, -11, 1))
         self.assertNotEqual(bot.plan_navigation(goal, rules=rules).status, "found")
+
+    async def test_descending_correction_over_the_lip_requires_imminent_contact(self):
+        for mixed, fall, expected in ((True, -.3376, True), (True, -.05, False),
+                                      (False, -.3064, True), (False, -.05, False)):
+            with self.subTest(mixed=mixed, fall=fall):
+                bot, actor, blocks, rules, _ = self.mixed_bend() if mixed else self.ice_bend()
+                x, span = (8, 9) if mixed else (5, 5)
+                height, offset, toward = (67.7921, .076, .09982) if mixed else (67.70575, .16543, .09653)
+                b = bot.protocol.binding
+                sent, corrections = [], []
+
+                def at_face(tick):
+                    actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                        tick=tick, on_ground=False, pos=b.Vec3(x=x+.5, y=66.51, z=1.3-span),
+                        pos_delta=b.Vec3(y=-.07))))
+
+                def descend(tick):
+                    corrections.append(tick)
+                    actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                        tick=tick, on_ground=False, pos=b.Vec3(x=x+.5, y=height, z=1-span-offset),
+                        pos_delta=b.Vec3(y=fall, z=-toward))))
+
+                async def send(packet, before_send):
+                    before_send()
+                    if not sent:
+                        asyncio.get_running_loop().call_soon(at_face, packet.client_tick)
+                    elif (not corrections and actor._motion.jump.floor is not None
+                          and actor.input_position[1] > 67.8 and actor._motion.velocity[1] < 0):
+                        asyncio.get_running_loop().call_soon(descend, packet.client_tick)
+                    sent.append(packet.move.y)
+
+                actor._send_typed_input = send
+                goal = FootGoal((x, 66, -span)) if mixed else NearXZGoal((x, -span), 1)
+                result = await bot.navigate(goal, rules=rules, ticks=300, timeout=18)
+                self.assertEqual(len(corrections), 1)
+                self.assertEqual(result.arrived, expected, result)
+                self.assertEqual(actor._idle_motion.contact_at(blocks) is not None, expected)
+                if expected:
+                    self.assertEqual(actor.state.velocity, (0., 0., 0.))
+                    self.assertGreaterEqual(len(sent), 12)
+                    self.assertFalse(result.input_release_unconfirmed)
