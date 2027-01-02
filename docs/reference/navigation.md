@@ -1531,7 +1531,8 @@ actual stance and plans again before sending another direction.
 
 When a walk onto a partial-height surface such as layered snow receives
 an unexpected airborne correction, navigation can hold neutral input
-for up to 20 ticks once per correction cell within the same budget. It reserves two ticks
+for up to 20 ticks per correction cell. A new airborne correction within that cell
+can extend the hold by up to 20 ticks. Navigation reserves two ticks
 for cleanup. Resuming requires a fresh grounded release report and
 clearance at the actual footprint on the same section of the route.
 The bot then plans again from that position. A missing release report

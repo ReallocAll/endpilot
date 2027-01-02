@@ -232,14 +232,23 @@ class TreadCrossing:
                 return cell
             return None
 
-        # A step up onto snow can report airborne before the moving
-        # footprint reaches the upper layer. Use the ordinary walk's
-        # one-second hold limit and leave two inputs for final cleanup.
+        # The footprint can graze the next layer twice while coasting.
+        # Only a new airborne report justifies another second of holds.
+        # Reserve two inputs for cleanup in either case.
         run.airborne_walk_recovery = True
+        release_tick = actor._tick
         landed = await actor._settle_unexpected_walk_correction(
             graph.blocks, frames=min(20, run.budget.remaining - 2), current=current,
             landing=landing, send_hold=run.release_frame,
         )
+        latest = run.reports.server_grounding
+        if (landed is None and latest is not None and latest[0] >= release_tick
+                and not latest[1] and latest[2] is actor.input_position and current()
+                and actor._foot_cell(latest[2]) == cell and latest[2] != correction[2]):
+            landed = await actor._settle_unexpected_walk_correction(
+                graph.blocks, frames=min(20, run.budget.remaining - 2), current=current,
+                landing=landing, send_hold=run.release_frame, release_tick=release_tick,
+            )
         if actor._stop_requested:
             return run.outcome("stopped")
         if landed is None or not run.settled_controls():
