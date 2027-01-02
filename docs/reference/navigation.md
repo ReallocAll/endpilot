@@ -1253,6 +1253,13 @@ have fractional standing heights. On 2193 and 2259, ordinary walking
 can cross red, orange, pink and white tulips on verified dry ground.
 The same flower with a liquid in the second layer does not qualify.
 
+On 2225 and 2259, a stationary player can jump up or descend between
+adjacent snow layers on dry, full blocks with ordinary friction. When the
+rise exceeds the walking step, navigation measures the collision surfaces
+and requires at most one block of height difference. It simulates the jump,
+descent and braking in both directions before departure. A new action still
+needs its own evidence of support on a fractional surface.
+
 A one-block gap between dry banks at the same height can be crossed
 without sprinting or parkour. After walking to the edge in Survival,
 the client can use a stationary, supported stance even when the latest

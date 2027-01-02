@@ -80,7 +80,9 @@ class OrdinaryCrossing:
         departure=None,
         launch: Literal["ordinary", "contact_rise", "contact_gap", "supported_rise", "supported_drop", "supported_hop"] = "ordinary",
         contact_drop=None,
+        snow_reads=None,
     ):
+        self.snow_reads = snow_reads
         self.edge = edge
         self.landing = landing
         self.axial_source = axial_source
@@ -410,7 +412,8 @@ class OrdinaryCrossing:
                 or not self.prediction_pose_current()
                 or self.observed_since_prediction()
                 or not self.motion_allowed(neutral_release=releasing and not moving)
-                or self.supported_hop
+                or self.snow_reads is not None and moving and not self.snow_reads.current
+                or (self.supported_hop or self.snow_reads is not None)
                 and (self.owner.actor.input_position is not origin or self.owner.motion.velocity != motion)
                 or self.corrected_release is not None
                 and (
@@ -671,7 +674,7 @@ class OrdinaryCrossing:
             carry = self.launch == "contact_rise" or self.launch == "ordinary" and drop
         if self.gap_runup:
             carry = self.jump_tick is not None and self.ground_hit is not None
-        if (carry and self.contact is None and self.neutral_sent
+        if (carry and self.snow_reads is None and self.contact is None and self.neutral_sent
                 and self.owner.actor._positions.sequence == self.launch_sequence
                 and current.on_ground and self.owner.actor.input_position is self.submitted_position
                 and not self.observed_since_prediction() and rolling_departure(self.owner, self.landing)

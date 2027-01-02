@@ -10,7 +10,7 @@ from itertools import pairwise
 import math
 from typing import Literal
 
-from .stair_motion import Surface, _footprint, is_stair_ascent, stair_edge, tread_direct, tread_kind
+from .stair_motion import Surface, _footprint, is_stair_ascent, stair_edge, tread_edge, tread_kind
 from .simulation import (
     _is_dry_ledge_drop, _runout,
     PlayerSimulationState, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE,
@@ -636,18 +636,7 @@ class _StandingGraph(GraphEdits):
         if parkour is True:
             return True
         if self.uses_tread(source, destination):
-            direct = False if tread_origin is None else tread_direct(self.blocks, tread_origin, destination)
-            if direct is True:
-                return True
-            entry = True if tread_origin is None else tread_direct(self.blocks, tread_origin, source)
-            if entry is not True:
-                return None if direct is None or entry is None else False
-            first = Surface.TREAD.stance(self.blocks, source)
-            if first is None or first is False:
-                return first
-            x, _, z = source
-            centered = tread_direct(self.blocks, (x + .5, first, z + .5), destination)
-            return None if direct is None and centered is False else centered
+            return tread_edge(self, source, destination, tread_origin=tread_origin, allow_ordinary=allow_ordinary)
         if (span := _water_crossing_span(source, destination)) is not None:
             shore = self._water_shore(source, destination, span, bounded=bounded)
             if isinstance(shore, _WaterShore):
