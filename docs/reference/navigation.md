@@ -568,10 +568,11 @@ from that cell. This requires a fresh landing and neutral input, a complete
 stop and a clear path onto dry support. The route guard can decline the new
 plan. The server's last ground flag can still be false.
 
-When a route continues from a stopped ice surface onto a shallow step,
-the current movement owner can recheck the floor and body clearance
-without a new server ground report. The step uses its own stopping
-geometry. The original owner remains responsible for releasing input.
+When braking ends on ice or the dry block after it, the same movement
+owner can continue onto a shallow step without a new server ground report.
+If neutral input is still due, this requires zero velocity and a fresh
+check of the supported stance and body clearance. The step uses its own
+stopping geometry. The original owner remains responsible for releasing input.
 
 If the bot reaches a ledge but cannot establish a safe takeoff, it can
 replan from a supported stop before sending movement input. Search can avoid

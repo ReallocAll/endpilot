@@ -32,11 +32,11 @@ class TreadCrossing:
         owner = self.owner
         blocks = owner.world.blocks
         if blocks.terrain.ice_stance(source):
-            # A braked ice leg can still own the eventual neutral input.
-            # Continue under that same owner without acknowledging release.
             return (owner.surfaces.at_center(source, x, z)
                     and owner.actor._supported_stop_feet(blocks, owner="navigation") is not None)
-        return (not owner.controls.release_input
+        # Braking can finish on the first dry block after ice. The same
+        # owner still owes neutral input even when motion has stopped.
+        return ((not owner.controls.release_input or not any(owner.motion.velocity))
                 and owner.actor._supported_stationary_input(blocks, owner="navigation") is not None)
 
     async def run(

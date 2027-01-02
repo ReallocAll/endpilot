@@ -6,6 +6,7 @@ from unittest.mock import patch
 from endpilot import AnyGoal, Client, FootGoal, NearXZGoal
 from endpilot.block_data import _hashes_for_name
 from endpilot._route_ordinary import OrdinaryCrossing
+from endpilot._route_tread import TreadCrossing
 from endpilot.simulation import _capture_pose, _ice_braking_speed, _ICE_ACCELERATION, _ICE_RETENTION
 import test_public_wire_receipts as core
 from native_ground import RULES, RegionNativeModel, put_block
@@ -267,6 +268,50 @@ class IceArrival(IsolatedAsyncioTestCase):
                 self.assertEqual(bot.stationary_supported_feet(), feet)
                 actor._motion.velocity = (.0005, 0., 0.)
                 self.assertIsNone(bot.stationary_supported_feet())
+
+    async def test_dry_stop_after_ice_can_continue_onto_snow_without_ground_report(self):
+        for change in (None, "drift", "lost_floor"):
+            with self.subTest(change=change):
+                actor, blocks = RegionNativeModel().fixture()
+                actor._reports.observed_ground = None
+                bot = Client("Ice", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                ice, = _hashes_for_name("minecraft:ice", protocol=2259)
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                snow = _hashes_for_name("minecraft:snow_layer", protocol=2259)
+                put_block(blocks, (0, 65, 0, 0), ice)
+                put_block(blocks, (2, 66, 0, 0), snow[1])
+                packets = []
+                entered = []
+                run = TreadCrossing.run
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    packets.append(packet.move)
+
+                async def at_step(crossing, source, *args, **kwargs):
+                    self.assertEqual(source, (1, 66, 0))
+                    self.assertTrue(crossing.owner.controls.release_input)
+                    entered.append(len(packets))
+                    if change == "drift":
+                        actor._motion.velocity = (.0005, 0., 0.)
+                    elif change == "lost_floor":
+                        put_block(blocks, (1, 65, 0, 0), air)
+                    return await run(crossing, source, *args, **kwargs)
+
+                actor._send_typed_input = send
+                with patch.object(TreadCrossing, "run", at_step):
+                    result = await bot.navigate(FootGoal((2, 66, 0)), rules=RULES, ticks=50, timeout=4)
+                self.assertTrue(entered)
+                self.assertIsNone(bot.movement_state.on_ground)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertFalse(packets[-1].x or packets[-1].y)
+                self.assertEqual(result.arrived, change is None, result)
+                if change is None:
+                    self.assertAlmostEqual(bot.movement_state.feet_position[1], 66.125)
+                else:
+                    self.assertFalse(any(v.x or v.y for v in packets[entered[0]:]))
 
     async def test_prepared_route_leaves_stopped_ice_for_snow_without_ground_report(self):
         protocol = 2225
