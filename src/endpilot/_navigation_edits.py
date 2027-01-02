@@ -39,6 +39,15 @@ class _RouteRank:
     cost: Fraction
     openings: int = 0
     height_changes: int = 0
+    bends: int = 0
+
+    def walk(self, candidate, graph, dy, source, dest, previous):
+        """Break ties on final approaches without redirecting partial exits."""
+        changes = self.height_changes + int(dy != 0 and graph.rules.preserve_ordinary_route)
+        bends = self.bends
+        if not dy and previous and previous[1] == source[1] and graph.rules.prefer_feasible_ordinary:
+            bends += (source[0] - previous[0], source[2] - previous[2]) != (dest[0] - source[0], dest[2] - source[2])
+        return _RouteRank(candidate, self.openings, changes, bends)
 
 
 @dataclass(frozen=True, slots=True)
