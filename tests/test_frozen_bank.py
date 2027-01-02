@@ -103,3 +103,36 @@ class FrozenBank(IsolatedAsyncioTestCase):
                 await surface._settle(run, SimpleNamespace(blocks=blocks), landing, 0, 177, wet=False, ice_reads=reads)
         self.assertFalse(reads.current)
         self.assertEqual(error.exception.result, ("unknown", "edge_unavailable"))
+
+    async def test_ice_strides_and_neutral_braking_keep_only_current_landing_contact(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                bot, actor, blocks, rules, stone = self.lane()
+                observed = (8.7, 66.84, .5)
+                actor._positions.observe(observed, "CorrectPlayerMovePrediction")
+                actor._positions.set_origin((9.62, 67.62, .5))
+                actor._reports.observed_ground = False
+                report = actor._tick - 23, False, observed, (.03, .04, 0.)
+                actor._reports.server_grounding = report
+                self.assertIsNotNone(actor._idle_motion.remember_contact(
+                    blocks, actor.input_position, actor._ordinary_prediction_pose(), navigation_only=True))
+                if changed:
+                    put_block(blocks, (9, 65, 0, 1), stone)
+                    self.assertIsNone(actor._idle_motion.contact_at(blocks))
+                frames = []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    frames.append(packet)
+
+                actor._send_typed_input = send
+                result = await bot.navigate(FootGoal((11, 66, 0)), rules=rules, ticks=90, timeout=6)
+                self.assertEqual(result.arrived, not changed)
+                self.assertEqual(any(p.move.x or p.move.y for p in frames), not changed)
+                self.assertFalse(result.input_release_unconfirmed)
+                self.assertIs(actor._reports.server_grounding, report)
+                self.assertFalse(actor._reports.observed_ground)
+                if not changed:
+                    self.assertTrue(actor._idle_motion.contact_at(blocks).navigation_only)
+                    self.assertIsNone(bot.stationary_supported_feet())
