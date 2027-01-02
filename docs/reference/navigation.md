@@ -471,7 +471,9 @@ The server's section response still supplies the terrain evidence.
 Ordinary one-block jumps can start or end in dry ground cover such as
 short grass or ferns when the protocol's terrain data confirms clearance.
 The bot still checks support, the extra block layer and overhead clearance
-at both ends. Vines do not qualify as ground cover.
+at both ends. On protocol 2259, the bot can also walk through dry
+large ferns and tall grass when both the feet and head have known
+empty collision shapes. Vines do not qualify as ground cover.
 
 For a dry, zero-edit approach to the side of a chest, use
 `await bot.approach_block(position, ticks=160, search_radius=8, vertical_radius=4)`.

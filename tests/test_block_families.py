@@ -43,6 +43,29 @@ class BlockFamilies(unittest.TestCase):
             put((0, 68, 0), "stone")
             self.assertIs(blocks.terrain.ascent_step(source, landing), False)
 
+    def test_two_block_cover_uses_both_current_collision_shapes_and_dry_layers(self):
+        from endpilot.block_data import _hashes_for_name, _hashed_registry
+        from native_ground import forget_block
+
+        protocol = 2259
+        for plant in ("minecraft:large_fern", "minecraft:tall_grass"):
+            with self.subTest(plant=plant):
+                _, blocks = RegionNativeModel().fixture(protocol)
+                feet = (0, 66, 0)
+                parts = _hashes_for_name(plant, protocol=protocol)
+                self.assertEqual(len(parts), 2)
+                for value in parts:
+                    _, properties, _ = _hashed_registry(protocol)[1][value]
+                    y = 66 + properties["upper_block_bit"]
+                    put_block(blocks, (0, y, 0, 0), value)
+                self.assertIs(blocks.terrain.cruise_stance(feet), True)
+                self.assertIs(blocks.terrain.flat_stance(feet), False)
+                forget_block(blocks, (0, 67, 0, 1))
+                self.assertIsNone(blocks.terrain.flat_stance(feet, allow_vegetation=True))
+                water = _hashes_for_name("minecraft:water", protocol=protocol)[0]
+                put_block(blocks, (0, 67, 0, 1), water)
+                self.assertFalse(blocks.terrain.cruise_stance(feet))
+
     def test_version_specific_hashes_do_not_guess_from_the_latest_catalog(self):
         for number in (776, 786, 800, 818, 819, 827, 844, 859, 860, 898, 924, 944, 975, 1001, 2168, 2169, 2193, 2259):
             with self.subTest(number=number):
