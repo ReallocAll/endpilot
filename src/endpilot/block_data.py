@@ -365,6 +365,7 @@ _DRY_GROUND_COVER = frozenset(
 
 
 _WALK_GROUND_COVER = _DRY_GROUND_COVER | {"minecraft:deadbush", "minecraft:leaf_litter", "minecraft:pink_petals"}
+_TALL_COVER = frozenset(("minecraft:large_fern", "minecraft:tall_grass"))
 _ORDINARY_STATE_FREE_DRY_VEGETATION = _DRY_GROUND_COVER | {
     "minecraft:dandelion", "minecraft:fern", "minecraft:short_grass",
 }
@@ -376,6 +377,7 @@ def _ordinary_dry_vegetation(state: VanillaBlockState | None, protocol: int) -> 
         return state is not None and state.name in ("minecraft:fern", "minecraft:short_grass")
     return (state is not None
             and (state.name in _ORDINARY_STATE_FREE_DRY_VEGETATION
+                 or protocol == 2259 and state.name in _TALL_COVER
                  or state.name in ("minecraft:leaf_litter", "minecraft:wildflowers"))
             # The 2225 catalog can have an explicit dry shape without
             # general collision data. Never infer either shape from a name.
@@ -428,6 +430,7 @@ def _hashed_state(protocol: int, runtime_id: int) -> VanillaBlockState | None:
         and old.dry_collision_boxes in (None, ())
         and old.dry_feet_collision_boxes in (None, ())
         and (not properties and name in _ORDINARY_STATE_FREE_DRY_VEGETATION
+             or protocol == 2259 and name in _TALL_COVER and properties in ({"upper_block_bit": 0}, {"upper_block_bit": 1})
              or name == "minecraft:leaf_litter" and old.dry_collision_boxes == ()
              or protocol == 2259 and name == "minecraft:wildflowers" and old.dry_owner_contained and outline)
         and _family_collisions(protocol)[collision_id] == ()
