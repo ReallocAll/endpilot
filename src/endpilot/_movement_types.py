@@ -283,6 +283,7 @@ class StanceSnapshot:
     interaction_idle: bool
     health: float | None
     rotation: tuple[float, float] | None = None
+    navigation_origin_feet: tuple[float, float, float] | None = None
 
 
 @dataclass(slots=True)

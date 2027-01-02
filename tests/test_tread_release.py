@@ -1,6 +1,7 @@
 """Keep an interrupted rising tread under the original input owner."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 
 from endpilot import Client, FootGoal
@@ -171,7 +172,7 @@ class TreadRelease(IsolatedAsyncioTestCase):
             if before_send:
                 before_send()
 
-        for change in ("none", "support", "away_and_back"):
+        for change in ("none", "support", "away_and_back", "velocity"):
             with self.subTest(change=change):
                 actor, blocks = RegionNativeModel().fixture(2259)
                 actor._reports.observed_ground = None
@@ -186,12 +187,22 @@ class TreadRelease(IsolatedAsyncioTestCase):
                 self.assertIsNone(actor._reports.observed_ground)
                 point = actor.input_position
                 self.assertAlmostEqual(point[1] - 1.62, 66.125)
+                bot._live.player_state = SimpleNamespace(health=20.0)
+                sample = bot.stance_snapshot()
+                self.assertIsNone(sample.supported_feet)
+                self.assertEqual(sample.navigation_origin_feet, sample.movement.feet_position)
                 if change == "support":
                     put_block(blocks, (1, 66, 0, 0), snow[2])
                     put_block(blocks, (1, 66, 0, 0), snow[1])
+                elif change == "velocity":
+                    actor._motion.velocity = (.0005, 0., 0.)
+                    self.assertIsNone(bot.stance_snapshot().navigation_origin_feet)
+                    continue
                 elif change == "away_and_back":
                     actor._positions.set_origin((point[0] + 1, point[1], point[2]))
                     actor._positions.set_origin(point)
+                self.assertEqual(bot.stance_snapshot().navigation_origin_feet,
+                                 sample.movement.feet_position if change == "none" else None)
                 second = await bot.navigate(FootGoal((2, 66, 0)), rules=RULES, ticks=50, timeout=5)
                 self.assertEqual(second.arrived, change == "none")
                 self.assertEqual(second.movement_attempted, change == "none")

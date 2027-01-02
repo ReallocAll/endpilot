@@ -115,6 +115,9 @@ class IdleMotion:
             return None
         return UnreportedGroundContact(blocks,stamp,position)
 
+    def released_origin_current(self, blocks):
+        return self._path_landing_current(self._path_landing, blocks, self._actor._unreported_ground_pose(blocks))
+
     def unreported_standing(self,blocks,reference):
         actor=self._actor
         stamp=actor._unreported_ground_pose(blocks)

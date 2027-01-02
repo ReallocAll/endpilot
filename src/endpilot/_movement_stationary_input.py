@@ -238,6 +238,13 @@ class StationaryInput:
             return None
         return pose
 
+    def navigation_origin_feet(self, blocks) -> Point | None:
+        """A retained local landing may start navigation without proving full support."""
+        if self._reports.observed_ground is not None or not self._idle_motion.released_origin_current(blocks):
+            return None
+        pose = self._stopped_input_pose(blocks, owner="observer")
+        return None if pose is None else pose[2]
+
     def stationary_supported_feet(self, blocks) -> Point | None:
         return self._supported_stop_feet(blocks, owner="observer")
 

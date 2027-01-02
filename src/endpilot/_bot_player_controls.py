@@ -117,7 +117,8 @@ class PlayerControls:
             # An exclusive movement owner may lack a current pose.
             return None
         return StanceSnapshot(movement, self.stationary_supported_feet(),
-                              self.interaction_idle, self.health, self.rotation)
+                              self.interaction_idle, self.health, self.rotation,
+                              navigation_origin_feet=live.movement.navigation_origin_feet(live.blocks))
 
     async def observe_stances(
         self, *, timeout: float, interval: float = .1, before_sample: Callable[[], object] | None = None,
