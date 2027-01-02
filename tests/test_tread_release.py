@@ -1,0 +1,102 @@
+"""Keep an interrupted rising tread under the original input owner."""
+
+import asyncio
+from unittest import IsolatedAsyncioTestCase
+
+from endpilot import Client, FootGoal
+from endpilot.block_data import _hashes_for_name
+from native_ground import RULES, RegionNativeModel, put_block
+
+
+class TreadRelease(IsolatedAsyncioTestCase):
+    async def test_airborne_snow_step_waits_for_actual_support_before_replanning(self):
+        for case in ("late", "second", "veto", "stale", "moving", "unsupported", "changed", "tight", "cancel", "stop"):
+            with self.subTest(case=case):
+                await self.crossing(case)
+
+    async def crossing(self, case):
+        actor, blocks = RegionNativeModel().fixture()
+        bot = Client("Tread", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        ice, = _hashes_for_name("minecraft:ice", protocol=2259)
+        snow = _hashes_for_name("minecraft:snow_layer", protocol=2259)
+        put_block(blocks, (0, 65, 0, 0), ice)
+        for x, height in ((1, 1), (2, 1), (3, 2)):
+            put_block(blocks, (x, 66, 0, 0), snow[height])
+        codec = bot.protocol.binding
+        directions, holds, plans, submitted = [], [], [], []
+        first = stop = None
+
+        def report(tick, x, height, vx, grounded):
+            actor._on_packet(bot.protocol.encode(codec.CorrectPlayerMovePredictionPacket(
+                tick=tick, on_ground=grounded, pos=codec.Vec3(x=x, y=67.62 + height, z=.5),
+                pos_delta=codec.Vec3(x=vx, y=-.0784))))
+
+        async def send(packet, before_send=None):
+            nonlocal first, stop
+            if before_send:
+                before_send()
+            tick = int(packet.client_tick)
+            submitted.append(tick)
+            later = asyncio.get_running_loop().call_soon
+            if packet.move.x or packet.move.y:
+                directions.append(tick)
+                if first is None and packet.pos.x > 2.28:
+                    first = tick
+                    # Airborne at the higher layer before the footprint reaches it.
+                    later(report, tick, 2.318, .25, .123, False)
+            elif first is not None and len(plans) == 1:
+                holds.append(tick)
+                if len(holds) == 3 and case == "cancel":
+                    task.cancel()
+                if len(holds) == 3 and case == "stop":
+                    stop = asyncio.create_task(bot.stop_moving())
+                if case == "second" and len(holds) == 16:
+                    later(report, tick, 2.57, .25, .01, False)
+                if len(holds) == (24 if case == "second" else 6):
+                    if case == "changed":
+                        put_block(blocks, (2, 66, 0, 0), snow[2])
+                    later(report, first if case == "stale" else tick, 2.68,
+                          .25 if case == "unsupported" else .125, .06 if case == "moving" else 0., True)
+
+        def guard(view):
+            return not (case == "veto" and first is not None and view.phase == "adopted")
+
+        actor._send_typed_input = send
+        limit = 14 if case == "tight" else 80
+        task = asyncio.create_task(bot.navigate(
+            FootGoal((3, 66, 0)), rules=RULES, ticks=limit, timeout=6,
+            route_guard=guard, on_plan=lambda plan: plans.append(plan.nodes)))
+        if case == "cancel":
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(directions[-1], first)
+            retry = await bot.navigate(FootGoal((3, 66, 0)), rules=RULES, ticks=80, timeout=2)
+            self.assertEqual((retry.release_failure, retry.charged_ticks), ("input_release_unconfirmed", 0))
+            return
+        result = await task
+        if case == "stop":
+            await stop
+            self.assertEqual(result.status, "stopped")
+            self.assertFalse(result.stop_confirmed)
+        self.assertIsNotNone(first)
+        self.assertEqual(result.charged_ticks, len(submitted))
+        self.assertLessEqual(result.charged_ticks, limit)
+        self.assertLessEqual(len(holds), 24 if case == "second" else 22)
+        if case == "veto":
+            self.assertEqual((result.status, result.stop_confirmed), ("stopped", True))
+            self.assertEqual(plans[1][0], (2, 66, 0))
+            self.assertEqual(directions[-1], first)
+            return
+        if case in ("late", "second"):
+            self.assertTrue(result.arrived, result)
+            self.assertFalse(result.release_failure)
+            self.assertEqual(holds, list(range(first + 1, first + (25 if case == "second" else 7))))
+            self.assertGreater(directions[-1], holds[-1])
+            self.assertEqual(plans[1][0], (2, 66, 0))
+        else:
+            self.assertFalse(result.arrived)
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(directions[-1], first)
+            if case in ("stale", "moving", "tight", "stop"):
+                self.assertTrue(result.input_release_unconfirmed, result)

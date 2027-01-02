@@ -6,7 +6,7 @@ import math
 
 from ._movement_intent import FrameIntent, GroundConstraints, MotionOverride, Steering, SubmissionChecks
 from ._movement_wire import InputReceipt
-from ._route_input import check_pressure_step
+from ._route_input import can_release_input, check_pressure_step
 from ._route_state import SurfaceHeight, CONTROL_RELEASE, ReleaseGeometry, RECHECK
 from ._route_motion import (
     _IdleFallRelease,
@@ -117,6 +117,7 @@ class TreadCrossing:
                         return self.owner.abandon("unknown", "landing_unconfirmed")
                 height, preceding = floor, cell
                 surface_origin = cell[0] + .5, floor, cell[2] + .5
+        self.first_tick = owner.actor._tick
         self.drop_tick = None
         self.fall_report = self.fall_position = self.fall_contact = None
         self.fall_terrain = None
@@ -198,13 +199,72 @@ class TreadCrossing:
             grounding=self.fall_report, terrain=self.fall_terrain, generation=self.generation,
         )
 
+    async def settle_rise(self, correction):
+        """Release an interrupted fractional rise before replanning from observed contact."""
+        run = self.owner
+        actor, graph = run.actor, run.world.graph
+        level = self.source[1]
+        if (not run.unassisted_route or run.has_passage_permissions
+                or run.goal_spec.pickup is not None or run.goal_spec.follow_wake is not None
+                or not run.controls.release_input or run.controls.geometry.height is not self.height
+                or correction[2] is not actor.input_position or not all(map(math.isfinite, correction[3]))
+                or not self.initial_y < correction[2][1] <= level + 1.62 + _MAX_RISE
+                or graph.tread_kind(actor._foot_cell(correction[2])) is None):
+            return run.abandon("unknown", "position_changed")
+
+        # A long slope can have several independent rises. Never repeat
+        # the hold at the same correction cell, even after a new plan.
+        cell = actor._foot_cell(correction[2])
+        if cell in run.interrupted_treads:
+            return run.abandon("unknown", "position_changed")
+        run.interrupted_treads.add(cell)
+
+        def current():
+            return (can_release_input(run) and run.budget.fits(2)
+                    and not actor._stop_requested and not actor._closing and not actor._server_disconnected
+                    and run.reports.pose_generation == self.generation and run.reports.teleport_pending is None
+                    and actor._positions.sequence != run.reports.external_motion_position_sequence
+                    and actor._ordinary_prediction_pose() == self.pose and actor._standard_ground_motion(graph.blocks))
+
+        def landing(cell):
+            if (cell[1] == level and cell[::2] in self.columns and graph.in_bounds(cell)
+                    and actor._navigation_start_status(graph, cell) is None):
+                return cell
+            return None
+
+        # The footprint can graze the next layer twice while coasting.
+        # Only a new airborne report justifies another second of holds.
+        # Reserve two inputs for cleanup in either case.
+        run.airborne_walk_recovery = True
+        release_tick = actor._tick
+        landed = await actor._settle_unexpected_walk_correction(
+            graph.blocks, frames=min(20, run.budget.remaining - 2), current=current,
+            landing=landing, send_hold=run.release_frame,
+        )
+        latest = run.reports.server_grounding
+        if (landed is None and latest is not None and latest[0] >= release_tick
+                and not latest[1] and latest[2] is actor.input_position and current()
+                and actor._foot_cell(latest[2]) == cell and latest[2] != correction[2]):
+            landed = await actor._settle_unexpected_walk_correction(
+                graph.blocks, frames=min(20, run.budget.remaining - 2), current=current,
+                landing=landing, send_hold=run.release_frame, release_tick=release_tick,
+            )
+        if actor._stop_requested:
+            return run.outcome("stopped")
+        if landed is None or not run.settled_controls():
+            return run.abandon("unknown", "position_changed")
+        run.controls.clear_surface(direct=False)
+        run.controls.bind_contact(None)
+        run.travel.reset_walk()
+        run.travel.land(level)
+        return "position_changed"
+
     async def follow_fall(self, x, eye_y, z, end, settled_at_end):
         correction = self.owner.reports.server_grounding
         if (
             self.surface is Surface.TRAVERSAL
-            or self.drop_tick is None
             or correction is None
-            or correction[0] < self.drop_tick
+            or correction[0] < (self.first_tick if self.drop_tick is None else self.drop_tick)
             or correction[1]
             or correction[2] is not self.owner.actor.position
             or self.owner.reports.pose_generation != self.generation
@@ -220,6 +280,8 @@ class TreadCrossing:
             return self.owner.abandon("unknown", "position_changed")
         if not all(map(self.owner.world.blocks.terrain.cruise_stance, self.platforms)):
             return self.owner.abandon("unknown", "edge_unavailable")
+        if self.drop_tick is None:
+            return await self.settle_rise(correction)
         if correction is not self.fall_report:
             _, _, position, velocity = correction
             if (
