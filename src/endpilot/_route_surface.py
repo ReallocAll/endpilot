@@ -69,6 +69,22 @@ def _clipped_step(actor, blocks, start, top):
     return False
 
 
+def _resting_bed(actor, blocks, start):
+    """A neutral water coast can retain the last fraction of the correction's velocity."""
+    report = actor._reports.server_grounding
+    x, y, z = start
+    if (report is None or report[1] is not True or actor._reports.observed_ground is not True
+            or actor._swimming is not False or report[2] is not actor.position or actor.input_position is None
+            or actor._motion.velocity != (0., 0., 0.) or not -.005 <= report[3][1] <= 0.
+            or max(map(abs, report[3][::2])) >= _REST_SPEED or abs(report[2][1] - 1.62 - y) > .001
+            or math.dist(actor.input_position, report[2]) > .001
+            or any(actor.input_position[i] != report[2][i] + report[3][i] for i in (0, 2))):
+        return False
+    return (all(_walking_footprint(y, p[0], p[2]) == {start} for p in (report[2], actor.input_position))
+            and blocks._dry_full_support((x, y - 1, z), excluded=_UNSTABLE_WATER_FOOTING) is True
+            and _open_column(blocks, start, y + 2))
+
+
 def water_start(actor, graph, start):
     """Qualify a stationary horizontal origin for a liquid ascent, never a standing start."""
     rules, blocks = graph.rules, graph.blocks
@@ -87,8 +103,9 @@ def water_start(actor, graph, start):
     submerged = blocks.terrain.still_water(bed) is True
     if actor.input_position != actor.position:
         if (y != start[1] or actor.input_position is None or actor.input_position[1] != eye
-                or not any(_open_column(blocks, start, top) and _clipped_step(actor, blocks, start, top)
-                           for top in (y + 2, y + 3))):
+                or not (_resting_bed(actor, blocks, start) or any(
+                    _open_column(blocks, start, top) and _clipped_step(actor, blocks, start, top)
+                    for top in (y + 2, y + 3)))):
             return None
     footprint = _walking_footprint(y, cx, cz)
     if (blocks.terrain.still_water((x, y, z)) is not True
@@ -315,6 +332,7 @@ async def _rise(run, world, step=None, *, bed=None):
     generation = run.reports.pose_generation
     launch_tick = actor._tick
     clipped = actor.input_position != actor.position
+    coast = clipped and step is None and top - y == 2 and _resting_bed(actor, world.blocks, start)
     depth = top - y
     # On stock 2259 the first surface correction at depth 14 can take
     # 4.56 s. Held jump approaches .175 blocks/tick in still water
@@ -348,8 +366,10 @@ async def _rise(run, world, step=None, *, bed=None):
                 raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
             if report is None or report[0] < launch_tick or report[2] is not actor.position:
                 raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
-        on_face = clipped and _clipped_step(actor, world.blocks, start, top)
-        if clipped and not on_face and (actor.input_position is None or actor.position is None
+        if coast and actor._tick == launch_tick and not _resting_bed(actor, world.blocks, start):
+            raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
+        on_face = clipped and not coast and _clipped_step(actor, world.blocks, start, top)
+        if clipped and not coast and not on_face and (actor.input_position is None or actor.position is None
                                         or actor.position[::2] != actor.input_position[::2]):
             raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
         for point in (actor.position, actor.input_position):
@@ -635,7 +655,10 @@ async def _leave(run, world, lane: _SurfaceLane, generation, launch_tick):
                     and .001 <= ground[2][1] - floor_eye <= -ground[3][1] <= _JUMP_GRAVITY)
         # On a long approach the released swimmer coasts about a third
         # of a block. A later release can overshoot the shelf center.
-        brake = .15
+        # A single stride from the bed can crest above the bank.
+        # Leave room to coast and release jump before dry contact.
+        close = span == 1 and not wet and not surface and not shift and top - world.start[1] == 2
+        brake = .4 if close else .15
         braking_contact = False
         if surface:
             # Reserve three ticks for the release and the first coast
@@ -668,9 +691,10 @@ async def _leave(run, world, lane: _SurfaceLane, generation, launch_tick):
         # The server may ground the front of the body before the rear
         # clears the lip. Finish that stride without starting a dry jump.
         grounded = contact and (touching or abs(actor.position[1] - floor_eye) < .001)
+        crest = close and distance(current) > .45 and current[1] >= floor_eye and run.motion.velocity[1] <= 0
         actor._set_facing(0., heading)
         await run.send_input(FrameIntent(
-            jump=JumpIntent(jump_pressed=not grounded, jump_edge=False, jump_surface=support,
+            jump=JumpIntent(jump_pressed=not (grounded or crest), jump_edge=False, jump_surface=support,
                             water_exit_height=eye),
             steering=Steering(move_vector=(0., 1.)),
             ground=GroundConstraints(constrain_horizontal=constrain),

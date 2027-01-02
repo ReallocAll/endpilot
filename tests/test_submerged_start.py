@@ -243,6 +243,37 @@ class SubmergedStart(IsolatedAsyncioTestCase):
                 self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[expected])
                 self.assertFalse(result.input_release_unconfirmed)
 
+    def corrected_bed(self, drift=.0006, *, delta=.0006, x=.38, current=True):
+        actor = self.actor
+        point = (x, 67.62, .5)
+        actor._positions.observe(point, "CorrectPlayerMovePrediction")
+        actor._positions.set_origin((x + drift, 67.62, .5))
+        actor._reports.observed_ground = True
+        actor._reports.server_grounding = (
+            actor._tick, True, point if current else tuple(list(point)), (delta, -.005, 0.))
+
+    async def test_resting_bed_accepts_only_the_reported_neutral_stride(self):
+        for params in (dict(drift=.0005), dict(current=False), dict(x=.6999),
+                       dict(drift=.0015, delta=.0015), {}):
+            with self.subTest(**params):
+                self.corrected_bed(**params)
+                result = await self.bot.navigate(self.goal, rules=self.rules, ticks=5, timeout=3)
+                self.assertFalse(result.arrived)
+                self.assertFalse(result.release_failure)
+                self.assertEqual(result.frames, 0 if params else 5)
+        self.assertTrue(all(self.flags.WANT_UP in f for f in self.frames[:5]))
+
+    async def test_removed_bed_before_vertical_launch_prevents_input(self):
+        self.corrected_bed()
+
+        def remove_support(event):
+            if event.kind == "recovery":
+                forget_block(self.blocks, (0, 65, 0, 0))
+
+        result = await self.bot.navigate(self.goal, rules=self.rules, ticks=5, timeout=3, on_event=remove_support)
+        self.assertFalse(result.arrived)
+        self.assertFalse(self.frames)
+
     def bank(self):
         air, = _hashes_for_name("minecraft:air", protocol=2259)
         stone, = _hashes_for_name("minecraft:stone", protocol=2259)
