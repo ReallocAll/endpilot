@@ -306,9 +306,13 @@ async def submit_ground_input(
 ):
     """One checked contact submission, including ordinary tread traversal."""
     sender = owner.release_frame if cleanup else owner.send_input
-    if not check_contact:
-        return await sender(intent, ground_release=ground_release, receipt=receipt)
     actor, blocks = owner.actor, owner.world.blocks
+    if not check_contact:
+        # The last report at an ice bank can describe the submerged approach.
+        # Carry its verified landing through both a stride and its neutral brake.
+        bank = actor._idle_motion.contact_at(blocks) if intent.ground.ice_cruise else None
+        if bank is None or not bank.navigation_only or intent.ground.walk_height is not None:
+            return await sender(intent, ground_release=ground_release, receipt=receipt)
     directions = intent.steering.move_vector
     validate_step = intent.hooks.validate_step
     surface = intent.ground.walk_height

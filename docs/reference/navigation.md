@@ -1472,6 +1472,13 @@ jump to climb out, checks the predicted slide and releases the controls.
 If the observed lane changes while settling, the route stops. A crossing
 has no intermediate standing node or entry in `water_turns`.
 
+The last server correction may still describe the approach from the
+water. After a verified landing, navigation can carry local contact
+through level ice steps and neutral braking. It rechecks support for
+each step. A new correction or lost support invalidates that contact.
+This does not change the reported ground state or grant interaction
+support.
+
 A swim can turn once at a right angle in deep still water. Both legs
 must currently span at least eight blocks, with enough deep water to
 enter the swim and align with the exit. The planner checks a five-by-five
