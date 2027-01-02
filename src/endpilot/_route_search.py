@@ -278,15 +278,17 @@ class RouteSearch:
                         return extended
         return min(128, remaining // 2)
 
-    def side_exit(self, start, graph, goal, origins, launch, should_pause, endpoint=None):
-        """Try a verified turn when a side exit immediately doubles back."""
+    def side_exit(self, start, graph, goal, origins, launch, should_pause, endpoint=None, *, unresolved=False):
+        """Try a verified turn after a sideways exit or an unresolved ice start."""
         previous = self.world.previous_origin if origins is self.world.window_origins else self.world.graph.origin
-        if previous is None or start != graph.origin or not isinstance(goal.goal, NearXZGoal):
+        if start != graph.origin or not isinstance(goal.goal, NearXZGoal):
+            return
+        if previous is None and not (unresolved and self.budget.remaining > 0 and graph.blocks.terrain.ice_stance(start)):
             return
         # A regular forward exit already has the better local proof. Probe
         # on an unknown exit or a return to the preceding window's axis.
         x, _, z = start
-        px, _, pz = previous
+        px, _, pz = previous or start
         ex, _, ez = endpoint or start
         radius = graph.rules.search_radius
         if endpoint and not ((abs(x - px) == radius and ex == px and ez == z)
@@ -531,7 +533,7 @@ class RouteSearch:
         if (allow_side and not probe and plan.status in ("partial", "unknown")
                 and not (handoffs or plan.passages or plan.edits or plan.water_turns)):
             side = yield from self.side_exit(plan.start, planning_graph, current_goal, origins, launch,
-                                             should_pause, plan.endpoint)
+                                             should_pause, plan.endpoint, unresolved=uncertain and plan is clipped)
         return self.select_exit(plan, planning_graph, handoffs, start_eye, before, used_deferrals,
                                 follow_partial, refusals if plan is refused_plan else (), side)
 
