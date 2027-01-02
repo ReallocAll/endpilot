@@ -327,6 +327,7 @@ class RouteSearch:
         elif (window.detour and window.detour_progress is not None and left > 4 * sweep
               and not (window.preferred_handoffs or graph.allow_parkour or resources.editable)
               and rules.max_digs == rules.max_placements == 0 and launch.defer_walk_edge is None
+              and launch.entry_edge is None and not rules._ordinary_steps_only
               and isinstance(goal.goal, NearXZGoal)):
             # Only a complete path may contribute exits. Failure in this
             # restricted movement set says nothing about the full graph.

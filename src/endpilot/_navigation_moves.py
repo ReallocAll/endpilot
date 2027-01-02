@@ -55,7 +55,7 @@ class MoveSet:
             # checks and prices. No ladder, gap or diagonal launch proposals.
             self.ordinary = True
             self.directions = _HORIZONTAL_STEPS
-            self.entry = tuple(step for step in steps if step[1] == 1)
+            self.entry = tuple((dy, 1, cost) for dy, cost in self.adjacent.items()) + self.ledges
             steps = self.entry
         self.steps = tuple(steps)
         self.level_spans = frozenset(span for dy, span, _ in steps if dy == 0)
