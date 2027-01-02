@@ -716,7 +716,7 @@ class SearchPass:
             return search.budget_result()
         if result is not None:
             return replace(plan, expanded=search.expanded)
-        if future.partial or source in self.ranks or future.clipped or (final and future.uncertain):
+        if future.partial or source in self.ranks or future.clipped or (final and (future.uncertain or future.unresolved_exit)):
             return None
         approach = (yield from self.approach_before_drop(search, plan, source)) if turn else None
         if search.timed_out():
