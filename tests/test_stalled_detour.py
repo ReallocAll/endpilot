@@ -39,7 +39,7 @@ class StalledDetour(IsolatedAsyncioTestCase):
     async def test_enabling_axial_probe_preserves_the_full_search_allowance(self):
         # A gap beyond the wall needs the unrestricted search on both
         # sides of the threshold for trying adjacent columns first.
-        for budget in (214, 215, 216, 254, 255):
+        for budget in (214, 215, 216, 217, 218, 219, 254, 255):
             with self.subTest(budget=budget):
                 await self.cross_ledge_wall(True, budget=budget)
 

@@ -343,8 +343,9 @@ outlet there leaves the approach eligible. Complete paths need no preview.
 For a dry detour to a horizontal radius goal with ordinary movement
 preferred and digging, placement and parkour disabled, the planner can
 try adjacent columns and ledge drops first. It reserves at least three
-quarters of the remaining expansions for other moves. Only a complete
-route can select exits. If a gap or another movement is needed, the full
+quarters of the remaining expansions plus two search-window footprints
+for other moves. Only a complete route can select exits. If the route
+needs a gap or another movement, the full
 search uses the remaining budget and checks its own window crossings.
 
 The bot still checks air supply and remaining movement time before

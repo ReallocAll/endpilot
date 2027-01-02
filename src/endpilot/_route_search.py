@@ -320,11 +320,13 @@ class RouteSearch:
 
         rules = self.world.rules
         left = rules.max_expansions - self.budget.expanded
-        # Allow two overlapping window footprints, reserving three quarters for fallback.
+        # Reserve a full sweep on top of three quarters of the remaining
+        # expansions. Tight budgets keep compound moves in the first search.
         sweep = 2 * (2 * rules.search_radius + 1) ** 2
+        credit = min(sweep, left // 4 - sweep)
         if window.skip_jump_chains:
             left = self.dry_probe_limit(graph, current, goal, left) if window.detour else min(384, left // 2)
-        elif (window.detour and window.detour_progress is not None and left > 4 * sweep
+        elif (window.detour and window.detour_progress is not None and credit > 0
               and not (window.preferred_handoffs or graph.allow_parkour or resources.editable)
               and rules.max_digs == rules.max_placements == 0 and launch.defer_walk_edge is None
               and launch.entry_edge is None and not rules._ordinary_steps_only
@@ -332,9 +334,6 @@ class RouteSearch:
             # Only a complete path may contribute exits. Failure in this
             # restricted movement set says nothing about the full graph.
             exits = []
-            # Grow the probe only from surplus so one more expansion cannot
-            # reduce the allowance for a mandatory gap or ladder.
-            credit = min(sweep, left - 4 * sweep)
             route = yield from solve(replace(window, handoffs=exits, axial_probe=True), credit)
             if route.status == "found":
                 window.handoffs.extend(exits)
