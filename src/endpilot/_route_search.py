@@ -24,7 +24,7 @@ from ._route_state import (
     RouteTarget, RouteWorld,
 )
 from ._water_terrain import _SurfaceSwim, _WadingShore, _WaterShore
-from .navigation import Cell, NavigationRules, NearXZGoal, _matches_by_cell
+from .navigation import Cell, NavigationPlan, NavigationRules, NearXZGoal, _matches_by_cell
 from ._navigation_goals import _GoalBounds, PlacementProbe, _VisibilityScanBudget, _is_gap_jump, _water_crossing_span
 from ._navigation_edits import _TerrainFrontier
 
@@ -278,6 +278,36 @@ class RouteSearch:
                         return extended
         return min(128, remaining // 2)
 
+    def blocked_plateau(self, graph, start, goal, launch, should_pause):
+        """A new horizontal window cannot raise the original height limit."""
+        high, low = graph._max_y, graph._min_y
+        if (start != graph.origin or start[1] != high or launch.entry_edge is not None
+                or not isinstance(goal, NearXZGoal)):
+            return
+        x, z = goal.position
+        radius = int(goal.radius)
+        # Limit the optional scan to one subchunk's worth of feet cells.
+        # A larger goal or an unseen edge keeps the ordinary recovery.
+        if (max(abs(start[0] - x), abs(start[2] - z)) + radius > graph.rules.search_radius
+                or (2 * radius + 1) ** 2 * (high - low + 1) > 16 ** 3
+                or graph.blocks.terrain.flat_stance(start, allow_vegetation=True) is not True):
+            return
+        for a in range(x - radius, x + radius + 1):
+            for b in range(z - radius, z + radius + 1):
+                if not goal._contains_column((a, b)):
+                    continue
+                if graph.blocks.terrain.flat_stance((a, high + 1, b), allow_vegetation=True) is not True:
+                    return
+                # The surface alone does not exclude an underground route.
+                # Even one missing layer leaves the normal probes and requests intact.
+                for y in range(high, low - 1, -1):
+                    if should_pause is not None and should_pause():
+                        yield
+                    if graph.blocks._dry_full_support((a, y, b)) is not True:
+                        return
+        status = "budget" if self.budget.expired() else "range_limited"
+        return NavigationPlan(goal, graph.rules, graph.blocks.dimension_id, start, status)
+
     def side_exit(self, start, graph, goal, origins, launch, should_pause, endpoint=None, *, unresolved=False):
         """Try a verified turn after a sideways exit or an unresolved ice start."""
         previous = self.world.previous_origin if origins is self.world.window_origins else self.world.graph.origin
@@ -485,6 +515,10 @@ class RouteSearch:
         allow_side = origins and not (resume or can_edit or ignore_permissions or history.deferred_walk
                                       or self.target.pickup or self.target.follow_wake)
         if probe and allow_side:
+            limit = yield from self.blocked_plateau(planning_graph, current, current_goal.goal, launch, should_pause)
+            if limit is not None:
+                return self.select_exit(limit, planning_graph, handoffs, start_eye, before,
+                                        used_deferrals, follow_partial, (), None)
             # The first search already stalled. Try the bounded turn before
             # paying for a second full search on the same terrain.
             side = yield from self.side_exit(current, planning_graph, current_goal, origins, launch, should_pause)

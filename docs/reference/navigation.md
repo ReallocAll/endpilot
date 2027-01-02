@@ -966,6 +966,15 @@ to a new window, a stalled dry detour can change priority again while
 rechecking its remaining walking exits. Recovery keeps those constraints,
 the original movement prices and the cumulative expansion count.
 
+When a stalled no-edit search restarts at the current window origin,
+the player may already be at the original vertical limit. For a nearby
+`NearXZGoal` the planner can return `range_limited` before repeating the
+search if every goal column has a walkable surface one block above the
+limit and solid blocks fill every allowed feet cell. The check covers
+at most 4,096 candidate cells inside the window and shares the route
+deadline. An opening at any height or a missing block layer leaves
+the normal recovery and terrain requests available.
+
 For a distant `XZGoal` or `NearXZGoal`, a recovered dry detour with
 weight above 1 can use already explored ground to verify one closer turn.
 The approach must be reversible. From that turn, a verified path must
