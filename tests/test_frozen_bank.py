@@ -24,6 +24,12 @@ class FrozenBank(IsolatedAsyncioTestCase):
         rules = replace(RULES, search_radius=12, allow_swimming=True, prefer_feasible_ordinary=True)
         return bot, actor, blocks, rules, stone
 
+    def isolate_bank(self, blocks, stone):
+        # Exclude parallel dry detours when checking a refused departure.
+        for x, z in ((-1, 0), (0, -1), (0, 1)):
+            for y in range(66, 70):
+                put_block(blocks, (x, y, z, 0), stone)
+
     def test_short_lane_needs_two_braking_columns_and_keeps_the_water_price(self):
         for span, braking in ((4, 2), (7, 2), (8, 3)):
             with self.subTest(span=span):
@@ -85,29 +91,37 @@ class FrozenBank(IsolatedAsyncioTestCase):
                 self.assertIsNot(graph.edge(SOURCE, (9, 66, 0)), True)
 
     async def test_lost_coast_before_send_does_not_commit_the_departure(self):
-        bot, actor, blocks, rules, stone = self.lane()
+        await self.check_departure(span=9, lose_air=False)
+
+    async def test_short_lane_rechecks_air_before_issuing_input(self):
+        await self.check_departure(span=4, lose_air=True)
+
+    async def check_departure(self, *, span, lose_air):
+        bot, actor, blocks, rules, stone = self.lane(span=span)
+        if lose_air:
+            self.isolate_bank(blocks, stone)
         attempted, submitted = [], []
 
         async def send(packet, before_send=None):
             attempted.append(packet)
             if len(attempted) == 1:
-                put_block(blocks, (12, 65, 0, 0), stone)
+                if lose_air:
+                    actor._navigation_air_supply = lambda: 79
+                else:
+                    put_block(blocks, (12, 65, 0, 0), stone)
             if before_send:
                 before_send()
             submitted.append(packet)
 
         actor._send_typed_input = send
-        result = await bot.navigate(FootGoal((9, 66, 0)), rules=rules, ticks=320, timeout=15)
+        result = await bot.navigate(FootGoal((span, 66, 0)), rules=rules, ticks=320, timeout=15)
         self.assertTrue(attempted)
         self.assertFalse(any(p.move.x or p.move.y for p in submitted))
         self.assertFalse(result.arrived)
 
     async def test_short_budget_keeps_the_actor_on_the_bank(self):
         bot, actor, blocks, rules, stone = self.lane()
-        # The fixture has parallel dry paths. Isolate the lane at takeoff.
-        for x, z in ((-1, 0), (0, -1), (0, 1)):
-            for y in range(66, 70):
-                put_block(blocks, (x, y, z, 0), stone)
+        self.isolate_bank(blocks, stone)
         submitted = []
 
         async def send(packet, before_send=None):
