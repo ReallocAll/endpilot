@@ -1,4 +1,4 @@
-"""A grounded correction can settle a drop from its new supported pose."""
+"""Drops need current support after a server correction."""
 
 import asyncio
 from dataclasses import replace
@@ -10,6 +10,69 @@ from native_ground import RULES, RegionNativeModel, put_block
 
 
 class CorrectedDrop(IsolatedAsyncioTestCase):
+    async def test_diagonal_drop_replans_after_a_corrected_neutral_landing(self):
+        for case in ("continue", "veto", "stale", "outside", "overshoot", "lost_floor"):
+            with self.subTest(case=case):
+                actor, blocks = RegionNativeModel().fixture()
+                bot = Client("Diagonal", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                binding = bot.protocol.binding
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                snow = _hashes_for_name("minecraft:snow_layer", protocol=2259)[2]
+                # Brush the raised corner, then descend beside a deeper cut.
+                put_block(blocks, (-1, 66, 0, 0), snow)
+                for x in range(-3, 1):
+                    for z in range(1, 4):
+                        put_block(blocks, (x, 65, z, 0), air)
+                        if x == 0:
+                            put_block(blocks, (x, 64, z, 0), air)
+                sent, plans = [], []
+                correction = None
+
+                async def send(packet, before_send=None):
+                    nonlocal correction
+                    if before_send:
+                        before_send()
+                    sent.append(packet)
+                    if correction is None and packet.pos.y < 67.2:
+                        # One tick of latency during braking. The corrected
+                        # fall stops with part of the body over the cut.
+                        correction = len(sent)
+                        tick = sent[0].client_tick if case == "stale" else packet.client_tick - 1
+                        report = binding.CorrectPlayerMovePredictionPacket(
+                            tick=tick, on_ground=False,
+                            pos=binding.Vec3(x=.02 if case == "outside" else -.099, y=67.406,
+                                             z=1.99 if case == "overshoot" else 1.382),
+                            pos_delta=binding.Vec3(x=-.03, y=-.304, z=.015))
+                        asyncio.get_running_loop().call_soon(actor._on_packet, bot.protocol.encode(report))
+                    elif case == "lost_floor" and correction and sent[-2].pos.y > 66.63 >= packet.pos.y:
+                        asyncio.get_running_loop().call_soon(put_block, blocks, (-1, 64, 1, 0), air)
+
+                actor._send_typed_input = send
+                goal = FootGoal((-1, 65, 2))
+                result = await bot.navigate(
+                    goal, rules=replace(RULES, vertical_radius=3), ticks=60, timeout=5,
+                    on_plan=lambda plan: plans.append((plan.start, len(sent), actor.state.velocity)),
+                    route_guard=lambda view: case != "veto" or not sent or view.phase != "adopted")
+                self.assertIsNotNone(correction)
+                self.assertIs(bot.movement_state.on_ground, False)
+                self.assertEqual(result.input_release_unconfirmed, case == "lost_floor")
+                self.assertEqual(len(plans), 2 if case in ("continue", "veto") else 1)
+                if case in ("continue", "veto"):
+                    landing, resumed, velocity = plans[1]
+                    self.assertEqual(landing, (-1, 65, 1))
+                    self.assertEqual(velocity, (0., 0., 0.))
+                    self.assertGreater(resumed, correction + 1)
+                if case == "continue":
+                    self.assertTrue(result.arrived, result)
+                    self.assertEqual(result.stand_position, goal.position)
+                else:
+                    self.assertFalse(result.arrived)
+                    if case == "veto":
+                        self.assertEqual(result.status, "stopped")
+                end = plans[1][1] if case == "continue" else len(sent)
+                self.assertFalse(any(p.move.x or p.move.y for p in sent[correction:end]))
+
     async def test_turn_onto_snow_rechecks_dry_support_after_silent_descent(self):
         from native_ground import forget_block
 

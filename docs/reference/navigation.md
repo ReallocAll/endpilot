@@ -561,6 +561,13 @@ the accepted position, the player must fit on the source block, and the
 remaining segment must advance toward the goal. A reported airborne
 position cannot use this evidence.
 
+During a diagonal descent, the server can correct the fall after the bot
+has released directional input. If that report belongs to the current
+descent over the planned landing, the bot can finish braking and replan
+from that cell. This requires a fresh landing and neutral input, a complete
+stop and a clear path onto dry support. The route guard can decline the new
+plan. The server's last ground flag can still be false.
+
 When a route continues from a stopped ice surface onto a shallow step,
 the current movement owner can recheck the floor and body clearance
 without a new server ground report. The step uses its own stopping
