@@ -6,9 +6,11 @@ from collections.abc import Callable, Generator
 from contextlib import nullcontext
 from dataclasses import replace
 from fractions import Fraction
+from functools import lru_cache
 from itertools import pairwise
 import math
 from typing import Literal
+from weakref import ref
 
 from .stair_motion import Surface, _footprint, is_stair_ascent, stair_edge, tread_edge, tread_kind
 from .simulation import (
@@ -56,6 +58,7 @@ class _StandingGraph(GraphEdits):
                   ascent_jump_boost: int | None = 0,
                   allow_parkour: bool = False):
         self.blocks = blocks
+        self._ladder_scope = None
         self.origin = start
         self._min_y = start[1] - rules.vertical_radius
         self._max_y = start[1] + rules.vertical_radius
@@ -751,12 +754,20 @@ class _StandingGraph(GraphEdits):
             return self._ladder_descent(descent, source[1], destination[1], bounded=bounded)
         return False
 
-    def _ladder_backing(self, cell: Cell) -> bool | None:
-        support = self.blocks._stance_support(cell)
-        dry = self.blocks.air(cell, layer=1)
-        if support is True and not self.blocks._has_full_collision(cell):
-            return False
-        return _terrain_verdict((support, dry))
+    def _ladder_checks(self):
+        # Candidate heights share rungs, backing and clearance. A new proof
+        # or a missing-section probe must record its own layer reads.
+        blocks = self.blocks
+        terrain = blocks.terrain
+        reads = getattr(blocks, "_collect_navigation_reads", None)
+        if reads is None or not reads.current or blocks._missing_sections is not None:
+            return terrain.ladder_rung, terrain.ladder_backing, terrain.stance_clearance
+        scope = blocks.dimension_id, blocks._navigation_revision, ref(reads)
+        if self._ladder_scope != scope:
+            self._ladder_scope = scope
+            self._ladder_cells = tuple(lru_cache(maxsize=4096)(check) for check in (
+                terrain.ladder_rung, terrain.ladder_backing, terrain.stance_clearance))
+        return self._ladder_cells
 
     def _ladder_moves(self, source: Cell, dx: int, dz: int, up: Fraction, down: Fraction):
         if not self.allow_ladder or not self.allow_vertical:
@@ -768,10 +779,11 @@ class _StandingGraph(GraphEdits):
             (-1, x + dx, z + dz, dx, dz, range(y - 1, self._ladder_min_y - 1, -1), down),
         ):
             facing = _HORIZONTAL_FACES[fx, 0, fz]
+            check_rung, backing = self.blocks.terrain.ladder_rung, self.blocks.terrain.ladder_backing
             for height, rung_y in enumerate(levels, 1):
-                if self.blocks.terrain.ladder_rung((rx, rung_y, rz), facing) is False:
-                    break
-                if self._ladder_backing((rx - fx, rung_y, rz - fz)) is False:
+                if height > 1:
+                    check_rung, backing, _ = self._ladder_checks()
+                if check_rung((rx, rung_y, rz), facing) is False or backing((rx - fx, rung_y, rz - fz)) is False:
                     break
                 neighbor = (x + _LADDER_STRIDE * dx, y + direction * height, z + _LADDER_STRIDE * dz)
                 if (is_stair_ascent(source, neighbor) or is_stair_ascent(neighbor, source)) and (
@@ -786,9 +798,10 @@ class _StandingGraph(GraphEdits):
         first = self.blocks.terrain.ladder_rung(rung, facing)
         if first is False:
             return False
+        check_rung, backing, _ = self._ladder_checks()
         required = [first]
-        required.extend(self.blocks.terrain.ladder_rung((x, y, z), facing) for y in range(bottom + 1, top))
-        required.extend(self._ladder_backing((x + dx, y, z + dz)) for y in range(bottom, top))
+        required.extend(check_rung((x, y, z), facing) for y in range(bottom + 1, top))
+        required.extend(backing((x + dx, y, z + dz)) for y in range(bottom, top))
         return _terrain_verdict(required)
 
     def ladder_platform_edge(self, source: Cell, destination: Cell) -> bool | None:
@@ -814,9 +827,9 @@ class _StandingGraph(GraphEdits):
         if panel[1] != 0 or panel[4] != 1 or panel[axis + 3] - panel[axis] >= .5:
             return False
         required = [column, self.walk_stance(platform.lower), self.walk_stance(platform.upper),
-                    self._ladder_backing(ladder.at(0, low - 1)),
-                    self._ladder_backing(ladder.at(-1, low - 1)),
-                    self._ladder_backing((platform.upper[0], y, platform.upper[2])),
+                    self.blocks.terrain.ladder_backing(ladder.at(0, low - 1)),
+                    self.blocks.terrain.ladder_backing(ladder.at(-1, low - 1)),
+                    self.blocks.terrain.ladder_backing((platform.upper[0], y, platform.upper[2])),
                     self.blocks.terrain.stance_clearance(ladder.at(-1, low)),
                     self.blocks.terrain.stance_clearance(ladder.at(-1, low + 1)),
                     self.blocks.air(platform.hatch, layer=1)]
@@ -891,7 +904,7 @@ class _StandingGraph(GraphEdits):
 
     def _ladder_deck_cell(self, cell: Cell) -> bool | None:
         x, y, z = cell
-        required = [self._ladder_backing((x, y - 1, z))]
+        required = [self.blocks.terrain.ladder_backing((x, y - 1, z))]
         required.extend(self.blocks.terrain.stance_clearance((x, height, z)) for height in range(y, y + 3))
         return _terrain_verdict(required)
 
@@ -915,11 +928,12 @@ class _StandingGraph(GraphEdits):
         column = self._ladder_column(at(_LADDER_APPROACH, sy), dx, dz, ty)
         if column is False:
             return False
-        required = [column, self._ladder_deck_cell(landing), self._ladder_backing(at(0, sy - 1)),
-                    self._ladder_backing(at(1, sy - 1)), self._ladder_backing(at(_LADDER_APPROACH, sy - 1)),
-                    self.blocks.terrain.stance_clearance(source), self.blocks.terrain.stance_clearance(at(0, sy + 1))]
-        required.extend(self.blocks.terrain.stance_clearance(at(1, y)) for y in range(sy, ty + 3))
-        required.extend(self.blocks.terrain.stance_clearance(at(_LADDER_APPROACH, y)) for y in range(ty, ty + 3))
+        _, backing, clear = self._ladder_checks()
+        required = [column, self._ladder_deck_cell(landing), backing(at(0, sy - 1)),
+                    backing(at(1, sy - 1)), backing(at(_LADDER_APPROACH, sy - 1)),
+                    clear(source), clear(at(0, sy + 1))]
+        required.extend(clear(at(1, y)) for y in range(sy, ty + 3))
+        required.extend(clear(at(_LADDER_APPROACH, y)) for y in range(ty, ty + 3))
         return _terrain_verdict(required)
 
     def _ladder_descent(self, ladder: _LadderDescent, top: int, bottom: int, *, bounded: bool) -> bool | None:
@@ -932,14 +946,12 @@ class _StandingGraph(GraphEdits):
             return False
         # The top launch overlaps the backing behind the lip. The bottom exit
         # crosses two clear columns in front of the backed ladder.
-        required = [column, self._ladder_backing(at(2, top - 1))]
-        required.extend(self._ladder_backing(at(step, bottom - 1))
-                        for step in range(-_LADDER_STRIDE, 1))
-        required.extend(self.blocks.terrain.stance_clearance(at(step, y))
-                        for step in (0, 1, 2) for y in range(top, top + 3))
-        required.extend(self.blocks.terrain.stance_clearance(at(step, y))
-                        for step in (-2, -1) for y in range(bottom, top + 2))
-        required.extend(self.blocks.terrain.stance_clearance(at(-_LADDER_STRIDE, y)) for y in range(bottom, bottom + 3))
+        _, backing, clear = self._ladder_checks()
+        required = [column, backing(at(2, top - 1))]
+        required.extend(backing(at(step, bottom - 1)) for step in range(-_LADDER_STRIDE, 1))
+        required.extend(clear(at(step, y)) for step in (0, 1, 2) for y in range(top, top + 3))
+        required.extend(clear(at(step, y)) for step in (-2, -1) for y in range(bottom, top + 2))
+        required.extend(clear(at(-_LADDER_STRIDE, y)) for y in range(bottom, bottom + 3))
         return _terrain_verdict(required)
 
     def plan(self, start: Cell, goal: _GoalState, **options) -> NavigationPlan:

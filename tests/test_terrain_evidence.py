@@ -6,6 +6,46 @@ from endpilot._navigation_graph import _StandingGraph
 
 
 class RunoutProof(TestCase):
+    def test_ladder_height_probes_preserve_missing_layers_and_live_obstructions(self):
+        from dataclasses import replace
+        from endpilot._navigation_edits import _NO_EDITS
+        from endpilot.block_data import _hashes_for_name
+        from native_ground import RULES, RegionNativeModel, forget_block, put_block
+
+        bottom, top = (0, 66, 0), (3, 68, 0)
+        for protocol in (2225, 2259):
+            with self.subTest(protocol=protocol):
+                actor, blocks = RegionNativeModel().fixture(protocol)
+                graph = actor._navigation_graph(blocks, bottom, replace(RULES, vertical_radius=3))
+                stone, = _hashes_for_name("minecraft:stone", protocol=protocol)
+                rung = next(r for r in _hashes_for_name("minecraft:ladder", protocol=protocol)
+                            if blocks._vanilla_state(r).ladder_facing == 4)
+                for x, y in ((3, 66), (3, 67), (4, 67)):
+                    put_block(blocks, (x, y, 0, 0), stone)
+                put_block(blocks, (2, 66, 0, 0), rung)
+                forget_block(blocks, (2, 67, 0, 0))
+                first, second = blocks.terrain_proof(), blocks.terrain_proof()
+                with blocks._track_navigation_terrain(first):
+                    self.assertIsNone(graph.edge(bottom, top))
+                    with blocks._track_missing_sections() as missing:
+                        self.assertIsNone(graph.edge(top, bottom))
+                    self.assertEqual(missing, {(0, 4, 0)})
+                with blocks._track_navigation_terrain(second):
+                    self.assertIsNone(graph.edge(bottom, top))
+                put_block(blocks, (2, 67, 0, 0), rung)
+                self.assertFalse(first.current)
+                self.assertFalse(second.current)
+                with blocks._track_navigation_terrain(blocks.terrain_proof()):
+                    self.assertIs(graph.edge(bottom, top), True)
+                    self.assertIs(graph.edge(top, bottom), True)
+                    # A projected break removes the backing only in the edited view.
+                    edits = replace(_NO_EDITS, dug=frozenset({(3, 66, 0)}))
+                    self.assertIs(graph._with_edits(edits, ()).edge(bottom, top), False)
+                    self.assertIs(graph.edge(bottom, top), True)
+                    put_block(blocks, (1, 67, 0, 0), stone)
+                    self.assertIs(graph.edge(bottom, top), False)
+                    self.assertIs(graph.edge(top, bottom), False)
+
     def test_floor_and_clearance_are_independently_required(self):
         for stance, support, expected in (
             (True, True, True), (True, None, None), (None, True, None),
