@@ -165,6 +165,13 @@ async def wade_from_bank(run, step, source, landing, *, shallow=False):
     span = abs(landing[0] - source[0]) + abs(landing[2] - source[2])
     shore = (blocks.terrain.shallow_arrival(source, landing, in_bounds=run.world.graph.in_bounds)
              if shallow else run.world.graph._water_shore(source, landing, span))
+    if (isinstance(shore, _SurfaceSwim) and shore.ice_runout and contact is not None
+            and not (shallow or step.deck_walk or step.descent_walk or run.has_passage_permissions
+                     or run.goal_spec.pickup or run.goal_spec.follow_wake)
+            and run.unassisted_route and run.cursor.current_goal.fixed_walk_goal()):
+        if not run.planner.water_entry_fits(shore):
+            return run.outcome("budget")
+        return await _surface_swim(run, source, landing, shore, run.reports.pose_generation, bank=contact)
     if (not isinstance(shore, _WadingShore)
             or not shallow and (shore.bend is not None or shore.depths[0] != 0)
             or step.deck_walk or step.descent_walk or not run.unassisted_route
@@ -588,15 +595,22 @@ async def _settle(run, world, landing, generation, entry, *, wet, bank=None, ice
     return run.outcome("unknown", reason="stance_unavailable")
 
 
-async def _surface_swim(run, source, landing, lane, generation):
+async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
     """Keep the swimmer inside the verified lane and require a fresh dry landing."""
     actor, world = run.actor, run.world
     bend, span = lane.bend, lane.span
     plan = run.cursor.plan
     ice = lane.ice_runout
+    def launchable():
+        return (ice and bank.navigation_only and bank.position is actor.input_position
+                and actor._idle_motion.contact_at(world.blocks, source[1]) is bank
+                and actor._foot_cell(bank.position) == source and run.settled_controls()
+                and run.motion.velocity == (0., 0., 0.) and not run.controls.release_sneak)
+
+    standing = (launchable() if bank is not None else
+                run.reports.observed_ground is not False and actor._at_standing_height(source[1]))
     if (not plan or bend is not None and (source, bend.corner, landing) not in plan.water_turns
-            or not actor._water_ready() or run.reports.observed_ground is False
-            or not actor._at_standing_height(source[1]) or run.motion.jump_was_pressed
+            or not actor._water_ready() or not standing or run.motion.jump_was_pressed
             or run.surfaces.horizontal_speed() >= _REST_SPEED):
         return run.abandon("unknown", "edge_unavailable")
     straight = bend is None
@@ -630,12 +644,22 @@ async def _surface_swim(run, source, landing, lane, generation):
             (-bend.offset - .2 <= u <= 0 and abs(v) <= .2)
             or max(abs(u), abs(v)) <= 2.19 or (abs(u) <= .2 and 0 <= v <= end + (ice or 1) + .2))
 
+    face_report = None
+
     def verify(tick):
+        nonlocal bank
         _check_motion(run, generation)
         if (not reads.current or actor._swimming is not False or (actor._navigation_air_supply() or 0) < 80
                 or sequence == run.reports.external_motion_position_sequence
                 or actor._positions.sequence != sequence or not inside(actor.input_position)):
             raise _WalkInterrupted(run.abandon("unknown", "edge_unavailable"))
+
+        if bank is not None:
+            if not launchable():
+                raise _WalkInterrupted(run.abandon("unknown", "landing_unconfirmed"))
+            if tick is not None:
+                actor._idle_motion.discard_contact(bank)
+                bank = None
 
     def coast_fits(point, velocity):
         # Bound the remaining travel even if every step retains ice momentum.
@@ -655,7 +679,7 @@ async def _surface_swim(run, source, landing, lane, generation):
         point = actor.input_position
         if (report is None or report[1] or report[0] < entered or report[2] is not actor.position
                 or sequence == run.reports.external_motion_position_sequence
-                or actor._tick - report[0] > 32 or not reads.current or actor._positions.sequence != sequence
+                or (brake_tick if ice == 2 else actor._tick) - report[0] > 32 or not reads.current or actor._positions.sequence != sequence
                 or abs(local(report[2])[0]) > .2
                 or not eye - (2 if ice else 1) <= report[2][1] < eye or actor._swimming is not False
                 or run.motion.jump.floor is not None or run.motion.velocity != (0., 0., 0.)
@@ -669,7 +693,8 @@ async def _surface_swim(run, source, landing, lane, generation):
             toward = vx * bx + vz * bz
             if not all(map(math.isfinite, report[3])) or toward < 0:
                 return False
-            if abs(remaining) > .001 and not (0 < remaining <= toward and vy > 0):
+            if (abs(remaining) > .001 and not (0 < remaining <= toward and vy > 0)
+                    and not (ice == 2 and face_report is report and 0 < remaining <= 1 and toward > 0)):
                 return False
             if (actor._tick - brake_tick < 12 or not world.blocks.terrain.ice_stance(landing)
                     or not inside(point) or actor._ordinary_prediction_pose() is None):
@@ -710,6 +735,13 @@ async def _surface_swim(run, source, landing, lane, generation):
         u, v = local(point)
         vx, _, vz = run.motion.velocity
         along = vx * ax + vz * az
+        # Record the first submitted approach to the solid face, before the
+        # exit arc and the separate, neutral braking interval.
+        report = run.reports.server_grounding
+        if (ice == 2 and turned and report is not None and report[0] >= entered
+                and 0 <= actor._tick - report[0] <= 10 and point[1] < eye
+                and abs(end - face - v) <= .001 and abs(u) <= .2):
+            face_report = report
         now = run.budget.loop.time()
         if u + v > best + .35:
             best, last = u + v, now
