@@ -128,7 +128,7 @@ class SnowStep(IsolatedAsyncioTestCase):
         self.assertFalse(graph.edge(low, high, allow_ordinary=False))
         self.assertFalse(graph.edge(high, low, allow_ordinary=False))
         for cell, value in (
-            ((1, 67, 0, 0), self.layers[3]),  # .25 up to 1.375
+            ((0, 66, 0, 0), self.layers[0]),  # 0 up to 1.25
             ((1, 66, 0, 0), self.air),
             ((1, 66, 0, 0), _hashes_for_name("minecraft:ice", protocol=2259)[0]),
             ((1, 67, 0, 1), _hashes_for_name("minecraft:water", protocol=2259)[0]),
@@ -148,7 +148,7 @@ class SnowStep(IsolatedAsyncioTestCase):
         self.assertTrue(graph.edge(high, low))
 
     async def test_budget_or_late_snow_change_cannot_start_the_jump(self):
-        for change in ("budget", "snow", "unrelated"):
+        for change in ("budget", "snow", "higher", "unrelated"):
             with self.subTest(change=change):
                 bot, actor, blocks = self.banks()
                 original = actor._send_typed_input
@@ -158,17 +158,35 @@ class SnowStep(IsolatedAsyncioTestCase):
                     nonlocal dirty
                     if change != "budget" and not dirty and (packet.move.x or packet.move.y):
                         dirty = True
-                        cell = (1, 67, 0, 0) if change == "snow" else (-4, 66, 0, 0)
-                        put_block(blocks, cell, self.layers[3])
+                        cell = (1, 67, 0, 0) if change in ("snow", "higher") else (-4, 66, 0, 0)
+                        put_block(blocks, cell, self.layers[4 if change == "higher" else 3])
                     await original(packet, before_send)
 
                 actor._send_typed_input = send
                 goal = FootGoal((1, 67, 0))
                 rules = replace(self.rules, search_radius=1, max_expansions=64)
                 result = await bot.navigate(goal, rules=rules, ticks=5 if change == "budget" else 40, timeout=4)
-                self.assertEqual(result.arrived, change == "unrelated", result)
+                accepted = change in ("unrelated", "snow")
+                self.assertEqual(result.arrived, accepted, result)
+                if change == "snow":
+                    self.assertAlmostEqual(bot.movement_state.feet_position[1], 67.375)
                 self.assertEqual(change != "budget", dirty)
                 if change == "budget":
                     self.assertEqual(result.status, "budget")
                 self.assertFalse(result.input_release_unconfirmed)
-                self.assertEqual(any(packet.move.x or packet.move.y for packet in self.sent), change == "unrelated")
+                self.assertEqual(any(packet.move.x or packet.move.y for packet in self.sent), accepted)
+
+    async def test_one_extra_snow_layer_requires_a_reversible_stop(self):
+        for ground in (None, True):
+            with self.subTest(ground=ground):
+                bot, actor, blocks = self.banks(ground=ground)
+                put_block(blocks, (1, 67, 0, 0), self.layers[3])
+                steps = [((1, 67, 0), 67.375)]
+                if ground is True:
+                    steps.append(((0, 66, 0), 66.25))
+                for goal, height in steps:
+                    result = await bot.navigate(FootGoal(goal), rules=self.rules, ticks=40, timeout=5)
+                    self.assertTrue(result.arrived, result)
+                    self.assertAlmostEqual(bot.movement_state.feet_position[1], height)
+                    self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+                    self.assertFalse(result.input_release_unconfirmed)

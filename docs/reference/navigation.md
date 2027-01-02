@@ -1293,7 +1293,9 @@ The same flower with a liquid in the second layer does not qualify.
 On 2225 and 2259, a stationary player can jump up or descend between
 adjacent snow layers on dry, full blocks with ordinary friction. When the
 rise exceeds the walking step, navigation measures the collision surfaces
-and requires at most one block of height difference. It simulates the jump,
+and permits at most 1.125 blocks of height difference. This leaves
+clearance below the unboosted jump apex for horizontal movement onto
+a layer one eighth of a block thicker. It simulates the jump,
 descent and braking in both directions before departure. A verified local
 landing can support a step down even when the latest server report was
 airborne. The player must be stopped on the snow. A new correction or a
