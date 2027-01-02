@@ -1467,7 +1467,18 @@ three layers of still water between the banks, three blocks of overhead
 clearance and three more clear ice columns beyond the landing for spans
 of eight or more. Shorter spans need two clear ice columns. Include
 that braking space in the search radius. A nine-block crossing needs
-a radius of at least 12 from takeoff. The driver reserves at least
+a radius of at least 12 from takeoff with a continuous ice bank.
+
+For a single ice block at the far end of a straight lane, the two
+columns beyond it must instead contain three layers of still water
+and three blocks of clearance. Both columns must fit in the window.
+The driver reduces thrust near the lip and brakes toward the center
+until the predicted slide fits on the landing block. The water behind
+it provides no standing support. When a final crossing to a nearby
+horizontal goal fits only from a closer bank, a partial plan can stop
+on that bank. The next search must verify the crossing again.
+
+For both straight crossings the driver reserves at least
 nine ticks per block plus 40 ticks before entering the lane. It holds
 jump to climb out, checks the predicted slide and releases the controls.
 If the observed lane changes while settling, the route stops. A crossing

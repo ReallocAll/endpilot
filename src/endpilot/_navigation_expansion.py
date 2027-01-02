@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import cache
 from heapq import heappop, heappush
-from itertools import count, pairwise
+from itertools import count, pairwise, tee
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -843,8 +843,10 @@ class SearchPass:
         states = (yield from self.ranked_exits()) if ordered else self.ranks
         if states is None:
             return self.search.budget_result()
-        if ordered and (finish := (yield from ice_finish(self, progress_limit))) is not None:
-            return finish
+        if ordered:
+            banks, states = tee(states)
+            if (finish := (yield from ice_finish(self, progress_limit, banks))) is not None:
+                return finish
         fallback = None if low is None else (low.nodes, low.cost, low.passages, low.water_turns)
         for state in states:
             rank = self.ranks[state]

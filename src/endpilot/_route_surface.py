@@ -601,6 +601,8 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
     bend, span = lane.bend, lane.span
     plan = run.cursor.plan
     ice = lane.ice_runout
+    coast = 0 if lane.isolated else ice
+
     def launchable():
         return (ice and bank.navigation_only and bank.position is actor.input_position
                 and actor._idle_motion.contact_at(world.blocks, source[1]) is bank
@@ -639,7 +641,7 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
     def inside(p):
         u, v = local(p)
         if straight:
-            return eye - 2 <= p[1] < eye + 3 - _PLAYER_HEIGHT and abs(u) <= .2 and -.2 <= v <= end + (0 if lane.isolated else ice) + .2
+            return eye - 2 <= p[1] < eye + 3 - _PLAYER_HEIGHT and abs(u) <= .2 and -.2 <= v <= end + coast + .2
         return eye - 2 <= p[1] < eye + 3 - _PLAYER_HEIGHT and (
             (-bend.offset - .2 <= u <= 0 and abs(v) <= .2)
             or max(abs(u), abs(v)) <= 2.19 or (abs(u) <= .2 and 0 <= v <= end + (ice or 1) + .2))
@@ -776,6 +778,7 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
             if v < end - face and speed > (end - v) * (1 - _ICE_RETENTION):
                 thrust = .35
             elif v >= end - face - .001 and point[1] >= eye - .001:
+                # Aim to close one fifth of the remaining gap per frame.
                 thrust = min(1., max(-1., (.2 * (end - v) - speed) / .02))
         await run.send_input(FrameIntent(
             jump=JumpIntent(jump_pressed=wet, jump_edge=not run.motion.jump_was_pressed,

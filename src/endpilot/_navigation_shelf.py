@@ -122,7 +122,7 @@ def ice_exit(frontier, limit):
                         return
 
 
-def ice_finish(frontier, limit):
+def ice_finish(frontier, limit, banks):
     """Stop at a verified bank if shifting there reveals a final straight swim."""
     search, graph = frontier.search, frontier.prefix_graph
     if (not graph.permits_shallow_arrival() or graph.blocks._protocol != 2259
@@ -140,10 +140,10 @@ def ice_finish(frontier, limit):
     terrain = graph.blocks.terrain
     credit = search.expanded + search.exit_credit(search.expanded)
     best = None
-    banks = yield from frontier.ranked_exits()
-    if banks is None:
-        return search.budget_result()
     for bank in banks:
+        yield from search.pause()
+        if search.timed_out():
+            return search.budget_result()
         rank = frontier.ranks[bank]
         x, y, z = bank
         if (min(abs(x - gx), abs(z - gz)) > reach or bank in search.window.window_origins
@@ -151,16 +151,13 @@ def ice_finish(frontier, limit):
             continue
         if search.expanded >= credit:
             break
-        yield from search.pause()
-        if search.timed_out():
-            return search.budget_result()
         search.expanded += 1
         for dx, dz in search.goal_bounds.axial_exits(bank, 1):
             span = terrain.water_surface_extent(bank, dx, dz, radius)
             if span is None or not 4 <= span <= 16:
                 continue
             stop = x + dx * span, y, z + dz * span
-            if (not search.goal.goal._contains_column((stop[0], stop[2]))
+            if (stop in search.window.window_origins or not search.goal.goal._contains_column((stop[0], stop[2]))
                     or not terrain.ice_stance(stop) or not graph._window_clips_edge(bank, stop, dx, dz)):
                 continue
             shifted = graph._with_origin(bank)

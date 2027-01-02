@@ -308,7 +308,11 @@ class WaterTerrain:
         x, y, z = source
         checks = []
         runout = 2 if bend or span < 8 else 3
-        isolated = (bend is None and self.still_water((x + (span + 1)*dx, y - 1, z + (span + 1)*dz)) is True)
+        beyond = x + (span + 1) * dx, y - 1, z + (span + 1) * dz
+        water = self.still_water(beyond) if bend is None else False
+        if water is None:
+            return None
+        isolated = water
         if isolated:
             runout = 2
         if in_bounds and not in_bounds((x + (span + runout) * dx, y, z + (span + runout) * dz)):

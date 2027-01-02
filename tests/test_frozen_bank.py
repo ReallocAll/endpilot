@@ -189,3 +189,20 @@ class FrozenBank(IsolatedAsyncioTestCase):
                 if not changed:
                     self.assertTrue(actor._idle_motion.contact_at(blocks).navigation_only)
                     self.assertIsNone(bot.stationary_supported_feet())
+
+    def test_isolated_ice_requires_two_observed_water_columns_beyond_the_stop(self):
+        for cell in ((10, 65, 0, 1), (11, 63, 0, 0), (11, 68, 0, 1)):
+            with self.subTest(cell=cell):
+                _, actor, blocks, rules, stone = self.lane()
+                for x in (10, 11):
+                    put_block(blocks, (x, 65, 0, 0), _SOURCE_WATER_HASH)
+                landing = (9, 66, 0)
+                rules = replace(rules, search_radius=11)
+                graph = actor._navigation_graph(blocks, SOURCE, rules)
+                self.assertIs(graph.edge(SOURCE, landing), True)
+                for denied in (replace(rules, search_radius=10), replace(rules, allow_swimming=False)):
+                    self.assertIsNot(actor._navigation_graph(blocks, SOURCE, denied).edge(SOURCE, landing), True)
+                forget_block(blocks, cell)
+                self.assertIsNone(graph.edge(SOURCE, landing))
+                put_block(blocks, cell, stone)
+                self.assertIsNot(graph.edge(SOURCE, landing), True)
