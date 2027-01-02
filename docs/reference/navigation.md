@@ -303,7 +303,7 @@ in the current window can satisfy the goal. It still checks the original radius
 against the player's feet, including height. A target buried beneath
 the surface may require a different destination or permission to dig.
 
-With `prefer_feasible_ordinary`, a level walking route can favor fewer
+With `prefer_feasible_ordinary`, a final approach can favor fewer
 turns when cost, openings and height preference are tied. This can save
 braking inputs on ice. Each step still needs its own clearance, and the
 reported movement price stays the same.
