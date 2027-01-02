@@ -7,6 +7,7 @@ from unittest import IsolatedAsyncioTestCase
 
 from endpilot import FootGoal, NavigationCosts
 from endpilot import _route_surface as surface
+from endpilot import _route_shallow as shallow
 from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
 from native_ground import RULES, forget_block, put_block
 from test_wading_shelf import SOURCE
@@ -151,7 +152,7 @@ class FrozenBank(IsolatedAsyncioTestCase):
 
         run = SimpleNamespace(actor=SimpleNamespace(_swimming=False), reports=SimpleNamespace(server_grounding=None),
                               abandon=lambda *reason: reason, send_input=send)
-        with patch.object(surface, "release", return_value=True), patch.object(surface, "_check_motion"):
+        with patch.object(shallow, "release", return_value=True), patch.object(shallow, "_check_motion"):
             with self.assertRaises(surface._WalkInterrupted) as error:
                 await surface._settle(run, SimpleNamespace(blocks=blocks), landing, 0, 177, wet=False, ice_reads=reads)
         self.assertFalse(reads.current)

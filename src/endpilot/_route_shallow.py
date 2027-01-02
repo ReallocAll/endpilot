@@ -1,12 +1,14 @@
-"""Finish a walk on a submerged shelf using the server's landing report."""
+"""Confirm a supported stop on a submerged shelf or dry bank before continuing."""
 
 import asyncio
 import math
 
 from ._movement_intent import FrameIntent, GroundConstraints, Steering, SubmissionChecks
-from ._route_motion import LandingRest, _StraightWalkUnsafe, _WalkInterrupted
+from ._movement_wire import InputReceipt
+from ._route_input import _ordinary_release_ticks, release
+from ._route_motion import LandingRest, _StraightWalkUnsafe, _WalkInterrupted, _walking_footprint
 from ._route_state import CONTROL_RELEASE
-from .simulation import _GROUND_FRICTION, _REST_SPEED
+from .simulation import _GROUND_FRICTION, _REST_SPEED, _capture_terrain, _clip_step, _horizontal_velocity
 
 
 async def enter_shallows(run, source, landing, *, bank=None):
@@ -179,3 +181,143 @@ async def enter_shallows(run, source, landing, *, bank=None):
             await asyncio.sleep(.05)
     except _StraightWalkUnsafe:
         return run.abandon("unknown", "position_changed")
+
+
+def _check_motion(run, generation):
+    run.check_active()
+    if (run.reports.pose_generation != generation or run.reports.teleport_pending is not None
+            or run.reports.unsettled_impulse_tick is not None
+            or not run.actor._standard_ground_motion(run.world.blocks)):
+        raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
+
+
+async def _brake_on_bank(run, landing, dx, dz, generation, report, check_lane):
+    """A grounded correction can still carry its last downward step above the lip."""
+    actor, blocks = run.actor, run.world.blocks
+    pose = actor._ordinary_prediction_pose()
+    observation = actor.position_observation
+    # Only advance a continuing route. A goal on this bank still needs
+    # its own stopped report, even if the local coast proves support.
+    if (not run.planner.resolve_search_goal(run.goal_spec.goal).progress_distance(landing)
+            or observation is None or observation.source != "CorrectPlayerMovePrediction"
+            or observation.sequence == run.reports.external_motion_position_sequence
+            or pose is None or run.motion.velocity != report[3]):
+        return None
+    x, eye, z = report[2]
+    feet = x, eye - 1.62, z
+    vx, _, vz = report[3]
+    ticks = _ordinary_release_ticks(max(abs(vx), abs(vz)))
+    if not run.budget.fits(ticks + 2):
+        return None
+    reads = blocks.terrain_proof()
+    with blocks._track_navigation_terrain(reads):
+        check_lane()
+        # The rear edge may still overlap the last verified water block.
+        # It offers no support. Clip the reported motion against the bank.
+        gap = landing[0] - dx, landing[1] - 1, landing[2] - dz
+        terrain = _capture_terrain(blocks, feet, ordinary=True, water_gap=gap)
+        clipped = _clip_step(terrain, terrain.body(feet), report[3])
+        if not isinstance(clipped, tuple):
+            return None
+        (mx, dy, mz), _ = clipped
+        level = feet[1] + dy
+        if level != landing[1] or (mx, mz) != (vx, vz):
+            return None
+        steps = []
+        for _ in range(ticks):
+            x, z = x + vx, z + vz
+            if _walking_footprint(level, x, z) != {landing}:
+                return None
+            steps.append((x, level + 1.62, z))
+            vx, vz = _horizontal_velocity(vx, vz, True)
+        if blocks.terrain.level_walk_clearance((x, level, z), (landing[0] + .5, level, landing[2] + .5)) is not True:
+            return None
+
+    def current():
+        return (reads.current and actor.position_observation is observation
+                and actor._positions.sequence == observation.sequence != run.reports.external_motion_position_sequence
+                and run.reports.observed_ground is True and run.reports.server_grounding is report
+                and actor._ordinary_prediction_pose() == pose)
+
+    def height(x, z):
+        if (x, z) != position[::2]:
+            raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
+        return level + 1.62
+
+    def verify(tick):
+        _check_motion(run, generation)
+        if not current() or actor.input_position is not origin:
+            raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
+
+    for position in steps:
+        if not current():
+            return None
+        origin = actor.input_position
+        receipt = InputReceipt()
+        await run.send_input(FrameIntent(
+            steering=Steering(move_vector=(0., 0.)),
+            ground=GroundConstraints(walk_height=height),
+            hooks=SubmissionChecks(on_transport_send=verify),
+        ), receipt=receipt)
+        if not receipt.confirmed or not current() or actor.input_position != position:
+            return None
+        await asyncio.sleep(.05)
+
+    def stopped():
+        return current() and actor.input_position == steps[-1] and run.motion.velocity == (0., 0., 0.)
+
+    return stopped
+
+
+async def _settle(run, world, landing, generation, entry, *, wet, bank=None, ice_reads=None, recheck=None, stopped=None):
+    # A held jump can cross the lip before the server reports the last
+    # airborne arc. Release both keys and allow one arc to finish.
+    if not await release(run, budgeted=True):
+        return run.outcome("budget")
+    actor = run.actor
+    def verify_bank(tick=None):
+        _check_motion(run, generation)
+        if recheck is not None:
+            recheck()
+        if ice_reads is not None and (
+            not ice_reads.current or not world.blocks.terrain.ice_stance(landing)
+            or actor._swimming is not False
+        ):
+            raise _WalkInterrupted(run.abandon("unknown", "edge_unavailable"))
+
+    for _ in range(20):
+        verify_bank()
+        correction = run.reports.server_grounding
+        if bank is not None and bank(correction):
+            return None
+        if (stopped is not None and stopped()) or (correction is not None and correction[0] >= entry and correction[1]
+                and correction[2] is actor.position and actor.input_position == actor.position
+                and actor._foot_cell(actor.position) == landing
+                and (ice_reads is None or (run.motion.velocity == (0., 0., 0.) and run.settled_controls()
+                                            and correction[3][0] == correction[3][2] == 0.))
+                and run.surfaces.horizontal_speed() < _REST_SPEED):
+            # Refresh air and movement capabilities after surfacing. Only
+            # the horizontal window moves with the new shallow stance.
+            graph = actor._navigation_graph(world.blocks, run.world.start, world.rules)
+            if wet:
+                graph.origin = landing
+                # An observed wet landing returns control to the ordinary
+                # wading search. It never authorizes a dry step by itself.
+                if not actor._wading_origin(graph, landing):
+                    return run.outcome("unknown", reason="stance_unavailable")
+            elif (world.blocks.terrain.flat_stance(landing) is not True
+                    or actor._navigation_start_status(graph, landing) is not None):
+                return run.outcome("unknown", reason="stance_unavailable")
+            # An intermediate shelf on an active edge is not a new route origin.
+            if world is run.world:
+                if bank is None:
+                    world.install(graph)
+                    world.restart_window(landing)
+                run.travel.land(landing[1])
+            return None
+        if ice_reads is None and recheck is None:
+            await run.send_input()
+        else:
+            await run.send_input(FrameIntent(hooks=SubmissionChecks(on_transport_send=verify_bank)))
+        await asyncio.sleep(.05)
+    return run.outcome("unknown", reason="stance_unavailable")
