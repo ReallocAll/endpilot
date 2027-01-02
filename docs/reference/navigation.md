@@ -1438,6 +1438,15 @@ remain just inside the water column. A correction at the exact wire
 position of the step face can authorize rising if the measured inset
 matches and both columns have verified clearance. It does not establish
 a landing.
+
+On a straight crossing with two shallow blocks before the bank, an
+upright player can also stop against that shelf in two blocks of water.
+A grounded correction from this crossing and the stopped footprint must
+both overlap the same solid bed. With clear water and headroom above
+both positions, the driver can rise vertically. It needs a new surface
+correction before advancing and a fresh grounded stop on the shelf
+before wading to the original bank. A later action cannot use this proof.
+
 A fresh position correction near the surface and sufficient air are
 required before moving horizontally. The direct surface exit covers
 up to 12 straight columns with at least two water layers, three clear

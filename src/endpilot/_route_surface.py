@@ -209,6 +209,32 @@ async def wade_from_bank(run, step, source, landing, *, shallow=False):
     return await WadingCrossing(run, bank=transfer).run(source, landing, shore)
 
 
+def _bed_contact(run, world, dx, dz, report):
+    """Both the correction and the clipped stop must overlap the same submerged floor."""
+    actor, blocks = run.actor, world.blocks
+    x, y, z = start = world.start
+    top = world.water_start.level
+    if (blocks._protocol != 2259 or top - y != 2 or actor._swimming is not False
+            or report[1] is not True or report[2] is not actor.position or run.reports.observed_ground is not True
+            or actor.input_position is None or run.surfaces.horizontal_speed() != 0
+            or not y - .01 <= actor.input_position[1] - 1.62 < top + 1
+            or abs(report[2][1] - 1.62 - y) > .001 or not -.005 <= report[3][1] <= 0
+            or not world.graph.in_bounds(start)
+            or blocks._dry_full_support((x, y - 1, z), excluded=_UNSTABLE_WATER_FOOTING) is not True):
+        return False
+    px, _, pz = actor.input_position
+    face = .5 - _PLAYER_HALF_WIDTH - _WADING_FACE_INSET
+    if (abs((px - x - .5) * dx + (pz - z - .5) * dz - face) > 1e-8
+            or _walking_footprint(y, px, pz) != {start}):
+        return False
+    cx, _, cz = report[2]
+    cells = _walking_footprint(y, cx, cz)
+    # Only rise vertically. Even the trailing part of the reported body
+    # must have open water and headroom on the original axis.
+    return (start in cells and cells <= {start, (x - dx, y, z - dz)}
+            and all(world.graph.in_bounds(c) and _open_column(blocks, c, top) for c in cells))
+
+
 async def cross_water(run, source, landing):
     """A stopped swimmer can clear the final submerged step on the adopted axis."""
     actor = run.actor
@@ -218,7 +244,9 @@ async def cross_water(run, source, landing):
         lane = run.world.graph._water_shore(source, landing, span)
         if isinstance(lane, _SurfaceSwim):
             return await _surface_swim(run, source, landing, lane, generation)
-    result = await SwimCrossing(run).run(source, landing)
+    first_tick = actor._tick
+    crossing = SwimCrossing(run)
+    result = await crossing.run(source, landing)
     if result != "submerged_step":
         return result
     last_push = actor._tick - 1
@@ -236,7 +264,9 @@ async def cross_water(run, source, landing):
     level = actor._foot_cell(actor.input_position)[1]
     if top - level not in (2, 3):
         return run.abandon("unknown", "edge_unavailable")
-    start = x - 2 * dx, level, z - 2 * dz
+    shore = crossing.shore
+    width = 2 if isinstance(shore, _WadingShore) and shore.depths[-3:] == (2, 1, 1) else 1
+    start = x - (width + 1) * dx, level, z - (width + 1) * dz
     graph = run.world.graph
     # Use a local datum for the column. Keep the route's original window
     # and require the same bank, even if another exit would be shorter.
@@ -245,8 +275,18 @@ async def cross_water(run, source, landing):
     # inputs after release. Allow two more ticks for dispatch jitter.
     # The route budget, air and original lane remain binding throughout.
     correction_window = 24
+    bed = None
     for waited in range(correction_window + 1):
         report = run.reports.server_grounding
+        if width == 2:
+            # A two-cell shelf can leave the last grounded report behind
+            # the predicted stop. Use their shared floor for ascent only.
+            if (report is None or report[0] < first_tick or not actor._water_ready()
+                    or not _bed_contact(run, world, dx, dz, report)
+                    or abs(actor.input_position[1] - report[2][1]) > .001):
+                return run.abandon("unknown", "edge_unavailable")
+            bed = report
+            break
         if (actor._swimming is not False or report is None or report[1] or report[2] is not actor.position
                 or not graph.in_bounds(start) or actor.input_position is None
                 or actor._foot_cell(actor.input_position) != start
@@ -260,18 +300,18 @@ async def cross_water(run, source, landing):
         await run.send_input()
         await asyncio.sleep(.05)
         _check_motion(run, generation)
-    result = await _rise(run, world, _SurfaceLane(dx, dz, 1, True))
+    result = await _rise(run, world, _SurfaceLane(dx, dz, 1, True, shelf_width=width), bed=bed)
     if result is not None:
         return result
-    shelf = x - dx, top - 1, z - dz
+    shelf = x - width * dx, top - 1, z - width * dz
     local = graph._with_origin(shelf)
-    shore = local._water_shore(shelf, landing, 1)
+    shore = local._water_shore(shelf, landing, width)
     if not isinstance(shore, _WadingShore):
         return run.abandon("unknown", "edge_unavailable")
     return await WadingCrossing(run).run(shelf, landing, shore, graph=local)
 
 
-async def _rise(run, world, step=None):
+async def _rise(run, world, step=None, *, bed=None):
     """Hold WANT_UP in the existing stream. Never turn a prediction into a stance."""
     actor = run.actor
     start, top = world.start, world.water_start.level
@@ -283,6 +323,17 @@ async def _rise(run, world, step=None):
 
     def verify(tick):
         _check_motion(run, generation)
+        if bed is not None:
+            if not _wet_step(world, step.dx, step.dz, step.shelf_width):
+                raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
+            report = run.reports.server_grounding
+            if report is bed:
+                if (_bed_contact(run, world, step.dx, step.dz, bed)
+                        and (tick != launch_tick or actor._water_ready())):
+                    return
+                raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
+            if report is None or report[0] < launch_tick or report[2] is not actor.position:
+                raise _WalkInterrupted(run.outcome("unknown", reason="position_changed"))
         on_face = clipped and _clipped_step(actor, world.blocks, start, top)
         if clipped and not on_face and (actor.input_position is None or actor.position is None
                                         or actor.position[::2] != actor.input_position[::2]):
@@ -351,18 +402,19 @@ def _span(world, dx, dz):
     return None
 
 
-def _wet_step(world, dx, dz):
-    """One submerged step with a known wading exit and its dry runout."""
+def _wet_step(world, dx, dz, width=1):
+    """A submerged step with a known wading exit and its dry runout."""
     x, y, z = world.start
     top = world.water_start.level
     if (y == top - 3 and world.blocks._dry_full_support(
             (x + dx, y, z + dz), excluded=_UNSTABLE_WATER_FOOTING) is not True):
         return False
-    if not world.graph.in_bounds((x + 3 * dx, top, z + 3 * dz)):
+    if not world.graph.in_bounds((x + (width + 2) * dx, top, z + (width + 2) * dz)):
         return False
     if not _open_column(world.blocks, (x, top - 2, z), top):
         return False
-    shore = world.blocks.terrain.wading_exit((x + dx, top - 1, z + dz), (x + 2 * dx, top, z + 2 * dz))
+    bank = x + (width + 1) * dx, top, z + (width + 1) * dz
+    shore = world.blocks.terrain.wading_exit((x + dx, top - 1, z + dz), bank)
     return isinstance(shore, _WadingShore)
 
 
@@ -372,6 +424,7 @@ class _SurfaceLane(NamedTuple):
     span: int
     wet: bool = False
     horizon: int = 0
+    shelf_width: int = 1
 
     def entry_height(self, top):
         # Clear the shallow floor before steering, including at dispatch.
@@ -441,7 +494,7 @@ async def _leave(run, world, lane: _SurfaceLane, generation, launch_tick):
     actor = run.actor
     top = world.water_start.level
     x, _, z = world.start
-    dx, dz, span, wet, horizon = lane
+    dx, dz, span, wet, horizon, shelf_width = lane
     surface = bool(horizon)
     offset = 0
     eye = top + 1.62
@@ -462,7 +515,7 @@ async def _leave(run, world, lane: _SurfaceLane, generation, launch_tick):
             length, shelf = _water_lane(world, dx, dz, offset, lane.horizon)
             available = (length, shelf) == (span, wet)
         else:
-            available = _wet_step(world, dx, dz) if wet else _span(world, dx, dz) == span
+            available = _wet_step(world, dx, dz, shelf_width) if wet else _span(world, dx, dz) == span
         if not available:
             raise _WalkInterrupted(run.outcome("unknown", reason="edge_unavailable"))
         for point in (actor.position, actor.input_position):

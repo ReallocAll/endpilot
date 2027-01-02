@@ -200,3 +200,72 @@ class SubmergedStep(IsolatedAsyncioTestCase):
         self.assertEqual(shelf, expected or case == "no_ground")
         if result.arrived:
             self.assertEqual(result.stand_position, shelves.LANDING)
+
+    async def test_two_cell_shelf_needs_a_shared_bed_and_a_new_surface_report(self):
+        for case in ("arrival", "earlier", "no_overlap", "roof", "air",
+                     "late", "no_surface", "lost_exit", "no_shelf"):
+            with self.subTest(case=case):
+                await self.wide_shelf(case)
+
+    async def wide_shelf(self, case):
+        bot, actor, blocks, _, stone = shelves.CorrectedWadingShelf().channel(continuation=False, wide_shelf=True)
+        b = bot.protocol.binding
+        flags = b.PlayerAuthInputPacket.InputData
+        frames, events = [], []
+        drive = WadingCrossing.drive
+        recovery = None
+
+        def correct(tick, x, y, ground, speed=0.):
+            actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                tick=tick, on_ground=ground, pos=b.Vec3(x=x, y=y, z=.5),
+                pos_delta=b.Vec3(x=speed, y=-.005))))
+
+        async def approach(crossing):
+            nonlocal recovery
+            if crossing.source == shelves.SOURCE:
+                recovery = crossing.owner.walk_recovery
+                actor._tick += 2
+                # Both footprints reach the same submerged stone. The
+                # predicted center alone has reached the next bed face.
+                tick = crossing.first_tick - 1 if case == "earlier" else actor._tick - 1
+                correct(tick, 9.69 if case == "no_overlap" else 9.77533, 65.62001, True, -.03264)
+                actor._positions.set_origin((10.6999, actor.position[1], .5))
+            return await drive(crossing)
+
+        async def send(packet, before_send=None):
+            up, forward = flags.WANT_UP in packet.input_data, flags.UP in packet.input_data
+            if up and not forward and case == "roof":
+                put_block(blocks, (9, 69, 0, 0), stone)
+            if up and not forward and case == "air":
+                actor._navigation_air_supply = lambda: 79
+            if before_send:
+                before_send()
+            frames.append((up, forward))
+            if len(frames) == 1:
+                recovery._progress_time -= 2.5
+            if up and not forward and frames.count((True, False)) == 2 and case != "no_surface":
+                tick = packet.client_tick - 2 if case == "late" else packet.client_tick
+                asyncio.get_running_loop().call_soon(correct, tick, 10.6999, 66.68, False)
+                if case == "lost_exit":
+                    forget_block(blocks, (14, 65, 0, 0))
+            elif up and forward and case != "no_shelf" and frames.count((True, True)) == 1:
+                asyncio.get_running_loop().call_soon(correct, packet.client_tick, 11.5, 66.62001, True)
+
+        rules = replace(RULES, search_radius=15, vertical_radius=4, allow_swimming=True, prefer_feasible_ordinary=True)
+        with patch.object(WadingCrossing, "drive", approach), patch.object(actor, "_send_typed_input", send):
+            result = await bot.navigate(FootGoal(shelves.LANDING), rules=rules, ticks=300, timeout=20,
+                                        on_event=lambda event: events.append(event.kind))
+        self.assertEqual(events.count("recovery"), 1)
+        self.assertEqual(result.arrived, case == "arrival", result)
+        self.assertFalse(result.release_failure)
+        self.assertEqual(result.budget_ticks_charged, len(frames))
+        self.assertEqual(frames[0], (False, True))
+        self.assertEqual(frames[1], (False, False))
+        self.assertEqual(events.count("transition_completed"), int(case == "arrival"))
+        if case in ("arrival", "no_shelf"):
+            first_push = next(i for i, (up, forward) in enumerate(frames) if up and forward)
+            self.assertEqual(frames[1:first_push].count((True, False)), 2)
+            self.assertFalse(any(f for _, f in frames[1:first_push]))
+        else:
+            self.assertFalse(any(f for _, f in frames[1:]))
+            self.assertEqual(any(up for up, _ in frames), case in ("late", "lost_exit", "no_surface"))
