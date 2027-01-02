@@ -154,10 +154,7 @@ class RouteAdmission:
             return None
         rest = (0., 0., 0.)
         if grounding is not None and grounding[2] is self.position and grounding[:2] == (self._reports.ground_correction_tick, True):
-            vx, vy, vz = grounding[3]
-            if vx or vz or (vy and not math.isclose(vy, -0.0784, abs_tol=1e-6)):
-                return None
-            if self._motion.velocity not in (grounding[3], rest):
+            if not self._ground_correction_at_rest(grounding[3]):
                 return None
         else:
             teleport_rest = self._teleport_speed_rest

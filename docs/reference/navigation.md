@@ -1564,6 +1564,19 @@ with ordinary friction. Execution requires a simulated jump that accounts
 for head contact, landing and stopping. If the launch pose is uncertain,
 the bot cannot use a free jump arc under that roof.
 
+After an axial jump, a fresh ground correction can put the player's
+center on the landing while the body overlaps the level block ahead.
+If input is released and the player has stopped, a walk to a fixed goal
+can replan from that landing when the next step continues straight.
+The bot checks both dry supports and the path back to the landing center.
+
+The latest neutral input can still receive a correction with slight
+drift back toward the center. If ordinary ground friction predicts a stop
+in one tick, the bot can spend two neutral frames from the remaining
+budget to verify the stop. The center must stay on the landing. The bot
+rechecks both supports and zero velocity before replanning, even when the
+old route turned there. An airborne correction cannot confirm this landing.
+
 A two- or three-block dry descent can use a long landing lane or stop
 inside a single lower cell. Both require full dry support with ordinary
 friction, including mixed materials such as stone and dirt. The long
