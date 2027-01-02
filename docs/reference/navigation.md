@@ -1522,6 +1522,12 @@ landing in the window. The ice exit reserves nine ticks per block plus
 40 ticks for steering and braking. An ice start still uses the shorter
 ice-to-ice crossing limits above.
 
+On a turn onto ice, a downward correction over the
+landing can replace the earlier report against the bank. The current
+and projected footprints must overlap the ice, with the surface within
+one vertical step. The driver still requires a complete stop on the
+original landing and a current terrain observation through braking.
+
 A route can continue after an airborne correction against the bank only
 once the actor has released the controls and stopped fully on the bank.
 This local support expires with the route or a new position report.

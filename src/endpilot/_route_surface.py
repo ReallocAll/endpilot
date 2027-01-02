@@ -595,6 +595,22 @@ async def _settle(run, world, landing, generation, entry, *, wet, bank=None, ice
     return run.outcome("unknown", reason="stance_unavailable")
 
 
+def _ice_exit_report(lane, landing, report, face_report, brake_tick, eye, remaining, toward, inside):
+    """Match the final correction to the bank face or a descent directly over it."""
+    if not all(map(math.isfinite, report[3])) or toward < 0:
+        return False
+    x, height, z = report[2]
+    vx, vy, vz = report[3]
+    if height < eye:
+        return (abs(remaining) <= .001 or 0 < remaining <= toward and vy > 0
+                or lane.ice_runout == 2 and face_report is report and 0 < remaining <= 1 and toward > 0)
+    # The correction must already overlap the bank, with the landing
+    # plane within one vertical step. Still require the full local stop.
+    return (lane.bend is not None and inside(report[2]) and 0 < height - eye <= -vy
+            and report[0] <= brake_tick and landing in _walking_footprint(landing[1], x, z)
+            and landing in _walking_footprint(landing[1], x + vx, z + vz))
+
+
 async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
     """Keep the swimmer inside the verified lane and require a fresh dry landing."""
     actor, world = run.actor, run.world
@@ -687,7 +703,7 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
                 or sequence == run.reports.external_motion_position_sequence
                 or (brake_tick if ice == 2 else actor._tick) - report[0] > 32 or not reads.current or actor._positions.sequence != sequence
                 or abs(local(report[2])[0]) > .2
-                or not eye - (2 if ice else 1) <= report[2][1] < eye or actor._swimming is not False
+                or report[2][1] < eye - (2 if ice else 1) or actor._swimming is not False
                 or run.motion.jump.floor is not None or run.motion.velocity != (0., 0., 0.)
                 or abs(point[1] - eye) > .001 or not run.settled_controls()
                 or _walking_footprint(level, point[0], point[2]) != {landing}):
@@ -695,12 +711,9 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
         remaining = end - face - local(report[2])[1]
         if ice:
             # A water correction may precede contact by a fraction of one tick.
-            vx, vy, vz = report[3]
-            toward = vx * bx + vz * bz
-            if not all(map(math.isfinite, report[3])) or toward < 0:
-                return False
-            if (abs(remaining) > .001 and not (0 < remaining <= toward and vy > 0)
-                    and not (ice == 2 and face_report is report and 0 < remaining <= 1 and toward > 0)):
+            toward = report[3][0] * bx + report[3][2] * bz
+            if not _ice_exit_report(lane, landing, report, face_report, brake_tick,
+                                    eye, remaining, toward, inside):
                 return False
             if (actor._tick - brake_tick < 12 or not world.blocks.terrain.ice_stance(landing)
                     or not inside(point) or actor._ordinary_prediction_pose() is None):
@@ -712,7 +725,7 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
             run.travel.land(level)
             return True
         else:
-            if abs(remaining) > .001:
+            if report[2][1] >= eye or abs(remaining) > .001:
                 return False
             onward = bend.at(span + 1, level)
         run.travel.water_footing = generation, sequence, frozenset((landing, onward))
