@@ -60,3 +60,59 @@ def shelf_exit(frontier, limit):
         nodes, _, _, turns = yield from search.route_to(bank, frontier.previous)
         return NavigationPlan(*search.args, "partial", nodes + (stop,), cost=cost,
                               expanded=search.expanded, water_turns=turns, shelf_exit=dry)
+
+
+def ice_exit(frontier, limit):
+    """Before exiting sideways, check a second crossing clipped by this window."""
+    search, graph = frontier.search, frontier.prefix_graph
+    axes = search.goal_bounds.axial_exits(graph.origin, graph.rules.search_radius)
+    if (not axes or not graph.allow_water or search.start != graph.origin
+            or not isinstance(search.goal.goal, NearXZGoal) or graph.blocks._protocol != 2259
+            or not graph.permits_shallow_arrival() or search.wading_start
+            or search.launch.entry_edge is not None or search.moves.water_penalty
+            or search.window.handoffs is not None or search.window.preferred_handoffs
+            or not graph.rules.prefer_feasible_ordinary or any(r.extra_cost for r in graph.rules.step_regions)
+            or not all(map(graph.blocks.terrain.ice_stance, search.partial[0]))):
+        return
+    ox, _, oz = graph.origin
+    radius = graph.rules.search_radius
+    x, _, z = search.partial[0][-1]
+    if any((x - ox) * dx + (z - oz) * dz >= radius for dx, dz in axes):
+        return
+    credit = search.expanded + search.exit_credit(search.expanded)
+    terrain = graph.blocks.terrain
+    metric = search.distance_to_goal
+    children = {}
+    islands = []
+    for cell, parent in frontier.previous.items():
+        if parent is None or parent[1] != cell[1]:
+            continue
+        span = abs(parent[0] - cell[0]) + abs(parent[2] - cell[2])
+        if span == 1:
+            children.setdefault(parent, []).append(cell)
+        elif (4 <= span <= 16 and (parent[0] == cell[0] or parent[2] == cell[2])
+              and cell not in search.window.window_origins and metric(cell) < metric(graph.origin)
+              and terrain.ice_stance(cell) and terrain.ice_stance(parent)):
+            islands.append(cell)
+    for landing in islands:
+        shifted = graph._with_origin(landing)
+        pending = [landing]
+        while pending:
+            if search.expanded >= credit:
+                return
+            yield from search.pause()
+            if search.timed_out():
+                return search.budget_result()
+            bank = pending.pop()
+            search.expanded += 1
+            if not shifted.in_bounds(bank) or not terrain.ice_stance(bank):
+                continue
+            pending.extend(children.get(bank, ()))
+            for dx, dz in axes:
+                for stop, _, _ in frontier.direction_moves(shifted, bank, dx, dz):
+                    sx, _, sz = stop
+                    if ((sx - ox) * dx + (sz - oz) * dz > radius and metric(stop) < limit
+                            and terrain.ice_stance(stop) and stop not in search.window.window_origins
+                            and search.walk_edge(shifted, bank, stop, first=False) is True):
+                        yield from frontier.partial_route(landing, frontier.ranks[landing].cost)
+                        return
