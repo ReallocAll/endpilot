@@ -363,7 +363,7 @@ class _StandingGraph(GraphEdits):
             return self.blocks.terrain.wading_exit(source, landing)
         if x != source[0] and z != source[2]:
             return self.blocks.terrain.bent_water_crossing(
-                source, landing, in_bounds=self.in_bounds if bounded else None)
+                source, landing, in_bounds=self.in_bounds if bounded else None, allow_ice=self.permits_shallow_arrival())
         dx, dz = (x - source[0]) // span, (z - source[2]) // span
         shore = self.blocks.terrain.still_water_crossing(source, dx, dz, span) if span in _WATER_SPANS else False
         if shore is False:
@@ -376,9 +376,10 @@ class _StandingGraph(GraphEdits):
         if isinstance(shore, _WadingShore):
             return shore if not bounded or (self.in_bounds(landing)
                                              and self.in_bounds((x + dx, y, z + dz))) else False
-        if (shore is False and 8 <= span <= 16 and self.permits_shallow_arrival()
-                and (not bounded or self.in_bounds((x + 3 * dx, y, z + 3 * dz)))):
-            return self.blocks.terrain.straight_ice_lane(source, dx, dz, span)
+        runout = 2 if span < 8 else 3
+        if (shore is False and 4 <= span <= 16 and self.permits_shallow_arrival()
+                and (not bounded or self.in_bounds((x + runout * dx, y, z + runout * dz)))):
+            return self.blocks.terrain.ice_lane(source, dx, dz, span)
         if not bounded or not isinstance(shore, _OpenWaterShore):
             return shore
         return shore.bounded(landing, dx, dz, self.in_bounds)

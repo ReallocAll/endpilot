@@ -593,6 +593,7 @@ async def _surface_swim(run, source, landing, lane, generation):
     actor, world = run.actor, run.world
     bend, span = lane.bend, lane.span
     plan = run.cursor.plan
+    ice = lane.ice_runout
     if (not plan or bend is not None and (source, bend.corner, landing) not in plan.water_turns
             or not actor._water_ready() or run.reports.observed_ground is False
             or not actor._at_standing_height(source[1]) or run.motion.jump_was_pressed
@@ -624,10 +625,10 @@ async def _surface_swim(run, source, landing, lane, generation):
     def inside(p):
         u, v = local(p)
         if straight:
-            return eye - 2 <= p[1] < eye + 3 - _PLAYER_HEIGHT and abs(u) <= .2 and -.2 <= v <= end + 3.2
+            return eye - 2 <= p[1] < eye + 3 - _PLAYER_HEIGHT and abs(u) <= .2 and -.2 <= v <= end + ice + .2
         return eye - 2 <= p[1] < eye + 3 - _PLAYER_HEIGHT and (
             (-bend.offset - .2 <= u <= 0 and abs(v) <= .2)
-            or max(abs(u), abs(v)) <= 2.19 or (abs(u) <= .2 and 0 <= v <= end + 1.2))
+            or max(abs(u), abs(v)) <= 2.19 or (abs(u) <= .2 and 0 <= v <= end + (ice or 1) + .2))
 
     def verify(tick):
         _check_motion(run, generation)
@@ -656,13 +657,13 @@ async def _surface_swim(run, source, landing, lane, generation):
                 or sequence == run.reports.external_motion_position_sequence
                 or actor._tick - report[0] > 32 or not reads.current or actor._positions.sequence != sequence
                 or abs(local(report[2])[0]) > .2
-                or not eye - (2 if straight else 1) <= report[2][1] < eye or actor._swimming is not False
+                or not eye - (2 if ice else 1) <= report[2][1] < eye or actor._swimming is not False
                 or run.motion.jump.floor is not None or run.motion.velocity != (0., 0., 0.)
                 or abs(point[1] - eye) > .001 or not run.settled_controls()
                 or _walking_footprint(level, point[0], point[2]) != {landing}):
             return False
         remaining = end - face - local(report[2])[1]
-        if straight:
+        if ice:
             # A water correction may precede contact by a fraction of one tick.
             vx, vy, vz = report[3]
             toward = vx * bx + vz * bz
@@ -696,7 +697,7 @@ async def _surface_swim(run, source, landing, lane, generation):
 
     while True:
         run._check_frame_allowance()
-        if straight and reads is not None and not reads.current:
+        if ice and reads is not None and not reads.current:
             return run.abandon("unknown", "edge_unavailable")
         if reads is None or not reads.current:
             reads = world.blocks.terrain_proof()
@@ -719,13 +720,13 @@ async def _surface_swim(run, source, landing, lane, generation):
             turned = True
         if turned and v >= end - .12 and point[1] >= eye - .001:
             brake_tick = actor._tick
-            if straight:
+            if ice:
                 with world.blocks._track_navigation_terrain(reads):
                     if (abs(point[1] - eye) > .001 or run.motion.jump.floor is not None
                             or not coast_fits(point, run.motion.velocity)):
                         return run.abandon("unknown", "stance_unavailable")
             return await _settle(run, world, landing, generation, entered, wet=False, bank=landed,
-                                 ice_reads=reads if straight else None)
+                                 ice_reads=reads if ice else None)
         if turned:
             side = max(-.95, min(.95, -2 * u - 9 * along))
             dx, dz = bx + side * ax, bz + side * az

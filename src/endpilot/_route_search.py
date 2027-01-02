@@ -135,7 +135,7 @@ class RouteSearch:
         reserve = _WATER_MIN_TICKS
         if isinstance(shore, _SurfaceSwim):
             # Reserve steering and braking time beyond the short crossing minimum.
-            reserve = max(reserve, 9 * shore.span + 40 if shore.bend is None else 6 * shore.span + 20)
+            reserve = max(reserve, 9 * shore.span + 40 if shore.ice_runout else 6 * shore.span + 20)
         if isinstance(shore, _WadingShore):
             if shore.deep is None:
                 # Approach, then settle at the lip, rise and brake on land.
