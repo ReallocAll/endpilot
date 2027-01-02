@@ -1,4 +1,4 @@
-"""Bounded dry detours continuing the side of a previous window exit."""
+"""Bounded dry detours along a verified side of a window."""
 
 from dataclasses import dataclass
 from fractions import Fraction
@@ -24,17 +24,44 @@ class SideDetour:
     reads: TerrainProof
 
 
-def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Generator[int, None, SideDetour | None]:
+def _ice_side(search, dx, dz, advance, scanned, limit):
+    """Require a single reversible, level ice crossing past a lateral face."""
+    graph = search.graph
+    blocks = graph.blocks
+    side = None
+    for sign in (-1, 1):
+        a = search.start
+        for _ in range(graph.rules.search_radius + 1):
+            if search.expanded >= limit:
+                return
+            yield from search.pause()
+            if search.timed_out() or not scanned.current:
+                return
+            search.expanded += 1
+            b = a[0] + sign * dz, a[1], a[2] - sign * dx
+            with blocks._track_navigation_terrain(scanned):
+                if not blocks.terrain.ice_stance(b) or advance(graph, a, b) is None:
+                    break
+            a = b
+        else:
+            if side is not None:
+                return
+            side = sign
+    return side
+
+
+def probe_side_detour(search: "StandingSearch", previous_origin: Cell | None) -> Generator[int, None, SideDetour | None]:
     """Try one side after admission and pass selection, leaving other searches intact.
 
-    The caller supplies the preceding committed origin. Window history is
-    unordered and cannot by itself identify which way the player approached.
+    The caller supplies the preceding committed origin, or None only for
+    an unresolved first ice window. Unordered history cannot show approach.
     Exhausting the probe never establishes unreachability.
     """
     graph, start, launch = search.graph, search.start, search.launch
     rules, origins = graph.rules, search.window.window_origins
+    ice_start = previous_origin is None
     if (not rules.prefer_feasible_ordinary or start != graph.origin
-            or not origins or previous_origin not in origins or search.window.preferred_handoffs
+            or not origins or search.window.preferred_handoffs
             or not isinstance(search.goal.goal, NearXZGoal) or search.window.follow_partial is not None
             or rules.max_digs != 0 or rules.max_placements != 0 or search.can_use_passages
             or rules._ordinary_steps_only or graph.allow_parkour or launch.entry_edge is not None
@@ -46,24 +73,29 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
         return
     dx, dz = axes[0]
     x, _, z = start
-    # The previous window ended on one side perpendicular to the goal.
-    offset = (x - previous_origin[0]) * dz - (z - previous_origin[2]) * dx
-    # After a forward exit a diagonal target may lie across a ridge.
-    # Continue the actual lateral drift only when it leads away from
-    # the secondary target axis. A failed probe never authorizes a drop.
-    diagonal = len(axes) == 2
-    if diagonal:
-        along = (x - previous_origin[0]) * dx + (z - previous_origin[2]) * dz
-        tx, tz = axes[1]
-        if along != radius or offset * (tx * dz - tz * dx) >= 0:
-            return
-    elif abs(offset) != radius:
-        return
-    side = 1 if offset > 0 else -1
-    metric = graph._window_metric(search.goal)
-    if metric is None or metric(start) >= metric(previous_origin):
-        return
     blocks = graph.blocks
+    diagonal = len(axes) == 2
+    metric = graph._window_metric(search.goal)
+    if metric is None:
+        return
+    if ice_start:
+        if (diagonal or origins != {start} or rules.allow_parkour or not blocks.terrain.ice_stance(start)):
+            return
+    else:
+        if previous_origin not in origins or metric(start) >= metric(previous_origin):
+            return
+        # After a forward exit a diagonal target may lie across a ridge.
+        # Continue the actual lateral drift only when it leads away from
+        # the secondary target axis. A failed probe never authorizes a drop.
+        offset = (x - previous_origin[0]) * dz - (z - previous_origin[2]) * dx
+        if diagonal:
+            along = (x - previous_origin[0]) * dx + (z - previous_origin[2]) * dz
+            tx, tz = axes[1]
+            if along != radius or offset * (tx * dz - tz * dx) >= 0:
+                return
+        elif abs(offset) != radius:
+            return
+        side = 1 if offset > 0 else -1
     scanned = blocks._collect_navigation_reads or blocks.terrain_proof()
     limit = search.expanded + search.exit_credit(search.expanded)
     levels = (0, 1, -1) if graph.allow_vertical else (0,)
@@ -75,7 +107,8 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
     def advance(window, a, b):
         used = launch.used_ascents
         if (b in origins or (a, b) in used or (b, a) in used
-                or not blocks.terrain.cruise_stance(b)):
+                or not (blocks.terrain.cruise_stance(b)
+                        or ice_start and (blocks.terrain.ice_stance(b) or graph.tread_kind(b) == "snow"))):
             return None
         if not window.in_bounds(b):
             if a not in windows:
@@ -92,31 +125,40 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
                 return window
         return None
 
+    if ice_start:
+        side = yield from _ice_side(search, dx, dz, advance, scanned, limit)
+        if side is None:
+            return
+
+    launch_stance = blocks.terrain.ice_stance if ice_start else blocks.terrain.cruise_stance
+
     def forward(cell):
         return (cell[0] - x) * dx + (cell[2] - z) * dz
 
-    def priority(cell, cost):
+    def progress(cell, peak):
         # Reward continuing around the obstacle for at most two windows,
         # then prefer the return towards the goal. Only queue order changes.
         lateral = ((cell[0] - x) * dz - (cell[2] - z) * dx) * side
-        return cost - weight * (forward(cell) + min(lateral, 2 * radius))
+        # On an initial ice shelf the return turn must not undo all
+        # lateral credit before the path has reached the far bank.
+        return min(max(lateral, peak) if ice_start else lateral, 2 * radius)
 
     serial = count()
-    queue = [(0, Fraction(), next(serial), start, start, (start,))]
+    queue = [(0, Fraction(), next(serial), start, start, (start,), 0)]
     best = {(start, start): Fraction()}
     closed = set()
     while queue and search.expanded < limit:
         yield from search.pause()
         if search.timed_out() or not scanned.current:
             return
-        _, cost, _, a, origin, path = heappop(queue)
+        _, cost, _, a, origin, path, peak = heappop(queue)
         if (a, origin) in closed:
             continue
         closed.add((a, origin))
         search.expanded += 1
         window = windows[origin]
         with blocks._track_navigation_terrain(scanned):
-            if a == start and not blocks.terrain.cruise_stance(a):
+            if a == start and not launch_stance(a):
                 return
             # Require real progress beyond the old face, not a closer point
             # inside the same pocket. Prove one further step in this window.
@@ -146,7 +188,9 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
                         if key in closed or key in best and price >= best[key]:
                             continue
                         best[key] = price
-                        heappush(queue, (priority(b, price), price, next(serial), *key, (*path, b)))
+                        credit = progress(b, peak)
+                        priority = price - weight * (forward(b) + credit)
+                        heappush(queue, (priority, price, next(serial), *key, (*path, b), credit))
                 continue
         if search.expanded + len(path) > limit:
             return
@@ -160,7 +204,7 @@ def probe_side_detour(search: "StandingSearch", previous_origin: Cell) -> Genera
                 return
             search.expanded += 1
             with blocks._track_navigation_terrain(selected):
-                if not i and not blocks.terrain.cruise_stance(source):
+                if not i and not launch_stance(source):
                     return
                 step = advance(window, source, landing)
                 if step is None:

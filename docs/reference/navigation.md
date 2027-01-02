@@ -986,6 +986,15 @@ of that probe preserves the uncertainty. The complete planner can still
 use the remaining budget. Read [the independent route check](../../scripts/navigation_check.md)
 to compare recovery events with actual movement on a test server.
 
+For a fixed `NearXZGoal` beyond one side of the first window, a stalled
+ordinary search starting on ice can also check for a way around an
+unresolved exit. Exactly one lateral direction must have a level strip
+of verified ice extending past the window. The probe checks each step
+in both directions and looks for an onward route within the existing
+expansion and time limits. The ice strip alone never authorizes movement.
+Missing support or a second qualifying strip leaves the original result
+in place.
+
 ### Bounded ordinary-route acceptance
 
 The archived source for this trial was `76ebc389b536279abf5b94cd1825a4806dd50847`.
