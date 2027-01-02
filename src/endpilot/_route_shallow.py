@@ -8,7 +8,7 @@ from ._movement_wire import InputReceipt
 from ._route_input import _ordinary_release_ticks, release
 from ._route_motion import LandingRest, _StraightWalkUnsafe, _WalkInterrupted, _walking_footprint
 from ._route_state import CONTROL_RELEASE
-from .simulation import _GROUND_FRICTION, _REST_SPEED, _capture_terrain, _clip_step, _horizontal_velocity
+from .simulation import _GROUND_FRICTION, _JUMP_GRAVITY, _REST_SPEED, _capture_terrain, _clip_step, _horizontal_velocity
 
 
 async def enter_shallows(run, source, landing, *, bank=None):
@@ -269,12 +269,35 @@ async def _brake_on_bank(run, landing, dx, dz, generation, report, check_lane):
     return stopped
 
 
-async def _settle(run, world, landing, generation, entry, *, wet, bank=None, ice_reads=None, recheck=None, stopped=None):
+def _dry_bank_rest(landing, report, neutral_frames):
+    """Bound the full residual coast on a dry landing with ordinary friction."""
+    x, eye, z = report[2]
+    vx, vy, vz = report[3]
+    y = landing[1]
+    speed = math.hypot(vx, vz)
+    if (not (abs(eye - y - 1.62) <= .001 and -_JUMP_GRAVITY <= vy <= 0 and speed < _REST_SPEED)
+            or _walking_footprint(y, x, z) != {landing}):
+        return False
+    if speed == 0:
+        return True
+    # Even without the rest cutoff, the remaining geometric series must
+    # end over the same support. A later report restarts the neutral count.
+    drag = 1 - _GROUND_FRICTION
+    return (neutral_frames >= _ordinary_release_ticks(speed)
+            and _walking_footprint(y, x + vx / drag, z + vz / drag) == {landing})
+
+
+async def _settle(run, world, landing, generation, entry, *, wet, bank=None, ice_reads=None, recheck=None,
+                  stopped=None, dry_stop=False):
     # A held jump can cross the lip before the server reports the last
     # airborne arc. Release both keys and allow one arc to finish.
     if not await release(run, budgeted=True):
         return run.outcome("budget")
     actor = run.actor
+    strict_stop = dry_stop or ice_reads is not None
+    retained = None
+    neutral_frames = 0
+
     def verify_bank(tick=None):
         _check_motion(run, generation)
         if recheck is not None:
@@ -288,13 +311,16 @@ async def _settle(run, world, landing, generation, entry, *, wet, bank=None, ice
     for _ in range(20):
         verify_bank()
         correction = run.reports.server_grounding
+        if dry_stop and retained is not correction:
+            retained, neutral_frames = correction, 0
         if bank is not None and bank(correction):
             return None
         if (stopped is not None and stopped()) or (correction is not None and correction[0] >= entry and correction[1]
                 and correction[2] is actor.position and actor.input_position == actor.position
                 and actor._foot_cell(actor.position) == landing
-                and (ice_reads is None or (run.motion.velocity == (0., 0., 0.) and run.settled_controls()
-                                            and correction[3][0] == correction[3][2] == 0.))
+                and (not dry_stop or _dry_bank_rest(landing, correction, neutral_frames))
+                and (ice_reads is None or correction[3][0] == correction[3][2] == 0.)
+                and (not strict_stop or run.motion.velocity == (0., 0., 0.) and run.settled_controls())
                 and run.surfaces.horizontal_speed() < _REST_SPEED):
             # Refresh air and movement capabilities after surfacing. Only
             # the horizontal window moves with the new shallow stance.
@@ -315,7 +341,17 @@ async def _settle(run, world, landing, generation, entry, *, wet, bank=None, ice
                     world.restart_window(landing)
                 run.travel.land(landing[1])
             return None
-        if ice_reads is None and recheck is None:
+        if dry_stop and correction is not None and correction[1]:
+            receipt = InputReceipt()
+            origin = actor.input_position
+            await run.send_input(FrameIntent(hooks=SubmissionChecks(on_transport_send=verify_bank)), receipt=receipt)
+            if (receipt.confirmed and receipt.current(run.reports) and receipt.tick > correction[0]
+                    and run.reports.server_grounding is correction and correction[2] is actor.position
+                    and origin == actor.input_position == actor.position and run.motion.velocity == (0., 0., 0.)):
+                neutral_frames += 1
+            else:
+                neutral_frames = 0
+        elif ice_reads is None and recheck is None:
             await run.send_input()
         else:
             await run.send_input(FrameIntent(hooks=SubmissionChecks(on_transport_send=verify_bank)))

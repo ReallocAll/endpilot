@@ -1532,6 +1532,17 @@ After releasing forward input, the driver can spend up to 24 neutral
 ticks waiting for a correction covering the final push. It keeps checking
 the water column, air supply and original bank under the same budget.
 
+On 2259 a straight surface swim can also connect two ordinary dry banks
+without a shallow shelf. The current lane spans 8 to 12 blocks, including
+an optional dry approach step. It requires three layers of still water,
+solid bank faces, three blocks of clearance and two additional dry
+braking columns within the search window. Only a new grounded correction
+during braking can confirm that the player stopped on the far bank.
+If that report shows nonzero horizontal speed below the ordinary rest
+threshold, two confirmed neutral inputs must leave the position unchanged
+with zero local velocity. The full remaining coast under ordinary ground
+friction must fit on the same landing block. This allowance excludes ice.
+
 With swimming enabled on protocol 2259, a straight surface crossing can
 connect level ice banks 4 to 16 blocks apart along one axis. This needs
 three layers of still water between the banks, three blocks of overhead

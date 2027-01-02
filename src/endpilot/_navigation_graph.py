@@ -377,7 +377,7 @@ class _StandingGraph(GraphEdits):
             return shore if not bounded or (self.in_bounds(landing)
                                              and self.in_bounds((x + dx, y, z + dz))) else False
         if shore is False and 4 <= span <= 16 and self.permits_shallow_arrival():
-            return self.blocks.terrain.ice_lane(source, dx, dz, span, in_bounds=self.in_bounds if bounded else None)
+            return self.blocks.terrain.surface_lane(source, dx, dz, span, in_bounds=self.in_bounds if bounded else None)
         if not bounded or not isinstance(shore, _OpenWaterShore):
             return shore
         return shore.bounded(landing, dx, dz, self.in_bounds)

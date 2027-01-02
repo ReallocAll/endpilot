@@ -160,7 +160,7 @@ async def wade_from_bank(run, step, source, landing, *, shallow=False):
     span = abs(landing[0] - source[0]) + abs(landing[2] - source[2])
     shore = (blocks.terrain.shallow_arrival(source, landing, in_bounds=run.world.graph.in_bounds)
              if shallow else run.world.graph._water_shore(source, landing, span))
-    if (isinstance(shore, _SurfaceSwim) and shore.ice_runout and contact is not None
+    if (isinstance(shore, _SurfaceSwim) and (shore.ice_runout or shore.dry_runout) and contact is not None
             and not (shallow or step.deck_walk or step.descent_walk or run.has_passage_permissions
                      or run.goal_spec.pickup or run.goal_spec.follow_wake)
             and run.unassisted_route and run.cursor.current_goal.fixed_walk_goal()):
@@ -702,10 +702,11 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
     bend, span = lane.bend, lane.span
     plan = run.cursor.plan
     ice = lane.ice_runout
-    coast = 0 if lane.isolated else ice
+    dry = lane.dry_runout
+    coast = 0 if lane.isolated else ice or dry
 
     def launchable():
-        return (ice and bank.navigation_only and bank.position is actor.input_position
+        return ((ice or dry) and bank.navigation_only and bank.position is actor.input_position
                 and actor._idle_motion.contact_at(world.blocks, source[1]) is bank
                 and actor._foot_cell(bank.position) == source and run.settled_controls()
                 and run.motion.velocity == (0., 0., 0.) and not run.controls.release_sneak)
@@ -717,14 +718,7 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
             or run.surfaces.horizontal_speed() >= _REST_SPEED):
         return run.abandon("unknown", "edge_unavailable")
     straight = bend is None
-    if straight:
-        cx, level, cz = source
-        bx, bz = (landing[0] - cx) // span, (landing[2] - cz) // span
-        ax, az = -bz, bx
-    else:
-        ax, az = bend.incoming
-        bx, bz = bend.outgoing
-        cx, level, cz = bend.corner
+    (cx, level, cz), (ax, az), (bx, bz) = lane.axes(source, landing)
     eye = level + 1.62
     face = .5 + _PLAYER_HALF_WIDTH
     end = span if straight else span - bend.offset
@@ -780,11 +774,15 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
     def support(x, z):
         return eye if landing in _walking_footprint(level, x, z) else None
 
+    def check_dry_bank():
+        if not reads.current or actor._swimming is not False or actor.input_position is None or not inside(actor.input_position):
+            raise _WalkInterrupted(run.abandon("unknown", "edge_unavailable"))
+
     def landed(report):
         # A correction against the bank can be the last one before a
         # fully simulated exit arc. Carry support only inside this route.
         point = actor.input_position
-        if (report is None or report[1] or report[0] < entered or report[2] is not actor.position
+        if (dry or report is None or report[1] or report[0] < entered or report[2] is not actor.position
                 or sequence == run.reports.external_motion_position_sequence
                 or (brake_tick if ice == 2 else actor._tick) - report[0] > 32 or not reads.current or actor._positions.sequence != sequence
                 or abs(local(report[2])[0]) > .2
@@ -826,7 +824,7 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
 
     while True:
         run._check_frame_allowance()
-        if ice and reads is not None and not reads.current:
+        if (ice or dry) and reads is not None and not reads.current:
             return run.abandon("unknown", "edge_unavailable")
         if reads is None or not reads.current:
             reads = world.blocks.terrain_proof()
@@ -865,15 +863,18 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
                     if (abs(point[1] - eye) > .001 or run.motion.jump.floor is not None
                             or not coast_fits(point, run.motion.velocity)):
                         return run.abandon("unknown", "stance_unavailable")
-            return await _settle(run, world, landing, generation, entered, wet=False, bank=landed,
-                                 ice_reads=reads if ice else None)
+            return await _settle(run, world, landing, generation, brake_tick if dry else entered, wet=False,
+                                 bank=landed, ice_reads=reads if ice else None,
+                                 recheck=check_dry_bank if dry else None, dry_stop=bool(dry))
         if turned:
             side = max(-.95, min(.95, -2 * u - 9 * along))
             dx, dz = bx + side * ax, bz + side * az
         else:
             dx, dz = ax, az
         actor._set_facing(0., math.degrees(math.atan2(-dx, dz)))
-        wet = point[1] < eye - .001 or (run.reports.observed_ground is False and v < end - .5)
+        # A dry launch can retain an older airborne correction from a previous crossing.
+        wet = point[1] < eye - .001 or (run.reports.observed_ground is False and v < end - .5
+                                        and (not dry or report is not None and report[0] >= entered))
         thrust = 1.
         if lane.isolated or ice and bend and turned:
             speed = vx * bx + vz * bz

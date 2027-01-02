@@ -82,6 +82,13 @@ class _SurfaceSwim:
     ice_runout: int = 0
     isolated: bool = False
     dry_to_ice: bool = False
+    dry_runout: int = 0
+
+    def axes(self, source, landing):
+        if self.bend is not None:
+            return self.bend.corner, self.bend.incoming, self.bend.outgoing
+        dx, dz = (landing[0] - source[0]) // self.span, (landing[2] - source[2]) // self.span
+        return source, (-dz, dx), (dx, dz)
 
 
 _WaterShore = _SurfaceSwim | _OpenWaterShore | _RoofedWaterShore | _WadingShore
@@ -318,6 +325,42 @@ class WaterTerrain:
             return False
         return _terrain_verdict((None if state is None else True, self.world.air(floor, layer=1), self.flat_stance(cell),
                                  *(self.stance_clearance((x, h, z)) for h in range(y, y + 3))))
+
+    def surface_lane(self, source, dx, dz, span, *, in_bounds=None):
+        """A deep, shelf-free crossing between ordinary banks or two ice banks."""
+        if self.world._protocol != 2259:
+            return False
+        if self.ice_stance(source):
+            return self.ice_lane(source, dx, dz, span, in_bounds=in_bounds)
+        # Keep room to start the liquid rise, as for a turn. Stay within
+        # the twelve-block surface approach and its measured entry reserve.
+        if not _TURN_LEG <= span <= 12:
+            return False
+        x, y, z = source
+        runout = 2
+        if in_bounds and not in_bounds((x + (span + runout) * dx, y, z + (span + runout) * dz)):
+            return False
+        # The surface scan can include one dry step before the first wet column.
+        if self.still_water((x + 2 * dx, y - 1, z + 2 * dz)) is False:
+            return False
+        entry = 2 if self.still_water((x + dx, y - 1, z + dz)) is False else 1
+        unknown = False
+        for n in range(span + runout + 1):
+            i, k = x + dx * n, z + dz * n
+            checks = []
+            if entry <= n < span:
+                checks.extend(self.still_water((i, h, k)) for h in range(y - 3, y))
+            else:
+                # A full bank face at both lips, then ordinary support
+                # through the dry braking distance.
+                base = y - 3 if n in (entry - 1, span) else y - 1
+                checks.extend(self.world._dry_full_support((i, h, k), excluded=_UNSTABLE_WATER_FOOTING,
+                                                           ordinary_friction=True) for h in range(base, y))
+            checks.extend(self.stance_clearance((i, h, k)) for h in range(y, y + 3))
+            if False in checks:
+                return False
+            unknown |= None in checks
+        return None if unknown else _SurfaceSwim(None, span, dry_runout=runout)
 
     def ice_lane(self, source, dx, dz, span, *, bend=None, in_bounds=None):
         """A surface swim to a flat ice bank with room to coast after release."""
