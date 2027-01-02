@@ -181,12 +181,21 @@ class SnowStep(IsolatedAsyncioTestCase):
             with self.subTest(ground=ground):
                 bot, actor, blocks = self.banks(ground=ground)
                 put_block(blocks, (1, 67, 0, 0), self.layers[3])
-                steps = [((1, 67, 0), 67.375)]
-                if ground is True:
-                    steps.append(((0, 66, 0), 66.25))
-                for goal, height in steps:
+                for goal, height in (((1, 67, 0), 67.375), ((0, 66, 0), 66.25)):
                     result = await bot.navigate(FootGoal(goal), rules=self.rules, ticks=40, timeout=5)
                     self.assertTrue(result.arrived, result)
                     self.assertAlmostEqual(bot.movement_state.feet_position[1], height)
                     self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
                     self.assertFalse(result.input_release_unconfirmed)
+
+    async def test_changed_snow_invalidates_the_stop_before_return(self):
+        bot, actor, blocks = self.banks()
+        put_block(blocks, (1, 67, 0, 0), self.layers[3])
+        up = await bot.navigate(FootGoal((1, 67, 0)), rules=self.rules, ticks=40, timeout=5)
+        self.assertTrue(up.arrived)
+        put_block(blocks, (1, 67, 0, 0), self.layers[2])
+        self.sent.clear()
+        down = await bot.navigate(FootGoal((0, 66, 0)), rules=self.rules, ticks=40, timeout=5)
+        self.assertFalse(down.arrived)
+        self.assertFalse(down.movement_attempted)
+        self.assertFalse(any(packet.move.x or packet.move.y for packet in self.sent))

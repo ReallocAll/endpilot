@@ -1304,6 +1304,9 @@ does not change the server ground flag or authorize a jump back up.
 A new action still checks support at its actual starting height.
 When grounding is unreported, a confirmed neutral input at rest on a
 single raised snow layer can carry that support into the next walk.
+At the end of a snow jump or drop, navigation can spend a spare tick
+to confirm the stop. A braking input sent while moving cannot attest
+to rest.
 The evidence expires if the player moves, even after returning to the
 same coordinates. The bot checks the supporting terrain again.
 
