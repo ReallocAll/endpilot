@@ -10,7 +10,7 @@ from itertools import pairwise
 import math
 from typing import Literal
 
-from .stair_motion import Surface, _footprint, is_stair_ascent, stair_edge, tread_direct, tread_kind
+from .stair_motion import Surface, _footprint, is_stair_ascent, snow_step, snow_step_levels, stair_edge, tread_direct, tread_kind
 from .simulation import (
     _is_dry_ledge_drop, _runout,
     PlayerSimulationState, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE,
@@ -647,6 +647,12 @@ class _StandingGraph(GraphEdits):
                 return first
             x, _, z = source
             centered = tread_direct(self.blocks, (x + .5, first, z + .5), destination)
+            if centered is False and allow_ordinary and direct is not None:
+                levels = snow_step_levels(self, source, destination)
+                if isinstance(levels, tuple):
+                    motion = snow_step(self, source, destination, levels, origin=tread_origin)
+                    return True if isinstance(motion, _OrdinaryEdge) else motion
+                return levels
             return None if direct is None and centered is False else centered
         if (span := _water_crossing_span(source, destination)) is not None:
             shore = self._water_shore(source, destination, span, bounded=bounded)

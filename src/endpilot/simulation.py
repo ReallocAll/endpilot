@@ -621,11 +621,13 @@ def _ordinary_step_memo(launch):
 
 def _ordinary_step_edge(
     blocks, destination, kind, state: PlayerSimulationState, *, axial_source=None, contact_ascent=False,
-    immediate_jump=False, allow_ice=False, compact_drop=False,
+    immediate_jump=False, allow_ice=False, compact_drop=False, snow_height=None,
 ) -> _OrdinaryEdge | Literal[False] | None:
     feet = state.feet_position
     x, y, z = destination
-    height = y - 1 / 16 if blocks.terrain.dry_grass_path_stance(destination) is True else y
+    height = snow_height
+    if height is None:
+        height = y - 1 / 16 if blocks.terrain.dry_grass_path_stance(destination) is True else y
     center = x + .5, height, z + .5
     center_pose = _capture_pose(blocks, center, (.6, 1.8), 0.0, ordinary=True, allow_ice=allow_ice)
     if not isinstance(center_pose, PlayerSimulationState):
@@ -638,7 +640,8 @@ def _ordinary_step_edge(
 
     floor = min(height, state.feet_position[1])
     if kind == "jump" and not 0 <= state.feet_position[1] - height <= 1.0625:
-        if not (contact_ascent and math.isclose(height - state.feet_position[1], 1., abs_tol=.001)):
+        if not (contact_ascent and math.isclose(height - state.feet_position[1], 1., abs_tol=.001)
+                or snow_height is not None and 0 < height - state.feet_position[1] <= 1.):
             return False
     if kind == "drop" and not .5 < state.feet_position[1] - height <= 1.0625:
         if axial_source is None or not _is_dry_ledge_drop(axial_source,destination):

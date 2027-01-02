@@ -31,6 +31,8 @@ from .simulation import (
 )
 from .stair_motion import (
     is_stair_ascent,
+    snow_step,
+    snow_step_levels,
     tread_direct,
 )
 
@@ -136,6 +138,8 @@ async def advance(run: NavigationRun, step: RouteStep):
         height = run.surfaces.tread_contact()
         tread_start = (height is not None and height is not False
                        and tread_direct(run.world.blocks, (step.x, height, step.z), run.cursor.route[1]) is True)
+        if not tread_start and stopped_here:
+            tread_start = isinstance(snow_step_levels(run.world.graph, step.current, active[1]), tuple)
     step.tread_align = entering_tread and not tread_start
     if (run.cursor.route[0][1] == step.current_y and not step.tread_align
             and (stopped_here or through_center or ladder_top or door_stair_start or tread_start)):
@@ -249,6 +253,13 @@ async def choose(run: NavigationRun, step: RouteStep):
         crossing = (LadderClimb if dy > 0 else LadderDescent)(run).run
     elif run.edges.traverses(source, landing):
         return await cross_treads(run, step, traversal=True)
+    elif dy and graph.uses_tread(source, landing) and isinstance(snow_step_levels(graph, source, landing), tuple):
+        decision = await prepare_crossing(run, step, "tread")
+        if decision is not None:
+            return decision
+        if run.controls.release_input:
+            return await release_and_recheck(run)
+        return await cross(run, "tread", cross_snow_step(run, source, landing), prefix=[landing])
     elif step.idle_contact is not None and not graph.is_door(landing) and (
             is_stair_ascent(source, landing) or dy == 1 and graph.uses_tread(source, landing)):
         return await cross_treads(run, step, [landing])
@@ -408,6 +419,51 @@ async def prepare_crossing(run, step, mode):
             or (step.descent_walk and mode != "drop"
                 and (mode != "rise" or run.world.graph.ascent_jump_boost != 0))):
         return run.abandon("unknown", "edge_unavailable")
+
+
+async def cross_snow_step(run, source, landing):
+    """Jump or descend from rest. Keep the fractional tread as the arrival reference."""
+    actor, blocks = run.actor, run.world.blocks
+    reads = blocks.terrain_proof()
+    position = actor.input_position
+
+    def departure():
+        if (run.controls.release_input or actor.input_position is not position
+                or run.reports.observed_ground is False or any(run.motion.velocity) or not reads.current
+                or actor._navigation_ascent_boost(blocks) != 0):
+            return None
+        pose = actor._stopped_input_pose(blocks, owner="navigation")
+        if (pose is None or actor._foot_cell(position) != source
+                or not run.surfaces.at_center(source, position[0], position[2])):
+            return None
+        return pose[2], (0., 0.)
+
+    origin = departure()
+    if origin is None:
+        return run.abandon("unknown", "landing_unconfirmed")
+    with blocks._track_navigation_terrain(reads):
+        levels = snow_step_levels(run.world.graph, source, landing)
+    if not isinstance(levels, tuple):
+        return "edge_unavailable"
+    edge = snow_step(run.world.graph, source, landing, levels, origin=origin[0])
+    if not isinstance(edge, _OrdinaryEdge):
+        return run.abandon("unknown", "edge_unavailable")
+    supported = run.reports.observed_ground is None
+    if edge.kind == "jump":
+        launch = "supported_rise" if supported else "contact_rise"
+    else:
+        launch = "supported_drop" if supported else "ordinary"
+    result = await OrdinaryCrossing(run).run(edge, landing, departure=departure, launch=launch, snow_reads=reads)
+    if result is not None:
+        return result
+    if (not reads.current or actor.input_position is None or actor._foot_cell(actor.input_position) != landing
+            or not run.surfaces.reached_cell(landing, actor.input_position[0], actor.input_position[2])):
+        return run.abandon("unknown", "position_changed")
+    if supported:
+        run.controls.bind_contact(actor._idle_motion.unreported_reference(
+            blocks, actor._unreported_ground_pose(blocks), actor.input_position))
+    if run.surfaces.tread_contact() != levels[1]:
+        return run.abandon("unknown", "landing_unconfirmed")
 
 
 async def cross_treads(run, step, treads=None, platforms=(), *, traversal=False):

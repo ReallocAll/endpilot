@@ -8,6 +8,7 @@ from math import ceil, floor
 from .simulation import (
     _CONTACT_EPSILON as _TREAD_CONTACT_EPSILON, _EPSILON, _PLAYER_HEIGHT as _HEIGHT,
     _PLAYER_HALF_WIDTH as _HALF_WIDTH, _SHAPE_BOTTOM, _SHAPE_TOP, _world_boxes,
+    PlayerSimulationState, _OrdinaryEdge, _ordinary_launch_pose, _ordinary_step_edge,
 )
 
 _MAX_RISE = .5625
@@ -226,6 +227,47 @@ def tread_direct(blocks, origin, cell, *, axis_orders=False):
     x, _, z = cell
     level = Surface.TREAD.sweep(blocks, origin, (x + .5, z + .5), end_height=target, axis_orders=axis_orders)
     return None if level is None else level is not False and level == target
+
+
+def snow_step_levels(graph, source, landing):
+    """Two supported snow surfaces whose actual rise exceeds the walking step."""
+    if (abs(source[1] - landing[1]) != 1 or not graph.allow_short_descent or graph.ascent_jump_boost != 0
+            or graph.rules._ordinary_steps_only or graph.blocks._protocol not in (2225, 2259)):
+        return False
+    blocks = graph.blocks
+    levels = []
+    for cell in (source, landing):
+        x, y, z = cell
+        if blocks.observed_block_name(cell) != "minecraft:snow_layer":
+            return False
+        backing = blocks._dry_full_support((x, y - 1, z), ordinary_friction=True)
+        if backing is not True:
+            return backing
+        level = Surface.TREAD.stance(blocks, cell)
+        if level is None or level is False:
+            return level
+        levels.append(level)
+    if not _MAX_RISE < abs(levels[0] - levels[1]) <= 1.:
+        return False
+    return tuple(levels)
+
+
+def snow_step(graph, source, landing, levels, *, origin=None):
+    """Prove the return from rest and the outward motion from the actual stance."""
+    def motion(a, b, first, last, feet):
+        if feet is None:
+            feet = (a[0] + .5, first, a[2] + .5)
+        launch = _ordinary_launch_pose(graph.blocks, a, (feet, (0., 0.)))
+        if not isinstance(launch, PlayerSimulationState):
+            return launch
+        kind = "jump" if last > first else "drop"
+        return _ordinary_step_edge(graph.blocks, b, kind, launch, snow_height=last, immediate_jump=True)
+
+    first, last = levels
+    reverse = motion(landing, source, last, first, None)
+    if not isinstance(reverse, _OrdinaryEdge):
+        return reverse
+    return motion(source, landing, first, last, origin)
 
 
 def is_stair_ascent(source, bank):
