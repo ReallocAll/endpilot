@@ -9,7 +9,8 @@ from endpilot import Client, FootGoal
 from endpilot._movement_intent import ControlIntent, FrameIntent
 from endpilot.block_data import _hashes_for_name
 from native_ground import RegionNativeModel, RULES, put_block
-from endpilot._route_action import NavigationRun, _ordinary_release_seconds
+from endpilot._route_action import NavigationRun
+from endpilot._route_input import _ordinary_release_seconds
 from endpilot._route_motion import _WalkInterrupted
 from endpilot._route_state import CONTROL_RELEASE
 import test_navigation_input_receipts as receipts
@@ -74,6 +75,38 @@ class NavigationReleaseReserve(IsolatedAsyncioTestCase):
                 elif seconds == .32:
                     self.assertEqual(walk, [True, False] if delayed else [True, False, False])
                     self.assertEqual(result.release_frames_handed_off, 1 if delayed else 2)
+
+    async def test_first_snow_stride_checks_time_again_at_handoff(self):
+        for ground, late in ((True, True), (None, True), (None, False)):
+            with self.subTest(ground=ground, late=late):
+                actor, blocks = RegionNativeModel().fixture(2259)
+                actor._reports.observed_ground = ground
+                bot = Client("Snow", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                snow = _hashes_for_name("minecraft:snow_layer", protocol=2259)[2]
+                put_block(blocks, (1, 66, 0, 0), snow)
+                original = NavigationRun._start
+                packets = []
+                left = 3.
+
+                def start(run):
+                    original(run)
+                    run.budget.loop = SimpleNamespace(time=lambda: run.budget.deadline - left)
+
+                async def send(packet, before_send=None):
+                    nonlocal left
+                    if late and receipts.directional(packet):
+                        left = .08
+                    before_send()
+                    packets.append(packet)
+                    left -= .05
+
+                actor._send_typed_input = send
+                with patch.object(NavigationRun, "_start", start):
+                    result = await bot.navigate(FootGoal((1, 66, 0)), rules=RULES, ticks=60, timeout=5)
+                self.assertEqual(result.status, "budget" if late else "reached", result)
+                self.assertEqual(any(map(receipts.directional, packets)), not late)
+                self.assertFalse(result.input_release_unconfirmed)
 
     async def test_sprint_leaves_room_for_neutral_inputs_at_link_handoff(self):
         cases = ((2259, "steady"), (2225, "queued"), (2259, "short"),

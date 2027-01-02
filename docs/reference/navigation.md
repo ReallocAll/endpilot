@@ -1638,6 +1638,11 @@ more ticks of the same budget holding position. This gives a delayed
 ground correction time to confirm the release. Navigation checks the
 actual stance and plans again before sending another direction.
 
+For an unassisted dry tread walk, navigation checks the time needed
+to release the next direction even before the first stride. If planning
+or a queued handoff used that time, the action can return `budget`
+without starting the stride.
+
 When a walk onto a partial-height surface such as layered snow receives
 an unexpected airborne correction, navigation can hold neutral input
 for up to 20 ticks per correction cell. A new airborne correction within that cell

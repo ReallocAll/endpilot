@@ -1,6 +1,6 @@
 """Navigation lifecycle, action boundaries and domain bindings."""
 from ._route_follow import parked_status
-from ._route_input import _ordinary_release_ticks, release as release_route_input, send_ground_frame
+from ._route_input import _ordinary_release_seconds, _ordinary_release_ticks, release as release_route_input, send_ground_frame
 from ._route_passages import passage_timeout_outcome, watch_passages
 from dataclasses import dataclass, replace
 import asyncio
@@ -81,11 +81,6 @@ class RouteInteractions:
     emit_event: Callable | None
     speed_start_current: Callable
     guard: object | None = None
-
-
-def _ordinary_release_seconds(speed):
-    """Bound the two neutral frames and ordinary ground coast in server ticks."""
-    return min(8, _ordinary_release_ticks(speed)) * TICK_PERIOD_NS / 1e9
 
 
 class NavigationRun:
@@ -250,12 +245,17 @@ class NavigationRun:
                 and self.actor._idle_motion.contact_at(self.world.blocks) is not None)
 
     def _account_frame(self, check, moving, *, business, ground_release: ReleaseGeometry | None = None, receipt: InputReceipt | None = None):
+        # Even a first dry tread impulse needs a release. It may start
+        # from a stopped unreported contact after a long search.
+        tread = (ground_release is not None and ground_release.ice is False
+                 and ground_release.height is not None and ground_release.height.kind == "tread")
+
         def allowance():
             self._check_frame_allowance()
             # Include one possible directional impulse: this check runs before
             # the next handoff, so current speed alone underestimates its coast.
             if (moving and self.budget.deadline is not None
-                    and self.budget.movement_frames_handed_off
+                    and (tread or self.budget.movement_frames_handed_off)
                     and self.unassisted_route and not self.has_passage_permissions
                     and not self.controls.geometry.ice
                     and self.motion.jump.floor is None and self.motion.pending_landing is None
@@ -263,7 +263,7 @@ class NavigationRun:
                     and self.actor._standard_ground_motion(self.world.blocks)
                     and self.budget.deadline - self.budget.loop.time()
                     < _ordinary_release_seconds(self.surfaces.horizontal_speed() + self.actor._movement_speed)
-                    and self._needs_ground_reserve(ground_release)):
+                    and (tread or self._needs_ground_reserve(ground_release))):
                 raise _WalkInterrupted(self.outcome("budget"))
 
         def verify(tick):
