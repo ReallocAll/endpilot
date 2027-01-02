@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from ._water_terrain import BendBanks
-from ._navigation_shelf import shelf_exit
+from ._navigation_shelf import ice_exit, shelf_exit
 from ._navigation_turn import DetourFrontier, DetourTurn
 from .navigation_terrain_facts import is_dry_air
 from .navigation import (
@@ -908,7 +908,7 @@ class SearchPass:
                             if ordered:
                                 yield from self.partial_route(state, rank.cost)
                                 if not self.search.exit_axes or self.search.confined_drop(self.search.partial[0]) is None:
-                                    return
+                                    return (yield from ice_exit(self, distance))
                                 # Search only the remaining already-ranked exits.
                                 # Keep the first usable descent if none is safer.
                                 if fallback is None:

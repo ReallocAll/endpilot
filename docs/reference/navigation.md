@@ -1462,15 +1462,25 @@ ticks waiting for a correction covering the final push. It keeps checking
 the water column, air supply and original bank under the same budget.
 
 With swimming enabled on protocol 2259, a straight surface crossing can
-connect level ice banks 8 to 16 blocks apart along one axis. This needs
+connect level ice banks 4 to 16 blocks apart along one axis. This needs
 three layers of still water between the banks, three blocks of overhead
-clearance and three more clear ice columns beyond the landing. Include
+clearance and three more clear ice columns beyond the landing for spans
+of eight or more. Shorter spans need two clear ice columns. Include
 that braking space in the search radius. A nine-block crossing needs
 a radius of at least 12 from takeoff. The driver reserves at least
 nine ticks per block plus 40 ticks before entering the lane. It holds
 jump to climb out, checks the predicted slide and releases the controls.
 If the observed lane changes while settling, the route stops. A crossing
 has no intermediate standing node or entry in `water_turns`.
+
+A crossing between ice banks can also turn once. Each leg must span at
+least five blocks and the total must be at most 16. The turn needs a
+five-by-five square with the same water depth and headroom. Reserve
+two extra ice columns for braking. Before leaving a window sideways,
+the planner can check whether a second crossing from an ice island
+would lead out toward a distant horizontal goal. It spends part of the
+remaining search budget on that check. Only the route to the first
+landing is issued. The next crossing requires a new plan after landing.
 
 The last server correction may still describe the approach from the
 water. After a verified landing, navigation can carry local contact

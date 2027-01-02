@@ -452,8 +452,8 @@ class StandingSearch:
                     graph = self.graph._with_edits(predecessor[1], self.support) if using_states else self.graph
                     if using_states and state[2] != graph.origin:
                         graph = graph._with_origin(state[2])
-                    check = graph.blocks.terrain.shallow_arrival if shallow else graph.blocks.terrain.bent_water_crossing
-                    shore = check(a, b, in_bounds=graph.in_bounds)
+                    shore = (graph.blocks.terrain.shallow_arrival(a, b, in_bounds=graph.in_bounds) if shallow
+                             else graph._water_shore(a, b, _water_crossing_span(a, b)))
                     if shore and shore.bend is not None:
                         turns.append((a, shore.bend.corner, b))
             if self.window.handoffs is not None and predecessor is not None and state[2] != predecessor[2]:
