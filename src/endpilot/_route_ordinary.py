@@ -159,6 +159,7 @@ class OrdinaryCrossing:
         self.last_wire = None
         self.launch_sequence = self.owner.actor._positions.sequence
         self.jump_tick = None
+        self.fall_tick = None
         self.corrected_release = None
         end = self.edge.frames[-1][1]
         self.floor = min(self.owner.actor.input_position[1] - 1.62, end.feet_position[1])
@@ -499,6 +500,11 @@ class OrdinaryCrossing:
         self.submitted_position = self.owner.actor.input_position
         if control.jump:
             self.jump_tick = transport_tick
+        # Ordinary diagonal drops can leave a side support during braking.
+        # Only the submitted, airborne part of that coast can be corrected.
+        if (self.edge.kind == "drop" and not self.witnessed and not moving
+                and not state.on_ground and self.fall_tick is None and receipt.confirmed):
+            self.fall_tick = transport_tick
         if self.corrected_release is not None:
             if (
                 transport_tick is None
@@ -541,7 +547,13 @@ class OrdinaryCrossing:
         ):
             return
         x, y, z = current.feet_position
-        cells = _walking_footprint(self.owner.actor._foot_cell(coast.position)[1], x, z)
+        cell = self.owner.actor._foot_cell(coast.position)
+        if self.fall_tick is not None:
+            if cell != self.landing:
+                return
+            cells = (cell,)
+        else:
+            cells = _walking_footprint(cell[1], x, z)
         reads = coast.terrain
         with self.owner.world.blocks._track_navigation_terrain(reads):
             # A corrected hop can coast onto a narrow edge rather than
@@ -582,8 +594,15 @@ class OrdinaryCrossing:
             and report[0] >= self.jump_tick
             and (not self.witnessed or self.launch == "supported_hop" and not self.gap_runup)
         )
+        corrected_fall = (
+            self.result == "position_changed" and self.fall_tick is not None
+            and self.neutral_sent and self.last_wire[0].confirmed
+            and report is not None and not report[1] and report[3][1] < 0
+            and self.fall_tick <= report[0] <= self.last_wire[0].tick
+            and self.owner.actor._foot_cell(report[2])[::2] == self.landing[::2]
+        )
         if (
-            (corrected_drop or corrected_jump)
+            (corrected_drop or corrected_jump or corrected_fall)
             and self.owner.goal_spec.follow_wake is None
             and self.owner.goal_spec.pickup is None
             and self.owner.unassisted_route
