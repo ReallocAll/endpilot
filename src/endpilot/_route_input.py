@@ -306,9 +306,13 @@ async def submit_ground_input(
 ):
     """One checked contact submission, including ordinary tread traversal."""
     sender = owner.release_frame if cleanup else owner.send_input
-    if not check_contact:
-        return await sender(intent, ground_release=ground_release, receipt=receipt)
     actor, blocks = owner.actor, owner.world.blocks
+    if not check_contact:
+        # The last report at an ice bank can describe the submerged approach.
+        # Carry its verified landing through both a stride and its neutral brake.
+        bank = actor._idle_motion.contact_at(blocks) if intent.ground.ice_cruise else None
+        if bank is None or not bank.navigation_only or intent.ground.walk_height is not None:
+            return await sender(intent, ground_release=ground_release, receipt=receipt)
     directions = intent.steering.move_vector
     validate_step = intent.hooks.validate_step
     surface = intent.ground.walk_height
@@ -510,10 +514,7 @@ async def send_ground_frame(
         release_pose = owner.surfaces.gap_prediction_stamp()
     checked_path = isinstance(height,SurfaceHeight) and height.kind == "path"
     checked_carpet = isinstance(height,SurfaceHeight) and height.kind == "carpet" and validate is not None
-    # Keep a verified landing through the first ice stride under the same swept support checks.
-    ice_contact = (profile == FrameIntent(ground=GroundConstraints(ice_cruise=True))
-                   and owner.actor._idle_motion.contact_at(owner.world.blocks) is not None)
-    contact_input = profile == FrameIntent() or ice_contact or checked_path or checked_carpet or tread
+    contact_input = profile == FrameIntent() or checked_path or checked_carpet or tread
     path_pose = owner.actor._unreported_ground_pose(owner.world.blocks) if checked_path else None
     plan = owner.cursor.plan
     receipt = receipt or InputReceipt()
