@@ -324,14 +324,17 @@ class RouteSearch:
         sweep = 2 * (2 * rules.search_radius + 1) ** 2
         if window.skip_jump_chains:
             left = self.dry_probe_limit(graph, current, goal, left) if window.detour else min(384, left // 2)
-        elif (window.detour and window.detour_progress is not None and left >= 4 * sweep
+        elif (window.detour and window.detour_progress is not None and left > 4 * sweep
               and not (window.preferred_handoffs or graph.allow_parkour or resources.editable)
               and rules.max_digs == rules.max_placements == 0 and launch.defer_walk_edge is None
               and isinstance(goal.goal, NearXZGoal)):
             # Only a complete path may contribute exits. Failure in this
             # restricted movement set says nothing about the full graph.
             exits = []
-            route = yield from solve(replace(window, handoffs=exits, axial_probe=True), sweep)
+            # Grow the probe only from surplus so one more expansion cannot
+            # reduce the allowance for a mandatory gap or ladder.
+            credit = min(sweep, left - 4 * sweep)
+            route = yield from solve(replace(window, handoffs=exits, axial_probe=True), credit)
             if route.status == "found":
                 window.handoffs.extend(exits)
                 return route

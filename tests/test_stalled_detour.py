@@ -36,8 +36,15 @@ class StalledDetour(IsolatedAsyncioTestCase):
             with self.subTest(gap=gap):
                 await self.cross_ledge_wall(gap)
 
-    async def cross_ledge_wall(self, gap):
-        client, actor, blocks, _ = self.wall(3)
+    async def test_enabling_axial_probe_preserves_the_full_search_allowance(self):
+        # A gap beyond the wall needs the unrestricted search on both
+        # sides of the threshold for trying adjacent columns first.
+        for budget in (214, 215, 216, 254, 255):
+            with self.subTest(budget=budget):
+                await self.cross_ledge_wall(True, budget=budget)
+
+    async def cross_ledge_wall(self, gap, *, budget=None):
+        client, actor, blocks, _ = self.wall(7 if budget else 3)
         if gap:
             air, = _hashes_for_name("minecraft:air", protocol=2259)
             for z in range(-8, 9):
@@ -51,6 +58,15 @@ class StalledDetour(IsolatedAsyncioTestCase):
         actor._send_typed_input = send
         rules = replace(RULES, search_radius=2, allow_swimming=True,
                         prefer_feasible_ordinary=True, max_expansions=8192)
+        if budget:
+            plans = []
+            await client.navigate(NearXZGoal((2, 0), 0), rules=replace(rules, max_expansions=budget),
+                                  ticks=160, timeout=10, on_plan=plans.append,
+                                  route_guard=lambda view: view.phase != "adopted")
+            self.assertTrue(plans)
+            self.assertEqual(plans[0].status, "partial")
+            self.assertLessEqual(plans[0].expanded, budget)
+            return
         attempts = []
         solve = StandingSearch.plans
 
