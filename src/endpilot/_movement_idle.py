@@ -403,18 +403,17 @@ class IdleMotion:
         )
 
     def path_release(self, graph, reference):
-        """Capture a stationary path contact before its neutral submission."""
+        """Capture a stationary fractional contact before its neutral submission."""
         actor, blocks = self._actor, graph.blocks
         if (reference.blocks is not blocks or any(actor._motion.velocity)
                 or self.unreported_reference(blocks, reference.stamp, reference.position) is None):
             return None
         cell = actor._foot_cell(reference.position)
-        if (not actor._at_standing_height(cell[1] - 1 / 16, tolerance=.001)
-                or actor._stopped_input_pose(blocks, owner="navigation") is None):
+        if actor._stopped_input_pose(blocks, owner="navigation") is None:
             return None
         reads = blocks.terrain_proof()
         with blocks._track_navigation_terrain(reads):
-            if actor._lowered_path_support(graph, cell) is not None:
+            if not actor._navigation_fractional_stop(graph, cell):
                 return None
         pose = _UnreportedPose(blocks, actor.position_observation, actor._dimension_epoch, reference.stamp,
                                actor._dry_prediction_pose(actor._ordinary_prediction_pose()), reads, reference.position)

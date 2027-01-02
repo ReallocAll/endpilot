@@ -1295,6 +1295,10 @@ airborne. The player must be stopped on the snow. A new correction or a
 change to the supporting blocks invalidates that evidence. The landing
 does not change the server ground flag or authorize a jump back up.
 A new action still checks support at its actual starting height.
+When grounding is unreported, a confirmed neutral input at rest on a
+single raised snow layer can carry that support into the next walk.
+The evidence expires if the player moves, even after returning to the
+same coordinates. The bot checks the supporting terrain again.
 
 A one-block gap between dry banks at the same height can be crossed
 without sprinting or parkour. After walking to the edge in Survival,
