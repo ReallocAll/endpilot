@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 
-from endpilot import Client, NearXZGoal
+from endpilot import Client, FootGoal, NearXZGoal
 from endpilot.block_data import _hashes_for_name
 from native_ground import RULES, RegionNativeModel, forget_block, put_block
 
@@ -126,7 +126,71 @@ class PartialLandingSuffix(IsolatedAsyncioTestCase):
             with self.subTest(case=case):
                 await self.grounded_rise(case)
 
-    async def grounded_rise(self, case):
+    async def test_rise_overlapping_the_next_step_needs_a_fresh_supported_stop(self):
+        for case in ("landed", "early", "coasting", "missing", "airborne", "stale", "past"):
+            with self.subTest(case=case):
+                await self.grounded_rise(case, overlap=True)
+
+    async def test_rise_replans_only_after_a_supported_neutral_coast(self):
+        for case in ("straight", "turn", "outward", "fast", "upward", "late", "lost_floor",
+                     "new_report", "budget", "veto"):
+            with self.subTest(case=case):
+                actor, blocks = RegionNativeModel().fixture()
+                bot = Client("Landing", protocol=2259)
+                bot._live.movement, bot._live.blocks = actor, blocks
+                b = bot.protocol.binding
+                ice, = _hashes_for_name("minecraft:ice", protocol=2259)
+                stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+                air, = _hashes_for_name("minecraft:air", protocol=2259)
+                put_block(blocks, (0, 65, 0, 0), ice)
+                for x, z in ((1, 0), (2, 0), (1, 1)):
+                    put_block(blocks, (x, 66, z, 0), stone)
+                # Force a rise before turning right.
+                for y in (66, 67):
+                    put_block(blocks, (0, y, 1, 0), stone)
+                reports, sent, plans = [], [], []
+
+                async def send(packet, before_send=None):
+                    if before_send:
+                        before_send()
+                    if not reports and (packet.move.x or packet.move.y or packet.pos.x < 1.2):
+                        return
+                    sent.append(packet)
+                    if len(sent) == 2 or case == "new_report" and len(sent) == 3:
+                        vx = {"outward": .00436, "fast": -.006}.get(case, -.00436)
+                        report = b.CorrectPlayerMovePredictionPacket(
+                            tick=packet.client_tick - int(case == "late"), on_ground=True,
+                            pos=b.Vec3(x=1.76245, y=68.62001, z=.50327),
+                            pos_delta=b.Vec3(x=vx, y=.01 if case == "upward" else -.0784, z=-.00008))
+                        reports.append(report)
+                        asyncio.get_running_loop().call_soon(actor._on_packet, bot.protocol.encode(report))
+                    if case == "lost_floor" and len(sent) == 3:
+                        asyncio.get_running_loop().call_soon(put_block, blocks, (2, 66, 0, 0), air)
+
+                actor._send_typed_input = send
+                goal = FootGoal((1, 67, 1) if case == "turn" else (2, 67, 0))
+                result = await bot.navigate(
+                    goal, rules=replace(RULES, vertical_radius=3, prefer_feasible_ordinary=True),
+                    ticks=14 if case == "budget" else 65, timeout=6,
+                    on_plan=lambda p: plans.append((p.start, len(sent), actor.state.velocity)),
+                    route_guard=lambda view: case != "veto" or not reports or view.phase != "adopted")
+                self.assertTrue(reports)
+                self.assertEqual(result.arrived, case in ("straight", "turn"), result)
+                if case in ("straight", "turn", "veto"):
+                    self.assertEqual(plans[1], ((1, 67, 0), 4, (0., 0., 0.)))
+                    self.assertAlmostEqual(sent[2].pos.x, 1.76245 - .00436, places=5)
+                    self.assertEqual(sent[2].pos.x, sent[3].pos.x)
+                    self.assertFalse(result.input_release_unconfirmed)
+                else:
+                    self.assertEqual(len(plans), 1)
+                if case == "veto":
+                    self.assertEqual(result.status, "stopped")
+                if case == "budget":
+                    self.assertEqual(result.status, "budget")
+                    self.assertEqual(len(sent), 2)
+                self.assertFalse(any(p.move.x or p.move.y for p in (sent[:4] if result.arrived else sent)))
+
+    async def grounded_rise(self, case, *, overlap=False):
         actor, blocks = RegionNativeModel().fixture()
         bot = Client("Walker", protocol=2259)
         bot._live.movement, bot._live.blocks = actor, blocks
@@ -155,9 +219,15 @@ class PartialLandingSuffix(IsolatedAsyncioTestCase):
             stopped += 1
             if stopped == neutral:
                 b = bot.protocol.binding
+                # A correction can leave the player's centre on the landing
+                # with part of the body over the next level step.
+                x = 2.02 if case == "past" else 1.762 if overlap else 1.585
+                if case == "missing":
+                    forget_block(blocks, (2, 66, 0, 0))
                 correction = b.CorrectPlayerMovePredictionPacket(
-                    tick=packet.client_tick, on_ground=True, pos=b.Vec3(x=1.585, y=68.62, z=.5),
-                    pos_delta=b.Vec3(x=.45 if case == "coasting" else -.005, y=-.0784))
+                    tick=0 if case == "stale" else packet.client_tick, on_ground=case != "airborne",
+                    pos=b.Vec3(x=x, y=68.62, z=.5),
+                    pos_delta=b.Vec3(x=.45 if case == "coasting" else 0. if overlap else -.005, y=-.0784))
                 asyncio.get_running_loop().call_soon(actor._on_packet, bot.protocol.encode(correction))
 
         def observe(event):
@@ -170,6 +240,11 @@ class PartialLandingSuffix(IsolatedAsyncioTestCase):
         result = await bot.navigate(NearXZGoal((6, 0), 0), rules=rules, ticks=140, timeout=12,
                                     on_plan=plans.append, on_event=observe)
         self.assertGreaterEqual(stopped, neutral)
+        if overlap and case != "landed":
+            self.assertFalse(result.arrived)
+            self.assertEqual(len(plans), 1)
+            self.assertIn("position_changed", invalidations)
+            return
         self.assertEqual(result.status, "reached")
         self.assertEqual(plans[0].status, "partial")
         self.assertFalse(result.input_release_unconfirmed)

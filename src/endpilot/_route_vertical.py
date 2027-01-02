@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 from ._route_approach import verified_prefix
+from ._route_arrival import transition_completion_stamp
 from ._route_input import release as release_route_input
 from ._route_ordinary import OrdinaryCrossing
 
 import asyncio
 import math
 
-from ._route_state import CONTROL_RELEASE
+from ._route_state import CONTROL_RELEASE, GroundSweep, ReleaseGeometry
 from ._route_boost import BoostedAscent
 
 from ._movement_intent import FrameIntent, GroundConstraints, JumpIntent, Steering, SubmissionChecks
@@ -30,6 +31,7 @@ from .simulation import (
     _is_dry_ledge_drop, _runout,
     _GROUND_ACCELERATION,
     _GROUND_FRICTION,
+    _horizontal_velocity,
     _PLAYER_HALF_WIDTH,
     _REST_SPEED,
     PlayerSimulationControls,
@@ -275,6 +277,71 @@ async def ascend(owner, source, landing, *, descent_footing=False, transition_ti
         release_pending=owner.controls.release_input,
     )
 
+
+def _supported_rise_overlap(owner, landing, ahead):
+    """The player's center is on the landing but the body spans two blocks."""
+    if (not owner.unassisted_route or owner.has_passage_permissions
+            or not owner.cursor.current_goal.fixed_walk_goal()
+            or owner.controls.release_input or owner.controls.release_sneak
+            or owner.reports.observed_ground is not True or not owner.surfaces.direct_grounded(landing[1])
+            or owner.motion.unconfirmed_ground_release_tick is not None
+            or owner.actor._positions.sequence == owner.reports.external_motion_position_sequence
+            or len(owner.cursor.route) < 2
+            or not owner.world.direct_corridor((landing, ahead))):
+        return False
+    feet = owner.actor._input_feet()
+    center = landing[0] + .5, feet[1], landing[2] + .5
+    return owner.world.blocks.terrain.level_walk_clearance(feet, center) is True
+
+
+async def _settle_rise_overlap(owner, landing, ahead, grounding, deadline):
+    tick, _, _, velocity = grounding
+    if not _supported_rise_overlap(owner, landing, ahead):
+        return owner.abandon("unreachable", "position_changed")
+    if owner.cursor.route[1] == ahead and owner.actor._ground_correction_at_rest(velocity):
+        return _OrdinaryAscentLanding(landing, tick, grounding)
+
+    # A correction to the latest neutral input can still drift back toward
+    # the landing. Only ordinary friction that stops it in one tick qualifies.
+    vx, vy, vz = velocity
+    if (tick != owner.actor._tick - 1 or velocity != owner.motion.velocity
+            or not owner.actor._idle_ground_delta(vy) or not owner.world.graph.in_bounds(ahead)
+            or (ahead[0] - landing[0]) * vx + (ahead[2] - landing[2]) * vz >= 0
+            or any(_horizontal_velocity(vx, vz, True))):
+        return owner.abandon("unreachable", "position_changed")
+    if not owner.budget.fits(2) or asyncio.get_running_loop().time() >= deadline:
+        return owner.outcome("budget")
+    stamp = transition_completion_stamp(owner)
+
+    def current():
+        return (owner.reports.server_grounding is grounding and not owner.actor._stop_requested
+                and stamp.same_report_and_terrain(transition_completion_stamp(owner)))
+
+    def check(origin, proposal):
+        if not current():
+            raise _StraightWalkUnsafe
+        owner.surfaces.check_cruise_step(origin, proposal, (landing, ahead))
+        owner.surfaces.check_level_coast(origin, proposal, stay_in=landing, check_regions=True)
+
+    owner.travel.use_ground_velocity = True
+    owner.controls.select_release_geometry(ReleaseGeometry(sweep=GroundSweep("planning", check), direct=True, ice=False))
+    try:
+        settled = await release_route_input(owner, budgeted=True, guard=current)
+    finally:
+        owner.controls.retire_sweep()
+    if (stop := owner.interrupted()) is not None:
+        return stop
+    if asyncio.get_running_loop().time() >= deadline:
+        return owner.outcome("budget")
+    if (not settled or not current() or not owner.motion.has_release_prediction or any(owner.motion.velocity)
+            or owner.actor._supported_stop_feet(owner.world.blocks, owner="navigation") is None
+            or not _supported_rise_overlap(owner, landing, ahead)):
+        return owner.abandon("unknown", "position_changed")
+    # The input origin moved. Keep the server report intact and replan
+    # from the local stop without using the correction as a launch pose.
+    return _OrdinaryAscentLanding(landing, tick, None)
+
+
 async def ascend_ordinary(owner, source, landing, submit, *, transition_tick, descent_footing, release_pending):
     sx, sy, sz = source
     lx, ly, lz = landing
@@ -305,8 +372,7 @@ async def ascend_ordinary(owner, source, landing, submit, *, transition_tick, de
         column = (math.floor(x), math.floor(z))
         lateral = x - sx - 0.5 if dz else z - sz - 0.5
         progress = (x - sx - 0.5) * dx + (z - sz - 0.5) * dz
-        # Keep the 0.6-wide body within the two checked columns.
-        if abs(lateral) > 0.20 or not -0.20 <= progress <= 1.20 or not lower_eye - 0.05 <= y <= upper_eye + 0.30:
+        if abs(lateral) > 0.20 or progress < -0.20 or not lower_eye - 0.05 <= y <= upper_eye + 0.30:
             return owner.abandon("unreachable", "position_changed")
         status = owner.surfaces.stance_failure(owner.world.graph.edge(source, landing))
         if status is not None:
@@ -330,7 +396,14 @@ async def ascend_ordinary(owner, source, landing, submit, *, transition_tick, de
                     or owner.actor.input_position is not grounding[2]
                 ):
                     grounding = None
-                return _OrdinaryAscentLanding(landing, ground_tick, grounding)
+                if progress <= 1.20:
+                    return _OrdinaryAscentLanding(landing, ground_tick, grounding)
+                if grounding is not None and grounding[0] == ground_tick:
+                    return await _settle_rise_overlap(owner, landing, (lx + dx, ly, lz + dz), grounding, deadline)
+        # Only a settled correction can establish support beyond the two
+        # checked columns. Never advance the jump on that assumption.
+        if progress > 1.20:
+            return owner.abandon("unreachable", "position_changed")
         if owner.budget.remaining <= 0 or asyncio.get_running_loop().time() >= deadline:
             return owner.outcome("budget")
 

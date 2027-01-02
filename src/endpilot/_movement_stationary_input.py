@@ -86,6 +86,17 @@ class StationaryInput:
                              self._actor_flag(flags.GLIDING), self._actor_flag(flags.CRAWLING),
                              predicted_support_contact, self._positions.observation)
 
+    @staticmethod
+    def _idle_ground_delta(vy):
+        # Grounded vanilla corrections can carry one tick of idle gravity.
+        return not vy or math.isclose(vy, -0.0784, abs_tol=1e-6)
+
+    def _ground_correction_at_rest(self, velocity):
+        # A neutral input may already have cleared that delta locally.
+        vx, vy, vz = velocity
+        return (not vx and not vz and self._idle_ground_delta(vy)
+                and self._motion.velocity in ((0., 0., 0.), velocity))
+
     def _capture_simulation_state(self, blocks, body_size: tuple[float, float]) -> PlayerSimulationState | None:
         observation = self._positions.observation
         if (observation is None or observation.source not in ("MovePlayer", "CorrectPlayerMovePrediction")
@@ -104,19 +115,14 @@ class StationaryInput:
         flags = self.packets.protocol.binding.ActorFlags
         if self._actor_flag(flags.SPRINTING) is not False or self._entity_cursor_pose() is None:
             return None
-        rest_velocity = ground_velocity = (0.0, 0.0, 0.0)
+        ground_velocity = (0.0, 0.0, 0.0)
         if observation.source == "CorrectPlayerMovePrediction":
             grounding = self._reports.server_grounding
             if (grounding is None or self._reports.ground_correction_tick != self._reports.last_correction_tick
                     or grounding[:3] != (self._reports.last_correction_tick, True, observation.position)):
                 return None
-            # A neutral frame can clear local velocity even while prediction is paused.
             ground_velocity = grounding[3]
-            vx, vy, vz = ground_velocity
-            # Grounded vanilla corrections can carry one tick of idle gravity in pos_delta.
-            if vx or vz or (vy and not math.isclose(vy, -0.0784, abs_tol=1e-6)):
-                return None
-        if self._motion.velocity not in (rest_velocity, ground_velocity):
+        if not self._ground_correction_at_rest(ground_velocity):
             return None
         x, eye_y, z = observation.position
         yaw = self._rotation[1]
