@@ -2,7 +2,9 @@
 
 import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from endpilot import Client, NearXZGoal
 from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
@@ -148,15 +150,98 @@ class SubmergedStart(IsolatedAsyncioTestCase):
         self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[3])
 
     async def test_deep_ascent_rejects_excess_depth_low_ceiling_and_vertical_limit(self):
-        for top, limit, ceiling in ((81, 16, False), (80, 13, False), (80, 16, True)):
+        self.actor._navigation_air_supply = lambda: 300
+        for top, limit, ceiling in ((86, 20, False), (85, 18, False), (85, 19, True),
+                                    (80, 13, False), (80, 16, True)):
             self.column(top)
             if ceiling:
                 stone, = _hashes_for_name("minecraft:stone", protocol=2259)
                 put_block(self.blocks, (0, top + 1, 0, 0), stone)
             result = await self.bot.navigate(self.goal, rules=replace(self.rules, vertical_radius=limit),
-                                             ticks=3, timeout=3)
+                                             ticks=160, timeout=10)
             self.assertFalse(result.arrived)
             self.assertFalse(self.frames)
+
+    async def test_nineteen_layers_reserve_air_and_time_before_the_first_handoff(self):
+        self.column(85)
+        rules = replace(self.rules, vertical_radius=19)
+        for supply, ticks, timeout, expected in (
+            (205, 128, 10, "unknown"), (206, 127, 10, "budget"), (206, 128, 6, "budget"),
+        ):
+            self.actor._navigation_air_supply = lambda: supply
+            result = await self.bot.navigate(self.goal, rules=rules, ticks=ticks, timeout=timeout)
+            self.assertEqual((result.status, result.charged_ticks), (expected, 0))
+            self.assertFalse(result.input_attempted)
+
+        send = self.actor._send_typed_input
+        attempted = []
+
+        async def lose_air(packet, before_send):
+            attempted.append(packet)
+            self.actor._navigation_air_supply = lambda: 205
+            await send(packet, before_send)
+
+        self.actor._navigation_air_supply = lambda: 206
+        self.actor._send_typed_input = lose_air
+        result = await self.bot.navigate(self.goal, rules=rules, ticks=128, timeout=10)
+        self.assertTrue(attempted)
+        self.assertEqual((result.status, result.charged_ticks), ("unknown", 0))
+        self.assertFalse(self.frames)
+
+    async def test_nineteen_layer_prediction_cannot_authorize_swimming_or_arrival(self):
+        self.actor._navigation_air_supply = lambda: 206 - len(self.frames)
+        air = self.column(85)
+        rules = replace(self.rules, vertical_radius=19)
+        roof = (0, 88, 0, 1)
+        forget_block(self.blocks, roof)
+
+        async def observe(blocks, sections, current):
+            self.assertTrue(current())
+            self.assertFalse(self.frames)
+            self.assertEqual(sections, {(0, 5, 0)})
+            put_block(blocks, roof, air)
+            return True
+
+        self.actor._observe_navigation_terrain = observe
+        # Skip pacing only. A predicted surface still has no server report.
+        with patch("endpilot._route_surface.asyncio", SimpleNamespace(sleep=lambda _: asyncio.sleep(0))):
+            result = await self.bot.navigate(self.goal, rules=rules, ticks=128, timeout=10)
+        self.assertEqual((result.status, result.reason), ("unknown", "stance_unavailable"))
+        self.assertIsNotNone(self.blocks.observed_block(roof[:3], layer=1))
+        self.assertEqual((result.frames, result.charged_ticks), (126, 128))
+        self.assertTrue(all(self.flags.WANT_UP in frame for frame in self.frames[:126]))
+        self.assertFalse(any(self.flags.UP in frame for frame in self.frames))
+        self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[126])
+        self.assertFalse(result.input_release_unconfirmed)
+
+    async def test_deep_ascent_with_delayed_handoffs_keeps_the_input_limit(self):
+        rules = replace(self.rules, vertical_radius=19)
+        loop = asyncio.get_running_loop()
+        now = loop.time
+
+        for supply, expected in ((260, 126), (206, 113)):
+            with self.subTest(supply=supply):
+                self.setUp()
+                self.column(85)
+                self.actor._navigation_air_supply = lambda: 260
+                send = self.actor._send_typed_input
+
+                async def handoff(packet, before_send):
+                    self.actor._navigation_air_supply = lambda: supply
+                    await send(packet, before_send)
+
+                self.actor._send_typed_input = handoff
+                # The first 113 inputs consume the nominal 6.3 seconds.
+                def clock():
+                    return now() + (6.35 if len(self.frames) >= 113 else 0)
+
+                with patch.object(loop, "time", clock), patch(
+                    "endpilot._route_surface.asyncio", SimpleNamespace(sleep=lambda _: asyncio.sleep(0))
+                ):
+                    result = await self.bot.navigate(self.goal, rules=rules, ticks=128, timeout=10)
+                self.assertEqual((result.status, result.frames), ("unknown", expected))
+                self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[expected])
+                self.assertFalse(result.input_release_unconfirmed)
 
     def bank(self):
         air, = _hashes_for_name("minecraft:air", protocol=2259)
@@ -169,11 +254,11 @@ class SubmergedStart(IsolatedAsyncioTestCase):
         put_block(self.blocks, (3, 68, 0, 0), stone)
         self.actor._navigation_air_supply = lambda: 300
 
-    def correct(self, tick, x, y, grounded):
+    def correct(self, tick, x, y, grounded, z=.5):
         protocol = self.bot.protocol
         b = protocol.binding
         self.actor._on_packet(protocol.encode(b.CorrectPlayerMovePredictionPacket(
-            tick=tick, on_ground=grounded, pos=b.Vec3(x=x, y=y + 1.62, z=.5), pos_delta=b.Vec3())))
+            tick=tick, on_ground=grounded, pos=b.Vec3(x=x, y=y + 1.62, z=z), pos_delta=b.Vec3())))
 
     def surface_lane(self):
         self.actor._navigation_air_supply = lambda: 300
@@ -386,6 +471,214 @@ class SubmergedStart(IsolatedAsyncioTestCase):
         self.assertFalse(result.release_failure)
         self.assertIn(self.flags.UP, self.frames[1])
         self.assertNotIn(self.flags.WANT_UP, self.frames[10])
+
+    def parallel_bank(self, side=1):
+        self.actor._navigation_air_supply = lambda: 300
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        for x in range(8):
+            for z in (0, side):
+                for y in (66, 67):
+                    put_block(self.blocks, (x, y, z, 0), _SOURCE_WATER_HASH if x < 7 else stone)
+        for cell in ((7, 68, 0, 0), (8, 67, side, 0), (8, 68, side, 0)):
+            put_block(self.blocks, cell, stone)
+        self.thrust = []
+        send = self.actor._send_typed_input
+
+        async def surface(packet, before_send=None):
+            await send(packet, before_send)
+            if len(self.frames) == 1:
+                asyncio.get_running_loop().call_soon(self.correct, int(packet.client_tick), .5, 67.6, False)
+            if self.flags.UP in packet.input_data:
+                self.thrust.append((packet.pos.x, packet.pos.z))
+
+        self.actor._send_typed_input = surface
+        return NearXZGoal((7, side), 0)
+
+    async def test_swimmer_steers_one_column_around_high_face_before_dry_landing(self):
+        goal = self.parallel_bank(side=-1)
+        send = self.actor._send_typed_input
+
+        async def ground(packet, before_send=None):
+            await send(packet, before_send)
+            # Only report the surface and a final contact. The intervening
+            # turn must come from actual steering in the input stream.
+            if 7.35 <= packet.pos.x <= 7.7 and packet.pos.y >= 69.619 and -.7 <= packet.pos.z <= -.3:
+                asyncio.get_running_loop().call_soon(
+                    self.correct, int(packet.client_tick), packet.pos.x, 68., True, packet.pos.z)
+
+        self.actor._send_typed_input = ground
+        with patch("endpilot._route_surface.asyncio", SimpleNamespace(sleep=lambda _: asyncio.sleep(0))):
+            result = await self.bot.navigate(goal, rules=self.rules, ticks=90, timeout=5)
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(result.stand_position, (7, 68, -1))
+        self.assertFalse(result.release_failure)
+        self.assertLess(self.thrust[0][1], .5)
+        self.assertTrue(all(-.7 <= z <= (.7 if x < 6.7 else -.3) for x, z in self.thrust))
+
+    async def test_prediction_at_parallel_bank_still_needs_a_grounded_report(self):
+        goal = self.parallel_bank()
+        with patch("endpilot._route_surface.asyncio", SimpleNamespace(sleep=lambda _: asyncio.sleep(0))):
+            result = await self.bot.navigate(goal, rules=self.rules, ticks=90, timeout=5)
+        self.assertEqual((result.status, result.reason), ("unknown", "stance_unavailable"))
+        self.assertTrue(any(x >= 7.35 and 1.3 <= z <= 1.7 for x, z in self.thrust))
+        self.assertFalse(result.release_failure)
+
+    async def touch_parallel_bank(self, *, speed=.096, settle=True, onward=False, x=7.29,
+                                  interrupt=None, before_turn=None):
+        goal = self.parallel_bank()
+        self.bank_plans = []
+        self.coasting = []
+        if onward:
+            goal = NearXZGoal((8, 1), 0)
+            air, = _hashes_for_name("minecraft:air", protocol=2259)
+            for i in (7, 8):
+                for layer in (0, 1):
+                    put_block(self.blocks, (i, 71, 1, layer), air)
+
+        def planned(plan):
+            self.bank_plans.append((plan.nodes, self.actor.input_position, self.actor._motion.velocity,
+                                    self.actor._reports.server_grounding))
+            if before_turn and len(self.bank_plans) == 1:
+                before_turn()
+
+        protocol = self.bot.protocol
+        b = protocol.binding
+        send = self.actor._send_typed_input
+        contact = None
+
+        async def touch(packet, before_send=None):
+            nonlocal contact
+            await send(packet, before_send)
+            tick = int(packet.client_tick)
+            if contact is None and packet.pos.x > 7.2:
+                # A grounded correction can retain a fraction of the last
+                # downward step. Another held jump starts a fresh dry arc.
+                contact = len(self.frames)
+                report = b.CorrectPlayerMovePredictionPacket(
+                    tick=tick, on_ground=True, pos=b.Vec3(x=x, y=68.06 + 1.62, z=1.5),
+                    pos_delta=b.Vec3(x=speed, y=-.0784, z=0.))
+                asyncio.get_running_loop().call_soon(self.actor._on_packet, protocol.encode(report))
+            elif contact is not None and not self.bank_plans:
+                self.coasting.append((packet.pos.x, packet.pos.y, packet.input_data))
+                if settle and len(self.frames) == contact + 1:
+                    asyncio.get_running_loop().call_soon(self.correct, tick, 7.5, 68., True, 1.5)
+                if interrupt and len(self.frames) == contact + 3:
+                    asyncio.get_running_loop().call_soon(interrupt, tick)
+
+        self.actor._send_typed_input = touch
+        with patch("endpilot._route_surface.asyncio", SimpleNamespace(sleep=lambda _: asyncio.sleep(0))):
+            result = await self.bot.navigate(goal, rules=self.rules, ticks=90, timeout=5, on_plan=planned)
+        self.assertIsNotNone(contact)
+        self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[contact])
+        if before_turn is None:
+            self.assertFalse(result.release_failure)
+        return result, self.frames[contact]
+
+    async def test_dry_contact_with_enough_coast_releases_both_controls(self):
+        result, first = await self.touch_parallel_bank()
+        self.assertNotIn(self.flags.UP, first)
+        self.assertTrue(result.arrived, result)
+        self.assertEqual(result.stand_position, (7, 68, 1))
+
+    async def test_short_coast_finishes_the_last_stride_without_another_jump(self):
+        result, first = await self.touch_parallel_bank(speed=.01)
+        self.assertIn(self.flags.UP, first)
+        self.assertTrue(result.arrived, result)
+
+    async def test_first_bank_contact_alone_cannot_confirm_the_stop(self):
+        result, first = await self.touch_parallel_bank(settle=False)
+        self.assertNotIn(self.flags.UP, first)
+        self.assertEqual((result.status, result.reason), ("unknown", "stance_unavailable"))
+
+    async def test_submitted_dry_coast_can_resume_planning_without_a_second_correction(self):
+        await self.touch_parallel_bank(settle=False, onward=True)
+        nodes, position, velocity, report = self.bank_plans[0]
+        self.assertEqual(nodes[:2], ((7, 68, 1), (8, 69, 1)))
+        self.assertEqual(velocity, (0., 0., 0.))
+        self.assertAlmostEqual(position[1], 69.62)
+        self.assertAlmostEqual(report[2][1], 69.68, places=4)
+        self.assertAlmostEqual(report[2][0], 7.29, places=4)
+        self.assertGreaterEqual(len(self.coasting), 6)
+        for x, eye, flags in self.coasting:
+            self.assertTrue(7.3 <= x <= 7.7)
+            self.assertAlmostEqual(eye, 69.62, places=4)
+            self.assertNotIn(self.flags.UP, flags)
+            self.assertNotIn(self.flags.WANT_UP, flags)
+
+    async def test_first_neutral_stride_must_clear_the_water_even_if_the_stop_would_not_overlap(self):
+        result, _ = await self.touch_parallel_bank(settle=False, onward=True, x=7.15, speed=.11)
+        self.assertFalse(self.bank_plans)
+        self.assertEqual((result.status, result.reason), ("unknown", "stance_unavailable"))
+        self.assertAlmostEqual(self.coasting[0][1], 69.68, places=4)
+
+    async def test_new_airborne_report_while_coasting_discards_the_dry_landing(self):
+        def corrected(tick):
+            self.correct(tick, 7.5, 68., False, 1.5)
+
+        result, _ = await self.touch_parallel_bank(settle=False, onward=True, interrupt=corrected)
+        self.assertAlmostEqual(self.coasting[0][1], 69.62, places=4)
+        self.assertFalse(self.bank_plans)
+        self.assertFalse(result.arrived)
+
+    async def test_bank_change_while_coasting_cannot_supply_a_new_start(self):
+        def obstruct(tick):
+            stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+            put_block(self.blocks, (7, 70, 1, 0), stone)
+
+        result, _ = await self.touch_parallel_bank(settle=False, onward=True, interrupt=obstruct)
+        self.assertFalse(self.bank_plans)
+        self.assertEqual((result.status, result.reason), ("unknown", "edge_unavailable"))
+
+    async def test_new_correction_before_departure_blocks_the_proposed_bank_rise(self):
+        def airborne():
+            self.correct(self.actor._tick - 1, 7.5, 68.12, False, 1.5)
+
+        result, _ = await self.touch_parallel_bank(settle=False, onward=True, before_turn=airborne)
+        self.assertTrue(self.bank_plans)
+        self.assertEqual((result.status, result.release_failure), ("unknown", "input_release_unconfirmed"))
+        released = next(i for i, flags in enumerate(self.frames) if self.flags.JUMP_RELEASED_RAW in flags)
+        self.assertFalse(any(self.flags.UP in f or self.flags.WANT_UP in f for f in self.frames[released:]))
+
+    async def test_late_grounding_across_the_high_face_cannot_restore_navigation(self):
+        goal = self.parallel_bank()
+        send = self.actor._send_typed_input
+
+        async def drift(packet, before_send=None):
+            await send(packet, before_send)
+            if packet.pos.x >= 7.35 and self.flags.JUMP_RELEASED_RAW in packet.input_data:
+                # The center still rounds down to the landing cell, but the
+                # player's footprint would extend back into the high wall.
+                asyncio.get_running_loop().call_soon(
+                    self.correct, int(packet.client_tick), packet.pos.x, 68., True, 1.15)
+
+        self.actor._send_typed_input = drift
+        with patch("endpilot._route_surface.asyncio", SimpleNamespace(sleep=lambda _: asyncio.sleep(0))):
+            result = await self.bot.navigate(goal, rules=self.rules, ticks=90, timeout=5)
+        self.assertEqual((result.status, result.reason), ("unknown", "position_changed"))
+        self.assertFalse(result.release_failure)
+
+    async def test_unknown_parallel_headroom_keeps_the_original_axial_swim(self):
+        goal = self.parallel_bank()
+        forget_block(self.blocks, (3, 70, 1, 1))
+        result = await self.bot.navigate(goal, rules=self.rules, ticks=4, timeout=3)
+        self.assertEqual((result.status, result.frames), ("budget", 4))
+        self.assertEqual([z for x, z in self.thrust], [.5] * 3)
+
+    async def test_parallel_exit_rechecks_both_lanes_at_handoff(self):
+        goal = self.parallel_bank()
+        send = self.actor._send_typed_input
+
+        async def close(packet, before_send=None):
+            if self.flags.UP in packet.input_data and self.thrust:
+                forget_block(self.blocks, (4, 66, 0, 1))
+            await send(packet, before_send)
+
+        self.actor._send_typed_input = close
+        result = await self.bot.navigate(goal, rules=self.rules, ticks=8, timeout=3)
+        self.assertEqual((result.status, result.reason), ("unknown", "edge_unavailable"))
+        self.assertEqual(len(self.thrust), 1)
+        self.assertGreater(self.thrust[0][1], .5)
+        self.assertIn(self.flags.JUMP_RELEASED_RAW, self.frames[2])
 
     async def test_two_clear_cells_cannot_accommodate_the_exit_arc(self):
         self.bank()

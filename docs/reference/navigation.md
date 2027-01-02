@@ -1425,8 +1425,17 @@ It reports a `recovery` event and spends the same input and time budgets.
 It can hold jump for up to four seconds through seven source layers.
 For eight to fourteen layers the limit is 96 inputs or 4.8 seconds,
 whichever comes first. In fourteen layers the first position correction
-can arrive after 4.5 seconds even during continuous ascent. Deeper
-starts lack timing and air evidence. Without a verified exit, the bot
+can arrive after 4.5 seconds even during continuous ascent.
+For fifteen to nineteen layers, the driver estimates six extra ticks
+per layer beyond fourteen from the still-water rise speed. It checks
+that the full ascent and two release ticks fit both the tick and time
+budgets. The observed air supply must cover the ascent plus 80 units.
+At nineteen layers this requires 206 air units and room for 128 ticks
+(6.4 seconds). Surplus air above that reserve can cover up to one
+second of dispatch delay within the original deadline. This does not
+increase the 126 upward inputs before a surface report. The driver
+requires a continuous observed source-water column and four clear cells
+above it. Without a verified exit, the bot
 releases input and may sink again. Reaching the surface alone does not
 confirm arrival.
 It requests missing sections above the water before rising and rechecks
@@ -1466,7 +1475,24 @@ on the shelf. Navigation then plans the wading exit with the remaining
 budget. Floating over the shelf alone cannot confirm a landing.
 
 If neither exit is visible, an XZ or near-XZ goal can guide an upright
-surface swim along the axis with the largest remaining distance. Each
+surface swim along the axis with the largest remaining distance. When
+a solid face rises above the water five to twelve blocks ahead, the
+swimmer can shift one column sideways to a parallel dry exit. This
+requires disabled edits and passage actions, two fully observed lanes
+with the same depth and clearance requirements as the direct exit,
+and a backstop within the window. The swimmer steers toward the adjacent
+lane while accounting for lateral momentum. Its entire width must clear
+the high face before crossing the lip. The server can report contact up to
+one downward step above the bank. The swimmer releases jump on that report
+and stops pushing if the measured coast reaches the center of the landing.
+For a goal beyond the bank, navigation can resume from that contact if
+the measured downward motion meets the dry surface, the first neutral
+step clears the water completely, and each submitted braking step stays
+on that support until the player stops. A changed observation invalidates
+the prediction. The original server report is preserved. A goal on the
+bank still needs a subsequent grounded correction.
+
+Otherwise the swimmer can continue along the original axis. Each
 section needs two layers of still water and clear space above it. A fresh
 surface correction must show progress before navigation can extend the
 observed lane. The swimmer reserves space to stop before unknown water
