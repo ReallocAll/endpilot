@@ -350,6 +350,18 @@ invalidates that prediction. After settling, a current local stop can
 preserve the remaining route to a fixed cell. It does not establish a
 server ground report or authorize the next jump.
 
+[Mineflayer Pathfinder excludes diagonal rises to avoid corner clipping](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/0eb15c14c441df8a93501430ff42c2130cc11ec9/lib/movements.js#L406-L416).
+[Baritone checks adjacent headroom on ascent](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementAscend.java#L223-L246).
+A dry one-block diagonal rise can cross an open corner from rest.
+Both side columns must lack a floor at launch height. All four columns
+need observed air through the jump apex and both ledges need full dry
+support with ordinary friction. This candidate costs one rise plus one
+walk. It requires zero edit allowances, no passage permissions and no
+step-only constraint. Search simulates immediate takeoff from center.
+Execution repeats the proof from the stopped stance, checks the corner
+again at takeoff and keeps the complete neutral braking tail.
+A blocked side cannot fall back to the axis ascent driver.
+
 [Baritone checks walkable landing support and clear space during descent](https://github.com/cabaletta/baritone/blob/af7b2b827712108c992e9b7b914c05f1a64d533e/src/main/java/baritone/pathing/movement/movements/MovementDescend.java#L147-L194).
 Use the Bedrock dry full-block and ordinary-friction predicate for the
 whole ledge corridor. Search, simulation and departure share the same

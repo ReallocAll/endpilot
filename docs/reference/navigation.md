@@ -498,6 +498,13 @@ step. A new position report at the landing can require a fresh search. The
 preference, region costs, and `preserve_ordinary_route=True` select
 policies within that executor.
 
+The bot can jump up one block diagonally across an open corner from
+rest. Both side columns must be clear from the support layer through
+the top of the jump. The start and landing need full dry blocks with
+ordinary friction. The bot checks the jump again from its actual stance
+before takeoff. This move requires an unboosted jump and a route with
+no digging, placement or passage permissions.
+
 With `preserve_ordinary_route=True` and no step regions, the bot can
 turn on level ground without stopping. It visits each step in order
 and checks that its footprint stays inside the corner cell and the next

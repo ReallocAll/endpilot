@@ -26,7 +26,7 @@ from ._navigation_goals import (
     _is_gap_jump, _is_lower_slab_lane, _ladder_descent_geometry, _water_crossing_span,
 )
 from .simulation import (
-    _is_dry_ledge_drop,
+    _is_diagonal_rise, _is_dry_ledge_drop,
     _REST_SPEED,
     _OrdinaryEdge,
 )
@@ -375,6 +375,12 @@ async def ordinary_departure(run, landing):
 
 async def rise(run: NavigationRun, step: RouteStep):
     source, landing = run.cursor.anchor, run.cursor.route[0]
+    diagonal = _is_diagonal_rise(source, landing)
+    if diagonal:
+        if await run.travel.pacing.finish():
+            return RECHECK
+        if run.controls.release_input:
+            return await release_and_recheck(run)
     if (step.water_walk and step.idle_contact is None and run.unassisted_route
             and run.cursor.current_goal.fixed_walk_goal() and not run.has_passage_permissions
             and not (run.goal_spec.pickup or run.goal_spec.follow_wake)):
@@ -385,7 +391,7 @@ async def rise(run: NavigationRun, step: RouteStep):
         if (result := run.interrupted()) is not None:
             return result
         step.idle_contact = run.surfaces.bank_walk_contact(source)
-    edge = run.actor._proved_axis_ascent_edge(run.world.graph, source, landing)
+    edge = run.actor._proved_ascent_edge(run.world.graph, source, landing)
     departure = None
     if not isinstance(edge, _OrdinaryEdge):
         if step.idle_contact is not None:
@@ -394,8 +400,11 @@ async def rise(run: NavigationRun, step: RouteStep):
                 and not (run.leases.opened_passages or run.leases.pressure_passages)):
             departure = partial(run.actor._navigation_supported_ascent_start, run.world.blocks, source, landing)
             if departure() is not None:
-                edge = run.actor._proved_axis_ascent_edge(run.world.graph, source, landing, supported_ascent=True)
+                edge = run.actor._proved_ascent_edge(run.world.graph, source, landing, supported_ascent=True)
         if not isinstance(edge, _OrdinaryEdge):
+            if diagonal:
+                # The axis driver cannot prove clearance across both sides.
+                return run.abandon("unknown", "edge_unavailable")
             tick = run.actor._tick
             decision = await prepare_crossing(run, step, "rise")
             if decision is not None:
