@@ -23,7 +23,7 @@ from ._route_state import (
     EditState,
     RouteTarget, RouteWorld,
 )
-from ._water_terrain import _SurfaceTurn, _WadingShore, _WaterShore
+from ._water_terrain import _SurfaceSwim, _WadingShore, _WaterShore
 from .navigation import Cell, NavigationRules, NearXZGoal, _matches_by_cell
 from ._navigation_goals import _GoalBounds, PlacementProbe, _VisibilityScanBudget, _is_gap_jump, _water_crossing_span
 from ._navigation_edits import _TerrainFrontier
@@ -133,9 +133,9 @@ class RouteSearch:
 
     def water_entry_fits(self, shore):
         reserve = _WATER_MIN_TICKS
-        if isinstance(shore, _SurfaceTurn):
+        if isinstance(shore, _SurfaceSwim):
             # Reserve steering and braking time beyond the short crossing minimum.
-            reserve = max(reserve, 6 * shore.span + 20)
+            reserve = max(reserve, 9 * shore.span + 40 if shore.bend is None else 6 * shore.span + 20)
         if isinstance(shore, _WadingShore):
             if shore.deep is None:
                 # Approach, then settle at the lip, rise and brake on land.

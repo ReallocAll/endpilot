@@ -1442,6 +1442,17 @@ After releasing forward input, the driver can spend up to 24 neutral
 ticks waiting for a correction covering the final push. It keeps checking
 the water column, air supply and original bank under the same budget.
 
+With swimming enabled on protocol 2259, a straight surface crossing can
+connect level ice banks 8 to 16 blocks apart along one axis. This needs
+three layers of still water between the banks, three blocks of overhead
+clearance and three more clear ice columns beyond the landing. Include
+that braking space in the search radius. A nine-block crossing needs
+a radius of at least 12 from takeoff. The driver reserves at least
+nine ticks per block plus 40 ticks before entering the lane. It holds
+jump to climb out, checks the predicted slide and releases the controls.
+If the observed lane changes while settling, the route stops. A crossing
+has no intermediate standing node or entry in `water_turns`.
+
 A swim can turn once at a right angle in deep still water. Both legs
 must currently span at least eight blocks, with enough deep water to
 enter the swim and align with the exit. The planner checks a five-by-five
@@ -1459,7 +1470,7 @@ use `NavigationRules(search_radius=16, allow_swimming=True)` for a turn
 nine blocks out and a bank nine blocks to the side. The default radius
 of eight cannot fit that turn from the starting bank.
 
-For a deep swim, `plan.nodes` contains both banks. The corresponding entry in `plan.water_turns`
+For a deep swim with a turn, `plan.nodes` contains both banks. The corresponding entry in `plan.water_turns`
 gives the start bank, turn column and landing bank at the banks’ feet
 height. Use these triples to draw the route or inspect it in a guard.
 The turn column guides steering while swimming. It cannot serve as a

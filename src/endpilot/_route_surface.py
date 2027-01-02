@@ -11,11 +11,11 @@ from ._route_shallow import enter_shallows
 from ._route_motion import _WADING_FACE_INSET, _WalkInterrupted, _walking_footprint
 from ._route_state import CONTROL_RELEASE, WaterStart
 from ._route_water import SwimCrossing, WadingCrossing
-from ._water_terrain import _UNSTABLE_WATER_FOOTING, _WadingShore, _SurfaceTurn
+from ._water_terrain import _UNSTABLE_WATER_FOOTING, _WadingShore, _SurfaceSwim
 from .block_raycast import _float32
 from .navigation import NearXZGoal, XZGoal
 from .navigation_terrain_facts import is_dry_air
-from .simulation import _PLAYER_HALF_WIDTH, _PLAYER_HEIGHT, _REST_SPEED
+from .simulation import _ICE_RETENTION, _PLAYER_HALF_WIDTH, _PLAYER_HEIGHT, _REST_SPEED
 
 
 def _open_column(blocks, start, top):
@@ -206,11 +206,11 @@ async def cross_water(run, source, landing):
     """A stopped swimmer can clear the final submerged step on the adopted axis."""
     actor = run.actor
     generation = run.reports.pose_generation
-    if source[0] != landing[0] and source[2] != landing[2]:
+    if source[1] == landing[1]:
         span = abs(source[0] - landing[0]) + abs(source[2] - landing[2])
         lane = run.world.graph._water_shore(source, landing, span)
-        if isinstance(lane, _SurfaceTurn):
-            return await _surface_turn(run, source, landing, lane, generation)
+        if isinstance(lane, _SurfaceSwim):
+            return await _surface_swim(run, source, landing, lane, generation)
     result = await SwimCrossing(run).run(source, landing)
     if result != "submerged_step":
         return result
@@ -536,20 +536,30 @@ async def _leave(run, world, lane: _SurfaceLane, generation, launch_tick):
     return run.outcome("unknown", reason="stance_unavailable")
 
 
-async def _settle(run, world, landing, generation, entry, *, wet, bank=None):
+async def _settle(run, world, landing, generation, entry, *, wet, bank=None, ice_reads=None):
     # A held jump can cross the lip before the server reports the last
     # airborne arc. Release both keys and allow one arc to finish.
     if not await release(run, budgeted=True):
         return run.outcome("budget")
     actor = run.actor
-    for _ in range(20):
+    def verify_bank(tick=None):
         _check_motion(run, generation)
+        if ice_reads is not None and (
+            not ice_reads.current or not world.blocks.terrain.ice_stance(landing)
+            or actor._swimming is not False
+        ):
+            raise _WalkInterrupted(run.abandon("unknown", "edge_unavailable"))
+
+    for _ in range(20):
+        verify_bank()
         correction = run.reports.server_grounding
         if bank is not None and bank(correction):
             return None
         if (correction is not None and correction[0] >= entry and correction[1]
                 and correction[2] is actor.position and actor.input_position == actor.position
                 and actor._foot_cell(actor.position) == landing
+                and (ice_reads is None or (run.motion.velocity == (0., 0., 0.) and run.settled_controls()
+                                            and correction[3][0] == correction[3][2] == 0.))
                 and run.surfaces.horizontal_speed() < _REST_SPEED):
             # Refresh air and movement capabilities after surfacing. Only
             # the horizontal window moves with the new shallow stance.
@@ -570,30 +580,39 @@ async def _settle(run, world, landing, generation, entry, *, wet, bank=None):
                     world.restart_window(landing)
                 run.travel.land(landing[1])
             return None
-        await run.send_input()
+        if ice_reads is None:
+            await run.send_input()
+        else:
+            await run.send_input(FrameIntent(hooks=SubmissionChecks(on_transport_send=verify_bank)))
         await asyncio.sleep(.05)
     return run.outcome("unknown", reason="stance_unavailable")
 
 
-async def _surface_turn(run, source, landing, lane, generation):
-    """Keep the turn inside the clear pool and require a fresh dry landing."""
+async def _surface_swim(run, source, landing, lane, generation):
+    """Keep the swimmer inside the verified lane and require a fresh dry landing."""
     actor, world = run.actor, run.world
     bend, span = lane.bend, lane.span
     plan = run.cursor.plan
-    if (not plan or (source, bend.corner, landing) not in plan.water_turns
+    if (not plan or bend is not None and (source, bend.corner, landing) not in plan.water_turns
             or not actor._water_ready() or run.reports.observed_ground is False
             or not actor._at_standing_height(source[1]) or run.motion.jump_was_pressed
             or run.surfaces.horizontal_speed() >= _REST_SPEED):
         return run.abandon("unknown", "edge_unavailable")
-    ax, az = bend.incoming
-    bx, bz = bend.outgoing
-    cx, level, cz = bend.corner
+    straight = bend is None
+    if straight:
+        cx, level, cz = source
+        bx, bz = (landing[0] - cx) // span, (landing[2] - cz) // span
+        ax, az = -bz, bx
+    else:
+        ax, az = bend.incoming
+        bx, bz = bend.outgoing
+        cx, level, cz = bend.corner
     eye = level + 1.62
     face = .5 + _PLAYER_HALF_WIDTH
-    end = span - bend.offset
+    end = span if straight else span - bend.offset
     entered = actor._tick
-    turned = False
-    best = -bend.offset
+    turned = straight
+    best = 0 if straight else -bend.offset
     last = run.budget.loop.time()
     reads = None
 
@@ -604,6 +623,8 @@ async def _surface_turn(run, source, landing, lane, generation):
 
     def inside(p):
         u, v = local(p)
+        if straight:
+            return eye - 2 <= p[1] < eye + 3 - _PLAYER_HEIGHT and abs(u) <= .2 and -.2 <= v <= end + 3.2
         return eye - 2 <= p[1] < eye + 3 - _PLAYER_HEIGHT and (
             (-bend.offset - .2 <= u <= 0 and abs(v) <= .2)
             or max(abs(u), abs(v)) <= 2.19 or (abs(u) <= .2 and 0 <= v <= end + 1.2))
@@ -615,6 +636,15 @@ async def _surface_turn(run, source, landing, lane, generation):
                 or actor._positions.sequence != sequence or not inside(actor.input_position)):
             raise _WalkInterrupted(run.abandon("unknown", "edge_unavailable"))
 
+    def coast_fits(point, velocity):
+        # Bound the remaining travel even if every step retains ice momentum.
+        x, _, z = point
+        vx, _, vz = velocity
+        stop = (x + vx / (1 - _ICE_RETENTION), eye, z + vz / (1 - _ICE_RETENTION))
+        feet = x, level, z
+        return (inside(stop) and end - .2 <= local(stop)[1]
+                and world.blocks.terrain.level_walk_clearance(feet, (stop[0], level, stop[2])) is True)
+
     def support(x, z):
         return eye if landing in _walking_footprint(level, x, z) else None
 
@@ -625,13 +655,35 @@ async def _surface_turn(run, source, landing, lane, generation):
         if (report is None or report[1] or report[0] < entered or report[2] is not actor.position
                 or sequence == run.reports.external_motion_position_sequence
                 or actor._tick - report[0] > 32 or not reads.current or actor._positions.sequence != sequence
-                or abs(local(report[2])[1] - (end - face)) > .001 or abs(local(report[2])[0]) > .2
-                or not eye - 1 <= report[2][1] < eye or actor._swimming is not False
+                or abs(local(report[2])[0]) > .2
+                or not eye - (2 if straight else 1) <= report[2][1] < eye or actor._swimming is not False
                 or run.motion.jump.floor is not None or run.motion.velocity != (0., 0., 0.)
                 or abs(point[1] - eye) > .001 or not run.settled_controls()
                 or _walking_footprint(level, point[0], point[2]) != {landing}):
             return False
-        run.travel.water_footing = generation, sequence, frozenset((landing, bend.at(span + 1, level)))
+        remaining = end - face - local(report[2])[1]
+        if straight:
+            # A water correction may precede contact by a fraction of one tick.
+            vx, vy, vz = report[3]
+            toward = vx * bx + vz * bz
+            if not all(map(math.isfinite, report[3])) or toward < 0:
+                return False
+            if abs(remaining) > .001 and not (0 < remaining <= toward and vy > 0):
+                return False
+            if (actor._tick - brake_tick < 12 or not world.blocks.terrain.ice_stance(landing)
+                    or not inside(point) or actor._ordinary_prediction_pose() is None):
+                return False
+            if not actor._idle_motion.commit_landing_contact(
+                    world.blocks, point, actor._ordinary_prediction_pose(), grounding=report, terrain=reads,
+                    generation=generation, navigation_only=True):
+                return False
+            run.travel.land(level)
+            return True
+        else:
+            if abs(remaining) > .001:
+                return False
+            onward = bend.at(span + 1, level)
+        run.travel.water_footing = generation, sequence, frozenset((landing, onward))
         run.travel.land(level)
         return True
 
@@ -644,6 +696,8 @@ async def _surface_turn(run, source, landing, lane, generation):
 
     while True:
         run._check_frame_allowance()
+        if straight and reads is not None and not reads.current:
+            return run.abandon("unknown", "edge_unavailable")
         if reads is None or not reads.current:
             reads = world.blocks.terrain_proof()
             with world.blocks._track_navigation_terrain(reads):
@@ -664,7 +718,14 @@ async def _surface_turn(run, source, landing, lane, generation):
         if not turned and u >= -min(1.2, max(.05, 6 * along)):
             turned = True
         if turned and v >= end - .12 and point[1] >= eye - .001:
-            return await _settle(run, world, landing, generation, entered, wet=False, bank=landed)
+            brake_tick = actor._tick
+            if straight:
+                with world.blocks._track_navigation_terrain(reads):
+                    if (abs(point[1] - eye) > .001 or run.motion.jump.floor is not None
+                            or not coast_fits(point, run.motion.velocity)):
+                        return run.abandon("unknown", "stance_unavailable")
+            return await _settle(run, world, landing, generation, entered, wet=False, bank=landed,
+                                 ice_reads=reads if straight else None)
         if turned:
             side = max(-.95, min(.95, -2 * u - 9 * along))
             dx, dz = bx + side * ax, bz + side * az
