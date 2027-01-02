@@ -80,6 +80,7 @@ class _SurfaceSwim:
     bend: _WaterBend | None
     span: int
     ice_runout: int = 0
+    isolated: bool = False
 
 
 _WaterShore = _SurfaceSwim | _OpenWaterShore | _RoofedWaterShore | _WadingShore
@@ -307,9 +308,12 @@ class WaterTerrain:
         x, y, z = source
         checks = []
         runout = 2 if bend or span < 8 else 3
+        isolated = (bend is None and self.still_water((x + (span + 1)*dx, y - 1, z + (span + 1)*dz)) is True)
+        if isolated:
+            runout = 2
         for i in range(span + 1 + runout):
             u, _, v = bend.at(i, y) if bend else (x + i * dx, y, z + i * dz)
-            if 0 < i < span:
+            if 0 < i < span or isolated and i > span:
                 checks.extend(self.still_water((u, level, v)) for level in range(y - 3, y))
             else:
                 floor = u, y - 1, v
@@ -318,7 +322,7 @@ class WaterTerrain:
                                self.world.air(floor, layer=1), self.flat_stance((u, y, v))))
             checks.extend(self.stance_clearance((u, level, v)) for level in range(y, y + 3))
         verdict = _terrain_verdict(checks)
-        return _SurfaceSwim(bend, span, runout) if verdict is True else verdict
+        return _SurfaceSwim(bend, span, runout, isolated) if verdict is True else verdict
 
     def surface_turn(self, bend, span):
         """A clear waterline around a deep elbow with an unobstructed dry runout."""
