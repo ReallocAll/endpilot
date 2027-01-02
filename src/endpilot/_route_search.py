@@ -313,7 +313,29 @@ class RouteSearch:
         finally:
             self.budget.expanded = base + search.expanded
 
-    def search_window(self, graph, current, goal, launch, resources, window, should_pause):
+    @staticmethod
+    def steep_descent(graph, plan):
+        """A horizontal exit can miss a switchback above an observed valley."""
+        rules, goal = graph.rules, plan.goal
+        if (not rules.prefer_feasible_ordinary or plan.start != graph.origin
+                or not isinstance(goal, NearXZGoal) or not graph.allow_vertical
+                or rules.allow_open_doors or rules.open_passages or rules.pressure_passages):
+            return False
+        x, y, z = plan.start
+        gx, gz = goal.position
+        distance = abs(x - gx) + abs(z - gz)
+        # If descending one block per direct step cannot reach the observed
+        # floor, try to prove a longer descent. Check at most 48 support cells
+        # of one column. This hint never constrains a match at another height.
+        depth = min(y - graph._min_y, 47)
+        if distance < depth:
+            for drop in range(depth + 1):
+                if graph.blocks.air((gx, y - drop - 1, gz)) is not True:
+                    return (drop > distance and graph.blocks.terrain.flat_stance(
+                        (gx, y - drop, gz), allow_vegetation=True) is True)
+        return False
+
+    def search_window(self, graph, current, goal, launch, resources, window, should_pause, fallback=None):
         """Give a dry axial proposal part of the same search budget before full expansion."""
         def solve(options, limit):
             steps = graph._plan_steps(current, goal, limit=limit, expired=self.budget.expired,
@@ -341,6 +363,8 @@ class RouteSearch:
                 window.handoffs.extend(exits)
                 return route
             left = rules.max_expansions - self.budget.expanded
+        if fallback is not None:
+            return fallback
         return (yield from solve(window, left))
 
     def search_steps(
@@ -371,7 +395,7 @@ class RouteSearch:
                     return accepted
 
         def plan_from_current(*, handoffs=None, preferred_handoffs=(), allow_edits=True,
-                              require_edit=True, detour=False, probe=False):
+                              require_edit=True, detour=False, probe=False, fallback=None):
             nonlocal refused_plan, refusals
             skipped_water = False
             # Limit only the dry proof. Keep collision geometry and all live
@@ -399,7 +423,7 @@ class RouteSearch:
             def run_plan(out_handoffs, *, defer=True):
                 used_deferrals.clear()
                 return self.search_window(
-                    graph, current, current_goal, should_pause=should_pause,
+                    graph, current, current_goal, should_pause=should_pause, fallback=fallback,
                     launch=(replace(launch, defer_walk_edge=probe_deferral)
                             if defer and history.deferred_walk is not None else launch),
                     resources=resources if allow_edits else _NO_EDIT_RESOURCES,
@@ -534,6 +558,9 @@ class RouteSearch:
                 and not (handoffs or plan.passages or plan.edits or plan.water_turns)):
             side = yield from self.side_exit(plan.start, planning_graph, current_goal, origins, launch,
                                              should_pause, plan.endpoint, unresolved=uncertain and plan is clipped)
+            if side is None and plan.status == "partial" and self.steep_descent(planning_graph, plan):
+                plan = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False,
+                                                    detour=True, fallback=plan)
         return self.select_exit(plan, planning_graph, handoffs, start_eye, before, used_deferrals,
                                 follow_partial, refusals if plan is refused_plan else (), side)
 

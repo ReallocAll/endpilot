@@ -189,6 +189,10 @@ class DetourTurn:
 
     def ready(self, state, rank):
         search = self.search
+        # The axial probe can publish only a complete route. Keep the
+        # frontier's outward checks, but never stop it for a partial turn.
+        if search.window.axial_probe:
+            return False
         # Look for the leg back from a side excursion. Its center is in
         # the original window and it reaches beyond a shifted boundary.
         if search.graph.in_bounds(state[2]) and self.outward(state[0]):
