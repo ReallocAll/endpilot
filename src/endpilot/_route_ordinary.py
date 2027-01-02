@@ -172,6 +172,7 @@ class OrdinaryCrossing:
         # before the next frame even touches the lower bank.
         self.ice_landing = self.axial_source is not None and _ordinary_ground_profile(end) == "ice"
         # Keep the takeoff and landing floors in bounds when refreshing at the apex.
+        self.water_gap = self.edge.frames[0][1]._terrain.water_gap
         self.terrain_origin = self.edge.frames[0][1]._terrain.origin
         reserved = self.edge.stop_frames + 2
         if not self.owner.budget.fits(reserved):
@@ -271,7 +272,7 @@ class OrdinaryCrossing:
                 self.owner.actor._rotation[1],
                 ordinary=True,
                 on_ground=grounded,
-                terrain_origin=self.terrain_origin, allow_ice=self.edge.allow_ice,
+                terrain_origin=self.terrain_origin, allow_ice=self.edge.allow_ice, water_gap=self.water_gap,
                 velocity=(vx, 0.0 if grounded else vy, vz),
             )
 
@@ -388,7 +389,7 @@ class OrdinaryCrossing:
             ordinary=True,
             on_ground=before.on_ground,
             velocity=before.velocity,
-            terrain_origin=self.terrain_origin, allow_ice=self.edge.allow_ice,
+            terrain_origin=self.terrain_origin, allow_ice=self.edge.allow_ice, water_gap=self.water_gap,
         )
         if not self.matches(before, current):
             return False

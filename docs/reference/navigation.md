@@ -1311,6 +1311,12 @@ the client can use a stationary, supported stance even when the latest
 server position still describes the start of the walk. It checks the
 jump and braking space before takeoff.
 
+On 2259 a level jump from ordinary dry support to ice can cross one block
+of still source water with swimming enabled and edits and passages disabled.
+The water supplies no footing. The jump and its neutral braking frames must
+stay at or above the surface. The client rechecks the water and collision
+geometry before sending input. This does not enable swimming through a gap.
+
 On 2225 and 2259, a straight sprint jump can cross three missing floor
 blocks. The route needs two blocks of approach after the start, overhead
 clearance, a supported landing and a supported block beyond it for braking.

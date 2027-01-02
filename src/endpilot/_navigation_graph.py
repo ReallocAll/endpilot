@@ -513,6 +513,8 @@ class _StandingGraph(GraphEdits):
         # A supported column between the banks is not a gap. Its closed
         # passage or other obstacle retains its own crossing contract.
         floor = (x, y - 1, z)
+        if self.permits_shallow_arrival() and self.blocks.terrain.ice_gap(source, destination) is not None:
+            return True
         support = self.blocks._stance_support(floor)
         if support is True:
             return False
@@ -550,12 +552,14 @@ class _StandingGraph(GraphEdits):
         if stance is False:
             return False
         # Unknown terrain beyond the lip matters only if takeoff is possible.
-        launch = _ordinary_launch_pose(self.blocks, source, start)
+        wet = (self.blocks.terrain.ice_gap(source, destination)
+               if _is_gap_jump(source, destination) and self.permits_shallow_arrival() else None)
+        launch = _ordinary_launch_pose(self.blocks, source, start, allow_ice=wet is not None, water_gap=wet)
         if launch is False:
             return False
         if launch is None or stance is None or gap is None:
             return None
-        edge = _ordinary_step_edge(self.blocks, destination, kind, launch)
+        edge = _ordinary_step_edge(self.blocks, destination, kind, launch, allow_ice=wet is not None)
         if isinstance(edge, _OrdinaryEdge) or kind != "drop" or not self.allow_gap:
             return edge
         # A validated dry departure may use a genuinely supported stationary

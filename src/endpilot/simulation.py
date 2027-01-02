@@ -160,6 +160,7 @@ class _Terrain:
     half_width: float
     height: float
     cells: tuple[_Cell | Literal[False] | None, ...]
+    water_gap: tuple[int, int, int] | None = None
 
     # Repeated sweeps during prediction often span exactly the same cells.
     # Only this immutable capture can reuse the shapes, never a later world view.
@@ -381,7 +382,7 @@ def _capture_simulation_pose(
 
 
 def _capture_terrain(
-    blocks: "Blocks", feet, body_size=(.60, 1.80), *, ladder=False, ordinary=False, origin=None, allow_ice=False,
+    blocks: "Blocks", feet, body_size=(.60, 1.80), *, ladder=False, ordinary=False, origin=None, allow_ice=False, water_gap=None,
 ) -> _Terrain:
 
     if origin is None:
@@ -391,17 +392,26 @@ def _capture_terrain(
     cells = []
     for cell in product(range(ox, ox + _CAPTURE_WIDTH), range(oy, oy + _CAPTURE_HEIGHT),
                         range(oz, oz + _CAPTURE_WIDTH)):
+        # A jump can sweep over the surface of one verified source block.
+        # It supplies no support. Never extrapolate dry motion into the water.
+        if cell == water_gap:
+            cells.append(((), False))
+            continue
         cells.append(blocks.terrain.simulation_cell(cell, ordinary=ordinary, ladder=ladder, allow_ice=allow_ice))
     width, height = body_size
-    return _Terrain(origin, max(_PLAYER_HALF_WIDTH, width / 2), max(1.8, height), tuple(cells))
+    return _Terrain(origin, max(_PLAYER_HALF_WIDTH, width / 2), max(1.8, height), tuple(cells), water_gap)
 
 
 def _capture_pose(
-    blocks, feet, body_size, yaw, *, ordinary, on_ground=True, velocity=(0., 0., 0.), terrain_origin=None, allow_ice=False,
+    blocks, feet, body_size, yaw, *, ordinary, on_ground=True, velocity=(0., 0., 0.), terrain_origin=None, allow_ice=False, water_gap=None,
 ) -> PlayerSimulationState | Literal[False] | None:
     if not all(map(math.isfinite, feet)):
         return False
-    terrain = _capture_terrain(blocks, feet, body_size, ordinary=ordinary, origin=terrain_origin, allow_ice=allow_ice)
+    if water_gap is not None and (feet[1] < water_gap[1] + 1 - _EPSILON
+                                  or blocks.terrain.still_water(water_gap) is not True):
+        return False
+    terrain = _capture_terrain(blocks, feet, body_size, ordinary=ordinary, origin=terrain_origin,
+                               allow_ice=allow_ice, water_gap=water_gap)
     body = terrain.body(feet)
     boxes = terrain.boxes(body)
     if not isinstance(boxes, tuple):
@@ -489,6 +499,8 @@ def _simulate_dry_step(
             boxes = step_boxes
 
     end = (x + move_x, y + dy, z + move_z)
+    if terrain.water_gap is not None and end[1] < terrain.water_gap[1] + 1 - _EPSILON:
+        return False
     support = _feet_support(terrain.body(end), boxes)
     if support is None:
         return False
@@ -576,7 +588,7 @@ def _axial_drop_coast(state, source, landing, *, upper_only=False, compact=False
     return coast
 
 
-def _ordinary_launch_pose(blocks, source, start, *, allow_ice=False, drop_floor=None) -> PlayerSimulationState | Literal[False] | None:
+def _ordinary_launch_pose(blocks, source, start, *, allow_ice=False, drop_floor=None, water_gap=None) -> PlayerSimulationState | Literal[False] | None:
     if callable(start):
         start = start()
         if start is None or start is False:
@@ -591,7 +603,7 @@ def _ordinary_launch_pose(blocks, source, start, *, allow_ice=False, drop_floor=
     if drop_floor is not None:
         x,y,z=feet
         terrain_origin=(math.floor(x)-2,min(math.floor(y+_POSE_TOLERANCE)-2,drop_floor-1),math.floor(z)-2)
-    state = _capture_pose(blocks,feet,(.6,1.8),0.0,ordinary=True,allow_ice=allow_ice,terrain_origin=terrain_origin)
+    state = _capture_pose(blocks,feet,(.6,1.8),0.0,ordinary=True,allow_ice=allow_ice,terrain_origin=terrain_origin,water_gap=water_gap)
     if not isinstance(state, PlayerSimulationState):
         return state
     if _ordinary_pose_cell(state) != source:
