@@ -153,6 +153,7 @@ class OrdinaryCrossing:
         self.step_up = (edge.kind == "jump" and landing[1] == source[1] + 1
                         and abs(source[0] - landing[0]) + abs(source[2] - landing[2]) == 1
                         and not edge.allow_ice and self.launch in ("ordinary", "contact_rise", "supported_rise"))
+        self.dry_rise = self.step_up and snow_reads is None and launch in ("contact_rise", "supported_rise")
         self.witnessed = (self.step_down or self.gap or self.edge.allow_ice or self.contact is not None or self.from_descent or self.axial_source is not None
                           or self.contact_hop or self.launch == "supported_drop" or self.owner.goal_spec.pickup_descent)
         self.ground_hit = None
@@ -572,6 +573,12 @@ class OrdinaryCrossing:
             if cell != self.landing:
                 return
             cells = (cell,)
+        elif self.dry_rise:
+            # The center can still be over the lower column. The intended
+            # upper block must actually bear the stopped footprint.
+            if self.landing not in _walking_footprint(cell[1], x, z):
+                return
+            cells = (self.landing,)
         else:
             cells = _walking_footprint(cell[1], x, z)
         reads = coast.terrain
@@ -590,7 +597,7 @@ class OrdinaryCrossing:
         if self.prediction_pose_current():
             self.owner.actor._idle_motion.commit_landing_contact(
                 self.owner.world.blocks, coast.position, self.owner.actor._ordinary_prediction_pose(),
-                grounding=coast.grounding, terrain=reads, generation=self.generation,
+                grounding=coast.grounding, terrain=reads, generation=self.generation, navigation_only=self.dry_rise,
             )
 
     async def settle(self):
@@ -605,14 +612,15 @@ class OrdinaryCrossing:
             and report is not None and report[1] is True
             and report[0] == self.last_wire[0].tick == self.owner.reports.ground_correction_tick
         )
-        # A stationary hop down one step can be corrected onto a side
-        # support. Only an airborne report from this jump can anchor the
+        # A stationary hop can be corrected onto the lip of a step.
+        # Only an airborne report from this jump can anchor the
         # landing and neutral frames. A level gap has its own run-up proof.
         corrected_jump = (
             self.result == "position_changed" and self.edge.kind == "jump"
             and self.jump_tick is not None and report is not None and not report[1]
             and report[0] >= self.jump_tick
-            and (not self.witnessed or self.launch == "supported_hop" and not self.gap_runup)
+            and (not self.witnessed or self.launch == "supported_hop" and not self.gap_runup
+                 or self.dry_rise)
         )
         corrected_fall = (
             self.result == "position_changed" and self.fall_tick is not None
