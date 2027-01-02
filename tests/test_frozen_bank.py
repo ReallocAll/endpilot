@@ -1,0 +1,105 @@
+"""An open ice bank has to support the entire coast while the player exits water."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+from unittest import IsolatedAsyncioTestCase
+
+from endpilot import FootGoal
+from endpilot import _route_surface as surface
+from endpilot.block_data import _SOURCE_WATER_HASH, _hashes_for_name
+from native_ground import RULES, forget_block, put_block
+from test_wading_shelf import SOURCE
+import test_wading_shelf as shelf
+
+
+class FrozenBank(IsolatedAsyncioTestCase):
+    def lane(self, protocol=2259):
+        bot, actor, blocks, air, stone = shelf.CorrectedWadingShelf().channel(continuation=False, protocol=protocol)
+        ice, = _hashes_for_name("minecraft:ice", protocol=protocol)
+        for x in range(13):
+            for y in range(63, 66):
+                surface = y == 65 and (not x or x >= 9)
+                put_block(blocks, (x, y, 0, 0), ice if surface else _SOURCE_WATER_HASH)
+        rules = replace(RULES, search_radius=12, allow_swimming=True, prefer_feasible_ordinary=True)
+        return bot, actor, blocks, rules, stone
+
+    def test_lane_is_bounded_and_requires_swimming(self):
+        goal = FootGoal((9, 66, 0))
+        bot, actor, blocks, rules, stone = self.lane()
+        plan = bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes, plan.water_turns), ("found", (SOURCE, goal.position), ()))
+        for changed in (replace(rules, allow_swimming=False), replace(rules, search_radius=11)):
+            graph = actor._navigation_graph(blocks, SOURCE, changed)
+            self.assertIsNot(graph.edge(SOURCE, goal.position), True)
+        _, actor, blocks, rules, _ = self.lane(2225)
+        self.assertIsNot(actor._navigation_graph(blocks, SOURCE, rules).edge(SOURCE, goal.position), True)
+
+    def test_missing_water_and_unknown_runout_layers_are_not_obstacles(self):
+        for cell in ((5, 63, 0, 0), (12, 65, 0, 0), (12, 68, 0, 1)):
+            with self.subTest(cell=cell):
+                _, actor, blocks, rules, stone = self.lane()
+                graph = actor._navigation_graph(blocks, SOURCE, rules)
+                forget_block(blocks, cell)
+                self.assertIsNone(graph.edge(SOURCE, (9, 66, 0)))
+                put_block(blocks, cell, stone)
+                self.assertIsNot(graph.edge(SOURCE, (9, 66, 0)), True)
+
+    async def test_lost_coast_before_send_does_not_commit_the_departure(self):
+        bot, actor, blocks, rules, stone = self.lane()
+        attempted, submitted = [], []
+
+        async def send(packet, before_send=None):
+            attempted.append(packet)
+            if len(attempted) == 1:
+                put_block(blocks, (12, 65, 0, 0), stone)
+            if before_send:
+                before_send()
+            submitted.append(packet)
+
+        actor._send_typed_input = send
+        result = await bot.navigate(FootGoal((9, 66, 0)), rules=rules, ticks=320, timeout=15)
+        self.assertTrue(attempted)
+        self.assertFalse(any(p.move.x or p.move.y for p in submitted))
+        self.assertFalse(result.arrived)
+
+    async def test_short_budget_keeps_the_actor_on_the_bank(self):
+        bot, actor, blocks, rules, stone = self.lane()
+        # The fixture has parallel dry paths. Isolate the lane at takeoff.
+        for x, z in ((-1, 0), (0, -1), (0, 1)):
+            for y in range(66, 70):
+                put_block(blocks, (x, y, z, 0), stone)
+        submitted = []
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            submitted.append(packet)
+
+        actor._send_typed_input = send
+        result = await bot.navigate(FootGoal((9, 66, 0)), rules=rules, ticks=120, timeout=15)
+        self.assertFalse(result.arrived)
+        self.assertFalse(any(p.move.x or p.move.y for p in submitted))
+
+    async def test_runout_change_during_neutral_handoff_interrupts_settling(self):
+        _, actor, blocks, rules, stone = self.lane()
+        graph = actor._navigation_graph(blocks, SOURCE, rules)
+        landing = (9, 66, 0)
+        reads = blocks.terrain_proof()
+        with blocks._track_navigation_terrain(reads):
+            self.assertIs(graph.edge(SOURCE, landing), True)
+        self.assertTrue(reads.current)
+
+        async def send(intent):
+            put_block(blocks, (12, 65, 0, 0), stone)
+            self.assertFalse(reads.current)
+            intent.hooks.on_transport_send(200)
+            self.fail("changed runout accepted")
+
+        run = SimpleNamespace(actor=SimpleNamespace(_swimming=False), reports=SimpleNamespace(server_grounding=None),
+                              abandon=lambda *reason: reason, send_input=send)
+        with patch.object(surface, "release", return_value=True), patch.object(surface, "_check_motion"):
+            with self.assertRaises(surface._WalkInterrupted) as error:
+                await surface._settle(run, SimpleNamespace(blocks=blocks), landing, 0, 177, wet=False, ice_reads=reads)
+        self.assertFalse(reads.current)
+        self.assertEqual(error.exception.result, ("unknown", "edge_unavailable"))

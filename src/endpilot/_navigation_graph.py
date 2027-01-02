@@ -376,18 +376,12 @@ class _StandingGraph(GraphEdits):
         if isinstance(shore, _WadingShore):
             return shore if not bounded or (self.in_bounds(landing)
                                              and self.in_bounds((x + dx, y, z + dz))) else False
+        if (shore is False and 8 <= span <= 16 and self.permits_shallow_arrival()
+                and (not bounded or self.in_bounds((x + 3 * dx, y, z + 3 * dz)))):
+            return self.blocks.terrain.straight_ice_lane(source, dx, dz, span)
         if not bounded or not isinstance(shore, _OpenWaterShore):
             return shore
-        available = 0
-        for offset in range(shore.length):
-            if not self.in_bounds((x + dx * offset, y, z + dz * offset)):
-                break
-            available += 1
-        # An open landing spans the lip and the next supported cell. A
-        # blocked landing must keep its actual stopping face in the model.
-        if available < (shore.length if shore.backstop else 2):
-            return False
-        return _OpenWaterShore(available, shore.backstop, shore.shallow_entry)
+        return shore.bounded(landing, dx, dz, self.in_bounds)
 
     def dry_steps(self, nodes, *, level: bool) -> bool:
         """Classify the geometry of a verified path independently of movement policy."""

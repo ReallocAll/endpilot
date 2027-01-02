@@ -60,14 +60,27 @@ class _OpenWaterShore:
     backstop: bool
     shallow_entry: bool
 
+    def bounded(self, landing, dx, dz, in_bounds):
+        x, y, z = landing
+        available = 0
+        for offset in range(self.length):
+            if not in_bounds((x + dx * offset, y, z + dz * offset)):
+                break
+            available += 1
+        # An open landing spans the lip and the next supported cell. A
+        # blocked landing must keep its actual stopping face in the model.
+        if available < (self.length if self.backstop else 2):
+            return False
+        return _OpenWaterShore(available, self.backstop, self.shallow_entry)
+
 
 @dataclass(frozen=True, slots=True)
-class _SurfaceTurn:
-    bend: _WaterBend
+class _SurfaceSwim:
+    bend: _WaterBend | None
     span: int
 
 
-_WaterShore = _SurfaceTurn | _OpenWaterShore | _RoofedWaterShore | _WadingShore
+_WaterShore = _SurfaceSwim | _OpenWaterShore | _RoofedWaterShore | _WadingShore
 
 
 class BendBanks:
@@ -263,8 +276,27 @@ class WaterTerrain:
                 if in_bounds is not None and not bend.fits(in_bounds, span):
                     continue
                 if self.surface_turn(bend, span):
-                    return _SurfaceTurn(bend, span)
+                    return _SurfaceSwim(bend, span)
         return None if unknown else False
+
+    def straight_ice_lane(self, source, dx, dz, span):
+        """A surface swim to a flat ice bank with room to coast after release."""
+        if self.world._protocol != 2259 or not self.ice_stance(source):
+            return False
+        x, y, z = source
+        checks = []
+        for i in range(span + 4):
+            u, v = x + i * dx, z + i * dz
+            if 0 < i < span:
+                checks.extend(self.still_water((u, level, v)) for level in range(y - 3, y))
+            else:
+                floor = u, y - 1, v
+                state = self.world._observed_vanilla(self.world.observed_block(floor))
+                checks.extend((None if state is None else state.ice_surface,
+                               self.world.air(floor, layer=1), self.flat_stance((u, y, v))))
+            checks.extend(self.stance_clearance((u, level, v)) for level in range(y, y + 3))
+        verdict = _terrain_verdict(checks)
+        return _SurfaceSwim(None, span) if verdict is True else verdict
 
     def surface_turn(self, bend, span):
         """A clear waterline around a deep elbow with an unobstructed dry runout."""
