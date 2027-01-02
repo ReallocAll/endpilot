@@ -394,7 +394,7 @@ def _capture_terrain(
                         range(oz, oz + _CAPTURE_WIDTH)):
         # A jump can sweep over the surface of one verified source block.
         # It supplies no support. Never extrapolate dry motion into the water.
-        if cell == water_gap and blocks.terrain.still_water(cell) is True:
+        if cell == water_gap:
             cells.append(((), False))
             continue
         cells.append(blocks.terrain.simulation_cell(cell, ordinary=ordinary, ladder=ladder, allow_ice=allow_ice))
@@ -407,9 +407,11 @@ def _capture_pose(
 ) -> PlayerSimulationState | Literal[False] | None:
     if not all(map(math.isfinite, feet)):
         return False
-    terrain = _capture_terrain(blocks, feet, body_size, ordinary=ordinary, origin=terrain_origin, allow_ice=allow_ice, water_gap=water_gap)
-    if water_gap is not None and (feet[1] < water_gap[1] + 1 - _POSE_TOLERANCE or blocks.terrain.still_water(water_gap) is not True):
+    if water_gap is not None and (feet[1] < water_gap[1] + 1 - _EPSILON
+                                  or blocks.terrain.still_water(water_gap) is not True):
         return False
+    terrain = _capture_terrain(blocks, feet, body_size, ordinary=ordinary, origin=terrain_origin,
+                               allow_ice=allow_ice, water_gap=water_gap)
     body = terrain.body(feet)
     boxes = terrain.boxes(body)
     if not isinstance(boxes, tuple):

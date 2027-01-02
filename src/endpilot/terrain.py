@@ -853,9 +853,12 @@ class Terrain(WaterTerrain):
             return False
         return True if state is not None and clear is True else None
 
-    def ice_gap(self, source, landing, floor):
-        return (self.world._protocol == 2259 and self.still_water(floor) is True
-                and self.cruise_stance(source) and self.ice_stance(landing))
+    def ice_gap(self, source, landing):
+        """Identify the single liquid cell below a level jump to an ice bank."""
+        floor = (source[0] + landing[0]) // 2, source[1] - 1, (source[2] + landing[2]) // 2
+        if (self.world._protocol == 2259 and self.still_water(floor) is True
+                and self.cruise_stance(source) and self.ice_stance(landing)):
+            return floor
 
     def gap_jump(
         self, source: tuple[int, int, int], landing: tuple[int, int, int],
