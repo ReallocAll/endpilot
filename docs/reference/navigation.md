@@ -577,6 +577,13 @@ from that cell. This requires a fresh landing and neutral input, a complete
 stop and a clear path onto dry support. The route guard can decline the new
 plan. The server's last ground flag can still be false.
 
+An airborne correction during a one-block rise can leave the player's
+center over the lower column. Navigation can replan after neutral inputs
+bring the player to rest if the intended upper block supports the actual
+footprint and the path to its center is clear. A correction from an older
+jump or contact with a different shelf does not qualify. This navigation
+check leaves the server's ground flag unchanged.
+
 When braking ends on ice or the dry block after it, the same movement
 owner can continue onto a shallow step without a new server ground report.
 If neutral input is still due, this requires zero velocity and a fresh
