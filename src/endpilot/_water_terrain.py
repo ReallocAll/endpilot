@@ -301,7 +301,7 @@ class WaterTerrain:
                     return _SurfaceSwim(bend, span)
         return None if unknown else False
 
-    def ice_lane(self, source, dx, dz, span, *, bend=None):
+    def ice_lane(self, source, dx, dz, span, *, bend=None, in_bounds=None):
         """A surface swim to a flat ice bank with room to coast after release."""
         if self.world._protocol != 2259 or not self.ice_stance(source):
             return False
@@ -311,6 +311,8 @@ class WaterTerrain:
         isolated = (bend is None and self.still_water((x + (span + 1)*dx, y - 1, z + (span + 1)*dz)) is True)
         if isolated:
             runout = 2
+        if in_bounds and not in_bounds((x + (span + runout) * dx, y, z + (span + runout) * dz)):
+            return False
         for i in range(span + 1 + runout):
             u, _, v = bend.at(i, y) if bend else (x + i * dx, y, z + i * dz)
             if 0 < i < span or isolated and i > span:
