@@ -510,7 +510,10 @@ async def send_ground_frame(
         release_pose = owner.surfaces.gap_prediction_stamp()
     checked_path = isinstance(height,SurfaceHeight) and height.kind == "path"
     checked_carpet = isinstance(height,SurfaceHeight) and height.kind == "carpet" and validate is not None
-    contact_input = profile == FrameIntent() or checked_path or checked_carpet or tread
+    # Keep a verified landing through the first ice stride under the same swept support checks.
+    ice_contact = (profile == FrameIntent(ground=GroundConstraints(ice_cruise=True))
+                   and owner.actor._idle_motion.contact_at(owner.world.blocks) is not None)
+    contact_input = profile == FrameIntent() or ice_contact or checked_path or checked_carpet or tread
     path_pose = owner.actor._unreported_ground_pose(owner.world.blocks) if checked_path else None
     plan = owner.cursor.plan
     receipt = receipt or InputReceipt()
