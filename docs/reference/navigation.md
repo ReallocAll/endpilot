@@ -1442,6 +1442,16 @@ It requests missing sections above the water before rising and rechecks
 clearance on each input. A fresh surface correction with low air allows
 up to three additional seconds of upward input to recover breath within
 the original action budget.
+
+In two layers of still water, the last neutral input can carry the
+player a fraction of a block beyond a grounded correction. A stopped
+player can rise when both positions rest on the same solid bed and the
+horizontal difference matches the reported velocity exactly, within
+0.001 blocks. The driver rechecks the bed before sending input. On a
+one-block exit it releases jump during descent and brakes earlier to
+avoid jumping again from the bank. Arrival still requires a fresh
+landing observation.
+
 When wading stops against a submerged step, the input position can
 remain just inside the water column. A correction at the exact wire
 position of the step face can authorize rising if the measured inset
