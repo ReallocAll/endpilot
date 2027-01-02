@@ -124,6 +124,10 @@ def _runout(source: tuple[int, int, int], landing: tuple[int, int, int]) -> tupl
     return 2 * landing[0] - source[0], landing[1], 2 * landing[2] - source[2]
 
 
+def _is_diagonal_rise(source, landing):
+    return landing[1] == source[1] + 1 and abs(landing[0] - source[0]) == abs(landing[2] - source[2]) == 1
+
+
 def _is_dry_ledge_drop(source: tuple[int, int, int], landing: tuple[int, int, int]) -> bool:
     return (source[1] - landing[1] in _LEDGE_DROP_HEIGHTS
             and abs(landing[0] - source[0]) + abs(landing[2] - source[2]) == 1)

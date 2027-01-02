@@ -20,7 +20,7 @@ from ._route_motion import _PredictedDescent, _StraightWalkUnsafe, _walking_foot
 from .navigation import NavigationResult
 from ._navigation_goals import _is_gap_jump
 from .simulation import (
-    _is_dry_ledge_drop, _runout,
+    _is_diagonal_rise, _is_dry_ledge_drop, _runout,
     _POSE_TOLERANCE,
     _REST_SPEED,
     PlayerSimulationControls,
@@ -122,7 +122,7 @@ class OrdinaryCrossing:
             rise = (
                 launch in ("contact_rise", "supported_rise")
                 and self.landing[1] - start[1] == 1
-                and abs(self.landing[0] - start[0]) + abs(self.landing[2] - start[2]) == 1
+                and max(abs(self.landing[0] - start[0]), abs(self.landing[2] - start[2])) == 1
             )
             if self.edge.kind != "jump" or not (self.owner.actor._adjacent_contact_jump(start, self.landing) or rise):
                 return "landing_unconfirmed"
@@ -150,8 +150,9 @@ class OrdinaryCrossing:
                           and abs(source[0] - landing[0]) + abs(source[2] - landing[2]) == 1
                           and not edge.allow_ice)
         self.gap = edge.kind == "jump" and _is_gap_jump(source, landing)
+        self.diagonal_rise = _is_diagonal_rise(source, landing)
         self.step_up = (edge.kind == "jump" and landing[1] == source[1] + 1
-                        and abs(source[0] - landing[0]) + abs(source[2] - landing[2]) == 1
+                        and max(abs(source[0] - landing[0]), abs(source[2] - landing[2])) == 1
                         and not edge.allow_ice and self.launch in ("ordinary", "contact_rise", "supported_rise"))
         self.witnessed = (self.step_down or self.gap or self.edge.allow_ice or self.contact is not None or self.from_descent or self.axial_source is not None
                           or self.contact_hop or self.launch == "supported_drop" or self.owner.goal_spec.pickup_descent)
@@ -298,6 +299,8 @@ class OrdinaryCrossing:
         )
 
     def approach_current(self, control):
+        if self.diagonal_rise and control.jump:
+            return self.owner.world.blocks.terrain.diagonal_rise_clearance(self.owner.cursor.anchor, self.landing) is True
         if self.gap_runup and self.jump_tick is None:
             return self.owner.world.graph.gap_open(self.owner.cursor.anchor, self.landing) is True
         if self.edge.compact_drop:
@@ -710,7 +713,7 @@ class OrdinaryCrossing:
             carry = self.launch == "contact_rise" or self.launch == "ordinary" and drop
         if self.gap_runup:
             carry = self.jump_tick is not None and self.ground_hit is not None
-        if (carry and self.snow_reads is None and self.contact is None and self.neutral_sent
+        if (carry and not self.diagonal_rise and self.snow_reads is None and self.contact is None and self.neutral_sent
                 and self.owner.actor._positions.sequence == self.launch_sequence
                 and current.on_ground and self.owner.actor.input_position is self.submitted_position
                 and not self.observed_since_prediction() and rolling_departure(self.owner, self.landing)

@@ -19,7 +19,7 @@ from .simulation import (
     _POSE_TOLERANCE,
     _REST_SPEED,
     PlayerSimulationState,
-    _is_dry_ledge_drop,
+    _is_diagonal_rise, _is_dry_ledge_drop,
     _ordinary_launch_pose,
     _ordinary_step_edge,
     _OrdinaryEdge,
@@ -410,7 +410,7 @@ class NavigationFooting:
         if (self._reports.observed_ground is not None or self._positions.input_origin is None
                 or self._foot_cell(self._positions.input_origin) != source
                 or destination[1] - source[1] != 1
-                or abs(destination[0] - source[0]) + abs(destination[2] - source[2]) != 1
+                or max(abs(destination[0] - source[0]), abs(destination[2] - source[2])) != 1
                 or self._motion.velocity != (0., 0., 0.)):
             return None
         witness = self._supported_stationary_input(
@@ -419,8 +419,9 @@ class NavigationFooting:
             return None
         return witness[2], (0., 0.)
 
-    def _proved_axis_ascent_edge(self, graph, source: Cell, destination: Cell, *, supported_ascent=False):
-        """Prove one ordinary axis-aligned rise from supported dry settled feet."""
+    def _proved_ascent_edge(self, graph, source: Cell, destination: Cell, *, supported_ascent=False):
+        """Prove one ordinary adjacent rise from supported dry settled feet."""
+        diagonal = _is_diagonal_rise(source, destination)
         blocks = graph.blocks
         contact = self._idle_motion.contact_at(blocks, source[1])
         position = self._positions.input_origin
@@ -432,11 +433,12 @@ class NavigationFooting:
                                          or not self._ray_pose_current))
                 or not self._standard_ground_motion(blocks)
                 or destination[1] - source[1] != 1
-                or abs(destination[0] - source[0]) + abs(destination[2] - source[2]) != 1
+                or max(abs(destination[0] - source[0]), abs(destination[2] - source[2])) != 1
                 or max(map(abs, self._motion.velocity)) >= _REST_SPEED
                 or graph.uses_tread(source, destination) or graph.is_door(destination)
                 or self._navigation_ascent_boost(blocks) != 0
-                or graph.edge(source, destination, allow_ordinary=False) is not True):
+                or diagonal and any(self._motion.velocity)
+                or graph.edge(source, destination, allow_ordinary=diagonal) is not True):
             return False
         x, _, z = position
         if (math.hypot(x - source[0] - .5, z - source[2] - .5) > .12
@@ -454,7 +456,7 @@ class NavigationFooting:
         if not isinstance(launch, PlayerSimulationState):
             return launch
         return _ordinary_step_edge(blocks, destination, "jump", launch, contact_ascent=True,
-                                   immediate_jump=supported_ascent)
+                                   immediate_jump=supported_ascent or diagonal)
 
     def _navigation_entry_motion(self, graph, origin: Point, source: Cell, destination: Cell):
         blocks = graph.blocks
@@ -468,7 +470,7 @@ class NavigationFooting:
             return None if path is None else False
         contact = self._idle_motion.contact_at(blocks, source[1])
         if contact is not None and destination[1] - source[1] == 1:
-            transition = self._proved_axis_ascent_edge(graph, source, destination)
+            transition = self._proved_ascent_edge(graph, source, destination)
         elif contact is None:
             transition = graph.ordinary_edge(source, destination, start=partial(self._navigation_ordinary_start, blocks))
         elif (not graph.allow_gap or not self._adjacent_contact_jump(source, destination)

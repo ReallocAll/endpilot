@@ -14,13 +14,11 @@ from weakref import ref
 
 from .stair_motion import Surface, _footprint, is_stair_ascent, stair_edge, tread_edge, tread_kind
 from .simulation import (
-    _is_dry_ledge_drop, _runout,
+    _is_diagonal_rise, _is_dry_ledge_drop, _runout,
     PlayerSimulationState, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE,
     _OrdinaryEdge, _capture_terrain, _collision_pose, _feet_support, _ordinary_launch_pose, _ordinary_step_edge,
 )
-from .block_raycast import (
-    _UNIT_BOX,
-)
+from .block_raycast import _UNIT_BOX
 from .block_view import BlockView, _terrain_verdict
 from ._water_terrain import _OpenWaterShore, _RoofedWaterShore, _WadingShore, _WaterShore
 from .passages import _direct_passage_target, _fence_gate, _read_passage
@@ -30,14 +28,10 @@ from .navigation import (
     AllGoal, BlockFaceMatch, Cell, EntityVisibilityGoal, NavigationPlan, NavigationRules, Point, _HORIZONTAL_FACES, _HORIZONTAL_STEPS,
     _LADDER_APPROACH, _LADDER_STRIDE, _PARKOUR_STRIDE, _WATER_SPANS, _finish_navigation_search,
 )
-from ._navigation_edits import (
-    GraphEdits, _EditedBlockView,
-)
+from ._navigation_edits import GraphEdits, _EditedBlockView
 from ._route_contracts import _NavigationEditResources
 from ._navigation_expansion import SearchPass
-from ._navigation_search import (
-    SearchLaunch, SearchWindow, StandingSearch,
-)
+from ._navigation_search import SearchLaunch, SearchWindow, StandingSearch
 from ._navigation_goals import (
     _GoalState, _LadderDescent, _is_gap_jump, _is_ladder_climb, _is_lower_slab_lane,
     _ladder_descent_geometry, _ladder_platform_geometry, _ladder_platform_jump,
@@ -329,6 +323,12 @@ class _StandingGraph(GraphEdits):
         return (abs(cell[0] - self.origin[0]) <= self.rules.search_radius
                 and abs(cell[2] - self.origin[2]) <= self.rules.search_radius)
 
+    def permits_diagonal_rise(self) -> bool:
+        rules = self.rules
+        return (self.allow_gap and self.allow_vertical and self.ascent_jump_boost == 0
+                and not rules._ordinary_steps_only and rules.max_digs == rules.max_placements == 0
+                and not (rules.allow_open_doors or rules.open_passages or rules.pressure_passages))
+
     def permits_shallow_arrival(self) -> bool:
         rules = self.rules
         return (self.allow_water and rules.max_digs == rules.max_placements == 0
@@ -581,6 +581,8 @@ class _StandingGraph(GraphEdits):
                 space = self.pressure_space(plate, door)
                 if space is not True:
                     return space
+        if _is_diagonal_rise(source, destination):
+            return allow_ordinary and self.permits_diagonal_rise() and self.blocks.terrain.diagonal_rise(source, destination)
         if self.wading_start(source):
             dx, dz = abs(destination[0] - source[0]), abs(destination[2] - source[2])
             if destination[1] != source[1] + 1:

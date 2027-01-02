@@ -25,8 +25,10 @@ class MoveSet:
         self.dig_ticks = dig_ticks
         self.adjacent = {0: walk, 1: up, -1: down}
         self.directions = _ENTRY_STEPS if graph.allow_short_descent else _HORIZONTAL_STEPS
-        self.diagonal_drop = ((-1, 1, down + walk),)
-        self.diagonal_entry = ((0, 1, 2 * walk),) + self.diagonal_drop
+        self.diagonal = ((-1, 1, down + walk),)
+        self.diagonal_entry = ((0, 1, 2 * walk),) + self.diagonal
+        if graph.permits_diagonal_rise():
+            self.diagonal += ((1, 1, up + walk),)
         if offset_tread:
             self.diagonal_entry += ((1, 1, up + walk),)
 
@@ -112,7 +114,7 @@ class MoveSet:
 
     def local_steps(self, diagonal, entering):
         if diagonal:
-            return self.diagonal_entry if entering else self.diagonal_drop
+            return self.diagonal_entry if entering else self.diagonal
         return self.entry
 
     @staticmethod

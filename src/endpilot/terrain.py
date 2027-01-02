@@ -4,7 +4,7 @@ from itertools import product
 from math import ceil, floor, hypot
 from typing import Literal
 
-from .navigation_terrain_facts import footprint_cells, is_falling_block
+from .navigation_terrain_facts import dry_air, footprint_cells, is_falling_block
 from .block_data import BlockCollisionBoxes, VanillaBlockState, _ORDINARY_FLUID_BLOCKS, _vanilla_state_properties
 from .block_data import _HASHED_REGISTRIES, _WALK_GROUND_COVER, _ordinary_dry_vegetation
 from .block_view import BlockView, _terrain_verdict, _WOOD_DOOR_OUTLINE_NAMES
@@ -13,6 +13,7 @@ from ._water_terrain import WaterTerrain
 from .simulation import (
     _overlap_times, _world_boxes, _CONTACT_EPSILON, _PLAYER_HEIGHT, _SHAPE_BOTTOM, _SHAPE_TOP,
     _AIR_FRICTION, _EPSILON, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED,
+    _OrdinaryEdge, _ordinary_launch_pose, _ordinary_step_edge, PlayerSimulationState,
     _horizontal_velocity, _is_dry_ledge_drop, _jump_step, _manual_acceleration, _slide,
 )
 
@@ -655,6 +656,34 @@ class Terrain(WaterTerrain):
                 and (roof.name.endswith("_leaves") or roof.plain_masonry)):
             return self.world.air(ceiling, layer=1)
         return False
+
+    def diagonal_rise_clearance(self, source, landing):
+        """Cross an open corner only when both intervening columns lack a floor."""
+        x, y, z = source
+        u, _, v = landing
+        target = self.world._dry_full_support((u, y, v), ordinary_friction=True)
+        if target is False:
+            return False
+        checks = [target, self.world._dry_full_support((x, y - 1, z), ordinary_friction=True)]
+        # A jumping body reaches above the third cell. Check both possible
+        # orders of horizontal movement, including the secondary fluid layer.
+        for a, c, bottom in ((x, v, y - 1), (u, z, y - 1), (x, z, y), (u, v, y + 1)):
+            for h in range(bottom, y + 4):
+                clear = dry_air(self.world, (a, h, c))
+                if clear is False:
+                    return False
+                checks.append(clear)
+        return _terrain_verdict(checks)
+
+    def diagonal_rise(self, source, landing):
+        clear = self.diagonal_rise_clearance(source, landing)
+        if clear is not True:
+            return clear
+        launch = _ordinary_launch_pose(self.world, source, None)
+        if not isinstance(launch, PlayerSimulationState):
+            return launch
+        edge = _ordinary_step_edge(self.world, landing, "jump", launch, contact_ascent=True, immediate_jump=True)
+        return None if edge is None else isinstance(edge, _OrdinaryEdge)
 
     def ascent_step(
         self, source: tuple[int, int, int], landing: tuple[int, int, int],
