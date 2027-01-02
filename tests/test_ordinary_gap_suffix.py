@@ -331,6 +331,53 @@ class OrdinaryGapSuffix(IsolatedAsyncioTestCase):
         self.assertEqual(len(replans), 2)
         self.assertEqual(replans[1].start, goal.position)
 
+    async def test_stopping_after_gap_takeoff_needs_the_neutral_handoff(self):
+        for cancel_at in ("before_release", "after_rest", None):
+            with self.subTest(cancel_at=cancel_at):
+                actor, bot = self.fixture()
+                goal = FootGoal((2, 66, 0))
+                flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+                frames, stops = [], []
+
+                def cancel_if_stopped():
+                    if not any(bot.movement_state.velocity):
+                        nav.cancel()
+
+                async def send(packet, before_send):
+                    if cancel_at == "before_release" and flags.JUMP_RELEASED_RAW in packet.input_data:
+                        # The stop is already draining this jump. Cancel while
+                        # the first neutral is still waiting for the link.
+                        asyncio.get_running_loop().call_soon(nav.cancel)
+                        await asyncio.Future()
+                    before_send()
+                    frames.append(packet)
+                    if flags.START_JUMPING in packet.input_data:
+                        stops.append(asyncio.create_task(bot.stop_moving()))
+                    elif stops and cancel_at == "after_rest":
+                        asyncio.get_running_loop().call_soon(cancel_if_stopped)
+
+                actor._send_typed_input = send
+                nav = asyncio.create_task(bot.navigate(goal, rules=RULES, ticks=80, timeout=5))
+                if cancel_at:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await nav
+                else:
+                    result = await nav
+                    self.assertEqual(result.status, "stopped")
+                    self.assertFalse(result.input_release_unconfirmed)
+                stop, = stops
+                await stop
+                if cancel_at == "before_release":
+                    self.assertIn(flags.START_JUMPING, frames[-1].input_data)
+                    count = len(frames)
+                    retry = await bot.navigate(goal, rules=RULES, ticks=80, timeout=5)
+                    self.assertTrue(retry.input_release_unconfirmed)
+                    self.assertEqual((retry.charged_ticks, len(frames)), (0, count))
+                else:
+                    self.assertTrue(any(flags.JUMP_RELEASED_RAW in p.input_data for p in frames))
+                    self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+                    self.assertIsNone(actor._motion.unconfirmed_ground_release_tick)
+
     async def test_slow_forecast_after_a_gap_yields_to_the_verified_approach(self):
         from endpilot._route_action import NavigationRun
         from endpilot._route_search import RouteSearch

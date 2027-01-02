@@ -183,6 +183,19 @@ class OrdinaryCrossing:
     def neutral_sent(self):
         return self.last_wire is not None and not self.last_wire[1]
 
+    def release_proven(self):
+        """Cancellation may arrive during pacing after the last neutral committed."""
+        receipt, moving = self.last_wire
+        if moving:
+            return False
+        actor = self.owner.actor
+        if actor.ground_released_since(receipt.tick):
+            return True
+        return (receipt.confirmed and self.predicted is not None and self.predicted.on_ground
+                and self.predicted.velocity == self.owner.motion.velocity == (0., 0., 0.)
+                and actor.input_position is self.submitted_position and not self.observed_since_prediction()
+                and self.matches(self.predicted, self.current_pose()))
+
     def pose_current(self):
         return (
             self.generation == self.owner.reports.pose_generation
@@ -771,6 +784,10 @@ class OrdinaryCrossing:
                 try:
                     settled = await self.settle()
                 except (Exception, asyncio.CancelledError):
+                    # submit() transferred release ownership to this crossing.
+                    # The coast can be interrupted before its next wire entry.
+                    if self.pose_current() and not self.release_proven():
+                        self.owner.actor.defer_ground_release()
                     if not unwinding:
                         raise
                 finally:
