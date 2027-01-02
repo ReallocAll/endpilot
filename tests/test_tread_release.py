@@ -10,7 +10,7 @@ from native_ground import RULES, RegionNativeModel, put_block
 
 class TreadRelease(IsolatedAsyncioTestCase):
     async def test_airborne_snow_step_waits_for_actual_support_before_replanning(self):
-        for case in ("late", "veto", "stale", "moving", "unsupported", "changed", "tight", "cancel", "stop"):
+        for case in ("late", "second", "veto", "stale", "moving", "unsupported", "changed", "tight", "cancel", "stop"):
             with self.subTest(case=case):
                 await self.crossing(case)
 
@@ -51,7 +51,9 @@ class TreadRelease(IsolatedAsyncioTestCase):
                     task.cancel()
                 if len(holds) == 3 and case == "stop":
                     stop = asyncio.create_task(bot.stop_moving())
-                if len(holds) == 6:
+                if case == "second" and len(holds) == 16:
+                    later(report, tick, 2.57, .25, .01, False)
+                if len(holds) == (24 if case == "second" else 6):
                     if case == "changed":
                         put_block(blocks, (2, 66, 0, 0), snow[2])
                     later(report, first if case == "stale" else tick, 2.68,
@@ -80,16 +82,16 @@ class TreadRelease(IsolatedAsyncioTestCase):
         self.assertIsNotNone(first)
         self.assertEqual(result.charged_ticks, len(submitted))
         self.assertLessEqual(result.charged_ticks, limit)
-        self.assertLessEqual(len(holds), 22)
+        self.assertLessEqual(len(holds), 24 if case == "second" else 22)
         if case == "veto":
             self.assertEqual((result.status, result.stop_confirmed), ("stopped", True))
             self.assertEqual(plans[1][0], (2, 66, 0))
             self.assertEqual(directions[-1], first)
             return
-        if case == "late":
+        if case in ("late", "second"):
             self.assertTrue(result.arrived, result)
             self.assertFalse(result.release_failure)
-            self.assertEqual(holds, list(range(first + 1, first + 7)))
+            self.assertEqual(holds, list(range(first + 1, first + (25 if case == "second" else 7))))
             self.assertGreater(directions[-1], holds[-1])
             self.assertEqual(plans[1][0], (2, 66, 0))
         else:
