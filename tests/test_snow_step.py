@@ -4,12 +4,73 @@ from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 
 from endpilot import Client, FootGoal
+from endpilot._movement_intent import ControlIntent, FrameIntent
 from endpilot.block_data import _hashes_for_name
 from native_ground import RULES, RegionNativeModel, forget_block, put_block
 
 
 class SnowStep(IsolatedAsyncioTestCase):
     rules = replace(RULES, vertical_radius=3, search_radius=3)
+
+    async def test_settled_contact_can_descend_snow_until_its_evidence_changes(self):
+        for case in ("clear", "correction", "support", "rise"):
+            with self.subTest(case=case):
+                await self.contact_descent(case)
+
+    async def contact_descent(self, case):
+        actor, blocks = RegionNativeModel().fixture()
+        bot = Client("Slope", protocol=2259)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        snow = _hashes_for_name("minecraft:snow_layer", protocol=2259)[1]
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        height = 67 if case == "rise" else 65
+        put_block(blocks, (1, 66, 0, 0), snow)
+        put_block(blocks, (2, height, 0, 0), snow)
+        if case == "rise":
+            put_block(blocks, (2, 66, 0, 0), stone)
+        packets, landings = [], []
+
+        def airborne(x, y):
+            b = bot.protocol.binding
+            actor._on_packet(bot.protocol.encode(b.CorrectPlayerMovePredictionPacket(
+                tick=actor._tick - 1, on_ground=False, pos=b.Vec3(x=x, y=y, z=.5),
+                pos_delta=b.Vec3(y=-.4475))))
+
+        async def send(packet, before_send=None):
+            if landings and case == "support":
+                put_block(blocks, (2, 64, 0, 0), air)
+            if landings and case == "correction":
+                airborne(1.49, 67.745)
+            if before_send:
+                before_send()
+            packets.append(packet)
+
+        def observe(event):
+            if event.kind == "transition_completed":
+                landings.append(len(packets))
+
+        actor._send_typed_input = send
+        actor._tick = 7
+        airborne(.5, 68.48)
+        # Real idle-fall frames establish local contact before walking
+        # onto the fractional tread. The air report remains unchanged.
+        for _ in range(12):
+            await actor._send_input(FrameIntent(manual=ControlIntent(manual_input=True, idle_fall=True)))
+        result = await bot.navigate(FootGoal((2, height, 0)), rules=self.rules,
+                                    ticks=90, timeout=7, on_event=observe)
+        self.assertIs(bot.movement_state.on_ground, False)
+        # The second airborne correction also supersedes the stop evidence
+        # from the previous tread. Leave that uncertainty in the receipt.
+        self.assertEqual(result.input_release_unconfirmed, case == "correction")
+        self.assertEqual(result.arrived, case == "clear", result)
+        if case == "clear":
+            self.assertEqual(len(landings), 2)
+            self.assertAlmostEqual(bot.movement_state.feet_position[1], 65.125)
+            self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+            self.assertTrue(bot.movement_state.predicted_support_contact)
+        else:
+            self.assertEqual(landings, [len(packets)])
 
     def banks(self, protocol=2259, *, ground=None, upper=False):
         actor, blocks = RegionNativeModel().fixture(protocol)

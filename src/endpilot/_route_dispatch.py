@@ -426,12 +426,19 @@ async def cross_snow_step(run, source, landing):
     actor, blocks = run.actor, run.world.blocks
     reads = blocks.terrain_proof()
     position = actor.input_position
+    contact = actor._idle_motion.contact_at(blocks)
+    if run.reports.observed_ground is False and (
+        contact is None or source[1] - landing[1] != 1 or not run.unassisted_route
+        or run.leases.opened_passages or run.leases.pressure_passages
+    ):
+        return run.abandon("unknown", "landing_unconfirmed")
 
     def departure():
         if (run.controls.release_input or actor.input_position is not position
-                or run.reports.observed_ground is False or any(run.motion.velocity) or not reads.current
+                or any(run.motion.velocity) or not reads.current
                 or actor._navigation_ascent_boost(blocks) != 0):
             return None
+        # A false ground flag needs the still-current, settled local contact.
         pose = actor._stopped_input_pose(blocks, owner="navigation")
         if (pose is None or actor._foot_cell(position) != source
                 or not run.surfaces.at_center(source, position[0], position[2])):
@@ -453,7 +460,8 @@ async def cross_snow_step(run, source, landing):
         launch = "supported_rise" if supported else "contact_rise"
     else:
         launch = "supported_drop" if supported else "ordinary"
-    result = await OrdinaryCrossing(run).run(edge, landing, departure=departure, launch=launch, snow_reads=reads)
+    result = await OrdinaryCrossing(run).run(
+        edge, landing, departure=departure, launch=launch, snow_reads=reads, contact_drop=contact)
     if result is not None:
         return result
     if (not reads.current or actor.input_position is None or actor._foot_cell(actor.input_position) != landing
