@@ -120,3 +120,56 @@ def ice_exit(frontier, limit):
                             and search.walk_edge(shifted, bank, stop, first=False) is True):
                         yield from frontier.partial_route(landing, frontier.ranks[landing].cost)
                         return
+
+
+def ice_finish(frontier, limit):
+    """Stop at a verified bank if shifting there reveals a final straight swim."""
+    search, graph = frontier.search, frontier.prefix_graph
+    if (not graph.permits_shallow_arrival() or graph.blocks._protocol != 2259
+            or not graph.rules.prefer_feasible_ordinary or search.start != graph.origin
+            or not isinstance(search.goal.goal, NearXZGoal) or search.wading_start
+            or search.launch.entry_edge is not None or search.moves.water_penalty
+            or search.window.preferred_handoffs or any(r.extra_cost for r in graph.rules.step_regions)):
+        return
+    radius = graph.rules.search_radius
+    gx, gz = search.goal.goal.position
+    ox, _, oz = graph.origin
+    reach = search.goal.goal.radius
+    if max(abs(ox - gx), abs(oz - gz)) > 2 * radius + reach:
+        return
+    terrain = graph.blocks.terrain
+    credit = search.expanded + search.exit_credit(search.expanded)
+    best = None
+    banks = yield from frontier.ranked_exits()
+    if banks is None:
+        return search.budget_result()
+    for bank in banks:
+        rank = frontier.ranks[bank]
+        x, y, z = bank
+        if (min(abs(x - gx), abs(z - gz)) > reach or bank in search.window.window_origins
+                or search.distance_to_goal(bank) >= limit or not terrain.ice_stance(bank)):
+            continue
+        if search.expanded >= credit:
+            break
+        yield from search.pause()
+        if search.timed_out():
+            return search.budget_result()
+        search.expanded += 1
+        for dx, dz in search.goal_bounds.axial_exits(bank, 1):
+            span = terrain.water_surface_extent(bank, dx, dz, radius)
+            if span is None or not 4 <= span <= 16:
+                continue
+            stop = x + dx * span, y, z + dz * span
+            if (not search.goal.goal._contains_column((stop[0], stop[2]))
+                    or not terrain.ice_stance(stop) or not graph._window_clips_edge(bank, stop, dx, dz)):
+                continue
+            shifted = graph._with_origin(bank)
+            if search.walk_edge(shifted, bank, stop, first=False) is True:
+                candidate = rank.cost + span * search.moves.walk, bank
+                if best is None or candidate < best:
+                    best = candidate
+    if best is not None:
+        bank = best[1]
+        nodes, _, _, turns = yield from search.route_to(bank, frontier.previous)
+        return NavigationPlan(*search.args, "partial", nodes, cost=frontier.ranks[bank].cost,
+                              expanded=search.expanded, water_turns=turns)
