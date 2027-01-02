@@ -95,6 +95,28 @@ class TerminalLedge(IsolatedAsyncioTestCase):
         self.assertEqual((near.status, near.nodes, near.cost), ("partial", outlet.nodes, outlet.cost))
         self.assertEqual(bot.plan_navigation(FootGoal(LANDING), rules=WINDOW).status, "found")
 
+    def test_last_window_requires_a_proven_dead_end_to_decline_the_drop(self):
+        goal = NearXZGoal((8, 1), 2)
+        stone, = _hashes_for_name("minecraft:stone", protocol=2259)
+        air, = _hashes_for_name("minecraft:air", protocol=2259)
+        for end, limit, observed, closed in ((5, 128, True, True), (6, 128, True, False),
+                                              (5, 38, True, False), (5, 128, False, False)):
+            with self.subTest(end=end, limit=limit, observed=observed):
+                bot = turn_at_ledge(end=end)
+                if observed:
+                    for x in range(10):
+                        for z in range(-4, 6):
+                            for y in range(58, 63):
+                                put_block(bot._live.blocks, (x, y, z, 0), stone)
+                                put_block(bot._live.blocks, (x, y, z, 1), air)
+                plan = bot.plan_navigation(goal, rules=replace(WINDOW, max_expansions=limit))
+                self.assertLessEqual(plan.expanded, limit)
+                if closed:
+                    self.assertEqual(plan.status, "range_limited")
+                    self.assertFalse(plan.nodes)
+                else:
+                    self.assertEqual((plan.status, plan.endpoint), ("partial", LANDING))
+
     def test_an_incomplete_probe_keeps_the_verified_exit_and_charges_its_work(self):
         bot = turn_at_ledge()
         # Leave room for part, but not all, of the four-cell pocket.

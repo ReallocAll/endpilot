@@ -966,8 +966,7 @@ class _StandingGraph(GraphEdits):
         search = StandingSearch(self, start, goal, launch, resources, window, limit, expired, should_pause)
         plan = yield from search.plans()
         if (plan.status != "partial" or not search.exit_axes or self.allow_parkour
-                or not isinstance(goal.goal, (FootGoal, XZGoal, NearXZGoal))
-                or not search.goal_bounds.axial_exits(plan.endpoint, self.rules.search_radius)):
+                or not isinstance(goal.goal, (FootGoal, XZGoal, NearXZGoal))):
             return plan
         drops = [(a, b) for a, b in pairwise(plan.nodes)
                  if _is_dry_ledge_drop(a, b) and self.edge(b, a) is False]
@@ -977,6 +976,11 @@ class _StandingGraph(GraphEdits):
         # Walkable steps after the last drop can still end in a pocket.
         # Share one allowance across the first and last landings.
         checks = (drops[0], drops[-1]) if len(drops) > 1 else drops
+        # A fitting goal can still be across a wall. Probe the final
+        # landing first before spending the shared credit uphill.
+        final = not search.goal_bounds.axial_exits(plan.endpoint, self.rules.search_radius)
+        if final:
+            checks = reversed(checks)
         for source, landing in checks:
             future = StandingSearch(
                 self._with_origin(landing), landing, goal,
@@ -987,7 +991,8 @@ class _StandingGraph(GraphEdits):
                 break
             future.expanded = search.expanded
             probe = SearchPass(future, False, False)
-            decision = yield from probe.check_landing(search, source, plan, turn=len(drops) == 1)
+            decision = yield from probe.check_landing(
+                search, source, plan, turn=len(drops) == 1, final=final)
             if decision is not None:
                 return decision
         return replace(plan, expanded=search.expanded)

@@ -106,6 +106,10 @@ class ConfinedExit(TestCase):
         goal = FootGoal((13, 62, 0))
         escape = bot.plan_navigation(goal, rules=rules)
         self.assertEqual((escape.status, escape.endpoint), ("partial", (5, 66, 3)))
+        # The destination fits the next window but the lower exit still ends in a pocket.
+        near = NearXZGoal((9, 0), 0)
+        final = bot.plan_navigation(near, rules=rules)
+        self.assertEqual((final.status, final.endpoint), ("partial", (5, 66, 3)))
         # If both outside steps drop two blocks, neither exit is a level
         # handoff. The full boundary scan must make the same comparison.
         for z, upper in ((0, 62), (3, 66)):
@@ -124,12 +128,24 @@ class ConfinedExit(TestCase):
         trapped = bot.plan_navigation(goal, rules=rules)
         self.assertEqual(trapped.status, "unknown")
         self.assertFalse(trapped.nodes)
+        # Below the pocket is still unobserved. Keep the final
+        # approach until its lack of an outlet can be established.
+        uncertain = bot.plan_navigation(near, rules=rules)
+        self.assertEqual((uncertain.status, uncertain.endpoint), ("partial", (5, 62, 0)))
         limited = bot.plan_navigation(goal, rules=replace(rules, max_expansions=trapped.expanded - 1))
         self.assertEqual((limited.status, limited.endpoint), ("partial", (5, 62, 0)))
         self.assertLess(limited.expanded, trapped.expanded)
+        for x in range(-1, 11):
+            for z in range(-5, 6):
+                for y in range(54, 61):
+                    put_block(blocks, (x, y, z, 0), stone)
+                    put_block(blocks, (x, y, z, 1), air)
+        self.assertFalse(bot.plan_navigation(near, rules=rules).nodes)
         # The same drops lead to a real outlet when the corridor continues.
         for x in range(6, 13):
             for y in range(61, 71):
                 put_block(blocks, (x, y, 0, 0), stone if y == 61 else air)
         only = bot.plan_navigation(goal, rules=rules)
         self.assertEqual((only.status, only.endpoint), ("partial", (5, 62, 0)))
+        onward = bot.plan_navigation(near, rules=rules)
+        self.assertEqual((onward.status, onward.endpoint), ("partial", (5, 62, 0)))
