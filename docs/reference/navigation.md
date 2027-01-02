@@ -339,6 +339,14 @@ that partial path and report missing terrain or a range limit. A preview
 that runs out of expansions keeps the original route. If the goal fits in
 the next window, the preview checks the last landing first. An unknown
 outlet there leaves the approach eligible. Complete paths need no preview.
+
+For a dry detour to a horizontal radius goal with ordinary movement
+preferred and digging, placement and parkour disabled, the planner can
+try adjacent columns and ledge drops first. It reserves at least three
+quarters of the remaining expansions for other moves. Only a complete
+route can select exits. If a gap or another movement is needed, the full
+search uses the remaining budget and checks its own window crossings.
+
 The bot still checks air supply and remaining movement time before
 entering the water and checks the next step again after landing.
 If a crossing extends past the current window, the planner can end the

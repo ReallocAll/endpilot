@@ -13,7 +13,7 @@ from .stair_motion import is_stair_ascent
 class MoveSet:
     """One launch's candidate steps. Terrain and collision checks stay on the graph."""
 
-    def __init__(self, graph, *, offset_tread, dig_ticks):
+    def __init__(self, graph, *, offset_tread, dig_ticks, axial=False):
         costs = graph.rules.costs
         self.walk = walk = Fraction(costs.walk)
         self.water_penalty = Fraction(costs.water_penalty)
@@ -50,6 +50,13 @@ class MoveSet:
                     steps.append((dy, span, max(span * walk, walk + vertical)))
             if graph.allow_water:
                 steps.extend((0, span, span * walk) for span in _WATER_SPANS)
+        if axial:
+            # Use only adjacent steps and ledges, keeping the same collision
+            # checks and prices. No ladder, gap or diagonal launch proposals.
+            self.ordinary = True
+            self.directions = _HORIZONTAL_STEPS
+            self.entry = tuple(step for step in steps if step[1] == 1)
+            steps = self.entry
         self.steps = tuple(steps)
         self.level_spans = frozenset(span for dy, span, _ in steps if dy == 0)
 

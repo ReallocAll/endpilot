@@ -311,6 +311,33 @@ class RouteSearch:
         finally:
             self.budget.expanded = base + search.expanded
 
+    def search_window(self, graph, current, goal, launch, resources, window, should_pause):
+        """Give a dry axial proposal part of the same search budget before full expansion."""
+        def solve(options, limit):
+            steps = graph._plan_steps(current, goal, limit=limit, expired=self.budget.expired,
+                                      should_pause=should_pause, launch=launch, resources=resources, window=options)
+            return self.budget.track_search(steps)
+
+        rules = self.world.rules
+        left = rules.max_expansions - self.budget.expanded
+        # Allow two overlapping window footprints, reserving three quarters for fallback.
+        sweep = 2 * (2 * rules.search_radius + 1) ** 2
+        if window.skip_jump_chains:
+            left = self.dry_probe_limit(graph, current, goal, left) if window.detour else min(384, left // 2)
+        elif (window.detour and window.detour_progress is not None and left >= 4 * sweep
+              and not (window.preferred_handoffs or graph.allow_parkour or resources.editable)
+              and rules.max_digs == rules.max_placements == 0 and launch.defer_walk_edge is None
+              and isinstance(goal.goal, NearXZGoal)):
+            # Only a complete path may contribute exits. Failure in this
+            # restricted movement set says nothing about the full graph.
+            exits = []
+            route = yield from solve(replace(window, handoffs=exits, axial_probe=True), sweep)
+            if route.status == "found":
+                window.handoffs.extend(exits)
+                return route
+            left = rules.max_expansions - self.budget.expanded
+        return (yield from solve(window, left))
+
     def search_steps(
         self, current, current_goal, start_eye, planning_graph, resources, launch, history,
         *, origins=None, ignore_permissions=False, resume=(), accept_terrain=None, should_pause=None,
@@ -366,14 +393,8 @@ class RouteSearch:
 
             def run_plan(out_handoffs, *, defer=True):
                 used_deferrals.clear()
-                limit = self.world.rules.max_expansions - self.budget.expanded
-                if probe:
-                    # Keep work for the full solver even if both probes fail.
-                    limit = self.dry_probe_limit(graph, current, current_goal, limit) if detour else min(384, limit // 2)
-                steps = graph._plan_steps(
-                    current, current_goal, limit=limit,
-                    expired=self.budget.expired,
-                    should_pause=should_pause,
+                return self.search_window(
+                    graph, current, current_goal, should_pause=should_pause,
                     launch=(replace(launch, defer_walk_edge=probe_deferral)
                             if defer and history.deferred_walk is not None else launch),
                     resources=resources if allow_edits else _NO_EDIT_RESOURCES,
@@ -393,7 +414,6 @@ class RouteSearch:
                         follow_partial=follow_partial if out_handoffs is None else None,
                     ),
                 )
-                return (yield from self.budget.track_search(steps))
 
             previous_filter = graph._water_entry_filter
             graph._water_entry_filter = filter_water if graph.allow_water else None
