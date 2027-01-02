@@ -204,13 +204,20 @@ class TreadCrossing:
         run = self.owner
         actor, graph = run.actor, run.world.graph
         level = self.source[1]
-        if (run.airborne_walk_recovery or not run.unassisted_route or run.has_passage_permissions
+        if (not run.unassisted_route or run.has_passage_permissions
                 or run.goal_spec.pickup is not None or run.goal_spec.follow_wake is not None
                 or not run.controls.release_input or run.controls.geometry.height is not self.height
                 or correction[2] is not actor.input_position or not all(map(math.isfinite, correction[3]))
                 or not self.initial_y < correction[2][1] <= level + 1.62 + _MAX_RISE
                 or graph.tread_kind(actor._foot_cell(correction[2])) is None):
             return run.abandon("unknown", "position_changed")
+
+        # A long slope can have several independent rises. Never repeat
+        # the hold at the same correction cell, even after a new plan.
+        cell = actor._foot_cell(correction[2])
+        if cell in run.interrupted_treads:
+            return run.abandon("unknown", "position_changed")
+        run.interrupted_treads.add(cell)
 
         def current():
             return (can_release_input(run) and run.budget.fits(2)

@@ -152,6 +152,7 @@ class NavigationRun:
         self.route_observation_sequence = self.actor._positions.sequence
         self.recovered_walk_cells = set()
         self.airborne_walk_recovery = False
+        self.interrupted_treads = set()
         self.ascent_grounding = None
         self.budget_arrival = False
         self.refreshed_stance_sections = set()
