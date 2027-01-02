@@ -81,6 +81,7 @@ class _SurfaceSwim:
     span: int
     ice_runout: int = 0
     isolated: bool = False
+    dry_to_ice: bool = False
 
 
 _WaterShore = _SurfaceSwim | _OpenWaterShore | _RoofedWaterShore | _WadingShore
@@ -272,7 +273,7 @@ class WaterTerrain:
                 span = abs(a) + abs(b)
                 if in_bounds and not (bend.fits(in_bounds, span) and in_bounds(bend.at(span + 2, y))):
                     continue
-                clear = self.turn_clearance(corner)
+                clear = self.turn_clearance(corner, ice_bend=bend)
                 if clear is False:
                     continue
                 lane = self.ice_lane(source, *first, span, bend=bend)
@@ -291,15 +292,32 @@ class WaterTerrain:
                 return shore
             unknown |= shore is None
         if self.world._protocol == 2259 and self.world.hashed_runtime_ids and self.world._can_read_block_state():
+            # An ordinary launch can use the surface approach through shallow
+            # water. The destination determines the braking proof and controller.
+            ice = 2 if allow_ice and self._ice_column(landing) is not False else 0
             for first, second, dist in ((ax, az, abs(a)), (az, ax, abs(b))):
                 corner = x + first[0] * dist, y, z + first[1] * dist
                 bend = _WaterBend(corner, first, second, dist)
                 span = abs(a) + abs(b)
-                if in_bounds is not None and not bend.fits(in_bounds, span):
+                if in_bounds is not None and (not bend.fits(in_bounds, span)
+                                              or ice and not in_bounds(bend.at(span + ice, y))):
                     continue
-                if self.surface_turn(bend, span):
-                    return _SurfaceSwim(bend, span)
+                clear = self.surface_turn(bend, span, ice)
+                if clear is True:
+                    # Both ordinary and ice starts can turn after eight
+                    # blocks and finish eight blocks later on the same ice.
+                    return _SurfaceSwim(bend, span, ice, dry_to_ice=bool(ice))
+                unknown |= clear is None
         return None if unknown else False
+
+    def _ice_column(self, cell):
+        x, y, z = cell
+        floor = x, y - 1, z
+        state = self.world._observed_vanilla(self.world.observed_block(floor))
+        if state is not None and not state.ice_surface:
+            return False
+        return _terrain_verdict((None if state is None else True, self.world.air(floor, layer=1), self.flat_stance(cell),
+                                 *(self.stance_clearance((x, h, z)) for h in range(y, y + 3))))
 
     def ice_lane(self, source, dx, dz, span, *, bend=None, in_bounds=None):
         """A surface swim to a flat ice bank with room to coast after release."""
@@ -321,43 +339,53 @@ class WaterTerrain:
             u, _, v = bend.at(i, y) if bend else (x + i * dx, y, z + i * dz)
             if 0 < i < span or isolated and i > span:
                 checks.extend(self.still_water((u, level, v)) for level in range(y - 3, y))
+                checks.extend(self.stance_clearance((u, level, v)) for level in range(y, y + 3))
             else:
-                floor = u, y - 1, v
-                state = self.world._observed_vanilla(self.world.observed_block(floor))
-                checks.extend((None if state is None else state.ice_surface,
-                               self.world.air(floor, layer=1), self.flat_stance((u, y, v))))
-            checks.extend(self.stance_clearance((u, level, v)) for level in range(y, y + 3))
+                checks.append(self._ice_column((u, y, v)))
         verdict = _terrain_verdict(checks)
         return _SurfaceSwim(bend, span, runout, isolated) if verdict is True else verdict
 
-    def surface_turn(self, bend, span):
+    def surface_turn(self, bend, span, ice_runout):
         """A clear waterline around a deep elbow with an unobstructed dry runout."""
         y = bend.corner[1]
-        if (not self.still_water(bend.at(span - 1, y - 2))
-                or not self.still_water(bend.at(1, y - 1))):
+
+        def ordinary(floor):
+            return self.world._dry_full_support(floor, excluded=_UNSTABLE_WATER_FOOTING, ordinary_friction=True)
+
+        checks = [ordinary(bend.at(0, y - 1))]
+        if ice_runout:
+            checks.extend(self._ice_column(bend.at(n, y)) for n in range(span, span + ice_runout + 1))
+        else:
+            checks.extend(ordinary(bend.at(n, y - 1)) for n in (span, span + 1))
+        if False in checks:
             return False
-        for n in (0, span, span + 1):
-            if not self.world._dry_full_support(bend.at(n, y - 1), excluded=_UNSTABLE_WATER_FOOTING,
-                                                ordinary_friction=True):
-                return False
-        for n in range(span + 2):
-            if not all(self.stance_clearance(bend.at(n, h)) for h in range(y, y + 3)):
-                return False
+        for n in range(span if ice_runout else span + 2):
             if 0 < n < span:
-                if not self.still_water(bend.at(n, y - 1)):
+                surface = self.still_water(bend.at(n, y - 1))
+                if surface is False:
                     return False
                 below = bend.at(n, y - 2)
-                if not self.still_water(below) and (n >= bend.offset - 2 or not self.world._dry_full_support(
-                        below, excluded=_UNSTABLE_WATER_FOOTING, ordinary_friction=True)):
-                    return False
-        return self.turn_clearance(bend.corner) is True
+                water = self.still_water(below)
+                if water is False and n < bend.offset - 2:
+                    water = ordinary(below)
+                checks.extend((surface, water))
+            checks.extend(self.stance_clearance(bend.at(n, h)) for h in range(y, y + 3))
+        checks.append(self.turn_clearance(bend.corner))
+        return _terrain_verdict(checks)
 
-    def turn_clearance(self, corner):
+    def turn_clearance(self, corner, *, ice_bend=None):
         x, y, z = corner
         offsets = range(-_TURN_RADIUS, _TURN_RADIUS + 1)
         unknown = False
+        # The ice controller clips the outside diagonal. Its swept body
+        # cannot enter the column two ahead and two opposite the exit.
+        outside = None
+        if ice_bend is not None:
+            outside = tuple(2 * (a - b) for a, b in zip(ice_bend.incoming, ice_bend.outgoing))
         for i in offsets:
             for j in offsets:
+                if (i, j) == outside:
+                    continue
                 for h in range(-3, 3):
                     pos = x + i, y + h, z + j
                     ok = self.still_water(pos) if h < 0 else self.stance_clearance(pos)

@@ -22,6 +22,7 @@ from .navigation import (
     NavigationPassage, NavigationPlan, NearXZGoal, Point, XZGoal, _HORIZONTAL_STEPS, _matches_by_cell, _singleton_goal,
 )
 from ._navigation_expansion import SearchPass
+from ._navigation_shelf import feasible_crossing
 from ._navigation_turn import advance_side_exit, clipped_goal_turn
 from ._navigation_edits import (
     _NO_EDITS, _TerrainFrontier, _WindowHandoff,
@@ -216,7 +217,7 @@ class StandingSearch:
         rejected = self.select_passes()
         if rejected is not None:
             return rejected
-        for attempt in (self.adjacent_edit, self.feasible_axial_window, self.feasible_crossing, self.feasible_ordinary):
+        for attempt in (self.adjacent_edit, self.feasible_axial_window, lambda: feasible_crossing(self), self.feasible_ordinary):
             result = yield from attempt()
             if result is not None:
                 return result
@@ -743,43 +744,6 @@ class StandingSearch:
                 if graph._window_handoff_open(cell, bank, dx, dz):
                     return True
         return False
-
-    def feasible_crossing(self):
-        """Probe an observed straight crossing that ends at the requested goal."""
-        graph, rules = self.graph, self.graph.rules
-        if (not self.water or not rules.prefer_feasible_ordinary or self.moves.water_penalty
-                or rules.max_digs != 0 or rules.max_placements != 0 or self.can_use_passages
-                or self.prove_across_windows or self.exit_axes or not self.goal_in_window
-                or self.stance is not True or self.wading_start or self.launch.entry_edge is not None
-                or not isinstance(self.destination, (FootGoal, XZGoal, NearXZGoal, BoxGoal))):
-            return
-        # Leave the start and any dry step before the water to the regular
-        # search. The enclosing columns can suggest a direction, never arrival.
-        axes = self.goal_bounds.axial_exits(self.start, 1)
-        if len(axes) != 1:
-            return
-        yield from self.pause()
-        if self.exhausted():
-            return self.budget_result()
-        dx, dz = axes[0]
-        x, y, z = self.start
-        limit = rules.search_radius + dx * (graph.origin[0] - x) + dz * (graph.origin[2] - z)
-        span = graph.blocks.terrain.water_surface_extent(self.start, dx, dz, limit)
-        if span is None or span < 4:
-            return
-        bank = x + dx * span, y, z + dz * span
-        matches, faces = graph.check_goal(self.goal, bank)
-        if matches is not True:
-            return
-        # This is one normal graph edge. Air, geometry, braking space,
-        # entry deferrals and the live time reserve all apply.
-        self.expanded += 1
-        edge = self.walk_edge(graph, self.start, bank, first=True)
-        if self.timed_out():
-            return self.budget_result()
-        if edge is True:
-            return NavigationPlan(*self.args, "found", (self.start, bank), faces,
-                                  span * self.moves.walk, self.expanded)
 
     def exit_credit(self, expanded):
         # Reserve most of the remaining expansions for the next windows.
