@@ -44,6 +44,14 @@ predict local support while the last accepted position report still describes
 the player as airborne. Read `snapshot.movement.position_observation` for the
 original report. Re-read the snapshot before relying on it after an await.
 
+When the server has not reported grounding, `snapshot.navigation_origin_feet`
+can identify a retained stationary landing on a path or raised snow layer.
+A caller may offer this origin to the next navigation action, which checks
+the current pose and terrain again. A missing value means there is no such
+local witness. Other starts can still qualify. This field provides no
+arrival or interaction evidence and leaves `supported_feet` unchanged.
+Check `interaction_idle` separately before taking control.
+
 To observe a player during an action, sample the same connection for
 up to one second. This example logs the predicted feet and the most
 recent server report separately.
