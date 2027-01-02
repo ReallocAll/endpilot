@@ -32,6 +32,7 @@ class SurfaceHeight:
     key: Any = None
     contact_sweep: Callable | None = None
     traversal: bool = False
+    ice_at: Callable[[Point], bool] | None = None
 
     def __call__(self, *args, **kwargs):
         return self.measure(*args, **kwargs)

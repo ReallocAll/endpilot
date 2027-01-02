@@ -13,7 +13,7 @@ from ._route_motion import (
     _StraightWalkUnsafe,
 )
 from .block_raycast import _float32
-from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _POSE_TOLERANCE, _REST_SPEED, _jump_step
+from .simulation import _AIR_FRICTION, _GROUND_FRICTION, _ICE_RETENTION, _POSE_TOLERANCE, _REST_SPEED, _jump_step
 from .stair_motion import Surface, _MAX_RISE, is_stair_ascent, stair_edge, tread_direct, tread_fall_floors
 
 
@@ -128,10 +128,22 @@ class TreadCrossing:
         self.owner.actor._set_facing(0.0, math.degrees(self.yaw))
 
         self.owner.travel.use_ground_velocity = True
+        first = self.path[0]
+        ice_step = (not traversal and not offset_entry and owner.unassisted_route and not owner.has_passage_permissions
+                    and source[1] == first[1] and owner.world.blocks.terrain.ice_stance(source)
+                    and owner.world.graph.tread_kind(first) == "snow")
         self.height = SurfaceHeight("tread",self.walk_height,
-            contact_sweep=self.check_tread_contact_coast, traversal=self.surface is Surface.TRAVERSAL)
+            contact_sweep=self.check_tread_contact_coast, traversal=self.surface is Surface.TRAVERSAL,
+            ice_at=self.on_ice if ice_step else None)
         self.geometry = ReleaseGeometry(self.height, ice=False)
         return await self.owner.drive_supported_ground(self)
+
+    def on_ice(self, origin):
+        # Acceleration and retention belong to the support at the start
+        # of the tick. The leading foot can climb before the center crosses.
+        return (abs(origin[1] - 1.62 - self.source[1]) <= _POSE_TOLERANCE
+                and self.owner.actor._foot_cell(origin) == self.source
+                and self.owner.world.blocks.terrain.ice_stance(self.source))
 
     def sweep_height(self, origin, next_x, next_z, *, end_height=None, contact_walk=False):
         x, eye_y, z = origin
@@ -168,16 +180,20 @@ class TreadCrossing:
             contact_walk=self.owner.actor._idle_motion.contact_at(self.owner.world.blocks) is not None,
         )
 
+    def coast_end(self, origin, proposal):
+        # Assume the lower ice drag through the whole stop. Reaching the
+        # snow sooner can only shorten the actual neutral coast.
+        drag = _ICE_RETENTION if self.height.ice_at and self.on_ice(origin) else _GROUND_FRICTION
+        return tuple(origin[axis] + (proposal[axis] - origin[axis]) / (1 - drag) for axis in (0, 2))
+
     def check_coast(self, origin, proposal):
-        end = tuple(origin[axis] + (proposal[axis] - origin[axis]) / (1 - _GROUND_FRICTION) for axis in (0, 2))
-        self.walk_height(*end)
+        self.walk_height(*self.coast_end(origin, proposal))
 
     def check_tread_contact_coast(self, origin, proposal):
         height = self.sweep_height(origin, proposal[0], proposal[2], contact_walk=True)
         if abs(height - proposal[1]) > _POSE_TOLERANCE:
             raise UnsafeTread("unknown")
-        end = tuple(origin[axis] + (proposal[axis] - origin[axis]) / (1 - _GROUND_FRICTION) for axis in (0, 2))
-        self.sweep_height(origin, *end, contact_walk=True)
+        self.sweep_height(origin, *self.coast_end(origin, proposal), contact_walk=True)
         if self.owner.world.rules.pressure_passages:
             check_pressure_step(self.owner, origin, proposal, acquire=False)
 
@@ -451,7 +467,8 @@ class TreadCrossing:
                 refining = True
             if self.owner.budget.remaining <= 0:
                 return self.owner.outcome("budget")
-            directions = self.owner.actor._ground_target_directions(self.tx - x, self.tz - z, self.yaw)
+            ice = self.height.ice_at is not None and self.on_ice(self.owner.actor.input_position)
+            directions = self.owner.actor._ground_target_directions(self.tx - x, self.tz - z, self.yaw, ice_cruise=ice)
             if directions is None:
                 raise UnsafeTread("unknown")
             dropped = False
@@ -469,8 +486,10 @@ class TreadCrossing:
                 if refining and all(_float32(origin[axis]) == _float32(proposal[axis]) for axis in (0, 2)):
                     raise UnsafeTread("unknown")
 
+            geometry = (ReleaseGeometry(self.height, ice=True, direct=True, walkoff=True, stationary_control=True)
+                        if ice else self.geometry)
             receipt = await self.owner.supported_frame(
-                directions, FrameIntent(ground=GroundConstraints(walk_height=self.height)), validate, self.geometry)
+                directions, FrameIntent(ground=GroundConstraints(walk_height=self.height, ice_cruise=ice)), validate, geometry)
             if dropped and self.drop_tick is None:
                 self.drop_tick = receipt.tick
         except UnsafeTread as error:

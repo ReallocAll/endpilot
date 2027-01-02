@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import islice
 
-from ._route_state import InputState, JumpState, RouteWorld, TravelState
+from ._route_state import InputState, JumpState, RouteWorld, SurfaceHeight, TravelState
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .movement import Movement
@@ -532,7 +532,9 @@ class SurfaceChecks:
         return True
 
     def check_surface_coast(self, walk_height, origin, proposal):
-        dx, dz = ((proposal[i] - origin[i]) / (1 - _GROUND_FRICTION) for i in (0, 2))
+        ice = isinstance(walk_height, SurfaceHeight) and walk_height.ice_at and walk_height.ice_at(origin)
+        retention = _ICE_RETENTION if ice else _GROUND_FRICTION
+        dx, dz = ((proposal[i] - origin[i]) / (1 - retention) for i in (0, 2))
         if max(abs(dx), abs(dz)) >= 1:
             raise _StraightWalkUnsafe
         # With less than one column of travel per axis, the corner footprints
