@@ -574,6 +574,11 @@ If neutral input is still due, this requires zero velocity and a fresh
 check of the supported stance and body clearance. The step uses its own
 stopping geometry. The original owner remains responsible for releasing input.
 
+On an unassisted walk from ice onto a low snow layer, the bot uses ice
+acceleration and friction through the first step up. The next tick uses
+ordinary friction even if the player's center is still over ice. The
+same contact check applies when coasting to a stop after an interruption.
+
 If the bot reaches a ledge but cannot establish a safe takeoff, it can
 replan from a supported stop before sending movement input. Search can avoid
 each refused departure while terrain, pose and capabilities stay current.

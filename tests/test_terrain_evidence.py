@@ -60,6 +60,7 @@ class RunoutProof(TestCase):
     def test_coasting_on_a_tread_cannot_acquire_a_pressure_lease(self):
         from endpilot._route_motion import _StraightWalkUnsafe
         from endpilot._route_tread import TreadCrossing
+        from endpilot._route_state import SurfaceHeight
 
         plate, door = (1, 0, 0), (2, 0, 0)
         owner = SimpleNamespace(
@@ -69,6 +70,7 @@ class RunoutProof(TestCase):
             clearance=SimpleNamespace(pressure_contacts=lambda *a, **kw: [(plate, door, None, True)]),
         )
         crossing = TreadCrossing(owner)
+        crossing.height = SurfaceHeight("tread", crossing.walk_height, contact_sweep=crossing.check_tread_contact_coast)
         crossing.sweep_height = lambda *a, **kw: 0.0
         with self.assertRaises(_StraightWalkUnsafe):
             crossing.check_tread_contact_coast((.5, 0., .5), (.7, 0., .5))

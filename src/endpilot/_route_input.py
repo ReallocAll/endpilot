@@ -453,7 +453,7 @@ def _ordinary_release_ticks(speed):
     return max(2, frames)
 
 
-def _ice_directions(owner, directions):
+def _ice_directions(owner, directions, *, tread=False):
     """Leave room for opposing input on ice before the neutral release."""
     vx, _, vz = owner.motion.velocity
     speed = math.hypot(vx, vz)
@@ -462,11 +462,14 @@ def _ice_directions(owner, directions):
     # Price this impulse at full acceleration, then brake each tick until
     # friction clears the velocity. The last two frames are neutral.
     carried = (speed + _ICE_ACCELERATION) * _ICE_RETENTION
+    # A rise can put the next frame on snow, where the ice brake no
+    # longer applies. Leave enough time for that ordinary neutral stop.
+    snow_stop = 1 + _ordinary_release_ticks(carried) if tread else 0
     ticks = 1 + 2
     while carried >= _ICE_REST_SPEED:
         carried = (carried - _ICE_ACCELERATION) * _ICE_RETENTION
         ticks += 1
-    if owner.budget.fits(ticks):
+    if owner.budget.fits(max(ticks, snow_stop)):
         return directions
     if speed == 0:
         raise _WalkInterrupted(owner.outcome("budget"))
@@ -491,11 +494,11 @@ async def send_ground_frame(
     release_geometry: ReleaseGeometry | None = None,
     receipt: InputReceipt | None = None,
 ):
-    if (profile.ground.ice_cruise and owner.travel.shore_entry is None
-            and owner.unassisted_route and not owner.has_passage_permissions):
-        directions = _ice_directions(owner, directions)
     height = profile.ground.walk_height
     tread = isinstance(height,SurfaceHeight) and (height.kind == "tread" or height.traversal)
+    if (profile.ground.ice_cruise and owner.travel.shore_entry is None
+            and owner.unassisted_route and not owner.has_passage_permissions):
+        directions = _ice_directions(owner, directions, tread=tread)
     # Centering can leave roundoff in an otherwise neutral direction vector.
     release_pose = None
     if (
@@ -822,16 +825,21 @@ class GroundRelease:
                 retention=_ICE_RETENTION if self.owner.controls.geometry.ice else _GROUND_FRICTION,
             )
             ice = bool(self.owner.controls.geometry.ice)
+            # Coasting can reach the first tread before the feet center
+            # leaves the ice column. Keep the height sweep on both sides.
+            ice_step = ice and surface is not None and surface.ice_at is not None
+            if ice_step:
+                ice = surface.ice_at(origin)
             supported = bool(self.owner.launch.parkour_ground_cells) or (
                 validate is not None and self.owner.surfaces.water_has_footing(self.owner.actor._foot_cell(origin)[1])
             )
             intent = FrameIntent(
                 steering=Steering(move_vector=self.neutral),
                 ground=GroundConstraints(ice_cruise=ice, predict_grounded=supported and not ice,
-                                         walk_height=None if ice else height),
+                                         walk_height=None if ice and not ice_step else height),
                 hooks=checks,
             )
-            await submit_ground_input(self.owner, intent, cleanup=True, check_contact=not (ice or supported),
+            await submit_ground_input(self.owner, intent, cleanup=True, check_contact=ice_step or not (ice or supported),
                                       contact_cruise=contact_check)
             reference=self.owner.controls.contact
             if (reference is not None and self.owner.actor.input_position is reference.position==origin

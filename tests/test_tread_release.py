@@ -5,12 +5,69 @@ from unittest import IsolatedAsyncioTestCase
 
 from endpilot import Client, FootGoal
 from endpilot.block_data import _hashes_for_name
+from endpilot.simulation import PlayerSimulationControls, _capture_pose, simulate_player_step
 from native_ground import RULES, RegionNativeModel, put_block
 
 
 class TreadRelease(IsolatedAsyncioTestCase):
+    async def test_ice_impulse_lasts_through_first_snow_contact(self):
+        for case in ("walk", "cancel", "veto", "brake", "short"):
+            with self.subTest(case=case):
+                await self.ice_departure(case)
+
+    async def ice_departure(self, case):
+        protocol = 2225 if case == "veto" else 2259
+        actor, blocks = RegionNativeModel().fixture(protocol)
+        bot = Client("Tread", protocol=protocol)
+        bot._live.movement, bot._live.blocks = actor, blocks
+        ice, = _hashes_for_name("minecraft:ice", protocol=protocol)
+        snow = _hashes_for_name("minecraft:snow_layer", protocol=protocol)
+        put_block(blocks, (0, 65, 0, 0), ice)
+        put_block(blocks, (1, 66, 0, 0), snow[2])
+        state = _capture_pose(blocks, (.5, 66., .5), (.6, 1.8), -90., ordinary=True, allow_ice=True)
+        sent = []
+
+        async def send(packet, before_send=None):
+            if before_send:
+                before_send()
+            sent.append(packet)
+            if case == "cancel" and len(sent) == 2:
+                asyncio.get_running_loop().call_soon(task.cancel)
+
+        actor._send_typed_input = send
+        limit = {"brake": 9, "short": 8}.get(case, 50)
+        task = asyncio.create_task(bot.navigate(
+            FootGoal((1, 66, 0)), rules=RULES, ticks=limit, timeout=5,
+            route_guard=lambda view: case not in ("veto", "short") or len(sent) < 2))
+        if case == "cancel":
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        else:
+            result = await task
+            self.assertEqual(result.charged_ticks, len(sent))
+            self.assertLessEqual(result.charged_ticks, limit)
+            self.assertEqual(result.input_release_unconfirmed, case == "short")
+            self.assertEqual(result.status, {"walk": "reached", "brake": "budget"}.get(case, "stopped"))
+            self.assertEqual(result.stop_confirmed, case in ("walk", "veto"))
+        self.assertGreaterEqual(len(sent), 4)
+        if case in ("cancel", "veto", "short"):
+            self.assertFalse(any(p.move.x or p.move.y for p in sent[2:]))
+        self.assertFalse(any(p.move.x or p.move.y for p in sent[-2:]))
+        # Compare the actual wire positions with the independent collision
+        # model, including the neutral coast that steps onto snow.
+        for packet in sent:
+            state = simulate_player_step(state, PlayerSimulationControls(forward=packet.move.y))
+            self.assertAlmostEqual(packet.pos.x, state.feet_position[0], delta=.00001)
+            self.assertAlmostEqual(packet.pos.y, state.feet_position[1] + 1.62, delta=.00001)
+        self.assertEqual(state.velocity == (0., 0., 0.), case != "short")
+        if case == "walk":
+            self.assertLess(sent[2].pos.x, .7)
+            self.assertGreater(sent[3].pos.x, .7)
+            self.assertAlmostEqual(sent[3].pos.y, 67.87, delta=.00001)
+
     async def test_airborne_snow_step_waits_for_actual_support_before_replanning(self):
-        for case in ("late", "second", "veto", "stale", "moving", "unsupported", "changed", "tight", "cancel", "stop"):
+        for case in ("late", "second", "veto", "stale", "moving", "unsupported", "changed",
+                     "brake", "tight", "cancel", "stop"):
             with self.subTest(case=case):
                 await self.crossing(case)
 
@@ -53,7 +110,7 @@ class TreadRelease(IsolatedAsyncioTestCase):
                     stop = asyncio.create_task(bot.stop_moving())
                 if case == "second" and len(holds) == 16:
                     later(report, tick, 2.57, .25, .01, False)
-                if len(holds) == (24 if case == "second" else 6):
+                if len(holds) == {"second": 24, "tight": 8}.get(case, 6):
                     if case == "changed":
                         put_block(blocks, (2, 66, 0, 0), snow[2])
                     later(report, first if case == "stale" else tick, 2.68,
@@ -63,7 +120,9 @@ class TreadRelease(IsolatedAsyncioTestCase):
             return not (case == "veto" and first is not None and view.phase == "adopted")
 
         actor._send_typed_input = send
-        limit = 14 if case == "tight" else 80
+        # Fourteen ticks now require braking before the second rise.
+        # Nineteen reach it but leave too few holds for the delayed report.
+        limit = {"brake": 14, "tight": 19}.get(case, 80)
         task = asyncio.create_task(bot.navigate(
             FootGoal((3, 66, 0)), rules=RULES, ticks=limit, timeout=6,
             route_guard=guard, on_plan=lambda plan: plans.append(plan.nodes)))
@@ -79,9 +138,15 @@ class TreadRelease(IsolatedAsyncioTestCase):
             await stop
             self.assertEqual(result.status, "stopped")
             self.assertFalse(result.stop_confirmed)
-        self.assertIsNotNone(first)
         self.assertEqual(result.charged_ticks, len(submitted))
         self.assertLessEqual(result.charged_ticks, limit)
+        if case == "brake":
+            self.assertIsNone(first)
+            self.assertEqual(result.status, "budget")
+            self.assertFalse(result.input_release_unconfirmed)
+            self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+            return
+        self.assertIsNotNone(first)
         self.assertLessEqual(len(holds), 24 if case == "second" else 22)
         if case == "veto":
             self.assertEqual((result.status, result.stop_confirmed), ("stopped", True))
