@@ -457,6 +457,11 @@ def _ordinary_release_ticks(speed):
     return max(2, frames)
 
 
+def _ordinary_release_seconds(speed):
+    """Bound the two neutral frames and ordinary ground coast in server ticks."""
+    return min(8, _ordinary_release_ticks(speed)) * TICK_PERIOD_NS / 1e9
+
+
 def _ice_directions(owner, directions, *, tread=False):
     """Leave room for opposing input on ice before the neutral release."""
     vx, _, vz = owner.motion.velocity

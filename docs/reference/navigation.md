@@ -1295,7 +1295,9 @@ The same flower with a liquid in the second layer does not qualify.
 On 2225 and 2259, a stationary player can jump up or descend between
 adjacent snow layers on dry, full blocks with ordinary friction. When the
 rise exceeds the walking step, navigation measures the collision surfaces
-and requires at most one block of height difference. It simulates the jump,
+and permits at most 1.125 blocks of height difference. This leaves
+clearance below the unboosted jump apex for horizontal movement onto
+a layer one eighth of a block thicker. It simulates the jump,
 descent and braking in both directions before departure. A verified local
 landing can support a step down even when the latest server report was
 airborne. The player must be stopped on the snow. A new correction or a
@@ -1304,6 +1306,9 @@ does not change the server ground flag or authorize a jump back up.
 A new action still checks support at its actual starting height.
 When grounding is unreported, a confirmed neutral input at rest on a
 single raised snow layer can carry that support into the next walk.
+At the end of a snow jump or drop, navigation can spend a spare tick
+to confirm the stop. A braking input sent while moving cannot attest
+to rest.
 The evidence expires if the player moves, even after returning to the
 same coordinates. The bot checks the supporting terrain again.
 
@@ -1640,6 +1645,11 @@ neutral inputs leave release uncertain, navigation can spend up to four
 more ticks of the same budget holding position. This gives a delayed
 ground correction time to confirm the release. Navigation checks the
 actual stance and plans again before sending another direction.
+
+For an unassisted dry tread walk, navigation checks the time needed
+to release the next direction even before the first stride. If planning
+or a queued handoff used that time, the action can return `budget`
+without starting the stride.
 
 When a walk onto a partial-height surface such as layered snow receives
 an unexpected airborne correction, navigation can hold neutral input

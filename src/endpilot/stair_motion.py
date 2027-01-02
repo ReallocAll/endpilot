@@ -7,7 +7,7 @@ from math import ceil, floor
 
 from .simulation import (
     _CONTACT_EPSILON as _TREAD_CONTACT_EPSILON, _EPSILON, _PLAYER_HEIGHT as _HEIGHT,
-    _PLAYER_HALF_WIDTH as _HALF_WIDTH, _SHAPE_BOTTOM, _SHAPE_TOP, _world_boxes,
+    _PLAYER_HALF_WIDTH as _HALF_WIDTH, _SHAPE_BOTTOM, _SHAPE_TOP, _SNOW_STEP_LIMIT, _world_boxes,
     PlayerSimulationState, _OrdinaryEdge, _ordinary_launch_pose, _ordinary_step_edge,
 )
 
@@ -270,7 +270,7 @@ def snow_step_levels(graph, source, landing):
         if level is None or level is False:
             return level
         levels.append(level)
-    if not _MAX_RISE < abs(levels[0] - levels[1]) <= 1.:
+    if not _MAX_RISE < abs(levels[0] - levels[1]) <= _SNOW_STEP_LIMIT:
         return False
     return tuple(levels)
 

@@ -48,15 +48,28 @@ class IceDetourTest(IsolatedAsyncioTestCase):
         return bot, NearXZGoal((0, 25), 1), replace(rules, **options)
 
     async def test_first_unresolved_window_advances_only_along_the_verified_partial(self):
+        for layer in (2, 3):
+            with self.subTest(layer=layer):
+                await self.cross_shelf(layer)
+
+    async def cross_shelf(self, layer):
         bot, goal, rules = self.shelf()
+        put_block(self.blocks, (6, 67, 3, 0), self.snow[layer])
         self.assertEqual(bot.plan_navigation(goal, rules=rules).status, "unknown")
-        plans = []
-        result = await bot.navigate(goal, rules=rules, ticks=220, timeout=18, on_plan=plans.append)
+        plans, heights = [], []
+
+        def adopted(plan):
+            plans.append(plan)
+            heights.append(bot.movement_state.feet_position[1])
+
+        result = await bot.navigate(goal, rules=rules, ticks=220, timeout=18, on_plan=adopted)
         self.assertEqual([(p.status, p.endpoint, p.cost, p.reused) for p in plans], [
             ("partial", (3, 66, 0), Fraction(9, 2), False),
             ("partial", (6, 67, 3), Fraction(39, 4), True),
             ("partial", (6, 67, 5), 3, True),
         ])
+        # The reused suffix starts on the actual upper snow surface.
+        self.assertAlmostEqual(heights[-1], 67 + layer / 8)
         self.assertFalse(result.arrived)
         self.assertFalse(result.input_release_unconfirmed)
         self.assertAlmostEqual(bot.movement_state.feet_position[1], 67.25)
@@ -65,14 +78,16 @@ class IceDetourTest(IsolatedAsyncioTestCase):
         self.assertLessEqual(result.expanded, rules.max_expansions)
 
     async def test_unverified_or_disallowed_turn_keeps_unknown_without_input(self):
-        for case in ("ambiguous", "missing", "rise", "stale", "disabled", "limited"):
+        for case in ("ambiguous", "missing", "too_high", "stale", "stale_rise", "disabled", "limited"):
             with self.subTest(case=case):
                 bot, goal, rules = self.shelf(both=case == "ambiguous", prefer_feasible_ordinary=case != "disabled",
                                               max_expansions=300 if case == "limited" else 5000)
                 if case == "missing":
                     forget_block(self.blocks, (6, 66, 6, 0))
-                elif case == "rise":
-                    put_block(self.blocks, (6, 67, 3, 0), self.snow[3])
+                elif case in ("too_high", "stale_rise"):
+                    # From 66.25 the 1.125 rise is reversible, but 1.25 is too high.
+                    layer = 4 if case == "too_high" else 3
+                    put_block(self.blocks, (6, 67, 3, 0), self.snow[layer])
                 plans = []
 
                 def adopted(plan):
@@ -81,7 +96,7 @@ class IceDetourTest(IsolatedAsyncioTestCase):
                     put_block(self.blocks, (6, 68, 6, 0), self.stone)
 
                 result = await bot.navigate(goal, rules=rules, ticks=220, timeout=12, on_plan=adopted)
-                self.assertEqual(len(plans), int(case == "stale"))
+                self.assertEqual(len(plans), int(case in ("stale", "stale_rise")))
                 self.assertEqual((result.status, result.frames, self.sent), ("unknown", 0, []))
                 self.assertLessEqual(result.expanded, rules.max_expansions)
 

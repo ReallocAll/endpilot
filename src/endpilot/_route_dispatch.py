@@ -8,6 +8,7 @@ from ._route_parkour import ParkourChain
 from ._route_ladders import LadderClimb, LadderPlatform
 from ._route_ladder_descent import LadderDescent
 from ._route_ordinary import OrdinaryCrossing
+from ._movement_intent import FrameIntent, MotionOverride
 from ._route_stairs import SlabLane, StairAscent, descend_stair, tread_run
 from ._route_tread import TreadCrossing
 from ._route_vertical import Descent, ascend, descend_dry_ledge, ordinary_contact_drop
@@ -472,6 +473,15 @@ async def cross_snow_step(run, source, landing):
             blocks, actor._unreported_ground_pose(blocks), actor.input_position))
     if run.surfaces.tread_contact() != levels[1]:
         return run.abandon("unknown", "landing_unconfirmed")
+    # A neutral braking input sent while sliding cannot confirm a stop
+    # for a later action. Capture a stationary release at a terminal tread.
+    if (supported and run.controls.contact is not None and run.cursor.route[-1] == landing
+            and run.budget.fits(2) and not any(run.motion.velocity)):
+        run.check_active()
+        await run.release_frame(FrameIntent(override=MotionOverride(hold_position=True)))
+        run.check_active()
+        if not reads.current or run.surfaces.tread_contact() != levels[1]:
+            return run.abandon("unknown", "landing_unconfirmed")
 
 
 async def cross_treads(run, step, treads=None, platforms=(), *, traversal=False):

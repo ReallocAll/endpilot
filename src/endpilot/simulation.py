@@ -29,6 +29,9 @@ _AIR_FRICTION = 0.91
 _JUMP_GRAVITY = 0.08
 _JUMP_VERTICAL_DRAG = 0.98
 _STEP_HEIGHT = 0.5
+# An unboosted jump peaks near 1.25. Keep one eighth of a block
+# below the apex for horizontal clearance onto the next snow layer.
+_SNOW_STEP_LIMIT = 1.125
 _SNEAK_SCALE = 0.3  # Wire axes
 _SNEAK_IMPULSE = _SNEAK_SCALE * 0.98  # Dry prediction after input damping
 _SNEAK_INSET = 0.025
@@ -651,11 +654,12 @@ def _ordinary_step_edge(
                 and blocks.terrain.level_walk_clearance(pos.feet_position, center) is True)
 
     floor = min(height, state.feet_position[1])
+    drop_limit = _SNOW_STEP_LIMIT if snow_height is not None else 1.0625
     if kind == "jump" and not 0 <= state.feet_position[1] - height <= 1.0625:
         if not (contact_ascent and math.isclose(height - state.feet_position[1], 1., abs_tol=.001)
-                or snow_height is not None and 0 < height - state.feet_position[1] <= 1.):
+                or snow_height is not None and 0 < height - feet[1] <= _SNOW_STEP_LIMIT):
             return False
-    if kind == "drop" and not .5 < state.feet_position[1] - height <= 1.0625:
+    if kind == "drop" and not .5 < feet[1] - height <= drop_limit:
         if axial_source is None or not _is_dry_ledge_drop(axial_source,destination):
             return False
         compact_drop = True
