@@ -1515,6 +1515,13 @@ actor wade out. On protocol 2259 the actor can also turn at the surface
 and climb directly onto a level bank. This requires at least two blocks
 of still water depth on the outgoing leg beyond the turn, three clear
 blocks above the waterline and another dry block beyond the landing.
+With no edits or passage operations allowed, this surface turn can also
+start on ordinary ground and end on level ice. Keep both legs at least
+eight blocks long and include two more clear ice columns beyond the
+landing in the window. The ice exit reserves nine ticks per block plus
+40 ticks for steering and braking. An ice start still uses the shorter
+ice-to-ice crossing limits above.
+
 A route can continue after an airborne correction against the bank only
 once the actor has released the controls and stopped fully on the bank.
 This local support expires with the route or a new position report.

@@ -1,6 +1,7 @@
 """Plan a wet window boundary only when an observed exit lies beyond it."""
 
-from .navigation import NavigationPlan, NearXZGoal, _HORIZONTAL_STEPS
+from ._navigation_goals import _water_crossing_span
+from .navigation import BoxGoal, FootGoal, XZGoal, NavigationPlan, NearXZGoal, _HORIZONTAL_STEPS
 
 
 def shelf_exit(frontier, limit):
@@ -170,3 +171,60 @@ def ice_finish(frontier, limit, banks):
         nodes, _, _, turns = yield from search.route_to(bank, frontier.previous)
         return NavigationPlan(*search.args, "partial", nodes, cost=frontier.ranks[bank].cost,
                               expanded=search.expanded, water_turns=turns)
+
+
+def feasible_crossing(search):
+    """Probe an observed crossing that ends at the requested goal."""
+    graph, rules = search.graph, search.graph.rules
+    if (not search.water or not rules.prefer_feasible_ordinary or search.moves.water_penalty
+            or rules.max_digs != 0 or rules.max_placements != 0 or search.can_use_passages
+            or search.prove_across_windows or search.exit_axes or not search.goal_in_window
+            or search.stance is not True or search.wading_start or search.launch.entry_edge is not None
+            or not isinstance(search.destination, (FootGoal, XZGoal, NearXZGoal, BoxGoal))):
+        return
+    if isinstance(search.destination, NearXZGoal) and not rules.step_regions:
+        x, z = search.destination.position
+        bank = x, search.start[1], z
+        span = _water_crossing_span(search.start, bank)
+        if (span and x != search.start[0] and z != search.start[2] and graph.in_bounds(bank)
+                and graph.blocks.terrain.ice_stance(bank)):
+            yield from search.pause()
+            if search.exhausted():
+                return search.budget_result()
+            search.expanded += 1
+            if search.walk_edge(graph, search.start, bank, first=True) is True:
+                shore = graph._water_shore(search.start, bank, span)
+                matches, faces = graph.check_goal(search.goal, bank)
+                if search.timed_out():
+                    return search.budget_result()
+                if matches is True and shore and shore.bend:
+                    return NavigationPlan(*search.args, "found", (search.start, bank), faces,
+                                          span * search.moves.walk, search.expanded,
+                                          water_turns=((search.start, shore.bend.corner, bank),))
+    # Leave the start and any dry step before the water to the regular
+    # search. The enclosing columns can suggest a direction, never arrival.
+    axes = search.goal_bounds.axial_exits(search.start, 1)
+    if len(axes) != 1:
+        return
+    yield from search.pause()
+    if search.exhausted():
+        return search.budget_result()
+    dx, dz = axes[0]
+    x, y, z = search.start
+    limit = rules.search_radius + dx * (graph.origin[0] - x) + dz * (graph.origin[2] - z)
+    span = graph.blocks.terrain.water_surface_extent(search.start, dx, dz, limit)
+    if span is None or span < 4:
+        return
+    bank = x + dx * span, y, z + dz * span
+    matches, faces = graph.check_goal(search.goal, bank)
+    if matches is not True:
+        return
+    # This is one normal graph edge. Air, geometry, braking space,
+    # entry deferrals and the live time reserve all apply.
+    search.expanded += 1
+    edge = search.walk_edge(graph, search.start, bank, first=True)
+    if search.timed_out():
+        return search.budget_result()
+    if edge is True:
+        return NavigationPlan(*search.args, "found", (search.start, bank), faces,
+                              span * search.moves.walk, search.expanded)

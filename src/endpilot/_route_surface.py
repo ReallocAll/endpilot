@@ -642,6 +642,10 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
         u, v = local(p)
         if straight:
             return eye - 2 <= p[1] < eye + 3 - _PLAYER_HEIGHT and abs(u) <= .2 and -.2 <= v <= end + coast + .2
+        # Touching the excluded column needs u >= 1.2 and v <= -1.2
+        # for a 0.6-wide body. Bound the whole segment by a half-plane.
+        if ice and u - v > 2.19:
+            return False
         return eye - 2 <= p[1] < eye + 3 - _PLAYER_HEIGHT and (
             (-bend.offset - .2 <= u <= 0 and abs(v) <= .2)
             or max(abs(u), abs(v)) <= 2.19 or (abs(u) <= .2 and 0 <= v <= end + (ice or 1) + .2))
@@ -651,11 +655,11 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
     def verify(tick):
         nonlocal bank
         _check_motion(run, generation)
-        if (not reads.current or actor._swimming is not False or (actor._navigation_air_supply() or 0) < 80
+        air_ok = actor._water_ready() if tick == entered else (actor._navigation_air_supply() or 0) >= 80
+        if (not reads.current or actor._swimming is not False or not air_ok
                 or sequence == run.reports.external_motion_position_sequence
                 or actor._positions.sequence != sequence or not inside(actor.input_position)):
             raise _WalkInterrupted(run.abandon("unknown", "edge_unavailable"))
-
         if bank is not None:
             if not launchable():
                 raise _WalkInterrupted(run.abandon("unknown", "landing_unconfirmed"))
@@ -753,7 +757,7 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
         if not turned and u >= -min(1.2, max(.05, 6 * along)):
             turned = True
         ready = v >= end - .12 and point[1] >= eye - .001
-        if lane.isolated and ready:
+        if (lane.isolated or lane.dry_to_ice) and ready:
             ready = (run.motion.jump.floor is None and abs(point[1] - eye) <= .001
                      and v + (vx * bx + vz * bz) / (1 - _ICE_RETENTION) <= end + .19)
         if turned and ready:
@@ -773,11 +777,14 @@ async def _surface_swim(run, source, landing, lane, generation, *, bank=None):
         actor._set_facing(0., math.degrees(math.atan2(-dx, dz)))
         wet = point[1] < eye - .001 or (run.reports.observed_ground is False and v < end - .5)
         thrust = 1.
-        if lane.isolated:
+        if lane.isolated or ice and bend and turned:
             speed = vx * bx + vz * bz
             if v < end - face and speed > (end - v) * (1 - _ICE_RETENTION):
                 thrust = .35
-            elif v >= end - face - .001 and point[1] >= eye - .001:
+            # Avoid reversing against the bank during the rising part
+            # of a dry-to-ice turn. Wait for the arc to descend.
+            elif (lane.isolated or lane.dry_to_ice and run.motion.velocity[1] <= 0) and (
+                    v >= end - face - .001 and point[1] >= eye - .001):
                 # Aim to close one fifth of the remaining gap per frame.
                 thrust = min(1., max(-1., (.2 * (end - v) - speed) / .02))
         await run.send_input(FrameIntent(
