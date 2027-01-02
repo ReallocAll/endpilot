@@ -229,6 +229,29 @@ def tread_direct(blocks, origin, cell, *, axis_orders=False):
     return None if level is None else level is not False and level == target
 
 
+def tread_edge(graph, source, destination, *, tread_origin, allow_ordinary):
+    """Prefer walking from the actual pose or the center before simulating a snow jump."""
+    blocks = graph.blocks
+    direct = False if tread_origin is None else tread_direct(blocks, tread_origin, destination)
+    if direct is True:
+        return True
+    entry = True if tread_origin is None else tread_direct(blocks, tread_origin, source)
+    if entry is not True:
+        return None if direct is None or entry is None else False
+    first = Surface.TREAD.stance(blocks, source)
+    if first is None or first is False:
+        return first
+    x, _, z = source
+    centered = tread_direct(blocks, (x + .5, first, z + .5), destination)
+    if centered is False and allow_ordinary and direct is not None:
+        levels = snow_step_levels(graph, source, destination)
+        if isinstance(levels, tuple):
+            motion = snow_step(graph, source, destination, levels, origin=tread_origin)
+            return True if isinstance(motion, _OrdinaryEdge) else motion
+        return levels
+    return None if direct is None and centered is False else centered
+
+
 def snow_step_levels(graph, source, landing):
     """Two supported snow surfaces whose actual rise exceeds the walking step."""
     if (abs(source[1] - landing[1]) != 1 or not graph.allow_short_descent or graph.ascent_jump_boost != 0
