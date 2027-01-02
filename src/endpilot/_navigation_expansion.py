@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from ._navigation_graph import _StandingGraph
 from ._water_terrain import BendBanks
 from ._navigation_shelf import shelf_exit
-from ._navigation_turn import DetourTurn
+from ._navigation_turn import DetourFrontier, DetourTurn
 from .navigation_terrain_facts import is_dry_air
 from .navigation import (
     Cell, FootGoal, NavigationPlan, NearXZGoal, XZGoal, _ENTRY_STEPS, _HORIZONTAL_STEPS, _PARKOUR_STRIDE,
@@ -101,16 +101,14 @@ class SearchPass:
         # Freeze its full edit state so later paths cannot rewrite the cost
         # or actions of its already expanded descendants.
         self.closed = set() if weight != 1 else None
-        self.detour_costs = None
+        self.detour = None
         self.turn = None
         progress = self.search.window.detour_progress
         self.seen_cells = set() if progress is not None and not search.can_edit and weight == 1 else None
         if self.search.window.detour and not search.can_edit and weight > 1:
-            self.detour_costs = {}
-            self.extra_weight = weight - 1
-            self.window_diameter_cost = 4 * search.graph.rules.search_radius * search.moves.walk
             if progress is not None:
                 self.turn = DetourTurn.for_search(search)
+            self.detour = DetourFrontier(search, weight, self.turn)
         self.sequence = count()
         start_rank = _RouteRank(Fraction(0))
         self.initial = (self.search.start, _NO_EDITS, self.search.graph.origin) if self.using_states else self.search.start
@@ -199,23 +197,10 @@ class SearchPass:
                 self.record(pending.parent, state, rank, actions)
             elif rank is not self.ranks[state]:
                 continue
-            if self.detour_costs is not None:
-                # Overlapping windows often revisit a whole enclosure. Prefer
-                # new stances, but keep each origin for bounds and runout.
-                cell = state[0]
-                best = self.detour_costs.get(cell)
-                if best is None or rank.cost < best:
-                    self.detour_costs[cell] = rank.cost
-                elif priority[0] == rank.cost + self.estimate(cell):
-                    score, tie, serial = priority
-                    # Move g + w*h toward w*(g + h) once. Cap the
-                    # adjustment at one corner-to-corner walk so that a
-                    # long approach cannot indefinitely defer a repeat.
-                    progress = self.search.window.detour_progress
-                    penalty = (self.window_diameter_cost if progress is not None and progress.favor_unseen
-                               else min(rank.cost, self.window_diameter_cost))
-                    extra = self.extra_weight * penalty
-                    heappush(self.queue, ((score + extra, tie, serial), rank, state))
+            if self.detour is not None:
+                delayed = self.detour.delay(state[0], rank.cost, priority, self.estimate)
+                if delayed is not None:
+                    heappush(self.queue, (delayed, rank, state))
                     continue
             if self.search.exhausted():
                 return self.search.budget_result()
@@ -293,6 +278,8 @@ class SearchPass:
 
             node = Expansion(state, rank, cell, edits, origin, window, graph, is_start, entering)
             self.expand(node)
+            if self.detour is not None and self.detour.exhausted():
+                break
             if not entering:
                 if self.allow_edits:
                     self.tower(node)
@@ -453,6 +440,8 @@ class SearchPass:
                             next_state = neighbor, edits, cell
                             old_rank = self.ranks.get(next_state)
                             ranked = old_rank is None or next_rank < old_rank
+                if self.detour is not None and self.detour.checking:
+                    self.detour.observe(node, neighbor, edge, can_take_exit)
                 if edge is False and can_edit_step:
                     eye = self.search.launch.start_eye if is_start else None
                     proposal = window._prepare_edit(

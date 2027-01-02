@@ -95,6 +95,71 @@ def clipped_goal_turn(search, previous, depths):
         return NavigationPlan(*search.args, "partial", prefix, cost=cost, expanded=search.expanded)
 
 
+class DetourFrontier:
+    """Prefer new stances without merging the windows that reached them."""
+
+    def __init__(self, search, weight, turn):
+        self.search = search
+        self.turn = turn
+        self.extra_weight = weight - 1
+        self.diameter_cost = 4 * search.graph.rules.search_radius * search.moves.walk
+        self.costs = {}
+        self.pending = None
+        # A dry proof has no water, edits or passage changes. For a fixed
+        # distant goal the only other possible result is an outward turn.
+        self.reads = search.graph.blocks._collect_navigation_reads
+        if (turn is not None and self.reads is not None and isinstance(search.goal.goal, NearXZGoal)
+                and search.graph.rules.search_radius >= 2 and not search.wading_start):
+            self.pending = {search.start}
+
+    def delay(self, cell, cost, priority, estimate):
+        best = self.costs.get(cell)
+        self.checking = self.pending is not None and best is None
+        if self.checking:
+            # A different origin at a settled cell can justify a turn.
+            if self.turn.outward(cell):
+                self.pending = None
+                self.checking = False
+            else:
+                self.pending.discard(cell)
+        if best is None or cost < best:
+            self.costs[cell] = cost
+        elif priority[0] == cost + estimate(cell):
+            score, tie, serial = priority
+            # Move g + w*h toward w*(g + h) once. Cap the adjustment
+            # at one corner-to-corner walk so repeats remain eligible.
+            progress = self.search.window.detour_progress
+            penalty = (self.diameter_cost if progress is not None and progress.favor_unseen
+                       else min(cost, self.diameter_cost))
+            return score + self.extra_weight * penalty, tie, serial
+
+    def observe(self, node, target, edge, clipped):
+        if target in self.costs or target in self.pending:
+            return
+        # The same dry candidates are generated at every origin. Include
+        # every destination a different window or a return to the launch
+        # cell could admit, even if this particular path cannot reach it.
+        source, graph = node.cell, node.graph
+        if edge is True or ((clipped or node.is_start)
+                            and graph._with_origin(source).edge(source, target, bounded=False) is True):
+            self.pending.add(target)
+            return
+        x, y, z = target
+        dx, dz = x - source[0], z - source[2]
+        if graph.allow_short_descent and y == source[1] - 1 and abs(dx) + abs(dz) == 1:
+            # Clipping the runout can select a different, compact stop.
+            r = graph.rules.search_radius
+            boundary = graph._with_origin((x - r * dx, source[1], z - r * dz))
+            if boundary.edge(source, target) is True:
+                self.pending.add(target)
+
+    def exhausted(self):
+        # Only finish a proof already known to be inconclusive. Do not
+        # infer unreachability from missing observations.
+        return (self.pending is not None and not self.pending and self.search.uncertain
+                and self.reads is self.search.graph.blocks._collect_navigation_reads and self.reads.current)
+
+
 class DetourTurn:
     """Keep one settled path as evidence. Never authorize its backwards handoff."""
 
@@ -116,15 +181,17 @@ class DetourTurn:
         self.best = None
         self.key = None
 
+    def outward(self, cell):
+        graph = self.search.graph
+        x, _, z = cell
+        ox, _, oz = graph.origin
+        return any((x - ox) * dx + (z - oz) * dz > graph.rules.search_radius + 1 for dx, dz in self.axes)
+
     def ready(self, state, rank):
         search = self.search
         # Look for the leg back from a side excursion. Its center is in
         # the original window and it reaches beyond a shifted boundary.
-        x, _, z = state[0]
-        ox, _, oz = search.graph.origin
-        if search.graph.in_bounds(state[2]) and any(
-                (x - ox) * dx + (z - oz) * dz > search.graph.rules.search_radius + 1
-                for dx, dz in self.axes):
+        if search.graph.in_bounds(state[2]) and self.outward(state[0]):
             key = search.proof_metric(state[0]), rank.cost
             if self.key is None or key < self.key:
                 self.key, self.best = key, state
