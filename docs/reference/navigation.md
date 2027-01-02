@@ -1257,8 +1257,12 @@ On 2225 and 2259, a stationary player can jump up or descend between
 adjacent snow layers on dry, full blocks with ordinary friction. When the
 rise exceeds the walking step, navigation measures the collision surfaces
 and requires at most one block of height difference. It simulates the jump,
-descent and braking in both directions before departure. A new action still
-needs its own evidence of support on a fractional surface.
+descent and braking in both directions before departure. A verified local
+landing can support a step down even when the latest server report was
+airborne. The player must be stopped on the snow. A new correction or a
+change to the supporting blocks invalidates that evidence. The landing
+does not change the server ground flag or authorize a jump back up.
+A new action still checks support at its actual starting height.
 
 A one-block gap between dry banks at the same height can be crossed
 without sprinting or parkour. After walking to the edge in Survival,

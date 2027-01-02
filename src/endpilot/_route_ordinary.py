@@ -104,14 +104,17 @@ class OrdinaryCrossing:
                 return "landing_unconfirmed"
         self.contact = self.owner.actor._idle_motion.contact_at(self.owner.world.blocks)
         self.contact_drop = contact_drop is not None
+        # A snow descent uses the observed tread heights for its coast.
+        # Keep the axial runout and descent receipt for integer landings.
+        source = self.owner.cursor.anchor if snow_reads is not None else self.axial_source
         if self.contact_drop and (
             self.contact is not contact_drop
-            or self.edge.kind != "drop" or self.axial_source is None or self.departure is None
-            or self.owner.actor._foot_cell(self.contact.position) != self.axial_source
-            or (self.axial_source[1] - self.landing[1] != 1
-                and not (_is_dry_ledge_drop(self.axial_source,self.landing)
-                         and self.owner.world.graph.edge(self.axial_source,self.landing,allow_ordinary=False) is True))
-            or sum(abs(a - b) for a, b in zip(self.axial_source[::2], self.landing[::2])) != 1
+            or self.edge.kind != "drop" or source is None or self.departure is None
+            or self.owner.actor._foot_cell(self.contact.position) != source
+            or (source[1] - self.landing[1] != 1
+                and not (_is_dry_ledge_drop(source, self.landing)
+                         and self.owner.world.graph.edge(source, self.landing, allow_ordinary=False) is True))
+            or sum(abs(a - b) for a, b in zip(source[::2], self.landing[::2])) != 1
         ):
             return "landing_unconfirmed"
         if self.contact is not None and not self.contact_drop:
